@@ -9,6 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import plist from 'plist';
@@ -27,6 +28,26 @@ import { processSmsCourtLinks } from './courtPdfDownloader.js';
 /** iOS backup SQLCipher key: 'x' + SHA256(password utf8) hex */
 export function sqlcipherKey(password) {
   return 'x' + crypto.createHash('sha256').update(String(password), 'utf8').digest('hex');
+}
+
+/**
+ * Default iTunes/Finder backup root directories for the current OS.
+ * Each returned path is a folder that (if present) contains one subfolder
+ * per device udid. Users can still point the wizard at a custom location.
+ */
+export function defaultBackupRoots() {
+  const home = os.homedir();
+  if (process.platform === 'darwin') {
+    return [path.join(home, 'Library', 'Application Support', 'MobileSync', 'Backup')];
+  }
+  if (process.platform === 'win32') {
+    const roots = [path.join(home, 'AppData', 'Roaming', 'Apple Computer', 'MobileSync', 'Backup')];
+    // Older iTunes versions sometimes stored backups under Local.
+    roots.push(path.join(home, 'AppData', 'Local', 'Apple Computer', 'MobileSync', 'Backup'));
+    return roots;
+  }
+  // Linux (third-party tools such as idevicebackup): conventional location.
+  return [path.join(home, '.local', 'share', 'MobileSync', 'Backup')];
 }
 
 /** Encrypt a backup password for the settings table (DPAPI via safeStorage). */
