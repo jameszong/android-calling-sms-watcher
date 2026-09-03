@@ -1,0 +1,2 @@
+Row: 0 _id=10, mid=123, ct=text/plain, text=这是一条测试彩信正文, _data=null, fn=null
+Row: 1 _id=11, mid=123, ct=application/smil, text=null, _data=/data/..., fn=null

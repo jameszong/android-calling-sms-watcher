@@ -1,0 +1,10 @@
+# Source files (not needed in production)
+src/
+*.md
+.gitignore
+.npmignore
+
+# Dev tools
+vite.*.js
+vite.*.mjs
+forge.config.js

@@ -1,0 +1,3 @@
+Row: 0 _id=20, mid=124, ct=text/plain, text=图片彩信正文, _data=null, fn=null
+Row: 1 _id=21, mid=124, ct=image/jpeg, text=null, _data=/data/data/com.android.providers.telephony/app_parts/PART_12345, fn=photo.jpg
+Row: 2 _id=22, mid=124, ct=application/smil, text=null, _data=/data/..., fn=null

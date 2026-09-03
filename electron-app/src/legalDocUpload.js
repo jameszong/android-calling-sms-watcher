@@ -1,0 +1,304 @@
+/**
+ * Manual Legal Document Upload Module
+ * ----------------------------------
+ * Handles user-initiated uploads of legal documents (PDFs, images, etc.)
+ * received through channels other than SMS — e.g. WeChat, email, in-person.
+ *
+ * Workflow:
+ *   1. User picks one or more files (or drops them on the UI).
+ *   2. Each file is copied into the configured download directory, organised
+ *      by case number (one subfolder per case number) so the layout matches
+ *      what the auto-downloader produces.
+ *   3. A row is inserted into `court_documents` with `source_type='manual_upload'`.
+ *   4. Subpoena files (those whose name contains "传票") are flagged so the UI
+ *      can highlight them, and can be picked up by the hearing calendar.
+ *
+ * The module is intentionally side-effect free except for file-system and DB
+ * operations, so it's safe to call from the main process.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { app } from 'electron';
+import { extractCaseNumber, isSubpoenaFile } from './courtPdfDownloader.js';
+import {
+  getSetting,
+  addCourtDocument,
+  updateCourtDocument,
+  getCourtDocument,
+  getCourtDocumentsBySource,
+  getCourtDocumentGroupsBySource,
+  deleteCourtDocument,
+  getAllCaseNumbers,
+} from './database.js';
+
+// Allowed file extensions for upload. PDFs are always supported; images and
+// Office files are accepted as well so users can keep the original artwork
+// (e.g. a WeChat photo of a paper document) alongside the structured PDFs.
+const ALLOWED_EXTENSIONS = new Set([
+  '.pdf',
+  '.png', '.jpg', '.jpeg', '.bmp', '.webp', '.tiff', '.tif', '.gif',
+  '.doc', '.docx', '.odt',
+  '.xls', '.xlsx', '.ods',
+  '.txt', '.rtf',
+]);
+
+/**
+ * Resolve the active court-document download directory.
+ * Falls back to `<userData>/court_downloads` when no setting is stored.
+ */
+function getDownloadDir() {
+  return getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+}
+
+/**
+ * Sanitise a candidate filename so it's safe to use across Windows / macOS / Linux.
+ * Strips path separators and reserved characters, collapses whitespace, trims.
+ */
+function sanitizeFilename(name) {
+  if (!name) return '未命名文件';
+  let s = String(name).trim();
+  s = s.replace(/[\\/]/g, '_');                 // path separators
+  s = s.replace(/[<>:"|?*\x00-\x1F]/g, '_');    // reserved chars + control chars
+  s = s.replace(/\s+/g, ' ');                    // collapse runs of whitespace
+  s = s.replace(/^\.+/, '');                    // no leading dots (hidden files)
+  if (!s) s = '未命名文件';
+  if (s.length > 200) s = s.slice(0, 200);       // cap length
+  return s;
+}
+
+/**
+ * Ensure the destination file path is unique by appending a numeric suffix
+ * if a file with the same name already exists in the target directory.
+ *
+ *   /downloads/(2026)京01民初1号/传票.pdf (exists)
+ *   → /downloads/(2026)京01民初1号/传票_2.pdf
+ *
+ * @returns {string} A non-existing file path.
+ */
+function ensureUniquePath(dir, baseName) {
+  const ext = path.extname(baseName);
+  const stem = baseName.slice(0, baseName.length - ext.length);
+  let candidate = path.join(dir, baseName);
+  let counter = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${stem}_${counter}${ext}`);
+    counter += 1;
+    if (counter > 9999) {
+      // pathological: append a timestamp fragment to guarantee uniqueness
+      const stamp = Date.now().toString(36);
+      candidate = path.join(dir, `${stem}_${stamp}${ext}`);
+      break;
+    }
+  }
+  return candidate;
+}
+
+/**
+ * Detect the case number from a filename. Falls back to the second strategy
+ * of pulling it from the parent directory name (some users organise files
+ * under a folder like "(2026)京01民初1号/传票.pdf").
+ */
+function detectCaseNumber(originalName, parentDirName) {
+  const fromName = extractCaseNumber(originalName);
+  if (fromName) return fromName;
+  const fromDir = extractCaseNumber(parentDirName || '');
+  return fromDir || null;
+}
+
+/**
+ * Internal helper: write a single upload entry to disk and the database.
+ *
+ * @param {string} sourcePath - absolute path of the file the user picked
+ * @param {string} displayName - optional override for the stored document_name
+ * @param {string|null} caseNumberOverride - explicit case number, skips auto-detect
+ * @returns {Promise<{id:number, file_path:string, document_name:string, case_number:string|null, is_subpoena:boolean, file_size:number}>}
+ */
+async function ingestOne(sourcePath, displayName, caseNumberOverride) {
+  if (!sourcePath || !fs.existsSync(sourcePath)) {
+    throw new Error(`源文件不存在: ${sourcePath}`);
+  }
+
+  const stat = fs.statSync(sourcePath);
+  if (!stat.isFile()) {
+    throw new Error(`不是一个文件: ${sourcePath}`);
+  }
+
+  const originalName = path.basename(sourcePath);
+  const ext = path.extname(originalName).toLowerCase();
+  if (!ALLOWED_EXTENSIONS.has(ext)) {
+    throw new Error(`不支持的文件类型: ${ext || '(无后缀)'}`);
+  }
+
+  const caseNumber = (caseNumberOverride && String(caseNumberOverride).trim())
+    || detectCaseNumber(originalName, path.basename(path.dirname(sourcePath)));
+
+  const downloadDir = getDownloadDir();
+  const targetDir = caseNumber
+    ? path.join(downloadDir, caseNumber)
+    : path.join(downloadDir, '未识别案号');
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  // Preserve the original filename when sensible, but never blindly trust the
+  // user-supplied name (it can contain path traversal sequences).
+  const desiredBase = sanitizeFilename(displayName || originalName);
+  // Make sure the file has an extension (some scanners export without one)
+  const desiredWithExt = path.extname(desiredBase) ? desiredBase : (desiredBase + ext);
+  const finalPath = ensureUniquePath(targetDir, desiredWithExt);
+
+  // Copy instead of move so the source file (e.g. an email attachment that's
+  // still in the temp folder) isn't destroyed on upload failure.
+  await fs.promises.copyFile(sourcePath, finalPath);
+
+  const documentName = path.basename(finalPath);
+  const fileSize = fs.statSync(finalPath).size;
+  const isSubpoena = isSubpoenaFile(documentName);
+
+  const id = addCourtDocument({
+    sms_id: null,
+    original_url: '',                       // no source URL — came from outside the system
+    document_name: documentName,
+    file_path: finalPath,
+    file_size: fileSize,
+    download_time: new Date().toISOString(),
+    status: 'completed',
+    case_number: caseNumber,
+    source_type: 'manual_upload',
+  });
+
+  return {
+    id,
+    file_path: finalPath,
+    document_name: documentName,
+    case_number: caseNumber,
+    is_subpoena: isSubpoena,
+    file_size: fileSize,
+  };
+}
+
+/**
+ * Ingest a batch of files. Each entry can optionally specify a `caseNumber`
+ * override and a `displayName`. Failures on individual files are captured
+ * instead of aborting the whole batch.
+ *
+ * @param {Array<{ sourcePath: string, caseNumber?: string|null, displayName?: string }>} items
+ * @returns {Promise<{
+ *   success: boolean,
+ *   uploaded: Array<object>,        // successfully ingested entries
+ *   failed: Array<{ sourcePath: string, error: string }>,
+ *   subpoenas: Array<object>,       // subset of `uploaded` that contain "传票"
+ * }>}
+ */
+async function ingestMany(items) {
+  const uploaded = [];
+  const failed = [];
+  const subpoenas = [];
+
+  for (const item of items || []) {
+    if (!item || !item.sourcePath) {
+      failed.push({ sourcePath: '(empty)', error: '缺少 sourcePath' });
+      continue;
+    }
+    try {
+      const result = await ingestOne(item.sourcePath, item.displayName, item.caseNumber);
+      uploaded.push(result);
+      if (result.is_subpoena) subpoenas.push(result);
+    } catch (e) {
+      failed.push({ sourcePath: item.sourcePath, error: e.message || String(e) });
+    }
+  }
+
+  return {
+    success: failed.length === 0,
+    uploaded,
+    failed,
+    subpoenas,
+  };
+}
+
+/**
+ * Open the system file-picker (multi-select) and let the user choose files
+ * to upload. The function does NOT copy/ingest — that's the renderer's job
+ * once it has the list of paths. Returning the paths keeps the dialog
+ * surface and the ingest surface decoupled.
+ *
+ * @returns {Promise<string[] | null>} absolute file paths, or null if the user cancelled.
+ */
+async function pickFiles() {
+  const { dialog } = await import('electron');
+  const result = await dialog.showOpenDialog({
+    title: '选择要上传的法律文书',
+    properties: ['openFile', 'multiSelections'],
+    filters: [
+      { name: '法律文书', extensions: ['pdf', 'png', 'jpg', 'jpeg', 'bmp', 'webp', 'tiff', 'tif', 'gif', 'doc', 'docx', 'txt'] },
+      { name: '全部文件', extensions: ['*'] },
+    ],
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  return result.filePaths;
+}
+
+/**
+ * Delete a single uploaded document from disk and DB.
+ * @param {number} id
+ * @param {boolean} [removeFile=true] - whether to delete the file from disk
+ * @returns {{ id:number, file_path:string|null, removed_file:boolean } | null}
+ */
+function removeOne(id, removeFile = true) {
+  const row = deleteCourtDocument(id);
+  if (!row) return null;
+  let removed = false;
+  if (removeFile && row.file_path) {
+    try {
+      if (fs.existsSync(row.file_path)) {
+        fs.unlinkSync(row.file_path);
+        removed = true;
+      }
+    } catch (e) {
+      // Don't surface the error: the DB row is already gone, and a stale
+      // file in the download directory is harmless.
+      console.error('[LegalDocUpload] Failed to remove file:', row.file_path, e.message);
+    }
+  }
+  return { id: row.id, file_path: row.file_path, removed_file: removed };
+}
+
+/**
+ * Re-detect the case number for an existing record. Useful after the user
+ * has manually renamed a file on disk and wants the in-app record to follow,
+ * or when a record was created before the case-number was known.
+ *
+ * Reads the row by id, extracts the case number from the file path / name,
+ * and updates the DB. The renderer's "重新识别案号" button calls this.
+ */
+function refreshCourtDocumentCaseNumber(id) {
+  const row = getCourtDocument(id);
+  if (!row) return null;
+  const fromPath = extractCaseNumber(row.file_path || '');
+  const fromName = extractCaseNumber(row.document_name || '');
+  const detected = fromPath || fromName || null;
+  if (detected !== row.case_number) {
+    updateCourtDocument(id, { case_number: detected });
+  }
+  return { id, case_number: detected, changed: detected !== row.case_number };
+}
+
+/* ============================================================================
+ *  Public API exported to the main process
+ * ========================================================================== */
+
+export {
+  getDownloadDir,
+  detectCaseNumber,
+  ingestOne,
+  ingestMany,
+  pickFiles,
+  removeOne,
+  refreshCourtDocumentCaseNumber,
+  // re-exports so the main process can wire IPC handlers without re-importing
+  getCourtDocumentsBySource,
+  getCourtDocumentGroupsBySource,
+  updateCourtDocument,
+  deleteCourtDocument,
+  getAllCaseNumbers,
+};

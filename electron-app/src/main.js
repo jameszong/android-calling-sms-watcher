@@ -1,0 +1,1012 @@
+import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage } from 'electron';
+import path from 'node:path';
+import fs from 'node:fs';
+import dgram from 'node:dgram';
+import started from 'electron-squirrel-startup';
+import { runAdbCommand, getAdbDevices, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
+import { DeviceMonitorManager } from './deviceMonitor.js';
+import { initDb, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, setDeviceName, getDeviceName, getAllDeviceNames, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings } from './database.js';
+import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom } from './pusher.js';
+
+// CRITICAL: Set App User Model ID for Windows notifications
+// Without this, Windows won't know which app the notification belongs to
+// and may suppress it or show it as a generic/unidentified notification.
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.zongxin.android-phone-monitor');
+}
+
+// Global device monitor manager
+const monitorManager = new DeviceMonitorManager();
+let mainWindow = null;
+let tray = null;
+
+// Handle creating/removing shortcuts on Windows when installing/uninstalling.
+if (started) {
+  app.quit();
+}
+
+const createWindow = () => {
+  mainWindow = new BrowserWindow({
+    width: 1200,
+    height: 800,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  if (!app.isPackaged) {
+    // Dev mode: load from Vite dev server
+    const devUrl = typeof MAIN_WINDOW_VITE_DEV_SERVER_URL !== 'undefined'
+      ? MAIN_WINDOW_VITE_DEV_SERVER_URL
+      : 'http://localhost:5173';
+    mainWindow.loadURL(devUrl);
+    mainWindow.webContents.openDevTools();
+  } else {
+    // Production: load renderer from disk
+    mainWindow.loadFile(path.join(__dirname, '../../renderer/main_window/index.html'));
+  }
+
+  mainWindow.on('close', (e) => {
+    if (tray) {
+      e.preventDefault();
+      mainWindow.hide();
+
+      // Show system tray notification that app is still running (matching reference behavior)
+      showLocalNotification(
+        'Phone Monitor 仍在运行',
+        '已隐藏到系统托盘，双击图标可重新打开主界面。'
+      );
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+
+  // The window can be hidden in the tray for a long time. Notify the renderer
+  // every time it is shown so dashboard data is refreshed from the database.
+  mainWindow.on('show', () => {
+    if (!mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window-shown');
+    }
+  });
+};
+
+const getAppIcon = () => {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'app-icon.ico');
+  }
+  return path.join(__dirname, '../app-icon.ico');
+};
+
+const createTray = () => {
+  // Use the app icon for the tray
+  const iconPath = getAppIcon();
+  const icon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+  tray = new Tray(icon);
+  tray.setToolTip('Android Phone Monitor');
+  const contextMenu = Menu.buildFromTemplate([
+    { label: '\u663e\u793a\u7a97\u53e3', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
+    { type: 'separator' },
+    { label: '\u9000\u51fa', click: () => { tray = null; app.quit(); } }
+  ]);
+  tray.setContextMenu(contextMenu);
+  tray.on('double-click', () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } });
+};
+
+// ---- NTP time sync (写死东八区由渲染端处理) ----
+const NTP_SERVERS = ['ntp.aliyun.com', 'time.windows.com', 'ntp.tencent.com'];
+
+function ntpRequest(server) {
+  return new Promise((resolve) => {
+    const socket = dgram.createSocket('udp4');
+    const timer = setTimeout(() => {
+      try { socket.close(); } catch (_) { /* ignore */ }
+      resolve(null);
+    }, 3000);
+    socket.on('error', () => {
+      clearTimeout(timer);
+      try { socket.close(); } catch (_) { /* ignore */ }
+      resolve(null);
+    });
+    socket.on('message', (msg) => {
+      clearTimeout(timer);
+      try {
+        socket.close();
+        // NTP transmit timestamp: bytes 40-43 (seconds since 1900-01-01), 44-47 fraction
+        const seconds = msg.readUInt32BE(40);
+        const fraction = msg.readUInt32BE(44);
+        const epochMs = (seconds - 2208988800) * 1000 + (fraction / 4294967296) * 1000;
+        resolve(epochMs);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+    const buf = Buffer.alloc(48);
+    buf[0] = 0x1b; // LI=0, VN=3, Mode=3 (client request)
+    socket.send(buf, 0, 48, 123, server);
+  });
+}
+
+async function getNtpTime() {
+  for (const server of NTP_SERVERS) {
+    const epochMs = await ntpRequest(server);
+    if (epochMs) {
+      return { epochMs: Math.round(epochMs), source: 'ntp', server };
+    }
+  }
+  return { epochMs: Date.now(), source: 'local', server: null };
+}
+
+app.whenReady().then(() => {
+  initDb();
+  createWindow();
+  createTray();
+
+  // 启动时自动校验并修复法院文书文件路径（历史数据清理）
+  setTimeout(() => {
+    try {
+      const result = verifyAndRepairCourtDocumentPaths();
+      console.log(`[DocVerify] total=${result.total}, repaired=${result.repaired.length}, missing=${result.missing.length}`);
+      if (result.repaired.length > 0) {
+        console.log(`[DocVerify] repaired: ${result.repaired.map(r => r.document_name).join(', ')}`);
+      }
+    } catch (e) {
+      console.error('[DocVerify] startup verify failed:', e.message);
+    }
+  }, 3000);
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
+
+app.on('before-quit', () => {
+  monitorManager.stopAll();
+  tray = null;
+});
+
+// IPC Handlers for ADB operations
+ipcMain.handle('getDevices', async () => {
+  return await getAdbDevices();
+});
+
+ipcMain.handle('connectDevice', async (_event, target) => {
+  return await connectDevice(target);
+});
+
+ipcMain.handle('pairDevice', async (_event, ip, port, code) => {
+  return await pairDevice(ip, port, code);
+});
+
+ipcMain.handle('disconnectDevice', async (_event, target) => {
+  return await disconnectDevice(target);
+});
+
+ipcMain.handle('getDevicePhoneNumber', async (_event, serial) => {
+  return await getDevicePhoneNumber(serial);
+});
+
+// IPC Handlers for device monitoring
+ipcMain.handle('startMonitoring', async (_event, serial) => {
+  monitorManager.startDevice(serial);
+  return { success: true };
+});
+
+ipcMain.handle('stopMonitoring', async (_event, serial) => {
+  monitorManager.stopDevice(serial);
+  return { success: true };
+});
+
+ipcMain.handle('getMonitoredDevices', async () => {
+  return monitorManager.getMonitoredDevices();
+});
+
+ipcMain.handle('isMonitoring', async (_event, serial) => {
+  return monitorManager.isMonitoring(serial);
+});
+
+// IPC Handlers for historical sync
+ipcMain.handle('startSync', async (_event, serial) => {
+  const monitor = monitorManager.getMonitor(serial);
+  if (!monitor) return { success: false, message: '设备未处于监控状态，请先开启监控' };
+  try {
+    monitor.syncAllHistory();
+    return { success: true };
+  } catch (e) {
+    return { success: false, message: e.message };
+  }
+});
+
+ipcMain.handle('cancelSync', async (_event, serial) => {
+  const monitor = monitorManager.getMonitor(serial);
+  if (!monitor) return { success: false };
+  monitor.cancelSync();
+  return { success: true };
+});
+
+// IPC: MMS
+ipcMain.handle('getMms', async (_event, limit = 100, offset = 0) => {
+  return getMms(limit, offset);
+});
+
+ipcMain.handle('getMmsCount', async () => {
+  return getMmsCount();
+});
+
+ipcMain.handle('getMmsAttachments', async (_event, mmsId) => {
+  return getMmsAttachments(mmsId);
+});
+
+// Forward monitor events to renderer
+monitorManager.on('callStateChanged', (state, serial, callData) => {
+  const isNew = callData?.isNew === true;
+
+  // Forward to all windows
+  BrowserWindow.getAllWindows().forEach(window => {
+    window.webContents.send('call-state-changed', { state, serial, isNew });
+  });
+
+  // Desktop notification when a new call record is saved
+  if (state === 0 && isNew) {
+    const title = '\ud83d\udcde \u65b0\u7684\u901a\u8bdd\u8bb0\u5f55';
+    const body = callData
+      ? `${callData.direction} ${callData.number} (${callData.duration})`
+      : `\u8bbe\u5907 ${serial} \u901a\u8bdd\u7ed3\u675f`;
+
+    // Show local Windows toast notification
+    showLocalNotification(title, body, () => {
+      if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+    });
+
+    // Mark missed call as read on the device (matching reference behavior)
+    if (callData?.number && callData.number !== '\u672a\u77e5') {
+      markCallAsRead(serial, callData.number);
+    }
+  }
+});
+
+monitorManager.on('smsArrived', (serial, smsData) => {
+  const isNew = smsData?.isNew === true;
+
+  BrowserWindow.getAllWindows().forEach(window => {
+    window.webContents.send('sms-arrived', { serial, isNew });
+  });
+
+  // Desktop notification only for new SMS
+  if (isNew) {
+    const title = '\u2709\ufe0f \u65b0\u7684\u77ed\u4fe1';
+    const body = smsData
+      ? `${smsData.number}: ${(smsData.content || '').substring(0, 100)}`
+      : `\u8bbe\u5907 ${serial} \u6536\u5230\u65b0\u77ed\u4fe1`;
+
+    // Show local Windows toast notification
+    showLocalNotification(title, body, () => {
+      if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+    });
+
+    // Mark SMS as read on the device (matching reference behavior)
+    if (smsData?.number && smsData.number !== '\u672a\u77e5') {
+      markSmsAsRead(serial, smsData.number);
+    }
+  }
+});
+
+monitorManager.on('mmsArrived', (serial, data) => {
+  BrowserWindow.getAllWindows().forEach(window => {
+    window.webContents.send('mms-arrived', { serial, ...data });
+  });
+
+  // Show local notification for new MMS
+  const body = data?.number
+    ? `${data.number}: ${(data.content || data.subject || '(图片彩信)').substring(0, 100)}`
+    : `设备 ${serial} 收到新彩信`;
+  showLocalNotification('📷 彩信消息', body, () => {
+    if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+  });
+});
+
+monitorManager.on('courtDocsArrived', (serial, data) => {
+  BrowserWindow.getAllWindows().forEach(window => {
+    window.webContents.send('court-docs-arrived', { serial, ...data });
+    // Forward subpoena-downloaded event if applicable
+    if (data?.hasSubpoena && data?.subpoenaFiles) {
+      window.webContents.send('subpoena-downloaded', {
+        files: data.subpoenaFiles,
+      });
+    }
+  });
+
+  // Show local notification for court document downloads
+  if (data?.count > 0) {
+    let body = `设备 ${serial} 下载了 ${data.count} 份法院文书`;
+    if (data?.hasSubpoena) {
+      body += '（含传票）';
+    }
+    showLocalNotification('⚖️ 法院文书下载', body, () => {
+      if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+    });
+  }
+});
+
+// Sync events forwarding
+monitorManager.on('syncProgress', (serial, data) => {
+  BrowserWindow.getAllWindows().forEach(window => {
+    window.webContents.send('sync-progress', { serial, ...data });
+  });
+});
+
+monitorManager.on('syncCompleted', (serial, summary) => {
+  BrowserWindow.getAllWindows().forEach(window => {
+    window.webContents.send('sync-completed', { serial, ...summary });
+  });
+});
+
+monitorManager.on('syncError', (serial, message) => {
+  BrowserWindow.getAllWindows().forEach(window => {
+    window.webContents.send('sync-error', { serial, error: message });
+  });
+});
+
+monitorManager.on('deviceError', (serial, error) => {
+  BrowserWindow.getAllWindows().forEach(window => {
+    window.webContents.send('device-error', { serial, error: error.message });
+  });
+});
+
+// IPC Handlers for database operations
+ipcMain.handle('getSettings', async () => {
+  return getAllSettings();
+});
+
+ipcMain.handle('saveSettings', async (_event, settings) => {
+  for (const [key, value] of Object.entries(settings)) {
+    setSetting(key, value);
+  }
+  return { success: true };
+});
+
+ipcMain.handle('getCalls', async (_event, limit = 100, offset = 0) => {
+  return getCalls(limit, offset);
+});
+
+ipcMain.handle('getCallsCount', async () => {
+  return getCallsCount();
+});
+
+ipcMain.handle('getSms', async (_event, limit = 100, offset = 0) => {
+  return getSms(limit, offset);
+});
+
+ipcMain.handle('getSmsCount', async () => {
+  return getSmsCount();
+});
+
+ipcMain.handle('getSmsGroups', async (_event, limit = 100, offset = 0) => {
+  return getSmsGroups(limit, offset);
+});
+
+ipcMain.handle('getSmsGroupsCount', async () => {
+  return getSmsGroupsCount();
+});
+
+ipcMain.handle('getSmsByNumber', async (_event, number, limit = 500) => {
+  return getSmsByNumber(number, limit);
+});
+
+ipcMain.handle('searchSms', async (_event, keyword, limit = 500) => {
+  return searchSms(keyword, limit);
+});
+
+ipcMain.handle('pinSmsNumber', async (_event, number) => {
+  pinSmsNumber(number);
+  return { success: true };
+});
+
+ipcMain.handle('unpinSmsNumber', async (_event, number) => {
+  unpinSmsNumber(number);
+  return { success: true };
+});
+
+ipcMain.handle('addRule', async (_event, rule) => {
+  const id = addRule(rule);
+  return { success: true, id };
+});
+
+ipcMain.handle('updateRule', async (_event, id, rule) => {
+  updateRule(id, rule);
+  return { success: true };
+});
+
+ipcMain.handle('deleteRule', async (_event, id) => {
+  deleteRule(id);
+  return { success: true };
+});
+
+ipcMain.handle('getRules', async () => {
+  return getRules();
+});
+
+ipcMain.handle('setDeviceName', async (_event, serial, displayName) => {
+  setDeviceName(serial, displayName);
+  return { success: true };
+});
+
+ipcMain.handle('getDeviceName', async (_event, serial) => {
+  return getDeviceName(serial);
+});
+
+ipcMain.handle('getAllDeviceNames', async () => {
+  return getAllDeviceNames();
+});
+
+// IPC Handlers for push notifications
+ipcMain.handle('testPush', async () => {
+  const result = await pushNotification('测试推送', { '状态': '连接正常', '时间': new Date().toLocaleString() });
+  return result;
+});
+
+ipcMain.handle('testLocalNotification', async () => {
+  showLocalNotification('🔔 测试通知', '如果你看到这条消息，说明本地通知功能正常！');
+  return { success: true };
+});
+
+ipcMain.handle('getNtpTime', async () => {
+  return getNtpTime();
+});
+
+ipcMain.handle('testWecomWebhook', async (_event, url) => {
+  const result = await sendWecomWebhook(url, '测试推送', { '状态': '连接正常', '时间': new Date().toLocaleString() });
+  return result;
+});
+
+ipcMain.handle('testTelegram', async (_event, botToken, chatId) => {
+  const result = await sendTelegramMessage(botToken, chatId, '测试推送', { '状态': '连接正常', '时间': new Date().toLocaleString() });
+  return result;
+});
+
+// IPC: Court PDF documents
+ipcMain.handle('getCourtDocuments', async (_event, limit = 100) => {
+  return getCourtDocuments(limit);
+});
+
+ipcMain.handle('getCourtDocumentsCount', async () => {
+  return getCourtDocumentsCount();
+});
+
+ipcMain.handle('verifyCourtDocumentPaths', async () => {
+  return verifyAndRepairCourtDocumentPaths();
+});
+
+/**
+ * Repair court documents whose files are missing on disk by re-downloading
+ * them from the 12368 court URLs in their originating SMS.
+ *
+ * Workflow:
+ *   1. Query the DB for all court_documents whose `file_path` no longer points
+ *      at an existing file, joined with the originating SMS row.
+ *   2. For each missing record:
+ *        a. Extract the 12368 URL from the SMS content (preferred, since it
+ *           gives the live parameters). Fall back to the record's
+ *           `original_url` if the SMS is unavailable.
+ *        b. Call `checkAndProcessCourtLinks` to re-download into the current
+ *           `court_download_dir`. Use the original `sms_id` as the file-suffix
+ *           so we don't collide with newly downloaded copies.
+ *   3. Re-run `verifyAndRepairCourtDocumentPaths` to update each DB row's
+ *      `file_path` to the new on-disk location (using the improved
+ *      case-number-scoped lookup that now matches `_<smsId>` suffixes).
+ *
+ * Sends `repair-progress` events to the renderer so the UI can show
+ * per-record status. Returns the final summary.
+ */
+ipcMain.handle('repairMissingCourtDocuments', async (event) => {
+  const sender = event.sender;
+  const send = (payload) => {
+    if (sender && !sender.isDestroyed()) sender.send('repair-progress', payload);
+  };
+
+  let downloader;
+  try {
+    downloader = await import('./courtPdfDownloader.js');
+  } catch (e) {
+    return { success: false, error: '加载法院文书下载器失败: ' + e.message };
+  }
+  const { extractCourtUrls, extractCaseNumber, checkAndProcessCourtLinks } = downloader;
+
+  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const missing = getMissingCourtDocuments();
+
+  if (missing.length === 0) {
+    return { success: true, count: 0, downloaded: 0, failed: 0, results: [], verifyResult: null };
+  }
+
+  send({ phase: 'start', total: missing.length, downloadDir });
+
+  const results = [];
+  let downloadedCount = 0;
+  let failedCount = 0;
+
+  for (let i = 0; i < missing.length; i++) {
+    const m = missing[i];
+    send({ phase: 'progress', index: i, total: missing.length, id: m.id, document_name: m.document_name });
+
+    // Resolve URL: prefer the live SMS, fall back to the stored original_url.
+    let urls = [];
+    let caseNumber = m.case_number || null;
+    if (m.sms_content) {
+      urls = extractCourtUrls(m.sms_content);
+      if (!caseNumber) caseNumber = extractCaseNumber(m.sms_content) || null;
+    }
+    if (urls.length === 0 && m.original_url) {
+      urls = [m.original_url];
+    }
+
+    if (urls.length === 0) {
+      results.push({ id: m.id, document_name: m.document_name, status: 'skip', reason: 'no URL (sms_content empty and original_url empty)' });
+      failedCount++;
+      continue;
+    }
+
+    try {
+      const files = await checkAndProcessCourtLinks(m.sms_content || '', downloadDir, caseNumber, m.sms_id);
+      // Also try each individual stored URL if the SMS extraction yielded nothing
+      // (e.g. SMS content no longer available, only original_url is set).
+      if (files.length === 0) {
+        for (const url of urls) {
+          const single = await downloader.processCourtLink(url, downloadDir, caseNumber, m.sms_id);
+          files.push(...single);
+        }
+      }
+      if (files.length > 0) {
+        downloadedCount++;
+        results.push({
+          id: m.id,
+          document_name: m.document_name,
+          status: 'ok',
+          case_number: caseNumber,
+          files: files.map(f => ({ name: f.name, filePath: f.filePath, fileSize: f.fileSize })),
+        });
+      } else {
+        failedCount++;
+        results.push({
+          id: m.id,
+          document_name: m.document_name,
+          status: 'no-files',
+          case_number: caseNumber,
+          reason: 'API returned no documents (link may have expired)',
+        });
+      }
+    } catch (e) {
+      failedCount++;
+      results.push({ id: m.id, document_name: m.document_name, status: 'error', error: e.message });
+    }
+
+    // Small breath between calls so we don't hammer the court API.
+    await new Promise(r => setTimeout(r, 300));
+  }
+
+  // Re-run verify so each successfully downloaded file gets its file_path
+  // re-pointed to the new on-disk location.
+  send({ phase: 'verify' });
+  const verifyResult = verifyAndRepairCourtDocumentPaths();
+
+  send({ phase: 'done', downloaded: downloadedCount, failed: failedCount, total: missing.length });
+
+  return {
+    success: true,
+    count: missing.length,
+    downloaded: downloadedCount,
+    failed: failedCount,
+    results,
+    verifyResult: {
+      repaired: verifyResult.repaired.length,
+      missing: verifyResult.missing.length,
+      downloadDir: verifyResult.downloadDir,
+    },
+  };
+});
+
+ipcMain.handle('getCourtDocumentGroups', async (_event, limit = 200) => {
+  return getCourtDocumentGroups(limit);
+});
+
+ipcMain.handle('getCourtDocumentsByCaseNumber', async (_event, caseNumber, limit = 200) => {
+  return getCourtDocumentsByCaseNumber(caseNumber, limit);
+});
+
+ipcMain.handle('searchCourtDocumentsByCaseNumber', async (_event, keyword, limit = 500) => {
+  return searchCourtDocumentsByCaseNumber(keyword, limit);
+});
+
+ipcMain.handle('getSubpoenaDocumentsByCaseNumber', async (_event, caseNumber, limit = 20) => {
+  return getSubpoenaDocumentsByCaseNumber(caseNumber, limit);
+});
+
+ipcMain.handle('getAllCaseNumbers', async (_event, limit = 1000) => {
+  return getAllCaseNumbers(limit);
+});
+
+ipcMain.handle('updateCourtDocumentCaseNumber', async (_event, docId, caseNumber) => {
+  updateCourtDocumentCaseNumber(docId, caseNumber);
+  return { success: true };
+});
+
+ipcMain.handle('getCourtDocumentsBySms', async (_event, smsId) => {
+  return getCourtDocumentsBySms(smsId);
+});
+
+ipcMain.handle('getCourtDocCountsBySms', async (_event, smsIds) => {
+  return getCourtDocCountsBySms(smsIds);
+});
+
+// IPC: Court Hearings (开庭日历)
+ipcMain.handle('addCourtHearing', async (_event, data) => {
+  return addCourtHearing(data);
+});
+
+ipcMain.handle('updateCourtHearing', async (_event, id, data) => {
+  updateCourtHearing(id, data);
+  return { success: true };
+});
+
+ipcMain.handle('deleteCourtHearing', async (_event, id) => {
+  deleteCourtHearing(id);
+  return { success: true };
+});
+
+ipcMain.handle('getCourtHearings', async (_event, limit = 100, offset = 0) => {
+  return getCourtHearings(limit, offset);
+});
+
+ipcMain.handle('getCourtHearingsCount', async () => {
+  return getCourtHearingsCount();
+});
+
+ipcMain.handle('getCourtHearingsByMonth', async (_event, year, month) => {
+  return getCourtHearingsByMonth(year, month);
+});
+
+ipcMain.handle('getUpcomingHearings', async (_event, limit = 50) => {
+  return getUpcomingHearings(limit);
+});
+
+// IPC: Push court hearing to WeCom Smart Sheet
+ipcMain.handle('pushCourtHearingToWecom', async (_event, hearingData) => {
+  return pushHearingToWecom(hearingData);
+});
+
+ipcMain.handle('pushAllHearingsToWecom', async (_event) => {
+  const hearings = getCourtHearings(10000, 0);
+  const results = [];
+  for (const hearing of hearings) {
+    try {
+      const r = await pushHearingToWecom(hearing);
+      results.push({ id: hearing.id, ...r });
+    } catch (e) {
+      results.push({ id: hearing.id, success: false, message: e.message });
+    }
+  }
+  const succeeded = results.filter(r => r.success).length;
+  const failed = results.filter(r => !r.success).length;
+  return { success: failed === 0, total: results.length, succeeded, failed, details: results };
+});
+
+// IPC: PDF file picker for court hearing import
+ipcMain.handle('openPdfPicker', async () => {
+  const { dialog } = require('electron');
+  const result = await dialog.showOpenDialog({
+    properties: ['openFile'],
+    filters: [{ name: 'PDF文件', extensions: ['pdf'] }],
+  });
+  if (!result.canceled && result.filePaths.length > 0) {
+    return result.filePaths[0];
+  }
+  return null;
+});
+
+/* ============================================================================
+ *  Manual Legal Document Upload
+ *  ---------------------------
+ *  Lets the user upload PDFs / images that they received outside of SMS
+ *  (WeChat, email, paper scans, etc.). The flow mirrors the auto-downloader:
+ *  - Files are copied to `<court_download_dir>/<case_number>/` so the storage
+ *    layout is uniform across the app.
+ *  - Each row is tagged with `source_type='manual_upload'` so it can be
+ *    filtered out of the SMS-driven 法院文书 view.
+ *  - Subpoena files (those whose name contains "传票") are flagged for the UI
+ *    and can be auto-picked by the hearing calendar.
+ * ========================================================================== */
+
+ipcMain.handle('pickLegalDocFiles', async () => {
+  const { pickFiles } = await import('./legalDocUpload.js');
+  return await pickFiles();
+});
+
+ipcMain.handle('uploadLegalDocuments', async (_event, items) => {
+  const { ingestMany } = await import('./legalDocUpload.js');
+  const result = await ingestMany(items || []);
+
+  // Best-effort local notification when at least one upload succeeded
+  if (result.uploaded.length > 0 && mainWindow) {
+    let body = `已上传 ${result.uploaded.length} 份法律文书`;
+    if (result.subpoenas.length > 0) {
+      body += `（含 ${result.subpoenas.length} 份传票）`;
+    }
+    showLocalNotification('\ud83d\udcdd 法律文书已上传', body, () => {
+      if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+    });
+    // Also notify the renderer so the legal-doc page can refresh immediately
+    mainWindow.webContents.send('legal-docs-uploaded', {
+      uploaded: result.uploaded,
+      subpoenas: result.subpoenas,
+    });
+  }
+  return result;
+});
+
+ipcMain.handle('deleteLegalDocument', async (_event, id, removeFile) => {
+  const { removeOne } = await import('./legalDocUpload.js');
+  return removeOne(id, removeFile !== false);
+});
+
+ipcMain.handle('updateLegalDocument', async (_event, id, fields) => {
+  const { updateCourtDocument } = await import('./database.js');
+  updateCourtDocument(id, fields || {});
+  return { success: true };
+});
+
+ipcMain.handle('refreshLegalDocumentCaseNumber', async (_event, id) => {
+  const { refreshCourtDocumentCaseNumber } = await import('./legalDocUpload.js');
+  return refreshCourtDocumentCaseNumber(id);
+});
+
+ipcMain.handle('getLegalDocumentGroups', async (_event, limit = 500) => {
+  const { getCourtDocumentGroupsBySource } = await import('./database.js');
+  return getCourtDocumentGroupsBySource('manual_upload', limit);
+});
+
+ipcMain.handle('getLegalDocumentsByCaseNumber', async (_event, caseNumber, limit = 200) => {
+  // The existing getCourtDocumentsByCaseNumber operates on all rows, so we
+  // post-filter to keep the manual-upload view focused.
+  const { getCourtDocumentsByCaseNumber, getCourtDocumentsBySource } = await import('./database.js');
+  const [byCase, allUploads] = await Promise.all([
+    Promise.resolve(getCourtDocumentsByCaseNumber(caseNumber, limit * 2)),
+    Promise.resolve(getCourtDocumentsBySource('manual_upload', 5000)),
+  ]);
+  const ids = new Set(allUploads.map(d => d.id));
+  return byCase.filter(d => ids.has(d.id)).slice(0, limit);
+});
+
+ipcMain.handle('searchLegalDocuments', async (_event, keyword, limit = 500) => {
+  const { getCourtDocumentsBySource } = await import('./database.js');
+  const docs = getCourtDocumentsBySource('manual_upload', 5000);
+  if (!keyword || !keyword.trim()) return docs.slice(0, limit);
+  const k = String(keyword).toLowerCase();
+  return docs.filter(d =>
+    (d.case_number && d.case_number.toLowerCase().includes(k)) ||
+    (d.document_name && d.document_name.toLowerCase().includes(k)) ||
+    (d.file_path && d.file_path.toLowerCase().includes(k))
+  ).slice(0, limit);
+});
+
+ipcMain.handle('getLegalDocumentDownloadDir', async () => {
+  const { getDownloadDir } = await import('./legalDocUpload.js');
+  return getDownloadDir();
+});
+
+ipcMain.handle('getLegalDocumentsCount', async () => {
+  const { getCourtDocumentsCountBySource } = await import('./database.js');
+  return getCourtDocumentsCountBySource('manual_upload');
+});
+
+// IPC: AI PDF extraction for court hearings
+ipcMain.handle('extractHearingFromPdf', async (_event, pdfPath) => {
+  const { extractHearingFromPdf } = await import('./aiPdfExtractor.js');
+
+  // Migrate old DeepSeek defaults to Volcano Engine
+  const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
+  const OLD_DEEPSEEK_MODEL = 'deepseek-chat';
+  const NEW_VOLCANO_URL = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
+  const NEW_VOLCANO_MODEL = 'doubao-vision-pro-32k';
+
+  let apiUrl = getSetting('ai_api_url', NEW_VOLCANO_URL);
+  let model = getSetting('ai_model', NEW_VOLCANO_MODEL);
+
+  // Auto-migrate old defaults
+  if (apiUrl === OLD_DEEPSEEK_URL) apiUrl = NEW_VOLCANO_URL;
+  if (model === OLD_DEEPSEEK_MODEL) model = NEW_VOLCANO_MODEL;
+
+  const apiConfig = {
+    apiUrl,
+    apiKey: getSetting('ai_api_key', ''),
+    model,
+  };
+  return await extractHearingFromPdf(pdfPath, apiConfig);
+});
+
+// IPC: Auto-archive an unassigned court document by OCR'ing its case number with LLM
+ipcMain.handle('autoArchiveCourtDocument', async (_event, docId, pdfPath) => {
+  const { extractCaseNumberFromPdf } = await import('./aiPdfExtractor.js');
+
+  const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
+  const OLD_DEEPSEEK_MODEL = 'deepseek-chat';
+  const NEW_VOLCANO_URL = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
+  const NEW_VOLCANO_MODEL = 'doubao-vision-pro-32k';
+
+  let apiUrl = getSetting('ai_api_url', NEW_VOLCANO_URL);
+  let model = getSetting('ai_model', NEW_VOLCANO_MODEL);
+  if (apiUrl === OLD_DEEPSEEK_URL) apiUrl = NEW_VOLCANO_URL;
+  if (model === OLD_DEEPSEEK_MODEL) model = NEW_VOLCANO_MODEL;
+
+  const apiConfig = {
+    apiUrl,
+    apiKey: getSetting('ai_api_key', ''),
+    model,
+  };
+
+  const result = await extractCaseNumberFromPdf(pdfPath, apiConfig);
+  if (result.success && result.caseNumber) {
+    updateCourtDocumentCaseNumber(docId, result.caseNumber);
+    return { success: true, caseNumber: result.caseNumber };
+  }
+  return { success: false, message: result.error || '未识别到案号' };
+});
+
+ipcMain.handle('openCourtDownloadDir', async () => {
+  const { dialog } = require('electron');
+  const currentDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const result = await dialog.showOpenDialog({
+    properties: ['openDirectory', 'createDirectory'],
+    defaultPath: currentDir,
+  });
+  if (!result.canceled && result.filePaths.length > 0) {
+    return result.filePaths[0];
+  }
+  return null;
+});
+
+ipcMain.handle('openFilePath', async (_event, filePath) => {
+  const { shell } = require('electron');
+  if (!filePath) return { success: false, error: '文件路径为空' };
+  if (!fs.existsSync(filePath)) {
+    return { success: false, error: `文件不存在: ${filePath}` };
+  }
+  const err = await shell.openPath(filePath);
+  if (err) return { success: false, error: err };
+  return { success: true };
+});
+
+ipcMain.handle('openFilePathInFolder', async (_event, filePath) => {
+  const { shell } = require('electron');
+  if (!filePath) return { success: false, error: '文件路径为空' };
+  if (!fs.existsSync(filePath)) {
+    return { success: false, error: `文件不存在: ${filePath}` };
+  }
+  shell.showItemInFolder(filePath);
+  return { success: true };
+});
+
+ipcMain.handle('testCourtDownload', async (_event, url) => {
+  const { checkAndProcessCourtLinks, findSubpoenaFiles } = await import('./courtPdfDownloader.js');
+  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  try {
+    const files = await checkAndProcessCourtLinks(url, downloadDir);
+    // Save to DB with sms_id = 0 (test/manual download)
+    const now = new Date().toISOString();
+    for (const file of files) {
+      addCourtDocument({
+        sms_id: null,
+        original_url: file.originalUrl,
+        document_name: file.name,
+        file_path: file.filePath,
+        file_size: file.fileSize,
+        download_time: now,
+        status: 'completed',
+        source_type: 'test_download',
+      });
+    }
+    // Check for subpoena files and notify renderer
+    const subpoenaFiles = findSubpoenaFiles(files);
+    if (subpoenaFiles.length > 0 && mainWindow) {
+      mainWindow.webContents.send('subpoena-downloaded', {
+        files: subpoenaFiles.map(f => ({ name: f.name, filePath: f.filePath })),
+      });
+    }
+    return { success: true, count: files.length, files: files.map(f => ({ name: f.name, size: f.fileSize })), hasSubpoena: subpoenaFiles.length > 0 };
+  } catch (e) {
+    return { success: false, message: e.message };
+  }
+});
+
+// IPC: Batch download court PDFs from pasted SMS content
+ipcMain.handle('batchDownloadCourtPdfs', async (_event, textContent) => {
+  const { extractCourtUrls, extractCaseNumber, splitIntoSmsMessages, processCourtLink, findSubpoenaFiles } = await import('./courtPdfDownloader.js');
+  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+
+  if (!textContent || !textContent.trim()) {
+    return { success: false, message: '请输入短信内容' };
+  }
+
+  // Split into individual SMS messages — each may have its own case number
+  const messages = splitIntoSmsMessages(textContent);
+  console.log(`[BatchDownload] Split into ${messages.length} SMS message(s)`);
+
+  const allFiles = [];
+  const errors = [];
+  let totalUrls = 0;
+  const caseNumbers = [];
+
+  for (const [msgIdx, smsText] of messages.entries()) {
+    const urls = extractCourtUrls(smsText);
+    if (urls.length === 0) continue;
+
+    // Extract case number from THIS specific SMS
+    const caseNumber = extractCaseNumber(smsText);
+    if (caseNumber) caseNumbers.push(caseNumber);
+
+    console.log(`[BatchDownload] SMS #${msgIdx} with ${urls.length} URL(s), caseNumber=${caseNumber || '(none)'}`);
+    totalUrls += urls.length;
+
+    // Process each URL, deduped within this batch
+    const seenUrls = new Set();
+    for (const url of urls) {
+      if (seenUrls.has(url)) continue;
+      seenUrls.add(url);
+
+      try {
+        console.log(`[BatchDownload] Processing: ${url}`);
+        const files = await processCourtLink(url, downloadDir, caseNumber, msgIdx);
+        allFiles.push(...files);
+      } catch (e) {
+        errors.push({ url, error: e.message });
+      }
+    }
+  }
+
+  if (totalUrls === 0) {
+    return { success: false, message: '未找到法院文书链接' };
+  }
+
+  // Record in DB
+  const now = new Date().toISOString();
+  for (const file of allFiles) {
+    addCourtDocument({
+      sms_id: null,
+      original_url: file.originalUrl,
+      document_name: file.name,
+      file_path: file.filePath,
+      file_size: file.fileSize,
+      download_time: now,
+      status: 'completed',
+      source_type: 'batch_download',
+    });
+  }
+
+  // Check for subpoena files and notify renderer
+  const subpoenaFiles = findSubpoenaFiles(allFiles);
+  if (subpoenaFiles.length > 0 && mainWindow) {
+    mainWindow.webContents.send('subpoena-downloaded', {
+      files: subpoenaFiles.map(f => ({ name: f.name, filePath: f.filePath })),
+    });
+  }
+
+  return {
+    success: true,
+    urlCount: totalUrls,
+    pdfCount: allFiles.length,
+    caseNumber: caseNumbers.join(', ') || null,
+    files: allFiles.map(f => ({ name: f.name, size: f.fileSize, path: f.filePath })),
+    hasSubpoena: subpoenaFiles.length > 0,
+    errors: errors.length > 0 ? errors : undefined,
+  };
+});

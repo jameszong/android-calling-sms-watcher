@@ -1,8 +1,16 @@
+# Old Python application (legacy)
 venv/
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 *.db
-*.log
+*.bat
 call_logs/
-dist/
-build/
+court_downloads/
+
+# Electron app
+electron-app/node_modules/
+electron-app/dist/
+electron-app/.vite/
+electron-app/out/
