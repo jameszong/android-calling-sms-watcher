@@ -115,6 +115,20 @@ function initDb() {
     )
   `);
 
+  // Create ios_devices table (iPhone MobileSync backups)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ios_devices (
+      udid TEXT PRIMARY KEY,
+      ios_version TEXT,
+      device_name TEXT,
+      backup_dir TEXT,
+      first_import_at TEXT,
+      last_import_at TEXT,
+      last_sms_count INTEGER,
+      last_call_count INTEGER
+    )
+  `);
+
   // Create court_documents table
   db.exec(`
     CREATE TABLE IF NOT EXISTS court_documents (
@@ -748,6 +762,75 @@ function getAllDeviceNames() {
     names[row.serial] = row.display_name;
   }
   return names;
+}
+
+/**
+ * iOS device registration operations.
+ * An iPhone "device" is identified by its MobileSync backup folder name (UDID).
+ */
+
+function getIosDevices() {
+  const db = getDb();
+  const rows = db.prepare('SELECT * FROM ios_devices ORDER BY last_import_at DESC').all();
+  db.close();
+  return rows;
+}
+
+function getIosDevice(udid) {
+  if (!udid) return null;
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM ios_devices WHERE udid = ?').get(udid);
+  db.close();
+  return row || null;
+}
+
+/**
+ * Insert or update an iOS device row. Only provided fields change;
+ * first_import_at is preserved from the existing row.
+ * @param {string} udid - backup folder name (40-hex device UDID)
+ * @param {{ ios_version?: string|null, device_name?: string|null, backup_dir?: string|null, last_sms_count?: number|null, last_call_count?: number|null }} fields
+ */
+function upsertIosDevice(udid, fields = {}) {
+  if (typeof udid !== 'string' || udid.length === 0) {
+    throw new Error('upsertIosDevice: udid must be a non-empty string');
+  }
+  const db = getDb();
+  const now = new Date().toISOString();
+  const existing = db.prepare('SELECT * FROM ios_devices WHERE udid = ?').get(udid);
+  const merged = {
+    ios_version: fields.ios_version !== undefined ? fields.ios_version : (existing ? existing.ios_version : null),
+    device_name: fields.device_name !== undefined ? fields.device_name : (existing ? existing.device_name : null),
+    backup_dir: fields.backup_dir !== undefined ? fields.backup_dir : (existing ? existing.backup_dir : null),
+    first_import_at: existing ? existing.first_import_at : now,
+    last_import_at: now,
+    last_sms_count: fields.last_sms_count !== undefined ? fields.last_sms_count : (existing ? existing.last_sms_count : null),
+    last_call_count: fields.last_call_count !== undefined ? fields.last_call_count : (existing ? existing.last_call_count : null),
+  };
+  db.prepare(`
+    INSERT INTO ios_devices (udid, ios_version, device_name, backup_dir, first_import_at, last_import_at, last_sms_count, last_call_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(udid) DO UPDATE SET
+      ios_version = excluded.ios_version,
+      device_name = excluded.device_name,
+      backup_dir = excluded.backup_dir,
+      last_import_at = excluded.last_import_at,
+      last_sms_count = excluded.last_sms_count,
+      last_call_count = excluded.last_call_count
+  `).run(udid, merged.ios_version, merged.device_name, merged.backup_dir,
+    merged.first_import_at, merged.last_import_at, merged.last_sms_count, merged.last_call_count);
+  db.close();
+  return getIosDevice(udid);
+}
+
+/**
+ * Remove an iOS device registration only — imported history (calls/sms/mms
+ * rows keyed by device_id) is intentionally left in place.
+ */
+function deleteIosDevice(udid) {
+  const db = getDb();
+  const result = db.prepare('DELETE FROM ios_devices WHERE udid = ?').run(udid);
+  db.close();
+  return result.changes > 0;
 }
 
 /**
@@ -1388,6 +1471,10 @@ export {
   setDeviceName,
   getDeviceName,
   getAllDeviceNames,
+  getIosDevices,
+  getIosDevice,
+  upsertIosDevice,
+  deleteIosDevice,
   addCourtDocument,
   updateCourtDocument,
   deleteCourtDocument,
