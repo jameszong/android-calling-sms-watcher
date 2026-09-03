@@ -25,23 +25,19 @@ module.exports = {
       ).version;
       console.log('[prePackage] Electron ' + electronVersion);
 
-      // Rebuild native modules using @electron/rebuild (more robust than raw node-gyp)
-      try {
-        const { rebuild } = require('@electron/rebuild');
-        console.log('[prePackage] Rebuilding native modules for Electron...');
-        await rebuild({
-          buildPath: __dirname,
-          electronVersion,
-          arch,
-          force: true,
-        });
-        const bin = path.join(__dirname, 'node_modules', 'better-sqlite3', 'build', 'Release', 'better_sqlite3.node');
-        console.log('[prePackage] OK (' + (fs.existsSync(bin) ? fs.statSync(bin).size + ' bytes' : 'not found') + ')');
-      } catch (err) {
-        console.error('[prePackage] Native module rebuild FAILED:');
-        console.error(err && (err.stderr || err.message || err));
+      // better-sqlite3-multiple-ciphers v13 ships NAPI (Node-API) prebuilds in
+      // prebuilds/<platform>-<arch>.node. Node-API is ABI-stable, so the same
+      // binary loads under system Node AND Electron — no node-gyp rebuild needed.
+      // This sidesteps the historical sqlite packaging pitfall (NODE_MODULE_VERSION
+      // mismatch when @electron/rebuild fell back to system Node ABI).
+      // Verified in Electron 42 (modules=146, napi=10): prebuild loads OK.
+      const prebuild = path.join(__dirname, 'node_modules', 'better-sqlite3-multiple-ciphers', 'prebuilds', `${platform}-${arch}.node`);
+      if (!fs.existsSync(prebuild)) {
+        console.error('[prePackage] NAPI prebuild not found: ' + prebuild);
+        console.error('[prePackage] Run "npm ci" first. If the prebuild is really missing, rebuild inside node_modules/better-sqlite3-multiple-ciphers with: node ../../@electron/node-gyp/bin/node-gyp.js rebuild --target=' + electronVersion + ' --arch=' + arch + ' --dist-url=https://electronjs.org/headers --msvs_version=2022');
         process.exit(1);
       }
+      console.log('[prePackage] better-sqlite3-multiple-ciphers NAPI prebuild OK (' + fs.statSync(prebuild).size + ' bytes)');
     },
 
     postPackage: async (packageResult) => {
@@ -74,7 +70,7 @@ module.exports = {
       }
 
       // 2. Copy native modules (Vite bundles JS deps but skips node_modules for native modules)
-      const nativeModules = ['better-sqlite3', 'bindings', 'file-uri-to-path'];
+      const nativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', 'bindings', 'file-uri-to-path'];
       const nodeModulesDest = path.join(appDir, 'resources', 'app', 'node_modules');
       fs.ensureDirSync(nodeModulesDest);
       for (const mod of nativeModules) {
