@@ -5,7 +5,8 @@ import dgram from 'node:dgram';
 import started from 'electron-squirrel-startup';
 import { runAdbCommand, getAdbDevices, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
 import { DeviceMonitorManager } from './deviceMonitor.js';
-import { initDb, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, setDeviceName, getDeviceName, getAllDeviceNames, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings } from './database.js';
+import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
+import { initDb, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, setDeviceName, getDeviceName, getAllDeviceNames, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom } from './pusher.js';
 
 // CRITICAL: Set App User Model ID for Windows notifications
@@ -1009,4 +1010,79 @@ ipcMain.handle('batchDownloadCourtPdfs', async (_event, textContent) => {
     hasSubpoena: subpoenaFiles.length > 0,
     errors: errors.length > 0 ? errors : undefined,
   };
+});
+
+// ==================== iOS (iPhone) backup import ====================
+
+const activeIosImports = new Map(); // udid -> IosImporter
+
+ipcMain.handle('ios:listBackupRoots', async () => {
+  return defaultBackupRoots().map((root) => ({
+    root,
+    exists: require('fs').existsSync(root),
+    devices: require('fs').existsSync(root) ? scanBackupDevices(root) : [],
+  }));
+});
+
+ipcMain.handle('ios:scanBackup', async (_e, root) => scanBackupDevices(root));
+
+ipcMain.handle('ios:verifyBackup', async (_e, backupDir, password) => verifyBackup(backupDir, password));
+
+ipcMain.handle('ios:selectBackupDir', async () => {
+  const { dialog } = require('electron');
+  const result = await dialog.showOpenDialog({
+    title: '选择 iPhone 备份文件夹（包含 Manifest.plist 的那一层）',
+    properties: ['openDirectory'],
+  });
+  return result.canceled ? null : result.filePaths[0];
+});
+
+ipcMain.handle('ios:getDevices', async () => {
+  const devices = getIosDevices();
+  for (const d of devices) {
+    d.hasStoredPassword = Boolean(getSetting('ios_password_' + d.udid, ''));
+  }
+  return devices;
+});
+
+ipcMain.handle('ios:getStoredPassword', async (_e, udid) =>
+  decryptPassword(getSetting('ios_password_' + udid, '')));
+
+ipcMain.handle('ios:removeDevice', async (_e, udid) => {
+  setSetting('ios_password_' + udid, '');
+  return deleteIosDevice(udid);
+});
+
+ipcMain.handle('ios:import', async (_e, params = {}) => {
+  const { backupDir, udid, password, options, rememberPassword } = params;
+  if (!backupDir || !udid || !password) {
+    return { success: false, error: '参数不完整：备份目录 / UDID / 密码' };
+  }
+  if (activeIosImports.has(udid)) {
+    return { success: false, error: '该设备正在导入中，请稍候' };
+  }
+  const importer = new IosImporter();
+  activeIosImports.set(udid, importer);
+  const send = (channel, payload) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+  };
+  importer.on('progress', (p) => send('ios-import-progress', { udid, ...p }));
+  // reuse the existing court channel so the UI behaves the same as Android
+  importer.on('courtDocsArrived', (evt) => send('court-docs-arrived', { serial: udid, ...evt }));
+  try {
+    const report = await importer.import({ backupDir, udid, password, options });
+    return { success: true, report };
+  } catch (err) {
+    return { success: false, error: err && err.message ? err.message : String(err) };
+  } finally {
+    activeIosImports.delete(udid);
+    setSetting('ios_password_' + udid, rememberPassword ? encryptPassword(password) : '');
+  }
+});
+
+ipcMain.handle('ios:cancel', async (_e, udid) => {
+  const importer = activeIosImports.get(udid);
+  if (!importer) return false;
+  importer.cancel();
+  return true;
 });

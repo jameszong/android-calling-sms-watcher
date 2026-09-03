@@ -49,6 +49,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getDeviceName: (serial) => ipcRenderer.invoke('getDeviceName', serial),
   getAllDeviceNames: () => ipcRenderer.invoke('getAllDeviceNames'),
 
+  // iOS (iPhone) backup import
+  iosListBackupRoots: () => ipcRenderer.invoke('ios:listBackupRoots'),
+  iosScanBackup: (root) => ipcRenderer.invoke('ios:scanBackup', root),
+  iosVerifyBackup: (backupDir, password) => ipcRenderer.invoke('ios:verifyBackup', backupDir, password),
+  iosSelectBackupDir: () => ipcRenderer.invoke('ios:selectBackupDir'),
+  iosImport: (params) => ipcRenderer.invoke('ios:import', params),
+  iosCancelImport: (udid) => ipcRenderer.invoke('ios:cancel', udid),
+  iosGetDevices: () => ipcRenderer.invoke('ios:getDevices'),
+  iosGetStoredPassword: (udid) => ipcRenderer.invoke('ios:getStoredPassword', udid),
+  iosRemoveDevice: (udid) => ipcRenderer.invoke('ios:removeDevice', udid),
+
   // Push notifications
   testPush: () => ipcRenderer.invoke('testPush'),
   testLocalNotification: () => ipcRenderer.invoke('testLocalNotification'),
@@ -113,6 +124,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Event listeners
   onCallStateChanged: (callback) => {
     ipcRenderer.on('call-state-changed', (_event, data) => callback(data));
+  },
+  onIosImportProgress: (callback) => {
+    ipcRenderer.on('ios-import-progress', (_event, data) => callback(data));
   },
   onSmsArrived: (callback) => {
     ipcRenderer.on('sms-arrived', (_event, data) => callback(data));
