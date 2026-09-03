@@ -211,6 +211,41 @@
           <el-alert :title="`设备手机号: ${phoneNumber}`" type="success" :closable="true" @close="phoneNumber = ''" />
         </div>
 
+        <!-- iPhone 备份导入 -->
+        <div style="margin-top: 20px;">
+          <div class="page-header">
+            <h3>📱 iPhone 备份导入</h3>
+            <el-button type="primary" size="small" @click="openIosWizard">添加 iPhone 备份</el-button>
+          </div>
+          <el-table v-if="iosDevices.length > 0" :data="iosDevices" stripe size="small" style="width: 100%">
+            <el-table-column label="设备" width="180">
+              <template #default="{ row }">
+                <span v-if="!renamingIosUdid || renamingIosUdid !== row.udid">{{ deviceNames[row.udid] || row.device_name || row.udid.slice(0, 12) + '…' }}</span>
+                <el-input v-else v-model="renamingIosName" size="small" @keyup.enter="saveIosRename(row)" @blur="saveIosRename(row)" />
+              </template>
+            </el-table-column>
+            <el-table-column label="iOS 版本" width="90">
+              <template #default="{ row }">{{ row.ios_version || '-' }}</template>
+            </el-table-column>
+            <el-table-column label="上次导入" width="160">
+              <template #default="{ row }">{{ formatTime(row.last_import_at) }}</template>
+            </el-table-column>
+            <el-table-column label="短信 / 通话" width="110">
+              <template #default="{ row }">{{ row.last_sms_count ?? '-' }} / {{ row.last_call_count ?? '-' }}</template>
+            </el-table-column>
+            <el-table-column label="操作" min-width="280" align="center">
+              <template #default="{ row }">
+                <el-button size="small" type="primary" :loading="iosImportingUdid === row.udid" @click="openIosWizardForDevice(row)">导入备份</el-button>
+                <el-button size="small" v-if="renamingIosUdid !== row.udid" @click="startIosRename(row)">改名</el-button>
+                <el-button size="small" type="danger" @click="removeIosDevice(row)">移除</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <div v-else style="color:#909399;font-size:13px;padding:8px 0;">
+            尚未添加 iPhone 备份。iPhone 不支持实时监听，请在电脑上用 Finder/iTunes 完成备份后，在这里导入。
+          </div>
+        </div>
+
         <!-- 事件日志 -->
         <div style="margin-top: 20px;">
           <div class="page-header">
@@ -961,6 +996,83 @@
       </el-form>
     </el-dialog>
 
+    <!-- iPhone 备份导入向导 -->
+    <el-dialog v-model="showIosWizard" title="导入 iPhone 备份" width="640px" :close-on-click-modal="false">
+      <el-steps :active="iosStep" finish-status="success" simple style="margin-bottom:18px;">
+        <el-step title="定位备份" />
+        <el-step title="确认范围" />
+        <el-step title="导入进度" />
+      </el-steps>
+
+      <div v-if="iosStep === 0">
+        <el-form label-width="110px">
+          <el-form-item label="备份位置">
+            <el-select v-model="iosBackupDir" filterable placeholder="从扫描结果选择，或手动选择文件夹" style="width:100%;">
+              <el-option v-for="opt in iosBackupOptions" :key="opt.dir" :label="opt.label" :value="opt.dir" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="扫描">
+            <el-button size="small" :loading="iosScanning" @click="loadIosBackupOptions">重新扫描默认目录</el-button>
+            <el-button size="small" @click="selectIosBackupDir">手动选择文件夹…</el-button>
+          </el-form-item>
+          <el-form-item v-if="!iosBackupOptions.length && !iosBackupDir" label="找不到备份？">
+            <div style="color:#909399;font-size:12px;line-height:1.8;">
+              1) 先用 <b>Finder（macOS）/ iTunes 或 Windows 资源管理器</b> 对 iPhone 做一次备份（建议加密备份）；<br />
+              2) 备份默认在 <b>%LOCALAPPDATA%\Apple\MobileSync\Backup</b>，每个 40 位十六进制文件夹是一台设备的备份；<br />
+              3) 点“手动选择文件夹”选中那个 40 位设备码文件夹（里面有 Manifest.plist）。
+            </div>
+          </el-form-item>
+          <el-form-item label="备份密码">
+            <el-input v-model="iosPassword" type="password" show-password placeholder="加密备份时设置的密码" style="width:260px;" />
+            <el-checkbox v-model="iosRememberPw" style="margin-left:12px;">记住密码</el-checkbox>
+          </el-form-item>
+        </el-form>
+        <el-alert v-if="iosVerifyError" :title="iosVerifyError" type="error" :closable="false" style="margin-bottom:8px;" />
+        <el-alert v-if="iosVerifyInfo" :title="iosVerifyInfo" type="success" :closable="false" style="margin-bottom:8px;" />
+      </div>
+
+      <div v-if="iosStep === 1">
+        <el-descriptions :column="1" size="small" border style="margin-bottom:16px;">
+          <el-descriptions-item label="备份目录">{{ iosBackupDir }}</el-descriptions-item>
+          <el-descriptions-item v-if="iosVerifyInfo" label="数据预览">{{ iosVerifyInfo }}</el-descriptions-item>
+        </el-descriptions>
+        <el-checkbox v-model="iosOpts.importSms">导入短信 / iMessage（含 MMS 附件）</el-checkbox>
+        <div style="height:8px;" />
+        <el-checkbox v-model="iosOpts.importCalls">导入通话记录</el-checkbox>
+        <div style="height:8px;" />
+        <el-checkbox v-model="iosOpts.processCourtLinks">处理短信中的法院文书链接（下载 PDF、识别案号、开庭提醒）</el-checkbox>
+        <div style="color:#909399;font-size:12px;margin-top:14px;line-height:1.7;">
+          重复数据会自动跳过（按 GUID + 设备去重），可随吋对同一备份重复导入实现增量补导。
+        </div>
+      </div>
+
+      <div v-if="iosStep === 2">
+        <div v-if="!iosReport">
+          <el-progress :percentage="iosProgressPct" />
+          <div style="color:#909399;font-size:13px;margin-top:10px;">{{ iosProgressText }}</div>
+          <el-button type="danger" size="small" style="margin-top:14px;" @click="cancelIosImport">取消导入</el-button>
+        </div>
+        <div v-else>
+          <el-descriptions :column="1" size="small" border>
+            <el-descriptions-item label="新导入通话">{{ iosReport.calls.inserted }} 条（跳过重复 {{ iosReport.calls.skipped }}）</el-descriptions-item>
+            <el-descriptions-item label="新导入短信">{{ iosReport.sms.inserted }} 条（跳过重复 {{ iosReport.sms.skipped }}）</el-descriptions-item>
+            <el-descriptions-item label="新导入 MMS">{{ iosReport.mms.inserted }} 条（附件 {{ iosReport.mms.attachments }} 个）</el-descriptions-item>
+            <el-descriptions-item v-if="iosReport.cancelled" label="状态">已取消（部分数据已导入）</el-descriptions-item>
+            <el-descriptions-item v-if="iosReport.errors && iosReport.errors.length" label="问题">
+              <div v-for="(e, i) in iosReport.errors" :key="i" style="color:#f56c6c;">{{ e }}</div>
+            </el-descriptions-item>
+          </el-descriptions>
+        </div>
+      </div>
+
+      <template #footer>
+        <el-button v-if="iosStep === 1" @click="iosStep = 0">上一步</el-button>
+        <el-button v-if="iosStep === 0" type="primary" :disabled="!iosBackupDir || !iosPassword" :loading="iosVerifying" @click="verifyIosBackup">验证并继续</el-button>
+        <el-button v-if="iosStep === 1" type="primary" @click="startIosImport">开始导入</el-button>
+        <el-button v-if="iosStep === 2 && iosReport" type="primary" @click="closeIosWizard">完成</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 添加/编辑转发规则对话框 -->
     <el-dialog v-model="showRuleDialog" :title="editingRuleId ? '编辑转发规则' : '添加转发规则'" width="500px" @close="editingRuleId = null; resetRuleForm()">
       <el-form label-width="100px" size="small" @submit.prevent>
@@ -1214,7 +1326,7 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 // --- State ---
 const activeTab = ref('dashboard')
@@ -1356,6 +1468,187 @@ const syncOverallPercentage = computed(() => {
 })
 
 const showConnectDialog = ref(false)
+
+// ===== iPhone 备份导入状态 =====
+const showIosWizard = ref(false)
+const iosStep = ref(0)
+const iosScanning = ref(false)
+const iosVerifying = ref(false)
+const iosBackupOptions = ref([])
+const iosBackupDir = ref('')
+const iosUdid = ref('')
+const iosPassword = ref('')
+const iosRememberPw = ref(false)
+const iosVerifyInfo = ref('')
+const iosVerifyError = ref('')
+const iosOpts = reactive({ importSms: true, importCalls: true, processCourtLinks: true })
+const iosImportingUdid = ref('')
+const iosProgressPct = ref(0)
+const iosProgressText = ref('')
+const iosReport = ref(null)
+const iosDevices = ref([])
+const renamingIosUdid = ref('')
+const renamingIosName = ref('')
+
+function resetIosWizard() {
+  iosStep.value = 0
+  iosBackupDir.value = ''
+  iosUdid.value = ''
+  iosPassword.value = ''
+  iosRememberPw.value = false
+  iosVerifyInfo.value = ''
+  iosVerifyError.value = ''
+  iosReport.value = null
+  iosProgressPct.value = 0
+  iosProgressText.value = ''
+  iosOpts.importSms = true
+  iosOpts.importCalls = true
+  iosOpts.processCourtLinks = true
+}
+
+async function openIosWizard() {
+  resetIosWizard()
+  showIosWizard.value = true
+  await loadIosBackupOptions()
+}
+
+async function openIosWizardForDevice(row) {
+  resetIosWizard()
+  showIosWizard.value = true
+  iosBackupDir.value = row.backup_dir || ''
+  iosUdid.value = row.udid
+  const stored = await window.electronAPI.iosGetStoredPassword(row.udid).catch(() => '')
+  if (stored) {
+    iosPassword.value = stored
+    iosVerifyInfo.value = '已找到记住的密码，点“验证并继续”即可。'
+  }
+  if (!row.backup_dir) await loadIosBackupOptions()
+}
+
+async function loadIosBackupOptions() {
+  iosScanning.value = true
+  try {
+    const roots = await window.electronAPI.iosListBackupRoots()
+    const opts = []
+    for (const r of roots || []) {
+      if (!r.exists) continue
+      for (const d of r.devices || []) {
+        opts.push({ dir: d.path, label: `${d.udid.slice(0, 8)}…（${d.path}）` })
+      }
+    }
+    iosBackupOptions.value = opts
+  } finally {
+    iosScanning.value = false
+  }
+}
+
+async function selectIosBackupDir() {
+  const dir = await window.electronAPI.iosSelectBackupDir()
+  if (!dir) return
+  const udid = dir.split(/[\\/]/).pop() || ''
+  iosBackupDir.value = dir
+  iosUdid.value = udid
+}
+
+async function verifyIosBackup() {
+  iosVerifying.value = true
+  iosVerifyError.value = ''
+  iosVerifyInfo.value = ''
+  try {
+    const r = await window.electronAPI.iosVerifyBackup(iosBackupDir.value, iosPassword.value)
+    if (r.ok) {
+      if (!iosUdid.value) iosUdid.value = iosBackupDir.value.split(/[\\/]/).pop() || ''
+      const ver = r.iosVersion ? `，iOS ${r.iosVersion}` : ''
+      iosVerifyInfo.value = `验证成功：短信 ${r.smsCount} 条、通话 ${r.callCount} 条${ver}`
+      iosStep.value = 1
+    } else {
+      iosVerifyError.value = r.error || '验证失败'
+    }
+  } catch (e) {
+    iosVerifyError.value = String(e.message || e)
+  } finally {
+    iosVerifying.value = false
+  }
+}
+
+async function startIosImport() {
+  iosStep.value = 2
+  iosReport.value = null
+  iosProgressPct.value = 0
+  iosProgressText.value = '准备中…'
+  iosImportingUdid.value = iosUdid.value
+  try {
+    const res = await window.electronAPI.iosImport({
+      backupDir: iosBackupDir.value,
+      udid: iosUdid.value,
+      password: iosPassword.value,
+      options: { ...iosOpts },
+      rememberPassword: iosRememberPw.value,
+    })
+    if (res.success) {
+      iosReport.value = res.report
+      iosProgressPct.value = 100
+      iosProgressText.value = '导入完成'
+      loadIosDevices()
+      loadDashboard()
+    } else {
+      iosReport.value = { errors: [res.error || '导入失败'], calls: { inserted: 0, skipped: 0 }, sms: { inserted: 0, skipped: 0 }, mms: { inserted: 0, skipped: 0, attachments: 0 } }
+      iosProgressText.value = '导入失败'
+    }
+  } catch (e) {
+    iosReport.value = { errors: [String(e.message || e)], calls: { inserted: 0, skipped: 0 }, sms: { inserted: 0, skipped: 0 }, mms: { inserted: 0, skipped: 0, attachments: 0 } }
+    iosProgressText.value = '导入失败'
+  } finally {
+    iosImportingUdid.value = ''
+  }
+}
+
+function cancelIosImport() {
+  if (iosUdid.value) window.electronAPI.iosCancelImport(iosUdid.value)
+}
+
+function onIosImportProgress(p) {
+  if (p.udid !== iosUdid.value) return
+  const total = p.total || 1
+  const done = p.done || 0
+  iosProgressPct.value = Math.min(99, Math.round((done / total) * 100))
+  const names = { sms: '正在导入短信', mms: '正在处理 MMS 附件', calls: '正在导入通话记录', court: '正在处理法院文书链接' }
+  iosProgressText.value = `${names[p.phase] || p.phase} ${done}/${total}`
+}
+
+function closeIosWizard() {
+  showIosWizard.value = false
+  iosReport.value = null
+}
+
+async function loadIosDevices() {
+  iosDevices.value = (await window.electronAPI.iosGetDevices().catch(() => [])) || []
+}
+
+function startIosRename(row) {
+  renamingIosUdid.value = row.udid
+  renamingIosName.value = deviceNames.value[row.udid] || row.device_name || ''
+}
+
+async function saveIosRename(row) {
+  if (renamingIosUdid.value !== row.udid) return
+  renamingIosUdid.value = ''
+  const name = (renamingIosName.value || '').trim()
+  if (!name || name === row.device_name) return
+  await window.electronAPI.setDeviceName(row.udid, name)
+  deviceNames.value[row.udid] = name
+  loadIosDevices()
+}
+
+async function removeIosDevice(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确定移除 iPhone 设备 ${row.device_name || row.udid.slice(0, 12) + '…'}？已导入的通话/短信数据不会被删除。`,
+      '移除设备', { type: 'warning' })
+  } catch { return }
+  await window.electronAPI.iosRemoveDevice(row.udid)
+  loadIosDevices()
+}
 const showRuleDialog = ref(false)
 const editingRuleId = ref(null)
 const connecting = ref(false)
@@ -2689,6 +2982,8 @@ const repairMissingCourtDocs = async () => {
 
 // --- Event Listeners ---
 onMounted(() => {
+  loadIosDevices()
+  window.electronAPI.onIosImportProgress((data) => onIosImportProgress(data))
   // BrowserWindow.hide()/show() is used by the system tray. Reload the
   // calendar and dashboard on every show so edits made while hidden are
   // reflected immediately.
