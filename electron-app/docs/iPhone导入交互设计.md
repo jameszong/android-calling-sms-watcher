@@ -1,6 +1,6 @@
 # iPhone 导入交互设计
 
-> 状态：交互设计方案（待评审）
+> 状态：**已实现**（2026-07，分支 `feat/ios-import`）。核心模块：`src/ios/parser.js`（纯解析）、`src/iosImporter.js`（导入编排）、`src/database.js`（`ios_devices` 表）、`src/main.js`（`ios:*` IPC）、`src/App.vue`（设备管理页三步向导）。测试：`test/ios/` 用合成加密备份 fixture 覆盖全链路（无需真机）。
 > 前置文档：`docs/iOS通话短信导入方案与待开发计划.md`（技术路线：iTunes/Finder 加密备份解析；本设计不重复论证路线，只定义"用户怎么操作、界面长什么样、系统怎么响应"）
 > 范围：P1（手动加密备份导入）的完整交互；P2/P3（应用内一键备份、无线增量）只留扩展位，不设计细节。
 

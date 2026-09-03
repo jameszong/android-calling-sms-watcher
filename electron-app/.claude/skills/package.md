@@ -2,17 +2,33 @@
 
 打包 Android Phone Monitor Electron 应用为绿色版（免安装）。
 
+## 2026-07 更新：sqlite 不再需要编译
+
+依赖已从 `better-sqlite3` 换成 `better-sqlite3-multiple-ciphers@13`
+（支持 SQLCipher，用于解密 iPhone 备份数据库）。该包自带 **NAPI（Node-API）
+预编译二进制** `prebuilds/win32-x64.node`；Node-API 跨 Node/Electron ABI 稳定，
+同一二进制在系统 Node 和 Electron 42（modules=146, napi=10）下都能直接加载（已实测）。
+
+因此：
+- prePackage 只**校验** `prebuilds/<platform>-<arch>.node` 存在（缺失时报错并给出
+  手动编译命令），**不再执行 node-gyp rebuild**
+- 历史上 NODE_MODULE_VERSION 137 vs 146 的坑（@electron/rebuild 静默回退系统
+  Node ABI）从此不再触发
+- 仅当目标平台没有预编译二进制时才需回退编译：gyp target 名是 `better_sqlite3`
+  （产物 `build/Release/better_sqlite3.node`），且 `lib/binding.js` 优先加载
+  `prebuilds/`，回退编译时要删掉 prebuilds 目录
+
 ## 前置条件
 
-- Visual Studio 2022 Build Tools（含 C++ 工作负载）已安装
-- 系统中已安装 Python 3（用于 node-gyp）
 - Electron + Vite 项目依赖已通过 `npm install` 安装
+- 仅在预编译缺失、回退编译时需要：VS 2022 Build Tools（C++ 工作负载）+ Python 3
 
 ## 打包流程
 
 ### 1. 清理残留进程
 
-打包前必须关闭所有正在运行的 `Android Phone Monitor` 和 Electron 进程，否则 `out` 目录会被锁定导致 EBUSY 错误：
+打包前必须关闭所有正在运行的 `Android Phone Monitor` 和 Electron 进程，
+否则 `out` 目录会被锁定导致 EBUSY 错误：
 
 ```powershell
 Get-Process | Where-Object { $_.ProcessName -like "*Android*" } | Stop-Process -Force
@@ -32,60 +48,3 @@ npm run package
 ```
 
 等价于 `electron-forge package`。
-
-### 快捷方式
-
-直接运行 `.\package.ps1` 完成上述全部步骤。
-
-## 打包流程详解
-
-### prePackage Hook
-
-1. 读取 `node_modules/electron/package.json` 获取 Electron 版本
-2. 使用 `@electron/node-gyp` 从源码编译 `better-sqlite3`：
-   ```
-   node node_modules/@electron/node-gyp/bin/node-gyp.js rebuild \
-     --target=<electron-version> \
-     --arch=x64 \
-     --dist-url=https://electronjs.org/headers \
-     --msvs_version=2022
-   ```
-   - 必须使用 `@electron/node-gyp`（不是系统 node-gyp），它知道如何下载 Electron 的 Node.js 头文件
-   - 编译目标：Electron 的 Node.js ABI（如 NODE_MODULE_VERSION 146）
-   - **不能用 `@electron/rebuild`**，它在没有预编译二进制时会静默回退到系统 Node.js ABI
-
-### postPackage Hook
-
-1. **去重**：收集唯一的输出目录路径（避免同一目录被处理两次）
-2. **npm install --omit=dev**：安装生产依赖（better-sqlite3 会安装预编译版，ABI 不对）
-3. **覆盖 better-sqlite3**：用 prePackage 中编译的 Electron 版本覆盖 npm 安装的版本
-4. **复制 Vite 构建输出**：`dist/` → `resources/app/renderer/main_window/`
-
-## 常见问题
-
-### EBUSY: resource busy or locked
-→ 有残留的 Android Phone Monitor 或 Electron 进程，先执行步骤 1 清理。
-
-### NODE_MODULE_VERSION mismatch (137 vs 146)
-→ better-sqlite3 编译版本不匹配。确保：
-1. VS 2022 Build Tools 已安装
-2. prePackage hook 使用了 `@electron/node-gyp` 而非 `@electron/rebuild`
-3. 打包前项目 `node_modules/better-sqlite3` 中的二进制是针对 Electron 编译的
-
-### prebuild-install warning / npm install warning
-→ 正常，忽略。npm 使用 `.gitignore` 作为 `.npmignore` 的回退，不影响功能。
-
-### npx node-gyp fails
-→ 确保 `npx` 可访问 `@electron/node-gyp`。如果不行，直接用绝对路径：
-```
-node node_modules/@electron/node-gyp/bin/node-gyp.js rebuild ...
-```
-
-## 输出
-
-绿色版（免安装）输出到：
-```
-out\Android Phone Monitor-win32-x64\
-```
-
-直接双击 `Android Phone Monitor.exe` 运行，整个文件夹可复制到任意位置使用。

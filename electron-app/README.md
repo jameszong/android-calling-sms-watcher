@@ -37,6 +37,13 @@
 - 下载 PDF 文件并保存到本地目录
 - 支持短信关联查看、手动 URL 测试下载
 
+### iPhone 备份导入
+- 解析 iTunes/Finder（MobileSync）加密备份，导入 iPhone 的短信 / iMessage / 通话记录
+- 三步向导：定位备份（自动扫描 + 手动选目录）→ 确认范围 → 进度与报告（可取消）
+- 数据与 Android 统一存储、统一列表展示（设备列区分来源），法院文书下载 / 案号识别 / 开庭提取等后处理完全复用 Android 管线
+- 按 GUID + 设备 UDID 去重，可重复导入同一备份实现增量补导
+- 备份密码经系统 DPAPI 加密本地保存（可选“记住密码”）
+
 ### 系统托盘
 - 关闭窗口时最小化到系统托盘，后台持续监控
 - 双击托盘图标恢复主窗口
@@ -52,7 +59,7 @@
 | 前端框架 | Vue 3 + Pinia |
 | UI 组件库 | Element Plus |
 | 构建工具 | Vite |
-| 数据库 | better-sqlite3 (SQLite) |
+| 数据库 | better-sqlite3-multiple-ciphers (SQLite + SQLCipher) |
 | ADB 通信 | `child_process.spawn` / `exec` |
 | 测试 | Vitest |
 
