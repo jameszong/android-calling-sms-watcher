@@ -454,3 +454,78 @@ export {
   isSubpoenaFile,
   findSubpoenaFiles,
 };
+
+/**
+ * Shared court-link post-processing for a freshly saved SMS.
+ * Downloads PDFs from court e-service links, records them in the DB,
+ * sends WeCom/Telegram notifications and detects subpoena files.
+ * Used by BOTH the Android device monitor and the iOS backup importer
+ * so the two pipelines behave identically.
+ * @param {number} smsId - SMS database record ID
+ * @param {string} smsContent - SMS text content
+ * @param {string} deviceId - serial (Android) or UDID (iOS) for logs
+ * @param {(event: object) => void} [onCourtDocsArrived] - optional UI event sink
+ */
+export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtDocsArrived) {
+  const { getSetting, addCourtDocument } = await import('./database.js');
+  const { sendWecomWebhook, sendTelegramDocument } = await import('./pusher.js');
+  const { app } = await import('electron');
+
+  const enabled = getSetting('court_enabled', 'false');
+  if (enabled !== 'true') return;
+  const downloadDir = getSetting('court_download_dir', '') ||
+    path.join(app.getPath('userData'), 'court_downloads');
+  const caseNumber = extractCaseNumber(smsContent);
+  if (caseNumber) console.log(`[${deviceId}] Case number detected: ${caseNumber}`);
+  console.log(`[${deviceId}] Checking for court PDF links in SMS #${smsId}...`);
+  try {
+    const downloadedFiles = await checkAndProcessCourtLinks(smsContent, downloadDir, caseNumber, smsId);
+    if (downloadedFiles.length === 0) {
+      console.log(`[${deviceId}] No court PDFs found/downloaded from SMS #${smsId}`);
+      return;
+    }
+    console.log(`[${deviceId}] Downloaded ${downloadedFiles.length} court PDF(s) from SMS #${smsId}`);
+    const now = new Date().toISOString();
+    for (const file of downloadedFiles) {
+      addCourtDocument({
+        sms_id: smsId,
+        original_url: file.originalUrl,
+        document_name: file.name,
+        file_path: file.filePath,
+        file_size: file.fileSize,
+        download_time: now,
+        status: 'completed',
+      });
+    }
+    const webhookUrl = getSetting('wecom_webhook', '');
+    if (webhookUrl) {
+      const fileList = downloadedFiles.map(f =>
+        `- ${f.name} (${(f.fileSize / 1024).toFixed(1)} KB)`
+      ).join('\n');
+      const message = `法院文书 PDF 已下载\n\n设备: ${deviceId}\n共 ${downloadedFiles.length} 个文件:\n${fileList}`;
+      sendWecomWebhook(webhookUrl, '⚖️ 法院文书下载', { '内容': message })
+        .then(res => console.log(`[${deviceId}] WeCom court notification: ${res.success ? 'OK' : 'FAIL'}`))
+        .catch(e => console.error(`[${deviceId}] WeCom court notification error:`, e.message));
+    }
+    const botToken = getSetting('tg_bot_token', '');
+    const chatId = getSetting('tg_chat_id', '');
+    if (botToken && chatId) {
+      for (const file of downloadedFiles) {
+        sendTelegramDocument(botToken, chatId, file.filePath)
+          .then(res => console.log(`[${deviceId}] Telegram PDF forward: ${file.name} -> ${res.success ? 'OK' : 'FAIL'}`))
+          .catch(e => console.error(`[${deviceId}] Telegram PDF forward error:`, e.message));
+      }
+    }
+    const subpoenaFiles = findSubpoenaFiles(downloadedFiles);
+    if (typeof onCourtDocsArrived === 'function') {
+      onCourtDocsArrived({
+        smsId,
+        count: downloadedFiles.length,
+        hasSubpoena: subpoenaFiles.length > 0,
+        subpoenaFiles: subpoenaFiles.map(f => ({ name: f.name, filePath: f.filePath })),
+      });
+    }
+  } catch (e) {
+    console.error(`[${deviceId}] Error processing court PDFs:`, e.message);
+  }
+}

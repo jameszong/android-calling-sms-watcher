@@ -106,6 +106,7 @@ export function assembleSmsMessages(records) {
       guid: head.GUID || parts.find((p) => p.GUID)?.GUID || '',
       text: parts.map((p) => (typeof p.TEXT === 'string' ? p.TEXT : '')).join(''),
       direction: isFromMe ? 'out' : 'in',
+      address: head.ADDRESS || parts.find((p) => p.ADDRESS)?.ADDRESS || '',
       handler: handlers.join(', '),
       date,
       dateIso: appleNsToIso(date),
