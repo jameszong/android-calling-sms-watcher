@@ -93,6 +93,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openCourtDownloadDir: () => ipcRenderer.invoke('openCourtDownloadDir'),
   openFilePath: (filePath) => ipcRenderer.invoke('openFilePath', filePath),
   openFilePathInFolder: (filePath) => ipcRenderer.invoke('openFilePathInFolder', filePath),
+  openFolderPath: (dirPath) => ipcRenderer.invoke('openFolderPath', dirPath),
   testCourtDownload: (url) => ipcRenderer.invoke('testCourtDownload', url),
   batchDownloadCourtPdfs: (text) => ipcRenderer.invoke('batchDownloadCourtPdfs', text),
 
@@ -137,8 +138,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onDeviceError: (callback) => {
     ipcRenderer.on('device-error', (_event, data) => callback(data));
   },
+  // 返回反订阅函数：组件重挂载/HMR 时旧监听必须能摘掉，否则会叠加
   onCourtDocsArrived: (callback) => {
-    ipcRenderer.on('court-docs-arrived', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('court-docs-arrived', listener);
+    return () => ipcRenderer.removeListener('court-docs-arrived', listener);
   },
   onWindowShown: (callback) => {
     ipcRenderer.on('window-shown', () => callback());
@@ -165,6 +169,41 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('subpoena-downloaded', (_event, data) => callback(data));
   },
   onLegalDocsUploaded: (callback) => {
-    ipcRenderer.on('legal-docs-uploaded', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('legal-docs-uploaded', listener);
+    return () => ipcRenderer.removeListener('legal-docs-uploaded', listener);
+  },
+
+  // 案件数据变化（启动迁移完成、文书入库等）；返回反订阅函数避免监听器堆积
+  onCasesChanged: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('cases-changed', listener);
+    return () => ipcRenderer.removeListener('cases-changed', listener);
+  },
+
+  // 案件实体（2026-09 文书卷宗能力）
+  caseList: (opts) => ipcRenderer.invoke('case:list', opts),
+  caseGetByNumber: (caseNumber) => ipcRenderer.invoke('case:getByNumber', caseNumber),
+  caseUpdate: (id, patch) => ipcRenderer.invoke('case:update', id, patch),
+  caseClose: (id) => ipcRenderer.invoke('case:close', id),
+  caseReopen: (id) => ipcRenderer.invoke('case:reopen', id),
+  caseTimeline: (caseNumber) => ipcRenderer.invoke('case:timeline', caseNumber),
+  caseMigrateNow: () => ipcRenderer.invoke('case:migrateNow'),
+
+  // 文书分类与学习规则
+  docClassifyAll: () => ipcRenderer.invoke('doc:classifyAll'),
+  docReclassify: (docId, itemCode) => ipcRenderer.invoke('doc:reclassify', docId, itemCode),
+  docGroupsByCase: (caseNumber) => ipcRenderer.invoke('doc:groupsByCase', caseNumber),
+  docRulesList: () => ipcRenderer.invoke('doc:rules:list'),
+  docRulesDelete: (id) => ipcRenderer.invoke('doc:rules:delete', id),
+
+  // 一键卷宗
+  archiveBuild: (opts) => ipcRenderer.invoke('archive:build', opts),
+  archiveChecklist: (template) => ipcRenderer.invoke('archive:checklist', template),
+  // 卷宗生成进度；返回反订阅函数
+  onArchiveProgress: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('archive-progress', listener);
+    return () => ipcRenderer.removeListener('archive-progress', listener);
   },
 });

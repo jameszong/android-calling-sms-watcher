@@ -21,6 +21,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
 import { extractCaseNumber, isSubpoenaFile } from './courtPdfDownloader.js';
+import { sanitizePathSegment } from './pathUtil';
+import { normalizeCaseNumber } from './db/caseService';
+import { shouldSkipImport } from './classifier/rules';
 import {
   getSetting,
   addCourtDocument,
@@ -130,12 +133,23 @@ async function ingestOne(sourcePath, displayName, caseNumberOverride) {
     throw new Error(`不支持的文件类型: ${ext || '(无后缀)'}`);
   }
 
-  const caseNumber = (caseNumberOverride && String(caseNumberOverride).trim())
-    || detectCaseNumber(originalName, path.basename(path.dirname(sourcePath)));
+  // 写入前规范化（与 cases/文书表同口径），否则半角案号会让文书在案件页与卷宗里隐身
+  // 跳过词黑名单：快递单/银行卡/退费账户确认书等非案卷材料不入库。
+  // 仅拦手动上传路径；短信自动下载的文书由法院发出，静默丢弃的代价更大。
+  if (shouldSkipImport(originalName)) {
+    throw new Error('属于免归档材料（命中跳过词），未入库：' + originalName);
+  }
+
+  const caseNumber = normalizeCaseNumber(
+    (caseNumberOverride && String(caseNumberOverride))
+      || detectCaseNumber(originalName, path.basename(path.dirname(sourcePath)))
+      || '',
+  ) || null;
 
   const downloadDir = getDownloadDir();
+  // 案号来自用户输入/文件名，必须过 path 消毒：含 .. : / 的串会把文件写到下载目录之外
   const targetDir = caseNumber
-    ? path.join(downloadDir, caseNumber)
+    ? path.join(downloadDir, sanitizePathSegment(caseNumber))
     : path.join(downloadDir, '未识别案号');
   fs.mkdirSync(targetDir, { recursive: true });
 

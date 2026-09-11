@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { app } from 'electron';
 import { runAdbCommand, runAdbExecOut } from './adb.js';
 import { EventEmitter } from 'events';
-import { addCall, addSms, addMms, addMmsAttachment, updateMmsAttachmentFilepath, addCourtDocument, getSetting } from './database.js';
+import { addCall, addSms, addMms, addMmsAttachment, updateMmsAttachmentFilepath, addCourtDocument, getSetting, setSetting } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendTelegramDocument, sendWecomWebhook } from './pusher.js';
 import { checkAndProcessCourtLinks, extractCaseNumber } from './courtPdfDownloader.js';
 import { SyncManager } from './syncManager.js';

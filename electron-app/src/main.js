@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage } from 'electron';
+import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import dgram from 'node:dgram';
@@ -6,7 +6,8 @@ import started from 'electron-squirrel-startup';
 import { runAdbCommand, getAdbDevices, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
 import { DeviceMonitorManager } from './deviceMonitor.js';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
-import { initDb, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, setDeviceName, getDeviceName, getAllDeviceNames, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
+import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, setDeviceName, getDeviceName, getAllDeviceNames, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
+import { decorateDocRow } from './db/documentService';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom } from './pusher.js';
 
 // CRITICAL: Set App User Model ID for Windows notifications
@@ -14,6 +15,20 @@ import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMes
 // and may suppress it or show it as a generic/unidentified notification.
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.zongxin.android-phone-monitor');
+}
+
+// 单实例：双开会并发写同一 sqlite，触发 SQLITE_BUSY 让迁移静默失败
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
 }
 
 // Global device monitor manager
@@ -146,6 +161,27 @@ app.whenReady().then(() => {
   createWindow();
   createTray();
 
+  // 存量迁移（读文件算哈希 + 建案）必须窗口创建之后再跑：
+  // 否则老用户升级后首次启动会白屏数秒到数十秒，看起来像应用打不开。
+  setTimeout(() => {
+    Promise.resolve()
+      .then(() => runPostSchemaMigrations())
+      .then((report) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          // 迁移摘要随事件下发：打包后无控制台，失败要能在界面上被发现
+          mainWindow.webContents.send('cases-changed', report || null);
+        }
+      })
+      .catch((e) => {
+        console.error('[DB] post-schema migration failed:', e && e.message);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('cases-changed', {
+            errors: [String((e && e.message) || e)],
+          });
+        }
+      });
+  }, 1500);
+
   // 启动时自动校验并修复法院文书文件路径（历史数据清理）
   setTimeout(() => {
     try {
@@ -164,6 +200,15 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+}).catch((err) => {
+  // 启动失败必须可见：打包后无控制台，initDb 抛错会造成“没窗口但进程驻留”的僵尸态。
+  console.error('[Main] startup failed:', err);
+  try {
+    dialog.showErrorBox('启动失败', String((err && err.message) || err));
+  } catch (_) {
+    /* dialog 在部分环境下不可用 */
+  }
+  app.quit();
 });
 
 app.on('window-all-closed', () => {
@@ -172,9 +217,20 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', async () => {
   monitorManager.stopAll();
   tray = null;
+  // 等异步哈希队列落完再退：否则最后几份文书的 content_hash 为空，
+  // 重复推送判定与卷宗去重会静默失效（虽然下次启动可自愈）。
+  try {
+    const { flushDocumentHashQueue } = await import('./db/documentService');
+    await Promise.race([
+      flushDocumentHashQueue(),
+      new Promise((r) => setTimeout(r, 3000)), // 最多等 3s，不拖慢退出
+    ]);
+  } catch (e) {
+    console.error('[Main] flush hash queue failed:', e && e.message);
+  }
 });
 
 // IPC Handlers for ADB operations
@@ -478,7 +534,7 @@ ipcMain.handle('testTelegram', async (_event, botToken, chatId) => {
 
 // IPC: Court PDF documents
 ipcMain.handle('getCourtDocuments', async (_event, limit = 100) => {
-  return getCourtDocuments(limit);
+  return getCourtDocuments(limit).map(decorateDocRow);
 });
 
 ipcMain.handle('getCourtDocumentsCount', async () => {
@@ -622,11 +678,11 @@ ipcMain.handle('getCourtDocumentGroups', async (_event, limit = 200) => {
 });
 
 ipcMain.handle('getCourtDocumentsByCaseNumber', async (_event, caseNumber, limit = 200) => {
-  return getCourtDocumentsByCaseNumber(caseNumber, limit);
+  return getCourtDocumentsByCaseNumber(caseNumber, limit).map(decorateDocRow);
 });
 
 ipcMain.handle('searchCourtDocumentsByCaseNumber', async (_event, keyword, limit = 500) => {
-  return searchCourtDocumentsByCaseNumber(keyword, limit);
+  return searchCourtDocumentsByCaseNumber(keyword, limit).map(decorateDocRow);
 });
 
 ipcMain.handle('getSubpoenaDocumentsByCaseNumber', async (_event, caseNumber, limit = 20) => {
@@ -652,16 +708,36 @@ ipcMain.handle('getCourtDocCountsBySms', async (_event, smsIds) => {
 
 // IPC: Court Hearings (开庭日历)
 ipcMain.handle('addCourtHearing', async (_event, data) => {
-  return addCourtHearing(data);
+  const id = addCourtHearing(data);
+  // 开庭变动后同步案件的“下次开庭”（列表排序与提醒依赖它）
+  if (data && data.case_number) {
+    try { (await import('./db/caseService')).refreshCaseNextHearing(data.case_number); } catch (e) { console.error('[Hearing] next_hearing refresh failed:', e.message); }
+  }
+  return id;
 });
 
 ipcMain.handle('updateCourtHearing', async (_event, id, data) => {
-  updateCourtHearing(id, data);
+  const ret = updateCourtHearing(id, data);
+  // 新旧案号都要刷新（改案号时旧案件的 next_hearing_at 否则会悬挂）
+  const names = [data && data.case_number, ret && ret.previousCaseNumber].filter(Boolean);
+  if (names.length) {
+    const { refreshCaseNextHearing } = await import('./db/caseService');
+    for (const cn of new Set(names)) {
+      try { refreshCaseNextHearing(cn); } catch (e) { console.error('[Hearing] next_hearing refresh failed:', e.message); }
+    }
+  }
   return { success: true };
 });
 
 ipcMain.handle('deleteCourtHearing', async (_event, id) => {
-  deleteCourtHearing(id);
+  // 案号由 deleteCourtHearing 返回值给出。旧实现用 getCourtHearings(500) 反查，
+  // 而该查询按 hearing_time 升序取前 500 条（最旧的），删未来开庭时拿不到案号，
+  // 会让 cases.next_hearing_at 悬挂在已删除的庭期上。
+  const removed = deleteCourtHearing(id);
+  const cn = removed && removed.caseNumber ? removed.caseNumber : null;
+  if (cn) {
+    try { (await import('./db/caseService')).refreshCaseNextHearing(cn); } catch (e) { console.error('[Hearing] next_hearing refresh failed:', e.message); }
+  }
   return { success: true };
 });
 
@@ -812,7 +888,7 @@ ipcMain.handle('getLegalDocumentsCount', async () => {
 
 // IPC: AI PDF extraction for court hearings
 ipcMain.handle('extractHearingFromPdf', async (_event, pdfPath) => {
-  const { extractHearingFromPdf } = await import('./aiPdfExtractor.js');
+  const { extractHearingFromPdf } = await import('./aiPdf');
 
   // Migrate old DeepSeek defaults to Volcano Engine
   const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -837,7 +913,7 @@ ipcMain.handle('extractHearingFromPdf', async (_event, pdfPath) => {
 
 // IPC: Auto-archive an unassigned court document by OCR'ing its case number with LLM
 ipcMain.handle('autoArchiveCourtDocument', async (_event, docId, pdfPath) => {
-  const { extractCaseNumberFromPdf } = await import('./aiPdfExtractor.js');
+  const { extractCaseNumberFromPdf } = await import('./aiPdf');
 
   const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
   const OLD_DEEPSEEK_MODEL = 'deepseek-chat';
@@ -894,6 +970,18 @@ ipcMain.handle('openFilePathInFolder', async (_event, filePath) => {
     return { success: false, error: `文件不存在: ${filePath}` };
   }
   shell.showItemInFolder(filePath);
+  return { success: true };
+});
+
+// 打开一个目录（案件文件夹 / 归档输出目录）
+ipcMain.handle('openFolderPath', async (_event, dirPath) => {
+  const { shell } = require('electron');
+  if (!dirPath) return { success: false, error: '目录路径为空' };
+  if (!fs.existsSync(dirPath)) {
+    return { success: false, error: `目录不存在: ${dirPath}` };
+  }
+  const err = await shell.openPath(dirPath);
+  if (err) return { success: false, error: err };
   return { success: true };
 });
 
@@ -1085,4 +1173,112 @@ ipcMain.handle('ios:cancel', async (_e, udid) => {
   if (!importer) return false;
   importer.cancel();
   return true;
+});
+
+/* ============================================================
+ * IPC: 案件实体 / 文书分类学习 / 一键卷宗（2026-09 文书卷宗能力）
+ * 服务实现见 src/db/caseService.ts、src/db/documentService.ts、
+ * src/archive/archiveBuilder.ts；此处仅做通道注册与参数兜底。
+ * ============================================================ */
+
+// ---- 案件 ----
+ipcMain.handle('case:list', async (_e, opts = {}) => {
+  const { listCases } = await import('./db/caseService');
+  return listCases(opts);
+});
+
+ipcMain.handle('case:getByNumber', async (_e, caseNumber) => {
+  const { getCaseByNumber } = await import('./db/caseService');
+  return getCaseByNumber(caseNumber);
+});
+
+ipcMain.handle('case:update', async (_e, id, patch = {}) => {
+  const { updateCase } = await import('./db/caseService');
+  updateCase(id, patch);
+  return { success: true };
+});
+
+ipcMain.handle('case:close', async (_e, id) => {
+  const { closeCase } = await import('./db/caseService');
+  closeCase(id);
+  return { success: true };
+});
+
+ipcMain.handle('case:reopen', async (_e, id) => {
+  const { reopenCase } = await import('./db/caseService');
+  reopenCase(id);
+  return { success: true };
+});
+
+ipcMain.handle('case:timeline', async (_e, caseNumber) => {
+  const { getCaseTimeline } = await import('./db/caseService');
+  return getCaseTimeline(caseNumber);
+});
+
+ipcMain.handle('case:migrateNow', async () => {
+  const { migrateDocumentsToCases } = await import('./db/caseService');
+  return migrateDocumentsToCases();
+});
+
+// ---- 文书分类与学习规则 ----
+ipcMain.handle('doc:classifyAll', async () => {
+  const { backfillDocumentHashesAndClassification } = await import('./db/documentService');
+  return backfillDocumentHashesAndClassification();
+});
+
+ipcMain.handle('doc:reclassify', async (_e, docId, itemCode) => {
+  const { reclassifyAndLearn } = await import('./db/documentService');
+  reclassifyAndLearn(docId, itemCode);
+  return { success: true };
+});
+
+ipcMain.handle('doc:groupsByCase', async (_e, caseNumber) => {
+  const { getDocumentsGroupedByArchiveItem } = await import('./db/documentService');
+  return getDocumentsGroupedByArchiveItem(caseNumber);
+});
+
+ipcMain.handle('doc:rules:list', async () => {
+  const { listArchiveRules } = await import('./db/documentService');
+  return listArchiveRules();
+});
+
+ipcMain.handle('doc:rules:delete', async (_e, id) => {
+  const { deleteArchiveRule } = await import('./db/documentService');
+  return deleteArchiveRule(id);
+});
+
+// ---- 一键卷宗 ----
+// 归档结果失败统一构造（与 BuildArchiveResult 形状一致，UI 可无条件读字段）
+function archiveFailure(error) {
+  return { ok: false, outDir: '', files: [], missingRequired: [], warnings: [], pages: 0, error };
+}
+
+ipcMain.handle('archive:build', async (_e, opts = {}) => {
+  const { buildArchive } = await import('./archive/archiveBuilder');
+  if (!opts.caseNumber) return archiveFailure('缺少案号');
+  const outRoot =
+    opts.outRoot ||
+    getSetting('court_download_dir', '') ||
+    path.join(app.getPath('userData'), 'court_downloads');
+  try {
+    return await buildArchive({
+      caseNumber: opts.caseNumber,
+      template: opts.template || 'practical',
+      outRoot,
+      // 卷宗合并为同步重 IO/CPU 任务，向渲染层报进度，避免大卷宗时界面像卡死
+      onProgress: (phase, done, total) => {
+        if (_e.sender && !_e.sender.isDestroyed()) {
+          _e.sender.send('archive-progress', { caseNumber: opts.caseNumber, phase, done, total });
+        }
+      },
+    });
+  } catch (err) {
+    return archiveFailure(err && err.message ? err.message : String(err));
+  }
+});
+
+// 归档清单条目（供 UI 下拉与卷宗对话框展示必需项）
+ipcMain.handle('archive:checklist', async (_e, template = 'practical') => {
+  const { getChecklist } = await import('./archive/archiveTypes');
+  return getChecklist(template);
 });

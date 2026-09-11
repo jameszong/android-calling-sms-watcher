@@ -31,7 +31,7 @@ interface ElectronAPI {
   onNewCall: (callback: (data: any) => void) => void;
   onNewSms: (callback: (data: any) => void) => void;
   onDeviceChange: (callback: (devices: Record<string, string>) => void) => void;
-  onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => void;
+  onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => () => void;
   onWindowShown: (callback: () => void) => void;
   startSync: (serial: string) => Promise<{ success: boolean; message?: string }>;
   cancelSync: (serial: string) => Promise<{ success: boolean }>;
@@ -41,8 +41,8 @@ interface ElectronAPI {
   getCourtDocuments: (limit?: number) => Promise<any[]>;
   getCourtDocumentsBySms: (smsId: number) => Promise<any[]>;
   getCourtDocCountsBySms: (smsIds: number[]) => Promise<Record<number, number>>;
+  // 打开目录选择对话框并返回所选路径（取消为 null）
   openCourtDownloadDir: () => Promise<string | null>;
-  openFilePath: (filePath: string) => Promise<void>;
   testCourtDownload: (url: string) => Promise<{ success: boolean; count?: number; files?: Array<{name: string; size: number}>; hasSubpoena?: boolean; message?: string }>;
   batchDownloadCourtPdfs: (text: string) => Promise<{ success: boolean; urlCount?: number; pdfCount?: number; caseNumber?: string | null; files?: Array<{name: string; size: number; path: string}>; hasSubpoena?: boolean; errors?: Array<{url: string; error: string}>; message?: string }>;
   repairMissingCourtDocuments: () => Promise<{
@@ -87,7 +87,7 @@ interface ElectronAPI {
   searchLegalDocuments: (keyword: string, limit?: number) => Promise<any[]>;
   getLegalDocumentDownloadDir: () => Promise<string>;
   getLegalDocumentsCount: () => Promise<number>;
-  onLegalDocsUploaded: (callback: (data: { uploaded: LegalDocRecord[]; subpoenas: LegalDocRecord[] }) => void) => void;
+  onLegalDocsUploaded: (callback: (data: { uploaded: LegalDocRecord[]; subpoenas: LegalDocRecord[] }) => void) => () => void;
 }
 
 interface LegalDocRecord {
@@ -133,6 +133,125 @@ interface CourtHearing {
 
 interface SubpoenaDownloadedData {
   files: Array<{ name: string; filePath: string }>;
+}
+
+// ===== 2026-09 文书卷宗能力（与 src/db/types.ts 、src/archive/archiveTypes.ts 保持一致）=====
+interface CaseRow {
+  id: number;
+  case_number: string;
+  court_name: string | null;
+  case_type: 'civil' | 'criminal' | 'administrative' | 'enforcement' | 'bankruptcy' | 'unknown';
+  stage: 'first_trial' | 'second_trial' | 'retrial' | 'enforcement' | 'preservation' | 'other' | 'unknown';
+  title: string | null;
+  parties_json: string;
+  status: 'active' | 'closed';
+  folder_path: string | null;
+  next_hearing_at: string | null;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+}
+
+interface CaseParty {
+  name: string;
+  role?: 'plaintiff' | 'defendant' | 'third_party' | 'unknown' | string;
+}
+
+interface TimelineEvent {
+  kind: 'sms' | 'document' | 'hearing';
+  at: string;
+  title: string;
+  meta?: Record<string, unknown>;
+  refId: number;
+}
+
+interface ArchiveRuleRow {
+  id: number;
+  scope: string;
+  keyword: string;
+  item_code: string;
+  hit_count: number;
+  source: 'builtin' | 'learned' | 'manual';
+  created_at: string;
+  updated_at: string;
+}
+
+interface CourtDocumentRow {
+  id: number;
+  sms_id: number | null;
+  original_url: string | null;
+  document_name: string | null;
+  file_path: string | null;
+  file_size: number;
+  download_time: string | null;
+  status: string | null;
+  case_number: string | null;
+  source_type: string | null;
+  doc_type: string | null;
+  doc_title: string | null;
+  archive_item: string | null;
+  content_hash: string | null;
+  sort_order: number;
+  classifier_src: 'builtin' | 'learned' | 'manual' | 'ai' | null;
+  case_id: number | null;
+
+}
+
+interface CourtDocGroup {
+  itemCode: string;
+  itemName: string;
+  docs: CourtDocumentRow[];
+}
+
+interface ArchiveBuildResult {
+  ok: boolean;
+  outDir?: string;
+  files?: { path: string; kind: 'cover' | 'register' | 'catalog' | 'merged_pdf' }[];
+  missingRequired?: string[];
+  warnings?: string[];
+  pages?: number;
+  error?: string;
+}
+
+interface ArchiveChecklistItem {
+  code: string;
+  name: string;
+  required: boolean;
+  generated?: boolean;
+}
+
+interface ElectronAPI {
+  // 案件数据变化事件；返回反订阅函数
+  onCasesChanged: (callback: (data?: unknown) => void) => () => void;
+
+  // 本地文件/目录打开（仅本机 shell，不联网）
+  openFilePath: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+  openFilePathInFolder: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+  openFolderPath: (dirPath: string) => Promise<{ success: boolean; error?: string }>;
+
+  // 案件
+  caseList: (opts?: { status?: string; limit?: number; offset?: number; keyword?: string }) => Promise<{ rows: CaseRow[]; total: number }>;
+  caseGetByNumber: (caseNumber: string) => Promise<CaseRow | null>;
+  caseUpdate: (id: number, patch: Partial<CaseRow>) => Promise<{ success: boolean }>;
+  caseClose: (id: number) => Promise<{ success: boolean }>;
+  caseReopen: (id: number) => Promise<{ success: boolean }>;
+  caseTimeline: (caseNumber: string) => Promise<TimelineEvent[]>;
+  caseMigrateNow: () => Promise<{
+    casesCreated: number;
+    docsLinked: number;
+    normalized: number;
+    mergedCases: number;
+  }>;
+  // 文书分类与学习规则
+  docClassifyAll: () => Promise<{ hashed: number; classified: number }>;
+  docReclassify: (docId: number, itemCode: string) => Promise<{ success: boolean }>;
+  docGroupsByCase: (caseNumber: string) => Promise<CourtDocGroup[]>;
+  docRulesList: () => Promise<ArchiveRuleRow[]>;
+  docRulesDelete: (id: number) => Promise<{ success: boolean }>;
+  // 一键卷宗
+  archiveBuild: (opts: { caseNumber: string; template?: 'practical'; outRoot?: string }) => Promise<ArchiveBuildResult>;
+  archiveChecklist: (template?: 'practical') => Promise<ArchiveChecklistItem[]>;
+  onArchiveProgress: (callback: (data: { caseNumber: string; phase: 'group' | 'merge' | 'docx' | 'done'; done: number; total: number }) => void) => () => void;
 }
 
 declare global {

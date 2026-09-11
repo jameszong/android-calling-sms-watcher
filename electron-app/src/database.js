@@ -2,6 +2,10 @@ import Database from 'better-sqlite3-multiple-ciphers';
 import path from 'node:path';
 import fs from 'node:fs';
 import { app } from 'electron';
+// 2026-09 文书卷宗能力：案件实体 / 文书分类学习服务（TypeScript，esbuild 直接编译）。
+// 两模块仅依赖 node 内置、better-sqlite3（external）与纯分类器，不触发 WASM/electron 惰性路径。
+import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
+import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash } from './db/documentService';
 
 // Case number pattern (案号), e.g. （2026）云2504民初1928号
 // Used to derive case_number from file paths / document names
@@ -21,6 +25,9 @@ const DB_FILE = path.join(app.getPath('userData'), 'android_monitor.db');
  */
 function initDb() {
   const db = new Database(DB_FILE);
+
+  // 建表/ALTER 也可能与设备轮询写并发；默认 busy timeout 为 0 会直接抛 SQLITE_BUSY
+  db.pragma('busy_timeout = 5000');
   
   // Enable WAL mode for better concurrency
   db.pragma('journal_mode = WAL');
@@ -259,15 +266,135 @@ function initDb() {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_mms_android_id ON mms(android_id, device_id)
   `);
 
+  // ==========================================================================
+  // 2026-09 文书卷宗能力迁移（幂等，与 src/db/schema.ts 等价；详见
+  // docs/开发任务书-文书卷宗.md §1.1）。不删除/不重定义任何旧表。
+  // ==========================================================================
+
+  // 1) 新表：cases 案件实体、archive_rules 分类学习规则
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS cases (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      case_number TEXT NOT NULL UNIQUE,
+      court_name TEXT,
+      case_type TEXT NOT NULL DEFAULT 'unknown',
+      stage TEXT NOT NULL DEFAULT 'unknown',
+      title TEXT,
+      parties_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'active',
+      folder_path TEXT,
+      next_hearing_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      closed_at TEXT
+    )
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS archive_rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope TEXT NOT NULL DEFAULT '*',
+      keyword TEXT NOT NULL,
+      item_code TEXT NOT NULL,
+      hit_count INTEGER NOT NULL DEFAULT 1,
+      source TEXT NOT NULL DEFAULT 'learned',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(scope, keyword)
+    )
+  `);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_cases_next_hearing ON cases(next_hearing_at)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_archive_rules_scope_kw ON archive_rules(scope, keyword)`);
+
+  // 2) court_documents 新增分类列（SQLite 无 ADD COLUMN IF NOT EXISTS，逐条 try/catch）
+  const newDocColumns = [
+    'doc_type TEXT',
+    'doc_title TEXT',
+    'archive_item TEXT',
+    'content_hash TEXT',
+    "sort_order INTEGER NOT NULL DEFAULT 0",
+    "classifier_src TEXT NOT NULL DEFAULT 'builtin'",
+    'case_id INTEGER',
+  ];
+  for (const colDef of newDocColumns) {
+    try {
+      db.exec(`ALTER TABLE court_documents ADD COLUMN ${colDef}`);
+    } catch (e) {
+      // 只吐“列已存在”，其余错误（如 SQLITE_BUSY / 磁盘满）必须冒出来，
+      // 否则可能静默进入“表结构与代码不一致”的半迁移状态。
+      if (!/duplicate column name|already exists/i.test(e.message || '')) throw e;
+    }
+  }
+  for (const idxSql of [
+    `CREATE INDEX IF NOT EXISTS idx_court_documents_hash ON court_documents(content_hash)`,
+    `CREATE INDEX IF NOT EXISTS idx_court_documents_case ON court_documents(case_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_court_documents_archive_item ON court_documents(archive_item)`,
+  ]) {
+    try {
+      db.exec(idxSql);
+    } catch (e) {
+      // 索引缺失只影响性能，不阻断启动，但必须留痕
+      console.error('[DB] index creation failed:', idxSql, e && e.message);
+    }
+  }
+
+  // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
+  // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。
   db.close();
   console.log('Database initialized:', DB_FILE);
+}
+
+/**
+ * 存量数据迁移（重 IO，必须在窗口创建后调）：
+ *  a. 从 court_documents.case_number 生成/关联 cases（含案号归一与分裂案件合并）；
+ *  b. 回填 content_hash 与内置分类。
+ * 可重入；完成与否在 settings 落标记，便于诊断。
+ */
+async function runPostSchemaMigrations() {
+  const report = {
+    casesCreated: 0,
+    docsLinked: 0,
+    normalized: 0,
+    mergedCases: 0,
+    hashed: 0,
+    classified: 0,
+    errors: [],
+  };
+  try {
+    const caseMigration = migrateDocumentsToCases();
+    Object.assign(report, caseMigration);
+    console.log(
+      `[DB] cases migration: ${caseMigration.casesCreated} created, ${caseMigration.docsLinked} linked, ${caseMigration.normalized} normalized, ${caseMigration.mergedCases} merged`
+    );
+  } catch (e) {
+    report.errors.push('cases migration: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] cases migration failed:', e && e.message ? e.message : e);
+  }
+  try {
+    // 回填现在是异步分片任务：不阻塞主进程事件循环
+    const backfill = await backfillDocumentHashesAndClassification();
+    report.hashed = backfill.hashed;
+    report.classified = backfill.classified;
+    console.log(
+      `[DB] document backfill: ${backfill.hashed} hashed, ${backfill.classified} classified`
+    );
+    setSetting('doc_backfill_last_run', new Date().toISOString());
+  } catch (e) {
+    report.errors.push('document backfill: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] document backfill failed:', e && e.message ? e.message : e);
+  }
+  return report;
 }
 
 /**
  * Get database connection
  */
 function getDb() {
-  return new Database(DB_FILE);
+  const db = new Database(DB_FILE);
+  // WAL 下写写冲突仍可能 SQLITE_BUSY；better-sqlite3 默认 busy timeout 为 0（不重试），
+  // 而设备轮询会与本模块并发写，必须给一个合理的等待窗口。
+  db.pragma('busy_timeout = 5000');
+  return db;
 }
 
 /**
@@ -838,8 +965,11 @@ function deleteIosDevice(udid) {
  */
 function addCourtDocument(docData) {
   const db = getDb();
-  const caseNumber = docData.case_number
+  const rawCaseNumber = docData.case_number
     || extractCaseNumber(`${docData.file_path || ''} ${docData.document_name || ''} ${docData.original_url || ''}`);
+  // 写入即规范化：下游所有读取（时间线/分组/卷宗取料）都是规范值精确匹配，
+  // 这里不规范化会让半角括号/带空格的文书在案件页与卷宗里永久隐身。
+  const caseNumber = normalizeCaseNumber(rawCaseNumber);
   const stmt = db.prepare(`
     INSERT INTO court_documents (sms_id, original_url, document_name, file_path, file_size, download_time, status, case_number, source_type)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -855,7 +985,31 @@ function addCourtDocument(docData) {
     caseNumber || null,
     docData.source_type || (docData.sms_id ? 'sms' : 'manual_upload')
   );
+
+  // 写入即富化：算内容哈希、跑分类、建案并关联。
+  // 以前这些列只在启动回填里写，导致刚收到的文书在“案件”页看不到、
+  // 也没有种类标鉴，必须重启才生效。失败不能阻断写入主流程，故全部包 try。
+  try {
+    enrichDocumentOnInsert(db, {
+      docId: Number(result.lastInsertRowid),
+      filePath: docData.file_path || '',
+      documentName: docData.document_name || '',
+      caseNumber: caseNumber || null,
+      sourceType: docData.source_type || (docData.sms_id ? 'sms' : 'manual_upload'),
+    });
+  } catch (e) {
+    console.error('[DB] 文书入库富化失败（不阻断写入）:', e && e.message ? e.message : e);
+  }
+
   db.close();
+
+  // 内容哈希走异步流式计算（法院扫描件常见 5–30MB，同步读会卡主进程事件循环）
+  try {
+    scheduleDocumentHash(Number(result.lastInsertRowid));
+  } catch (e) {
+    console.error('[DB] 排入异步哈希失败:', e && e.message ? e.message : e);
+  }
+
   return result.lastInsertRowid;
 }
 
@@ -870,7 +1024,12 @@ function updateCourtDocument(id, fields) {
   const sets = [];
   const vals = [];
   if (fields.document_name !== undefined) { sets.push('document_name = ?'); vals.push(fields.document_name); }
-  if (fields.case_number !== undefined) { sets.push('case_number = ?'); vals.push(fields.case_number || null); }
+  if (fields.case_number !== undefined) {
+    // 与其他写入点同口径归一：这里漏归一会让半角案号的文书永久匹配不到案件
+    const canon = normalizeCaseNumber(fields.case_number);
+    sets.push('case_number = ?');
+    vals.push(canon || null);
+  }
   if (fields.status !== undefined) { sets.push('status = ?'); vals.push(fields.status); }
   if (sets.length === 0) { db.close(); return; }
   vals.push(id);
@@ -1194,8 +1353,10 @@ function getAllCaseNumbers(limit = 1000) {
  */
 function updateCourtDocumentCaseNumber(docId, caseNumber) {
   const db = getDb();
-  db.prepare('UPDATE court_documents SET case_number = ? WHERE id = ?').run(caseNumber || null, docId);
+  const canon = normalizeCaseNumber(caseNumber);
+  db.prepare('UPDATE court_documents SET case_number = ? WHERE id = ?').run(canon || null, docId);
   db.close();
+  return canon || null;
 }
 
 function getCourtDocumentsBySms(smsId) {
@@ -1230,7 +1391,8 @@ function addCourtHearing(data) {
   `);
   const result = stmt.run(
     data.court_name,
-    data.case_number,
+    // 开庭案号同样归一，否则案件时间线按案号精确匹配时漏开庭
+    normalizeCaseNumber(data.case_number) || data.case_number,
     data.hearing_time,
     data.hearing_location || '',
     data.notes || '',
@@ -1244,6 +1406,9 @@ function addCourtHearing(data) {
 
 function updateCourtHearing(id, data) {
   const db = getDb();
+  // 先取旧案号：开庭从 A 案改到 B 案时，A 案的 next_hearing_at 也要刷新，
+  // 否则旧案件会一直显示一个已不属于自己的庭期。
+  const prev = db.prepare('SELECT case_number FROM court_hearings WHERE id = ?').get(id);
   const stmt = db.prepare(`
     UPDATE court_hearings
     SET court_name = ?, case_number = ?, hearing_time = ?, hearing_location = ?,
@@ -1253,7 +1418,7 @@ function updateCourtHearing(id, data) {
   `);
   stmt.run(
     data.court_name,
-    data.case_number,
+    normalizeCaseNumber(data.case_number) || data.case_number,
     data.hearing_time,
     data.hearing_location || '',
     data.notes || '',
@@ -1263,13 +1428,18 @@ function updateCourtHearing(id, data) {
     id
   );
   db.close();
+  return { previousCaseNumber: prev && prev.case_number ? prev.case_number : null };
 }
 
 function deleteCourtHearing(id) {
   const db = getDb();
-  const stmt = db.prepare('DELETE FROM court_hearings WHERE id = ?');
-  stmt.run(id);
+  // 先取回案号再删：调用方需要它刷新 cases.next_hearing_at。
+  // （旧做法是在主进层用 getCourtHearings(500) 查找，而该查询按 hearing_time 升序
+  //  LIMIT 500，取到的是最旧的 500 条——未来开庭拿不到案号，已删庭期会留在列表里。）
+  const row = db.prepare('SELECT case_number FROM court_hearings WHERE id = ?').get(id);
+  db.prepare('DELETE FROM court_hearings WHERE id = ?').run(id);
   db.close();
+  return { caseNumber: row ? row.case_number : null };
 }
 
 function getCourtHearings(limit = 100, offset = 0) {
@@ -1437,6 +1607,7 @@ function addMmsBatch(mmsArray) {
 
 export {
   initDb,
+  runPostSchemaMigrations,
   getSetting,
   setSetting,
   getAllSettings,

@@ -1,0 +1,84 @@
+/**
+ * 2026-09 文书卷宗能力的 DDL 契约。
+ *
+ * 由接线层（src/database.js 的 initDb）幂等执行：
+ *   - CREATE 语句均带 IF NOT EXISTS，可重复执行；
+ *   - court_documents 的新增列用 ALTER + try/catch（SQLite 不支持 ADD COLUMN IF NOT EXISTS）；
+ * 不得删除或重定义任何旧表（见 CLAUDE.md 开发约定）。
+ */
+
+/** cases 案件实体表 */
+export const CREATE_CASES_TABLE = `
+CREATE TABLE IF NOT EXISTS cases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  case_number TEXT NOT NULL UNIQUE,
+  court_name TEXT,
+  case_type TEXT NOT NULL DEFAULT 'unknown',
+  stage TEXT NOT NULL DEFAULT 'unknown',
+  title TEXT,
+  parties_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active',
+  folder_path TEXT,
+  next_hearing_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  closed_at TEXT
+)
+`;
+
+/** archive_rules 归档分类学习规则表 */
+export const CREATE_ARCHIVE_RULES_TABLE = `
+CREATE TABLE IF NOT EXISTS archive_rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL DEFAULT '*',
+  keyword TEXT NOT NULL,
+  item_code TEXT NOT NULL,
+  hit_count INTEGER NOT NULL DEFAULT 1,
+  source TEXT NOT NULL DEFAULT 'learned',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(scope, keyword)
+)
+`;
+
+export const CREATE_CASES_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_cases_next_hearing ON cases(next_hearing_at)`,
+];
+
+export const CREATE_ARCHIVE_RULES_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_archive_rules_scope_kw ON archive_rules(scope, keyword)`,
+];
+
+/**
+ * court_documents 新增列的幂等 ALTER 语句。
+ * 接线层需逐条 try/catch（列已存在时 SQLite 会抛错，忽略即可）。
+ */
+export const COURT_DOCUMENTS_ADD_COLUMNS: string[] = [
+  `ALTER TABLE court_documents ADD COLUMN doc_type TEXT`,
+  `ALTER TABLE court_documents ADD COLUMN doc_title TEXT`,
+  `ALTER TABLE court_documents ADD COLUMN archive_item TEXT`,
+  `ALTER TABLE court_documents ADD COLUMN content_hash TEXT`,
+  `ALTER TABLE court_documents ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE court_documents ADD COLUMN classifier_src TEXT NOT NULL DEFAULT 'builtin'`,
+  `ALTER TABLE court_documents ADD COLUMN case_id INTEGER`,
+  // event_date 曾作为预留列入内，因无任何写入点已撤除（本期新增列，未随版本发布，无数据风险）
+];
+
+/** 新列索引（CREATE IF NOT EXISTS，可直接执行） */
+export const COURT_DOCUMENTS_ADD_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_court_documents_hash ON court_documents(content_hash)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_documents_case ON court_documents(case_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_documents_archive_item ON court_documents(archive_item)`,
+];
+
+/** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */
+export function allCreateStatements(): string[] {
+  return [
+    CREATE_CASES_TABLE,
+    CREATE_ARCHIVE_RULES_TABLE,
+    ...CREATE_CASES_INDEXES,
+    ...CREATE_ARCHIVE_RULES_INDEXES,
+    ...COURT_DOCUMENTS_ADD_INDEXES,
+  ];
+}

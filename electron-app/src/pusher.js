@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Notification, app } from 'electron';
 import { getSetting, getRulesByDevice } from './database.js';
+import { toEpochMs } from './db/caseService';
 import { runAdbCommand } from './adb.js';
 
 /**
@@ -368,8 +369,8 @@ const WECOM_SMARTSHEET_FIELDS = {
 
 /**
  * Webhook URL for WeCom Smart Sheet (开庭日历)
+ * 必须来自用户在设置页自填的 key（wecom_smartsheet_webhook），禁止硬编码入源码。
  */
-const WECOM_SMARTSHEET_WEBHOOK = 'https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key=5Sd6FEnBIaL7BdJ9fMPyAROeu0sbsdn5HRzQ1dDZJPYpqXjUECdGtpn1yyd42zODpWSOW33WHzKdt9fMXxV9b3EimLUsnVH6DkVe81aby3Wu';
 
 /**
  * Send court hearing data to WeCom Smart Sheet via webhook
@@ -379,10 +380,14 @@ const WECOM_SMARTSHEET_WEBHOOK = 'https://qyapi.weixin.qq.com/cgi-bin/wedoc/smar
 async function sendWecomSmartSheet(hearingData) {
   if (!hearingData) return { success: false, message: '数据为空' };
 
-  // Convert hearing_time (YYYY-MM-DD HH:mm:ss) to epoch milliseconds
-  const hearingTimeMs = hearingData.hearing_time
-    ? new Date(hearingData.hearing_time).getTime()
-    : null;
+  const smartSheetWebhook = getSetting('wecom_smartsheet_webhook', '');
+  if (!smartSheetWebhook) {
+    return { success: false, message: '未配置企微智能表格 webhook' };
+  }
+
+  // hearing_time 是东八区 naive 串，必须用 toEpochMs 归一；
+  // 直接 new Date(naive) 会按操作系统时区解释，非 UTC+8 机器上推送的开庭日期会整体偏移。
+  const hearingTimeMs = toEpochMs(hearingData.hearing_time);
 
   const field = WECOM_SMARTSHEET_FIELDS;
 
@@ -417,7 +422,7 @@ async function sendWecomSmartSheet(hearingData) {
   };
 
   try {
-    const res = await httpPost(WECOM_SMARTSHEET_WEBHOOK, payload, 10000);
+    const res = await httpPost(smartSheetWebhook, payload, 10000);
     if (res.success && res.data && res.data.errcode === 0) {
       return { success: true, message: '推送成功' };
     }

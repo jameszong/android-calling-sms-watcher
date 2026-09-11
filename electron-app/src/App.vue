@@ -21,6 +21,9 @@
         <el-menu-item index="court-docs">
           <span>⚖️ 法院文书</span>
         </el-menu-item>
+        <el-menu-item index="cases">
+          <span>📁 案件</span>
+        </el-menu-item>
         <el-menu-item index="batch-download">
           <span>📥 批量下载</span>
         </el-menu-item>
@@ -582,7 +585,7 @@
                 <span class="court-doc-type">📄</span>
                 <el-tag size="small" :type="d.status === 'completed' ? 'success' : 'danger'">{{ d.status }}</el-tag>
               </div>
-              <div class="court-doc-name" :title="d.document_name">{{ d.document_name }}</div>
+              <div class="court-doc-name" :title="d.document_name">{{ d.doc_title || d.document_name }}<el-tag v-if="d.doc_type_label" size="small" style="margin-left:6px;">{{ d.doc_type_label }}</el-tag></div>
               <div class="court-doc-meta">案号：{{ d.case_number || '未识别' }}</div>
               <div class="court-doc-meta">{{ (d.file_size / 1024).toFixed(1) }} KB · {{ formatTime(d.download_time) }}</div>
               <div class="court-doc-actions">
@@ -645,7 +648,7 @@
                     <span class="court-doc-type">📄</span>
                     <el-tag size="small" type="warning">未识别</el-tag>
                   </div>
-                  <div class="court-doc-name" :title="d.document_name">{{ d.document_name }}</div>
+                  <div class="court-doc-name" :title="d.document_name">{{ d.doc_title || d.document_name }}<el-tag v-if="d.doc_type_label" size="small" style="margin-left:6px;">{{ d.doc_type_label }}</el-tag></div>
                   <div class="court-doc-meta">{{ (d.file_size / 1024).toFixed(1) }} KB · {{ formatTime(d.download_time) }}</div>
                   <div class="court-doc-actions">
                     <el-button size="small" @click="openCourtDocFile(d)">打开</el-button>
@@ -661,6 +664,11 @@
             </el-tab-pane>
           </el-tabs>
         </template>
+      </div>
+
+      <!-- ===== 案件（文书卷宗 / 时间线 / 一键归档）===== -->
+      <div v-show="activeTab === 'cases'">
+        <CasesPage />
       </div>
 
       <!-- ===== 批量下载法院文书 ===== -->
@@ -954,6 +962,9 @@
           </el-form-item>
           <el-form-item label="模型名称">
             <el-input v-model="aiConfigForm.model" placeholder="doubao-vision-pro-32k" />
+          </el-form-item>
+          <el-form-item label="智能表格 webhook">
+            <el-input v-model="settingsForm.wecom_smartsheet_webhook" placeholder="企微智能表格 webhook（开庭记录推送用，仅本机保存）" />
           </el-form-item>
           <el-form-item label="提示词说明">
             <span style="font-size:12px;color:#909399;">
@@ -1327,6 +1338,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import CasesPage from './components/CasesPage.vue'
 
 // --- State ---
 const activeTab = ref('dashboard')
@@ -1655,7 +1667,7 @@ const connecting = ref(false)
 
 const connectForm = reactive({ ip: '', port: '5555', pairPort: '', pairCode: '' })
 const ruleForm = reactive({ device_serial: '', sender_number: '', wecom_agentid: '', wecom_secret: '', wecom_name: '', wecom_corpid: '', wecom_users: '' })
-const settingsForm = reactive({ local_notification_enabled: 'true', notification_type: 'WeCom', wecom_webhook: '', tg_bot_token: '', tg_chat_id: '', court_enabled: 'false', court_download_dir: '' })
+const settingsForm = reactive({ local_notification_enabled: 'true', notification_type: 'WeCom', wecom_webhook: '', tg_bot_token: '', tg_chat_id: '', court_enabled: 'false', court_download_dir: '', wecom_smartsheet_webhook: '' })
 const aiConfigForm = reactive({ api_url: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions', api_key: '', model: 'doubao-vision-pro-32k' })
 
 // --- Computed ---
@@ -2442,6 +2454,7 @@ const loadSettings = async () => {
     settingsForm.tg_chat_id = s.tg_chat_id || ''
     settingsForm.court_enabled = s.court_enabled || 'false'
     settingsForm.court_download_dir = s.court_download_dir || ''
+    settingsForm.wecom_smartsheet_webhook = s.wecom_smartsheet_webhook || ''
     downloadDir.value = s.court_download_dir || ''
     // AI config: migrate old DeepSeek defaults to Volcano Engine
     const oldDeepSeekUrl = 'https://api.deepseek.com/v1/chat/completions'

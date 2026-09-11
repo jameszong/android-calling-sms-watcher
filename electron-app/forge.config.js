@@ -11,10 +11,9 @@ module.exports = {
     force: true,
   },
   makers: [
-    { name: '@electron-forge/maker-squirrel', config: {} },
-    { name: '@electron-forge/maker-zip', platforms: ['darwin'] },
-    { name: '@electron-forge/maker-deb', config: {} },
-    { name: '@electron-forge/maker-rpm', config: {} },
+    // 产品定位为单机本地化工具：只出绿色版（免安装的 win32-x64 目录 + zip 压缩包），
+    // 不再生成 Squirrel 安装器（会写注册表/开始菜单/自动更新，与"数据自持、不留痕"相左）。
+    { name: '@electron-forge/maker-zip', platforms: ['win32', 'darwin'] },
   ],
   hooks: {
     prePackage: async (forgeConfig, platform, arch) => {
@@ -69,8 +68,33 @@ module.exports = {
         console.log('[postPackage] Copied renderer to: ' + rendererDest);
       }
 
-      // 2. Copy native modules (Vite bundles JS deps but skips node_modules for native modules)
-      const nativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', 'bindings', 'file-uri-to-path'];
+      // 2. 第三方许可证声明（合规必须随包分发）
+      //    mupdf 为 AGPL-3.0-or-later，其 LICENSE 文本与源码获取方式必须随 exe 分发；
+      //    其余为 MIT/Apache-2.0。详见 docs/评审与修复记录-文书卷宗.md 第三节。
+      const noticesDir = path.join(appDir, 'resources', 'app', 'THIRD-PARTY-NOTICES');
+      fs.ensureDirSync(noticesDir);
+      const licenses = [
+        ['mupdf', 'mupdf (WASM) — AGPL-3.0-or-later'],
+        ['pdf-lib', 'pdf-lib — MIT'],
+        ['docx', 'docx — MIT'],
+        ['better-sqlite3-multiple-ciphers', 'better-sqlite3-multiple-ciphers — MIT'],
+      ];
+      const indexLines = ['# 第三方组件与许可证', '', '本程序为纯本地单机应用，不外发任何用户数据。随包分发的第三方组件：', ''];
+      for (const [mod, title] of licenses) {
+        const src = path.join(__dirname, 'node_modules', mod, 'LICENSE');
+        if (fs.existsSync(src)) {
+          fs.copySync(src, path.join(noticesDir, mod + '.LICENSE.txt'));
+          indexLines.push(`- **${title}** — 许可证全文见 \`${mod}.LICENSE.txt\``);
+        } else {
+          indexLines.push(`- **${title}** —（未在本机 node_modules 中找到 LICENSE 文件）`);
+        }
+      }
+      indexLines.push('', 'mupdf 为 AGPL-3.0 双许可组件：如以 AGPL 分发不能接受，需改用 pdfjs-dist(Apache-2.0) 渲染方案或购买 Artifex 商业许可。');
+      fs.writeFileSync(path.join(noticesDir, 'README.md'), indexLines.join('\n'), 'utf8');
+      console.log('[postPackage] Wrote THIRD-PARTY-NOTICES');
+
+      // 3. Copy native modules (Vite bundles JS deps but skips node_modules for native modules)
+      const nativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', 'bindings', 'file-uri-to-path', 'mupdf'];
       const nodeModulesDest = path.join(appDir, 'resources', 'app', 'node_modules');
       fs.ensureDirSync(nodeModulesDest);
       for (const mod of nativeModules) {
