@@ -6,6 +6,8 @@ import { app } from 'electron';
 // 两模块仅依赖 node 内置、better-sqlite3（external）与纯分类器，不触发 WASM/electron 惰性路径。
 import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
 import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash } from './db/documentService';
+// 通话录音（2026-09-11）：call_recordings 的 DDL 单一事实源在 src/db/schema.ts，此处只做幂等执行。
+import { ensureCallRecordingSchema } from './db/callRecordingService';
 
 // Case number pattern (案号), e.g. （2026）云2504民初1928号
 // Used to derive case_number from file paths / document names
@@ -337,6 +339,11 @@ function initDb() {
       console.error('[DB] index creation failed:', idxSql, e && e.message);
     }
   }
+
+  // 3) 通话录音（2026-09-11）：建表 + 索引。DDL 由 src/db/schema.ts 单一提供，本文件不再
+  //    重复一份建表语句，避免两处结构漂移。失败直接抛：宁可走已有的“启动失败”弹窗，
+  //    也不让录音功能静默半失效（表不存在时所有查询都会报错）。
+  ensureCallRecordingSchema(db);
 
   // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
   // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。

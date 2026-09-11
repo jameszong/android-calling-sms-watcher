@@ -206,4 +206,24 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('archive-progress', listener);
     return () => ipcRenderer.removeListener('archive-progress', listener);
   },
+  // 通话录音（2026-09-11）：ADB 特权采集 + 云端异步转写 + 人工确认归案
+  // 密钥只写不回读：主进程一律返回 masked 视图（CLAUDE.md 第 4 节）。
+  callAudioGetState: () => ipcRenderer.invoke('callAudio:getState'),
+  callAudioList: (opts) => ipcRenderer.invoke('callAudio:list', opts),
+  callAudioGet: (id) => ipcRenderer.invoke('callAudio:get', id),
+  callAudioConfirm: (id, input) => ipcRenderer.invoke('callAudio:confirm', id, input),
+  callAudioAssignCase: (id, caseId) => ipcRenderer.invoke('callAudio:assignCase', id, caseId),
+  callAudioTranscribe: (id, opts) => ipcRenderer.invoke('callAudio:transcribe', id, opts),
+  callAudioDelete: (id) => ipcRenderer.invoke('callAudio:delete', id),
+  callAudioStats: () => ipcRenderer.invoke('callAudio:stats'),
+  callAudioGetSettings: () => ipcRenderer.invoke('callAudio:getSettings'),
+  callAudioUpdateSettings: (patch) => ipcRenderer.invoke('callAudio:updateSettings', patch),
+  callAudioOpen: (id, mode) => ipcRenderer.invoke('callAudio:open', id, mode),
+  callAudioTestCapture: (args) => ipcRenderer.invoke('callAudio:testCapture', args),
+  // 录制中 / 已封存 / 转写进度 / 失败 都走这一条事件；返回反订阅函数避免监听器堆积
+  onCallRecordingEvent: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('call-recording-event', listener);
+    return () => ipcRenderer.removeListener('call-recording-event', listener);
+  },
 });

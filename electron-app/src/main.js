@@ -9,6 +9,19 @@ import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encry
 import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, setDeviceName, getDeviceName, getAllDeviceNames, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { decorateDocRow } from './db/documentService';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom } from './pusher.js';
+// 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
+import {
+  getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
+  callAudioState, callAudioList, callAudioGet, callAudioConfirm, callAudioAssignCase,
+  callAudioTranscribe, callAudioDelete, callAudioStats, callAudioReadSettings,
+  callAudioWriteSettings, callAudioOpen, callAudioTestCapture,
+} from './callAudio/bootstrap';
+
+/** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
+const callAudioHost = {
+  deviceName: (serial) => getDeviceName(serial),
+  ownNumber: (serial) => getDevicePhoneNumber(serial),
+};
 
 // CRITICAL: Set App User Model ID for Windows notifications
 // Without this, Windows won't know which app the notification belongs to
@@ -195,6 +208,24 @@ app.whenReady().then(() => {
     }
   }, 3000);
 
+  // 通话录音启动恢复：遗留 ASR 重排、上次崩溃未封存录音的 WAV 修头、过期原始件清理。
+  // 延迟执行，绝不与首屏抢时间；失败必须能在界面上看到（打包后无控制台）。
+  setTimeout(() => {
+    bootCallAudio(callAudioHost)
+      .then((r) => {
+        console.log('[CallAudio] boot:', JSON.stringify(r));
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('call-recording-event', { type: 'boot', ...r });
+        }
+      })
+      .catch((e) => {
+        console.error('[CallAudio] boot failed:', e && e.message);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('call-recording-event', { type: 'error', error: String((e && e.message) || e) });
+        }
+      });
+  }, 4000);
+
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
@@ -219,6 +250,17 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', async () => {
   monitorManager.stopAll();
+  // 通话录音：未 finalize 的 WAV 会让播放器「不报错也不发声」，退出前必须收尾
+  //（见 docs/通话录音实测记录-2026-09-11.md §6）。最多等 8s，不拖慢退出。
+  try {
+    const r = await Promise.race([
+      shutdownCallAudio(),
+      new Promise((res) => setTimeout(() => res({ timeout: true }), 8000)),
+    ]);
+    console.log('[CallAudio] shutdown:', JSON.stringify(r));
+  } catch (e) {
+    console.error('[CallAudio] shutdown failed:', e && e.message);
+  }
   tray = null;
   // 等异步哈希队列落完再退：否则最后几份文书的 content_hash 为空，
   // 重复推送判定与卷宗去重会静默失效（虽然下次启动可自愈）。
@@ -257,11 +299,23 @@ ipcMain.handle('getDevicePhoneNumber', async (_event, serial) => {
 // IPC Handlers for device monitoring
 ipcMain.handle('startMonitoring', async (_event, serial) => {
   monitorManager.startDevice(serial);
+  // 通话录音：接入即纳入轮询；本机号码拿不到不影响录音
+  try {
+    getCallAudio(callAudioHost).trackDevice(serial);
+    primeOwnNumber(serial, callAudioHost);
+  } catch (e) {
+    console.error('[CallAudio] trackDevice failed:', e && e.message);
+  }
   return { success: true };
 });
 
 ipcMain.handle('stopMonitoring', async (_event, serial) => {
   monitorManager.stopDevice(serial);
+  try {
+    await getCallAudio(callAudioHost).untrackDevice(serial);
+  } catch (e) {
+    console.error('[CallAudio] untrackDevice failed:', e && e.message);
+  }
   return { success: true };
 });
 
@@ -271,6 +325,32 @@ ipcMain.handle('getMonitoredDevices', async () => {
 
 ipcMain.handle('isMonitoring', async (_event, serial) => {
   return monitorManager.isMonitoring(serial);
+});
+
+// ─── 通话录音 IPC（逻辑在 src/callAudio/，这里只注册）───────────────────
+// 约定：一律返回可序列化对象，失败走 { ok:false, error } 而不抛出
+//（抛出会变成渲染进程里看不懂的 IPC rejection）。
+ipcMain.handle('callAudio:getState', async () => { try { return { ok: true, ...callAudioState(callAudioHost) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:list', async (_e, opts) => { try { return { ok: true, rows: callAudioList(opts || {}) }; } catch (e) { return { ok: false, error: String((e && e.message) || e), rows: [] }; } });
+ipcMain.handle('callAudio:get', async (_e, id) => { try { return { ok: true, ...callAudioGet(Number(id)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:confirm', async (_e, id, input) => callAudioConfirm(Number(id), input || {}));
+ipcMain.handle('callAudio:assignCase', async (_e, id, caseId) =>
+  callAudioAssignCase(Number(id), caseId === null || caseId === undefined ? null : Number(caseId)));
+ipcMain.handle('callAudio:transcribe', async (_e, id, opts) => { try { return { ok: callAudioTranscribe(Number(id), opts || {}) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:delete', async (_e, id) => { try { return { ok: true, ...callAudioDelete(Number(id)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:stats', async () => { try { return { ok: true, ...callAudioStats() }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:getSettings', async () => ({ ok: true, view: callAudioReadSettings() }));
+ipcMain.handle('callAudio:updateSettings', async (_e, patch) => callAudioWriteSettings(patch || {}));
+ipcMain.handle('callAudio:open', async (_e, id, mode) => callAudioOpen(Number(id), mode === 'folder' ? 'folder' : 'file'));
+ipcMain.handle('callAudio:testCapture', async (_e, args) => { try { return { ok: true, result: await callAudioTestCapture(args || {}) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+
+// 通话态 → 采集状态机。独立监听，不动既有 callStateChanged 处理（通知/已读/入库照旧）。
+monitorManager.on('callStateChanged', (state, serial, callData) => {
+  try {
+    void getCallAudio(callAudioHost).onCallState(serial, state, callData);
+  } catch (e) {
+    console.error('[CallAudio] onCallState failed:', e && e.message);
+  }
 });
 
 // IPC Handlers for historical sync

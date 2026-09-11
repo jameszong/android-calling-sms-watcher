@@ -252,7 +252,182 @@ interface ElectronAPI {
   archiveBuild: (opts: { caseNumber: string; template?: 'practical'; outRoot?: string }) => Promise<ArchiveBuildResult>;
   archiveChecklist: (template?: 'practical') => Promise<ArchiveChecklistItem[]>;
   onArchiveProgress: (callback: (data: { caseNumber: string; phase: 'group' | 'merge' | 'docx' | 'done'; done: number; total: number }) => void) => () => void;
+
+  // ===== 通话录音（2026-09-11；字段与 src/db/types.ts、src/callAudio/* 对齐）=====
+  callAudioGetState: () => Promise<{ ok: boolean; error?: string } & Partial<CallAudioState>>;
+  callAudioList: (opts?: CallAudioListOpts) => Promise<{ ok: boolean; error?: string; rows: CallRecordingRow[] }>;
+  callAudioGet: (id: number) => Promise<{ ok: boolean; error?: string; row: CallRecordingRow | null; playable: boolean; path: string | null }>;
+  callAudioConfirm: (id: number, input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null }) => Promise<{ ok: boolean; error: string | null }>;
+  callAudioAssignCase: (id: number, caseId: number | null) => Promise<{ ok: boolean; error: string | null }>;
+  callAudioTranscribe: (id: number, opts?: { now?: boolean }) => Promise<{ ok: boolean; error?: string }>;
+  callAudioDelete: (id: number) => Promise<{ ok: boolean; error?: string; rawPath?: string | null; masterPath?: string | null }>;
+  callAudioStats: () => Promise<{ ok: boolean; error?: string; stats?: CallRecordingStats; storage?: CallStorageStats }>;
+  callAudioGetSettings: () => Promise<{ ok: boolean; view: CallAudioSettingsView }>;
+  callAudioUpdateSettings: (patch: Partial<CallAudioSettingsView> & { asrApiKey?: string }) => Promise<{ ok: boolean; error: string | null; view: CallAudioSettingsView }>;
+  callAudioOpen: (id: number, mode: 'file' | 'folder') => Promise<{ ok: boolean; error: string | null }>;
+  callAudioTestCapture: (args: { serial: string; seconds?: number; source?: string }) => Promise<{ ok: boolean; error?: string; result?: CallAudioTestResult }>;
+  onCallRecordingEvent: (callback: (ev: CallRecordingEvent) => void) => () => void;
 }
+
+
+// ===== 通话录音（2026-09-11）=====
+
+/** 一行 = 一通电话的一次采集；多手机以 device_serial 为第一维度 */
+interface CallRecordingRow {
+  id: number;
+  device_serial: string;
+  device_name: string | null;
+  phone_number_owner: string | null;
+  sim_slot: number | null;
+  call_id: number | null;
+  android_call_id: string | null;
+  number: string | null;
+  contact_name: string | null;
+  direction: string | null;
+  call_start_ms: number;
+  call_end_ms: number | null;
+  /** 话单时长（运营商计费口径） */
+  bill_duration_sec: number | null;
+  /** 实际采到的包时长；静音期不出包，故必然 ≤ bill_duration */
+  captured_sec: number | null;
+  raw_path: string | null;
+  raw_size: number | null;
+  raw_sha256: string | null;
+  master_path: string | null;
+  master_size: number | null;
+  master_sha256: string | null;
+  raw_expires_ms: number | null;
+  sample_rate: number | null;
+  channels: number | null;
+  audio_source: string | null;
+  status: 'capturing' | 'captured' | 'finalized' | 'ready' | 'aborted' | 'failed' | 'discarded';
+  truncated: number;
+  integrity_json: string | null;
+  asr_status: 'none' | 'skipped' | 'queued' | 'running' | 'done' | 'failed';
+  asr_text: string | null;
+  asr_error: string | null;
+  asr_provider: string | null;
+  asr_model: string | null;
+  asr_language: string | null;
+  asr_chunks: number | null;
+  asr_seconds: number | null;
+  asr_tokens: number | null;
+  asr_attempts: number | null;
+  asr_next_retry_ms: number | null;
+  asr_requested_at: number | null;
+  asr_completed_at: number | null;
+  /** null = 待人工确认 */
+  keep_decision: 0 | 1 | null;
+  case_id: number | null;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface CallAudioListOpts {
+  deviceSerial?: string;
+  caseId?: number | null;
+  /** undefined 不限；null 只要待确认 */
+  keepDecision?: 0 | 1 | null;
+  asrStatus?: string;
+  status?: string;
+  q?: string;
+  fromMs?: number;
+  toMs?: number;
+  pendingOnly?: boolean;
+  limit?: number;
+  offset?: number;
+  order?: 'asc' | 'desc';
+}
+
+interface CallRecordingStats {
+  total: number;
+  pending: number;
+  kept: number;
+  discarded: number;
+  asrQueued: number;
+  asrRunning: number;
+  asrDone: number;
+  asrFailed: number;
+  today: number;
+  byDevice: Array<{ device_serial: string; device_name: string | null; n: number }>;
+}
+
+interface CallStorageStats {
+  bytes: number;
+  files: number;
+  rawBytes: number;
+  masterBytes: number;
+  byDevice: Array<{ device_serial: string; bytes: number }>;
+}
+
+/** 对外回显视图：明文 key 不穿 IPC，只有 masked 与「是否已配」 */
+interface CallAudioSettingsView {
+  enabled: boolean;
+  source: string;
+  dir: string;
+  rawKeepDays: number;
+  scrcpyPath: string;
+  asrEnabled: boolean;
+  asrBase: string;
+  asrModel: string;
+  asrLanguage: 'auto' | 'zh' | 'en';
+  asrMaxSec: number;
+  asrConsentAt: string;
+  warnOnConflict: boolean;
+  pauseMirrorHint: boolean;
+  asrApiKeyMasked: string;
+  asrKeyConfigured: boolean;
+}
+
+interface CallAudioActiveInfo {
+  serial: string;
+  recordingId: number;
+  startedAt: number;
+  preArmed: boolean;
+  source: string;
+  outPath: string;
+  /** 检测到其它 scrcpy 会话，并发捕获可能致静音 */
+  conflictSuspect: boolean;
+}
+
+interface CallAudioState {
+  enabled: boolean;
+  unavailable: string | null;
+  devices: string[];
+  active: CallAudioActiveInfo[];
+  asrProcessingId: number | null;
+  gating: { allowed: boolean; reason: string };
+  settings: CallAudioSettingsView;
+  root: string;
+}
+
+interface CallAudioTestResult {
+  ok: boolean;
+  bytes: number;
+  durationSec: number;
+  peak: number;
+  meanAbs: number;
+  silent: boolean;
+  error: string | null;
+  source: string;
+}
+
+type CallRecordingEvent =
+  | { type: 'boot'; enabled: boolean; unavailable: string | null; requeuedAsr: number; repairedOnBoot: number; purgedRawFiles: number }
+  | { type: 'error'; error: string }
+  | { type: 'capturing'; id: number; serial: string; startedAt: number; source: string; conflictSuspect: boolean }
+  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
+  | { type: 'capture-failed'; id: number | null; serial: string; error: string }
+  | { type: 'unavailable'; serial: string; error: string }
+  | {
+      type: 'asr-progress';
+      id: number;
+      phase: 'start' | 'gating-skipped' | 'chunk-start' | 'chunk-done' | 'done' | 'failed' | 'retry-scheduled';
+      chunkIndex?: number;
+      chunkCount?: number;
+      error?: string;
+    };
 
 declare global {
   interface Window {
