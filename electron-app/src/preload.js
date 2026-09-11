@@ -184,6 +184,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 案件实体（2026-09 文书卷宗能力）
   caseList: (opts) => ipcRenderer.invoke('case:list', opts),
   caseGetByNumber: (caseNumber) => ipcRenderer.invoke('case:getByNumber', caseNumber),
+  caseEnsureByNumber: (caseNumber) => ipcRenderer.invoke('case:ensureByNumber', caseNumber),
   caseUpdate: (id, patch) => ipcRenderer.invoke('case:update', id, patch),
   caseClose: (id) => ipcRenderer.invoke('case:close', id),
   caseReopen: (id) => ipcRenderer.invoke('case:reopen', id),

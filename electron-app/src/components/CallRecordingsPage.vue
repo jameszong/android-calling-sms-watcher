@@ -97,7 +97,7 @@
       <el-button size="small" :loading="batching" @click="doBatch('keep')">批量确认保存</el-button>
       <el-button size="small" :loading="batching" @click="doBatch('discard')">批量丢弃</el-button>
       <el-select v-model="batchCaseId" size="small" style="width: 220px" placeholder="批量归入案件" clearable filterable
-        @change="v => v != null && doBatch('assign')">
+        @change="(v: number | null) => v != null && doBatch('assign')">
         <el-option v-for="c in casesStore.rows" :key="c.id" :label="c.case_number" :value="c.id" />
       </el-select>
     </div>
@@ -204,6 +204,8 @@
 
       <el-table-column label="操作" width="230" fixed="right">
         <template #default="{ row }">
+          <el-button link type="primary" size="small" :disabled="row.status === 'capturing'"
+            @click="openReview(row)">复核</el-button>
           <el-button link type="primary" size="small" :disabled="!canPlay(row)" @click="toggleExpand(row)">试听</el-button>
           <el-button link type="primary" size="small" :loading="isBusy(row.id)"
             :disabled="row.status === 'capturing'" @click="doTranscribe(row)">
@@ -234,13 +236,17 @@
       <el-button size="small" :disabled="!store.hasMore" @click="store.goPage(1)">下一页</el-button>
       <span class="cr-dim">（设备 {{ store.deviceOptions.length }} 台 · 多手机的录音按设备分列，不会互相串号）</span>
     </div>
+
+    <!-- 人工复核弹窗：试听 + 校订转写 + 保存/丢弃 + 归案 -->
+    <CallRecordingReviewDialog v-model="reviewVisible" :id="reviewId" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
 import { useCasesStore } from '../stores/cases';
 import type { CallRecordingRow } from '../db/types';
 
@@ -252,6 +258,14 @@ const toggling = ref(false);
 const batching = ref(false);
 const batchCaseId = ref<number | null>(null);
 const tableRef = ref<any>(null);
+
+/** 人工复核弹窗：弹窗内部用 store.openDetail 拉单条详情，这里只管开关与目标 id */
+const reviewVisible = ref(false);
+const reviewId = ref<number | null>(null);
+function openReview(row: CallRecordingRow): void {
+  reviewId.value = row.id;
+  reviewVisible.value = true;
+}
 
 /** 未开启 / 缺能力时的空态文案：必须给下一步动作，不只是"暂无数据" */
 const emptyText = computed(() => {
@@ -394,15 +408,8 @@ function canPlay(row: CallRecordingRow) {
 }
 
 function audioSrc(row: CallRecordingRow) {
-  const p = row.master_path || '';
-  if (!p) return '';
-  const flat = p.replace(/\\/g, '/');
-  // 逐段编码以支持中文目录名；盘符 "D:" 不能整体编码（会变成 D%3A 导致路径无效）
-  const encoded = flat
-    .split('/')
-    .map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg.replace(/:$/, '')) ? seg : encodeURIComponent(seg)))
-    .join('/');
-  return `file:///${encoded}`.replace(/\/+/g, '/');
+  // 单一来源：见 stores/callRecordings.ts toAudioUrl（盘符不能整体编码）
+  return toAudioUrl(row.master_path);
 }
 
 function labelOf(serial: string) {

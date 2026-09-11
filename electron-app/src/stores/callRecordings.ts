@@ -24,6 +24,24 @@ import type {
 } from '../db/types';
 
 /**
+ * 本地绝对路径 → 可供 <audio src> 使用的 file:// URL。
+ *
+ * 两个易错点（Windows）：
+ *  - 整条路径一起 encodeURIComponent 会把盘符 "D:" 变成 "D%3A"，路径失效；
+ *  - 不编码又会在中文目录名/空格上崩。
+ * 因此逐段编码、盘符段原样保留。单一来源，页面与复核弹窗共用。
+ */
+export function toAudioUrl(absolutePath: string | null | undefined): string {
+  if (!absolutePath) return '';
+  const flat = absolutePath.replace(/\\/g, '/');
+  const encoded = flat
+    .split('/')
+    .map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/');
+  return `file:///${encoded}`.replace(/\/+/g, '/');
+}
+
+/**
  * 渲染层视图类型。权威声明在 src/types.d.ts 的 ElectronAPI 里，
  * 但那份 .d.ts 中这些 interface 是模块局部的、无法 import，故此处按同构形状复述。
  * 字段含义以 types.d.ts 与 src/callAudio/callAudioService.ts 为准。

@@ -232,6 +232,8 @@ interface ElectronAPI {
   // 案件
   caseList: (opts?: { status?: string; limit?: number; offset?: number; keyword?: string }) => Promise<{ rows: CaseRow[]; total: number }>;
   caseGetByNumber: (caseNumber: string) => Promise<CaseRow | null>;
+  /** 取已有案件，不存在则按案号建（失败时返回 { error }） */
+  caseEnsureByNumber: (caseNumber: string) => Promise<CaseRow | { error: string }>;
   caseUpdate: (id: number, patch: Partial<CaseRow>) => Promise<{ success: boolean }>;
   caseClose: (id: number) => Promise<{ success: boolean }>;
   caseReopen: (id: number) => Promise<{ success: boolean }>;

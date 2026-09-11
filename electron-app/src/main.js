@@ -1272,6 +1272,19 @@ ipcMain.handle('case:getByNumber', async (_e, caseNumber) => {
   return getCaseByNumber(caseNumber);
 });
 
+/**
+ * 取已有案件，不存在则按案号建一个（复用 caseService 的案号规范化与类型/阶段推断）。
+ * 用于其他页面里的「内联新建案件」（如通话录音复核弹窗），避免为了建案而离开当前页。
+ */
+ipcMain.handle('case:ensureByNumber', async (_e, caseNumber) => {
+  const { upsertCaseFromCaseNumber } = await import('./db/caseService');
+  try {
+    return upsertCaseFromCaseNumber(String(caseNumber || ''));
+  } catch (e) {
+    return { error: String((e && e.message) || e) };
+  }
+});
+
 ipcMain.handle('case:update', async (_e, id, patch = {}) => {
   const { updateCase } = await import('./db/caseService');
   updateCase(id, patch);
