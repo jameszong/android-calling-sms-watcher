@@ -123,7 +123,14 @@ export function parseWav(buf: Buffer): WavInfo {
   const align = blockAlign || channels * (bitDepth / 8);
   const next = chunks[dataIdx + 1];
   const hardCap = next ? Math.min(next.offset, buf.length) : buf.length;
-  const available = Math.max(0, hardCap - data.dataOffset);
+  let available = Math.max(0, hardCap - data.dataOffset);
+  // 声明长度大于可用量→肯定是没收尾或文件被截，只能用可用量；
+  // 但声明长度**小于**可用量时，说明 data 后面还有尾部垃圾（后写的 fact/LIST、
+  // 填充或下一次写入的残留），此时唯一可信的就是声明值。
+  // （walkRiffChunks 在 data 处 break，拿不到“下一个块”，必须靠这条规则兼容）
+  if (data.size > 0 && data.size < available && data.size + (data.size % 2) <= available) {
+    available = data.size;
+  }
   const dataUsable = available - (available % align);
   const frames = Math.floor(dataUsable / align);
   return {

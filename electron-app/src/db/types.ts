@@ -214,7 +214,9 @@ export interface CallRecordingRow {
   asr_chunks: number | null;
   asr_seconds: number | null;
   asr_tokens: number | null;
-  asr_attempts: number;
+  /** 列是 INTEGER DEFAULT 0，但历史行/外部写入可为 NULL；asrQueue 已按 `?? 0` 防御，
+   *  类型上如实标可空，避免渲染层拿它做算术时被类型系统骗过。 */
+  asr_attempts: number | null;
   asr_next_retry_ms: number | null;
   asr_requested_at: number | null;
   asr_completed_at: number | null;

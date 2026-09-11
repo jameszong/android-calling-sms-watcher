@@ -1,3 +1,14 @@
+// 单一事实源：通话录音的行/统计/设置/列表参数类型一律派生自 src/db/types.ts。
+// 2026-09 评审发现手抄副本已漂移（bridge 侧曾声明运行时不存在的 storage.bytes/files、
+// asr_attempts 可空性不一致）。要改这些形状请改 src/db/types.ts，不要在这里加第二份。
+import type {
+  CallRecordingRow as DbCallRecordingRow,
+  CallRecordingStats as DbCallRecordingStats,
+  StorageStats as DbStorageStats,
+  CallRecordingListOptions as DbCallRecordingListOptions,
+  CallAudioSettingsView as DbCallAudioSettingsView,
+} from './db/types';
+
 interface ElectronAPI {
   getDevices: () => Promise<Record<string, string>>;
   connectDevice: (target: string) => Promise<{ success: boolean; output: string }>;
@@ -274,113 +285,16 @@ interface ElectronAPI {
 
 // ===== 通话录音（2026-09-11）=====
 
-/** 一行 = 一通电话的一次采集；多手机以 device_serial 为第一维度 */
-interface CallRecordingRow {
-  id: number;
-  device_serial: string;
-  device_name: string | null;
-  phone_number_owner: string | null;
-  sim_slot: number | null;
-  call_id: number | null;
-  android_call_id: string | null;
-  number: string | null;
-  contact_name: string | null;
-  direction: string | null;
-  call_start_ms: number;
-  call_end_ms: number | null;
-  /** 话单时长（运营商计费口径） */
-  bill_duration_sec: number | null;
-  /** 实际采到的包时长；静音期不出包，故必然 ≤ bill_duration */
-  captured_sec: number | null;
-  raw_path: string | null;
-  raw_size: number | null;
-  raw_sha256: string | null;
-  master_path: string | null;
-  master_size: number | null;
-  master_sha256: string | null;
-  raw_expires_ms: number | null;
-  sample_rate: number | null;
-  channels: number | null;
-  audio_source: string | null;
-  status: 'capturing' | 'captured' | 'finalized' | 'ready' | 'aborted' | 'failed' | 'discarded';
-  truncated: number;
-  integrity_json: string | null;
-  asr_status: 'none' | 'skipped' | 'queued' | 'running' | 'done' | 'failed';
-  asr_text: string | null;
-  asr_error: string | null;
-  asr_provider: string | null;
-  asr_model: string | null;
-  asr_language: string | null;
-  asr_chunks: number | null;
-  asr_seconds: number | null;
-  asr_tokens: number | null;
-  asr_attempts: number | null;
-  asr_next_retry_ms: number | null;
-  asr_requested_at: number | null;
-  asr_completed_at: number | null;
-  /** null = 待人工确认 */
-  keep_decision: 0 | 1 | null;
-  case_id: number | null;
-  note: string | null;
-  created_at: string;
-  updated_at: string;
-}
 
-interface CallAudioListOpts {
-  deviceSerial?: string;
-  caseId?: number | null;
-  /** undefined 不限；null 只要待确认 */
-  keepDecision?: 0 | 1 | null;
-  asrStatus?: string;
-  status?: string;
-  q?: string;
-  fromMs?: number;
-  toMs?: number;
-  pendingOnly?: boolean;
-  limit?: number;
-  offset?: number;
-  order?: 'asc' | 'desc';
-}
 
-interface CallRecordingStats {
-  total: number;
-  pending: number;
-  kept: number;
-  discarded: number;
-  asrQueued: number;
-  asrRunning: number;
-  asrDone: number;
-  asrFailed: number;
-  today: number;
-  byDevice: Array<{ device_serial: string; device_name: string | null; n: number }>;
-}
 
-interface CallStorageStats {
-  bytes: number;
-  files: number;
-  rawBytes: number;
-  masterBytes: number;
-  byDevice: Array<{ device_serial: string; bytes: number }>;
-}
 
-/** 对外回显视图：明文 key 不穿 IPC，只有 masked 与「是否已配」 */
-interface CallAudioSettingsView {
-  enabled: boolean;
-  source: string;
-  dir: string;
-  rawKeepDays: number;
-  scrcpyPath: string;
-  asrEnabled: boolean;
-  asrBase: string;
-  asrModel: string;
-  asrLanguage: 'auto' | 'zh' | 'en';
-  asrMaxSec: number;
-  asrConsentAt: string;
-  warnOnConflict: boolean;
-  pauseMirrorHint: boolean;
-  asrApiKeyMasked: string;
-  asrKeyConfigured: boolean;
-}
+
+type CallRecordingRow = DbCallRecordingRow;
+type CallRecordingStats = DbCallRecordingStats;
+type CallStorageStats = DbStorageStats;
+type CallAudioListOpts = DbCallRecordingListOptions;
+type CallAudioSettingsView = DbCallAudioSettingsView;
 
 interface CallAudioActiveInfo {
   serial: string;
@@ -438,3 +352,4 @@ declare global {
 }
 
 export {};
+
