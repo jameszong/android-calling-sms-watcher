@@ -195,33 +195,19 @@ function makeFake(opts: Options = {}) {
     // 于是"行错位"的回归测试在当前生产代码上是假绿灯。
     findCallIdNear: opts.calls
       ? (a) => {
+          // 与生产同源：不再在命子里复刻 android_id / number+time 短路（那套 fail-open
+          // 开窗正是真机行错位的成因），统一交给真实的纯函数 pickNearestCall 做单一决策。
+          if (!a.device_id) return null;
           const cs = (opts.calls ?? []) as Array<Record<string, unknown>>;
-          const excl = new Set(a.exclude_call_ids ?? []);
-          const tol = a.tolerance_ms ?? 120_000;
-          const acc = (c: Record<string, unknown> | undefined): number | null => {
-            if (!c || excl.has(Number(c.id))) return null;
-            if (Number.isFinite(a.call_start_ms ?? NaN)) {
-              const at = parseCallTimeToMs(c.time ?? null);
-              if (at !== null && Math.abs(at - Number(a.call_start_ms)) > tol) return null;
-            }
-            return Number(c.id);
-          };
-          if (a.android_id) {
-            const pool = [...cs].reverse().filter((c) => String(c.android_id) === String(a.android_id)
-              && (!a.device_id || c.device_id === a.device_id));
-            const hit = acc(pool[0]);
-            if (hit) return hit;
-          }
-          if (a.number && a.device_id) {
-            const hit = acc(cs.find((c) => c.number === a.number && c.device_id === a.device_id && c.time === a.timeLike));
-            if (hit) return hit;
-          }
-          return pickNearestCall(cs as never, {
-            callStartMs: a.call_start_ms ?? 0,
-            number: a.number ?? null,
-            direction: a.direction ?? null,
-            excludeCallIds: a.exclude_call_ids ?? [],
-          })?.id ?? null;
+          return (
+            pickNearestCall(cs as never, {
+              callStartMs: Number(a.call_start_ms),
+              toleranceMs: a.tolerance_ms,
+              number: a.number ?? null,
+              direction: a.direction ?? null,
+              excludeCallIds: a.exclude_call_ids ?? [],
+            })?.id ?? null
+          );
         }
       : () => opts.callId ?? null,
     linkedCallIds: (exceptRowId) =>
@@ -965,5 +951,63 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
     await svc.onCallState('A', CALL_STATE.IDLE);
     const left = [...f.files.keys()].filter((p) => p.endsWith('.capturing.wav'));
     expect(left).toHaveLength(0);                     // 封存完不留临时件
+  });
+});
+
+/* ───────────── R1/R4 人工回收入口：relink 与手动补号 ───────────── */
+
+describe('relink / setNumber（真机「对方=未知」的人工回收）', () => {
+  /** 两个话单相差 2 小时：与真机 id=2 抢走 19:02 话单的场景同构 */
+  const CALLS = [
+    { id: 700, time: '2026-09-11T09:00:51.572Z', number: '10086', duration: '86', direction: 'out', device_id: 'A' },
+    { id: 701, time: '2026-09-11T11:02:34.795Z', number: '02112368', duration: '61', direction: 'out', device_id: 'A' },
+  ];
+
+  async function finalizeOneWithoutHint(): Promise<{ f: ReturnType<typeof makeFake>; svc: CallAudioService; id: number }> {
+    const f = makeFake({ calls: CALLS });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    // 不带 callData：没有任何 hint 可用 ⇒ 关联必须留空，等人工或下次会合
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const id = [...f.rows.keys()].pop()!;
+    return { f, svc, id };
+  }
+
+  it('没有话单提示时不得猜挂（call_id 保持 NULL，避免 7302 秒错挂）', async () => {
+    const { f, id } = await finalizeOneWithoutHint();
+    expect(f.rows.get(id)!.call_id ?? null).toBeNull();
+  });
+
+  it('relink 按时间最近挂到自己那通，并回填号码与话单时长', async () => {
+    const { f, svc, id } = await finalizeOneWithoutHint();
+    f.rows.get(id)!.call_start_ms = Date.parse(CALLS[1].time) + 1600;   // 19:02 那通的采集行
+    const r = await svc.relink(id);
+    expect(r.ok).toBe(true);
+    expect(r.linked).toBe(true);
+    const row = f.rows.get(id)!;
+    expect(row.call_id).toBe(701);
+    expect(row.number).toBe('02112368');
+    expect(row.bill_duration_sec).toBe(61);
+  });
+
+  it('relink 幂等：重复点不会改挂到另一通', async () => {
+    const { f, svc, id } = await finalizeOneWithoutHint();
+    f.rows.get(id)!.call_start_ms = Date.parse(CALLS[0].time) + 400;    // 17:00 那通
+    await svc.relink(id);
+    expect(f.rows.get(id)!.call_id).toBe(700);
+    await svc.relink(id);
+    expect(f.rows.get(id)!.call_id).toBe(700);
+  });
+
+  it('手动补号：写回号码，非法号码被拒', async () => {
+    const { f, svc, id } = await finalizeOneWithoutHint();
+    const bad = await svc.setNumber(id, 'abc!!');
+    expect(bad.ok).toBe(false);
+    expect(bad.error).toContain('格式');
+    const ok = await svc.setNumber(id, '13800001111');
+    expect(ok.ok).toBe(true);
+    expect(f.rows.get(id)!.number).toBe('13800001111');
   });
 });
