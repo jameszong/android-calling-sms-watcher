@@ -193,6 +193,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
       case 'peer + mic-file':
         return { text: '主档仅对端 + 我方另存', type: 'warning' };
       default:
+        // 存量兼容：R2 之前封的双路行没有 coverage 字段，但它们是立体声。
+        // 按新默认把它们标成“仅对端”是错的，所以用声道数兼容判定。
+        if (Number(row.channels) === 2) return { text: '旧双路（时间轴未对齐）', type: 'warning' };
         return { text: '仅对端', type: 'info' };
     }
   }
@@ -201,6 +204,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     const it = parseIntegrity(row);
     if (it?.coverage === 'mixed-self-peer') {
       return '本条把 MIC 路混到了左声道。两路时间基准不同（MIC 连续产包、下行静音期不产包），左右声道会时间错位且两路均可能削顶，仅供本机试验，勿当同轴双轨使用。';
+    }
+    if (!it?.coverage && Number(row.channels) === 2) {
+      return '本条是“仅对端”默认之前的旧双路件：左右声道分属两路，两路时间基准不同，可能存在时间错位。新录音已默认只录对端。';
     }
     if (it?.coverage === 'peer + mic-file') {
       return `主档只有对端。我方声音在独立文件（不同时间基准，不可当成同轴双轨）：${it.micFilePath ?? '未生成'}`;
