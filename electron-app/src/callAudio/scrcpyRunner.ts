@@ -350,6 +350,16 @@ export async function stopCapture(
       }
       graceful = await waitExit(session.pid, gracefulMs);
       if (!graceful) {
+        // Windows 下 child.kill() 等价 TerminateProcess，不给 scrcpy 回填 WAV 长度字段的机会。
+        // 先试 taskkill（不带 /F → 发 WM_CLOSE）鼓它自己收尾，真能走到 ffmpeg 的 muxer close。
+        try {
+          await runner('taskkill', ['/PID', String(session.pid)]);
+          graceful = await waitExit(session.pid, gracefulMs);
+        } catch (e) {
+          log(`taskkill 优雅关闭不可用，降级强杀：${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      if (!graceful) {
         try {
           child.kill();
         } catch (e) {

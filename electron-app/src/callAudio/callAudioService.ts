@@ -222,6 +222,10 @@ export interface CallAudioDbPort {
     serial: string,
     limit?: number,
   ): Array<{ id: number; call_start_ms: number; direction: string | null; number: string | null; master_path: string | null; raw_path: string | null }>;
+  /** R1：解除话单关联（重跑匹配用），保留 number */
+  clearCallLink(id: number): boolean;
+  /** R4：手动补号 */
+  patchRecordingNumber(id: number, number: string): boolean;
   /** 号码回填后改名，integrity 合并写入 */
   renameRecording(
     id: number,
@@ -966,6 +970,53 @@ export class CallAudioService {
     });
     if (number) this.applyNumberRename(id, number);
     return true;
+  }
+
+  /**
+   * R1：人工触发重跑匹配。先清关联（保留 number），再走一次“采集行挑话单”的最近匹配。
+   * 没命中就保持 call_id IS NULL，由下一次会合继续重试；幂等，可重复点。
+   */
+  async relink(id: number): Promise<{ ok: boolean; linked: boolean; number: string | null }> {
+    const row = this.deps.db.getCallRecording(id);
+    if (!row) return { ok: false, linked: false, number: null };
+    this.deps.db.clearCallLink(id);
+    const serial = row.device_serial;
+    const hints = this.pendingCallData.get(serial) ?? [];
+    for (const h of hints) {
+      if (
+        await this.linkCall(id, {
+          serial,
+          number: h.number ?? null,
+          timeLike: h.time ?? '',
+          androidId: h.android_id ?? null,
+        })
+      ) {
+        const after = this.deps.db.getCallRecording(id);
+        return { ok: true, linked: !!after?.call_id, number: after?.number ?? null };
+      }
+    }
+    // 无可用 hint：直接按 call_start_ms 做时间最近匹配（分支 3）
+    await this.linkCall(id, { serial });
+    const after = this.deps.db.getCallRecording(id);
+    return { ok: true, linked: !!after?.call_id, number: after?.number ?? null };
+  }
+
+  /**
+   * R4：手动补号。写回 call_recordings.number 并按真号改名；
+   * 不强行造话单关联（补号不等于拿到话单），但会顺手再跑一次匹配。
+   */
+  async setNumber(id: number, rawNumber: string): Promise<{ ok: boolean; error?: string; linked?: boolean; number?: string | null }> {
+    const number = String(rawNumber ?? '').trim();
+    if (!/^[0-9+\-*#]{3,24}$/.test(number)) {
+      return { ok: false, error: '号码格式不对：只允许数字与 + - * #，长度 3-24' };
+    }
+    const row = this.deps.db.getCallRecording(id);
+    if (!row) return { ok: false, error: '记彔不存在' };
+    this.deps.db.patchRecordingNumber(id, number);
+    this.applyNumberRename(id, number);
+    const r = await this.relink(id);
+    const after = this.deps.db.getCallRecording(id);
+    return { ok: true, linked: r.linked, number: after?.number ?? number };
   }
 
   /**

@@ -431,20 +431,40 @@ describe('启动恢复与原始件清理', () => {
 });
 
 describe('findCallIdNear', () => {
-  it('优先 android_id，退化到号码+设备+时间', () => {
+  it('android_id 命中仍须满过 fail-closed 门禁（缺 device_id 或时间解不出来就不匹配）', () => {
+    // 本用例旧版断言的是修复前的语义（无 device_id 也能靠 android_id 命中、
+    // 且候选行的 time 解不出来也当有效），R1 已把这两条定为危险行为：
+    // 前者会在多手机下串号，后者正是真机 7302 秒错挂的直接原因。
     const db = new Database(dbFile);
-    const byAndroid = Number(
-      db.prepare("INSERT INTO calls (time, number, device_id, android_id) VALUES ('T1','999','dev-9','A1')").run()
-        .lastInsertRowid,
+    const good = Number(
+      db
+        .prepare("INSERT INTO calls (time, number, device_id, android_id) VALUES ('2026-09-11T09:00:00.000Z','999','dev-9','A1')")
+        .run().lastInsertRowid,
     );
-    const byNumber = Number(
-      db.prepare("INSERT INTO calls (time, number, device_id, android_id) VALUES ('T2','02112368','dev-8',NULL)").run()
+    const noDevice = Number(
+      db.prepare("INSERT INTO calls (time, number, device_id, android_id) VALUES ('2026-09-11T09:00:00.000Z','02112368',NULL,'A2')").run()
         .lastInsertRowid,
     );
     db.close();
-    expect(findCallIdNear({ android_id: 'A1', timeLike: 'T1' }, dbFile)).toBe(byAndroid);
-    expect(findCallIdNear({ number: '02112368', device_id: 'dev-8', timeLike: 'T2' }, dbFile)).toBe(byNumber);
-    expect(findCallIdNear({ number: '02112368', device_id: 'dev-8', timeLike: 'T9' }, dbFile)).toBeNull();
+    const at = Date.parse('2026-09-11T09:00:00.000Z');
+    // 1) 有 device_id、时间可解、在窗口内 → 命中
+    expect(
+      findCallIdNear({ device_id: 'dev-9', android_id: 'A1', timeLike: '', call_start_ms: at + 500 }, dbFile),
+    ).toBe(good);
+    // 2) 缺 device_id → 一律 null（宁 NULL 不串号）
+    expect(
+      findCallIdNear({ device_id: null, android_id: 'A2', timeLike: '', call_start_ms: at + 500 }, dbFile),
+    ).toBeNull();
+    // 3) 话单行自身的 time 解不出来 → 不得被当作命中（fail-closed，宁 NULL）
+    const dbBad = new Database(dbFile);
+    dbBad
+      .prepare("INSERT INTO calls (time, number, device_id, android_id) VALUES ('T9','555','dev-bad','A9')")
+      .run();
+    dbBad.close();
+    expect(
+      findCallIdNear({ device_id: 'dev-bad', timeLike: '', call_start_ms: at + 500 }, dbFile),
+    ).toBeNull();
+    void noDevice;
   });
 });
 
@@ -495,8 +515,17 @@ describe('pickNearestCall（纯函数，行错位的守门人）', () => {
     const rows = [mk(1, 2, { direction: 'in' }), mk(2, 6, { direction: 'out' })];
     expect(pickNearestCall(rows, { callStartMs: T0, direction: 'out' })?.id).toBe(2);
   });
-  it('号码不一致时不得匹配', () => {
-    expect(pickNearestCall([mk(1, 0, { number: '10010' })], { callStartMs: T0, number: '10086' })).toBeNull();
+  it('号码只是加分项：唯一候选号码不一致仍要匹配（否则去电永远“未知”）', () => {
+    // 旧断言是「号码不一致就不匹配」，而采集行在去电起录时手里根本没号码，
+    // 硬过滤会永假，真机 id=3 的 number/call_id/bill 全 NULL 就是这么来的。
+    expect(pickNearestCall([mk(1, 0, { number: '10010' })], { callStartMs: T0, number: '10086' })?.id).toBe(1);
+    // 但窗口内同时存在号码一致的候选时，必须优先选号码一致的那条（哪怕它晚 2 秒）
+    expect(
+      pickNearestCall(
+        [mk(1, 2, { number: '10086' }), mk(2, 0, { number: '10010' })],
+        { callStartMs: T0, number: '10086' },
+      )?.id,
+    ).toBe(1);
   });
   it('excludeCallIds 生效：一条话单不会被两条采集行同时占用', () => {
     const rows = [mk(1, 0), mk(2, 1)];
@@ -643,5 +672,122 @@ describe('回填幂等与 recording_file 护栏（真库）', () => {
     const cf = (db2.prepare('SELECT recording_file FROM calls WHERE id = ?').get(callId) as { recording_file: string | null }).recording_file;
     db2.close();
     expect(cf).toBe('X:/10086_out.wav');
+  });
+});
+
+/**
+ * R1 关联算法反例（对应 docs/通话录音真机缺陷诊断-2026-09-11.md「第二轮复测事实」）：
+ * 真机数据是 17:00:52 那通的采集行拿到了 19:02:34 那通的话单（相差 7302 秒），
+ * 而 19:02 那自己的行 number/call_id/bill 全 NULL。根因是 calls.time 的 ISO 带 Z 格式
+ * 解不出来 ⇒ pickNearestCall 拒当候选（fail-closed）、findCallIdNear 跳过窗口（fail-open）。
+ */
+describe('R1 关联：真机行错位反例', () => {
+  /** 真实时间戳（用户环境为 UTC+8；DB 里存的是 UTC ISO 串） */
+  const CALL_1700 = '2026-09-11T09:00:51.572Z'; // 本地 17:00:51，10086，0:01:26
+  const CALL_1902 = '2026-09-11T11:02:34.795Z'; // 本地 19:02:34，02112368，0:01:01
+
+  function seedCalls(dbFile2: string): { id1700: number; id1902: number } {
+    const db = new Database(dbFile2);
+    const a = db
+      .prepare("INSERT INTO calls (time, number, device_id, direction, duration, android_id) VALUES (?,?,?,?,?,?)")
+      .run(CALL_1700, '10086', 'R5CN90784DH', '呼出', '0:01:26', '1227');
+    const b = db
+      .prepare("INSERT INTO calls (time, number, device_id, direction, duration, android_id) VALUES (?,?,?,?,?,?)")
+      .run(CALL_1902, '02112368', 'R5CN90784DH', '呼出', '0:01:01', '1228');
+    db.close();
+    return { id1700: Number(a.lastInsertRowid), id1902: Number(b.lastInsertRowid) };
+  }
+
+  it('ISO 带毫秒与 Z 的 calls.time 必须能解析成绝对时刻（解析失败是本次错位的总根）', () => {
+    expect(parseCallTimeToMs(CALL_1902)).toBe(Date.parse(CALL_1902));
+    expect(parseCallTimeToMs(CALL_1700)).toBe(Date.parse(CALL_1700));
+    // 旧格式（本地无时区）仍按本地解，且垃圾输入照旧拒绝
+    expect(parseCallTimeToMs('2026-09-11 17:00:51')).toBe(new Date(2026, 8, 11, 17, 0, 51).getTime());
+    expect(parseCallTimeToMs('2026-13-45 99:99:99')).toBeNull();
+    expect(parseCallTimeToMs('')).toBeNull();
+  });
+
+  it('两通相差 2 小时、话单乱序到达：各自只能匹配自己那通，绝不允许跨 7302 秒错挂', () => {
+    const { id1700, id1902 } = seedCalls(dbFile);
+    const tA = Date.parse(CALL_1700);
+    const tB = Date.parse(CALL_1902);
+
+    // 采集行 A：17:00:52 起录（比话单晚 0.4 秒）。故意不带任何 hint，纯靠时间最近。
+    const recA = seed({ call_start_ms: tA + 400, number: null });
+    // 采集行 B：19:02:36 起录
+    const recB = seed({ call_start_ms: tB + 1600, number: null });
+
+    const hitA = findCallIdNear(
+      { device_id: 'R5CN90784DH', timeLike: '', call_start_ms: tA + 400, direction: 'out', exclude_call_ids: linkedCallIds(recA, dbFile) },
+      dbFile,
+    );
+    const hitB = findCallIdNear(
+      { device_id: 'R5CN90784DH', timeLike: '', call_start_ms: tB + 1600, direction: 'out', exclude_call_ids: linkedCallIds(recB, dbFile) },
+      dbFile,
+    );
+    expect(hitA).toBe(id1700);
+    expect(hitB).toBe(id1902);
+    expect(hitA).not.toBe(hitB);
+    void recB;
+  });
+
+  it('错误的 android_id 提示不得穿过时间窗（fail-closed，防 hint 错配）', () => {
+    const { id1902 } = seedCalls(dbFile);
+    const tA = Date.parse(CALL_1700);
+    // 17:00 的采集行却收到 19:02 话单的 android_id：窗口必须把它挡掉
+    const hit = findCallIdNear(
+      {
+        device_id: 'R5CN90784DH',
+        android_id: '1228',
+        timeLike: '',
+        call_start_ms: tA + 400,
+        direction: 'out',
+        exclude_call_ids: [],
+      },
+      dbFile,
+    );
+    expect(hit).not.toBe(id1902);
+  });
+
+  it('一条话单不可能同时被两条采集行占用', () => {
+    const { id1902 } = seedCalls(dbFile);
+    const tB = Date.parse(CALL_1902);
+    const r1 = seed({ call_start_ms: tB + 1000, number: null });
+    const r2 = seed({ call_start_ms: tB + 1200, number: null });
+
+    const first = findCallIdNear(
+      { device_id: 'R5CN90784DH', timeLike: '', call_start_ms: tB + 1000, exclude_call_ids: linkedCallIds(r1, dbFile) },
+      dbFile,
+    );
+    expect(first).toBe(id1902);
+    // 把 r1 的占用落到库里，再看 r2：必须拿不到同一条
+    const db = new Database(dbFile);
+    db.prepare('UPDATE call_recordings SET call_id = ? WHERE id = ?').run(id1902, r1);
+    db.close();
+    const second = findCallIdNear(
+      { device_id: 'R5CN90784DH', timeLike: '', call_start_ms: tB + 1200, exclude_call_ids: linkedCallIds(r2, dbFile) },
+      dbFile,
+    );
+    expect(second).not.toBe(id1902);
+    void r2;
+  });
+
+  it('缺 device_id 一律不匹配（多手机宁可留 NULL 也不串号）', () => {
+    seedCalls(dbFile);
+    const hit = findCallIdNear(
+      { device_id: null, timeLike: '', call_start_ms: Date.parse(CALL_1902) + 500, exclude_call_ids: [] },
+      dbFile,
+    );
+    expect(hit).toBeNull();
+  });
+
+  it('号码只作加分项：采集行手里没有号码也必须能匹配上（否则去电永远「未知」）', () => {
+    const { id1902 } = seedCalls(dbFile);
+    const tB = Date.parse(CALL_1902);
+    const hit = findCallIdNear(
+      { device_id: 'R5CN90784DH', number: null, timeLike: '', call_start_ms: tB + 900, direction: null, exclude_call_ids: [] },
+      dbFile,
+    );
+    expect(hit).toBe(id1902);
   });
 });

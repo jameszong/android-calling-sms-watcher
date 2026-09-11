@@ -245,6 +245,20 @@ function makeFake(opts: Options = {}) {
           master_path: r.master_path ?? null,
           raw_path: r.raw_path ?? null,
         })),
+    clearCallLink: (id) => {
+      const r = rows.get(id);
+      if (!r) return false;
+      r.call_id = null;
+      r.android_call_id = null;
+      r.bill_duration_sec = null;
+      return true;
+    },
+    patchRecordingNumber: (id, number) => {
+      const r = rows.get(id);
+      if (!r) return false;
+      r.number = number;
+      return true;
+    },
     renameRecording: (id, paths, integrity) => {
       const cur = rows.get(id);
       if (!cur) return;

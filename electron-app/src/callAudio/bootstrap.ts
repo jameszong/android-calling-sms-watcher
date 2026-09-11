@@ -33,6 +33,8 @@ import {
   getCallSnapshot,
   linkedCallIds,
   listUnlinkedForDevice,
+  clearCallLink,
+  patchRecordingNumber,
   renameRecording,
   getDeviceDisplayName,
   hasDeferredAsr,
@@ -258,6 +260,8 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
       linkedCallIds: (exceptRowId) => linkedCallIds(exceptRowId),
       getCallSnapshot: (callId) => getCallSnapshot(callId),
       listUnlinkedForDevice: (serial, limit) => listUnlinkedForDevice(serial, limit),
+      clearCallLink: (id) => clearCallLink(id),
+      patchRecordingNumber: (id, number) => patchRecordingNumber(id, number),
       renameRecording: (id, paths, integrity) => renameRecording(id, paths, integrity),
       purgeExpiredRaw: () => purgeExpiredRaw(),
     },
@@ -381,6 +385,28 @@ export function callAudioTranscribe(id: number, opts: { now?: boolean } = {}): b
 
 export function callAudioDelete(id: number) {
   return deleteCallRecording(id);
+}
+
+/** R1：人工重跑话单匹配 */
+export async function callAudioRelink(id: number) {
+  const svc = getCallAudio();
+  if (!svc) return { ok: false, error: '通话录音模块未启动' };
+  try {
+    return await svc.relink(Number(id));
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** R4：手动补号（写回并改名，顺手再跑一次匹配） */
+export async function callAudioSetNumber(id: number, number: string) {
+  const svc = getCallAudio();
+  if (!svc) return { ok: false, error: '通话录音模块未启动' };
+  try {
+    return await svc.setNumber(Number(id), String(number ?? ''));
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 export function callAudioStats() {

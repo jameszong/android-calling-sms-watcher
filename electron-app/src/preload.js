@@ -216,6 +216,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   callAudioAssignCase: (id, caseId) => ipcRenderer.invoke('callAudio:assignCase', id, caseId),
   callAudioTranscribe: (id, opts) => ipcRenderer.invoke('callAudio:transcribe', id, opts),
   callAudioDelete: (id) => ipcRenderer.invoke('callAudio:delete', id),
+  // R1/R4：重跑话单匹配 / 手动补号
+  callAudioRelink: (id) => ipcRenderer.invoke('callAudio:relink', id),
+  callAudioSetNumber: (id, number) => ipcRenderer.invoke('callAudio:setNumber', id, number),
   callAudioStats: () => ipcRenderer.invoke('callAudio:stats'),
   callAudioGetSettings: () => ipcRenderer.invoke('callAudio:getSettings'),
   callAudioUpdateSettings: (patch) => ipcRenderer.invoke('callAudio:updateSettings', patch),

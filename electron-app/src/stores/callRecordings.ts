@@ -341,6 +341,40 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     }
   }
 
+  /** R1：重跑话单匹配。真机行错位（话单挂到另一通录音上）的人工回收口。 */
+  async function relink(
+    id: number,
+  ): Promise<{ ok: boolean; linked?: boolean; number?: string | null; error?: string }> {
+    setBusy(id, true);
+    try {
+      const res = await api().callAudioRelink(id);
+      if (res?.ok) await refresh();
+      return { ok: res?.ok === true, linked: res?.linked, number: res?.number, error: res?.error ?? undefined };
+    } finally {
+      setBusy(id, false);
+    }
+  }
+
+  /** R4：手动补号（写回 call_recordings 并按真号改名，顺手再跑一次匹配）。 */
+  async function setNumber(
+    id: number,
+    number: string,
+  ): Promise<{ ok: boolean; linked?: boolean; number?: string | null; error?: string }> {
+    setBusy(id, true);
+    try {
+      const res = await api().callAudioSetNumber(id, number);
+      if (res?.ok) await refresh();
+      return {
+        ok: res?.ok === true,
+        linked: res?.linked,
+        number: res?.number,
+        error: res?.error ?? undefined,
+      };
+    } finally {
+      setBusy(id, false);
+    }
+  }
+
   /** 硬删（含文件）由后端 IPC `callAudio:delete` 提供；契约 §5.1 的行内操作只有
    *  「丢弃」（软删），所以本 store 不保留无人调用的 remove() 包装。 */
 
@@ -477,7 +511,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     deviceOptions, mismatchSec, integrityHints, parseIntegrity,
     // actions
     load, loadState, loadStats, refresh, resetFilters, showPending, goPage,
-    openDetail, closeDetail, confirm, assignCase, transcribe, openFile,
+    openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
     updateSettings, testCapture,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,

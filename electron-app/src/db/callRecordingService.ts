@@ -668,7 +668,16 @@ export function parseCallTimeToMs(raw: unknown): number | null {
     if (n > 1e12) return n;              // 毫秒
     if (n > 1e9) return n * 1000;        // 秒
   }
-  const s = String(raw).trim().replace(/\//g, '-').replace('T', ' ');
+  // 带时区标记的 ISO 串必须按绝对时刻解：生产里 calls.time 实际写的是
+  // `2026-09-11T11:02:34.795Z`。旧实现只接 `YYYY-MM-DD HH:MM:SS`，碰到 `.795Z` 就返回 null，
+  // 于是：pickNearestCall 拒它当候选（真机 id=3 永远关联不上），而 findCallIdNear 又跳过窗口
+  // 检查（真机 id=2 抢走 7302 秒外的话单）。一个解析缺陷同时造成两个相反的症状。
+  const zoned = String(raw).trim();
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/.test(zoned)) {
+    const t = Date.parse(zoned.replace(' ', 'T'));
+    return Number.isFinite(t) ? t : null;
+  }
+  const s = zoned.replace(/\//g, '-').replace('T', ' ').replace(/\.\d+$/, '');
   const m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ +](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
   if (!m) return null;
   // 必须拒约越界字段：Date 会把 2026-13-45 99:99:99 当成合法偏移量静默滚动，
@@ -729,11 +738,11 @@ export function pickNearestCall(
   rows: CallCandidate[],
   want: NearestCallWant,
 ): { id: number; deltaMs: number } | null {
-  const tol = Number.isFinite(want.toleranceMs) ? Number(want.toleranceMs) : 120_000;
+  const tol = Number.isFinite(want.toleranceMs) ? Number(want.toleranceMs) : LINK_TOLERANCE_MS;
   if (!Number.isFinite(want.callStartMs)) return null;              // 锚点不可用就一律不匹配
   const excl = new Set(want.excludeCallIds ?? []);
   const wantDir = normalizeDirection(want.direction);
-  let best: { id: number; deltaMs: number } | null = null;
+  let best: { id: number; deltaMs: number; key: number } | null = null;
   for (const r of rows ?? []) {
     if (!r || typeof r.id !== 'number' || excl.has(r.id)) continue;
     const at = parseCallTimeToMs(r.time ?? null);
@@ -741,19 +750,28 @@ export function pickNearestCall(
     const delta = Math.abs(at - want.callStartMs);
     if (delta > tol) continue;
     const dir = normalizeDirection(r.direction ?? null);
-    if (wantDir && dir && dir !== wantDir) continue;                  // 两边都认得且不一致才排除
-    if (want.number && r.number && !sameNumber(want.number, r.number)) continue;
-    if (!best || delta < best.deltaMs) best = { id: r.id, deltaMs: delta };
+    const dirOk = !wantDir || !dir || dir === wantDir;
+    const numOk = !want.number || !r.number || sameNumber(want.number, r.number);
+    // 号码/方向一律只作同分时的消歧加分，绝不当必要条件：去电起录时手里根本没有号码，
+    // 把「号码一致」当硬过滤会永假 —— 这正是真机 id=3 的 number/call_id/bill 全 NULL 的根因。
+    const key = (numOk ? 0 : 2) + (dirOk ? 0 : 1);
+    if (!best || key < best.key || (key === best.key && delta < best.deltaMs)) {
+      best = { id: r.id, deltaMs: delta, key };
+    }
   }
-  return best;
+  return best ? { id: best.id, deltaMs: best.deltaMs } : null;
 }
 
 /**
- * 把采集行匹到正确的话单行。优先级：
- *   1) android_id 精确（最强）
- *   2) number + device_id + time 字符串精确（沿用旧行为）
- *   3) 同设备 + 时间窗口内最近 + 方向/号码一致（排除已被别的采集行消费的话单）
- * 第 3 条是修行错位新增的：此前只有字符串精确匹配，拿不到就沓沓无闻。
+ * 采集行→话单行的关联窗口（毫秒）。取 60s 这个小值：去电时采集行起于拨号瞬间，
+ * 接通与话单落库都在几秒到几十秒内；真机出现过 7302 秒的错挂，窗口再宽就是形同虚设。
+ */
+export const LINK_TOLERANCE_MS = 60_000;
+
+/**
+ * 把采集行匹到正确的话单行。**只允许“采集行挑话单”一个方向**。三级候选全部过同一道
+ * fail-closed 门禁（未被占用 + 时间可解 + |Δ| ≤ 窗口），前两级命中不成会自动落到
+ * 第 3 级做“|Δ| 最小”决断；号码/方向只是加分项，绝不做必要条件（见 pickNearestCall）。
  */
 export function findCallIdNear(
   args: {
@@ -769,18 +787,25 @@ export function findCallIdNear(
   dbPath?: string,
 ): number | null {
   return withDb((db) => {
-    // 三分支统一过一道门禁：已被别的采集行占用的、或与本采集行起点超出时间窗的话单一律不接受。
+    // 三分支统一过一道 fail-closed 门禁：已被别的采集行占用的、与采集行起点超出时间窗的、
+    // 以及时间根本解不出来的话单，一律不算命中（命中不成会自动落到下一道，最终到第 3 级最近决断）。
     // 此前优先级 1/2 命中即 return，既不看 exclude_call_ids 也不看时间窗，而生产几乎总走
     // 优先级 1（deviceMonitor 的 IDLE 事件带 android_id）⇒ 同一个 hint 把一条话单同时挂给
     // 多条采集行（真机 P0-1 行错位）。
+    // 缺 device_id 一律不匹配：_id 与时间在多手机监控下可重复，宁可留 NULL 等重试也不能串号。
+    if (!args.device_id) return null;
     const excl = new Set(args.exclude_call_ids ?? []);
     const anchor = Number.isFinite(args.call_start_ms ?? NaN) ? Number(args.call_start_ms) : null;
-    const tol = Number.isFinite(args.tolerance_ms ?? NaN) ? Number(args.tolerance_ms) : 120_000;
+    const tol = Number.isFinite(args.tolerance_ms ?? NaN) ? Number(args.tolerance_ms) : LINK_TOLERANCE_MS;
     const accept = (r: { id: number; time: string | null } | undefined): number | null => {
       if (!r || excl.has(r.id)) return null;
       if (anchor !== null) {
         const at = parseCallTimeToMs(r.time);
-        if (at !== null && Math.abs(at - anchor) > tol) return null;
+        // fail-closed：时间解不出来就绝不算命中。旧写法在此跳过窗口检查，而 calls.time
+        // 实际写的是 `2026-09-11T11:02:34.795Z`（带毫秒与 Z，旧解析器返回 null），
+        // 于是 android_id 短路把 7302 秒外的话单挂给了采集行——真机 P0 行错位的主因。
+        if (at === null) return null;
+        if (Math.abs(at - anchor) > tol) return null;
       }
       return r.id;
     };
@@ -1016,6 +1041,36 @@ export function getDeviceDisplayName(serial: string): string | null {
       | undefined;
     return row?.display_name ?? null;
   });
+}
+
+/**
+ * R1：解除话单关联，供「重跑匹配」使用。只清关联与由话单派生的字段；
+ * **保留 number**——手动补过的号不得被重跑洗掉，且它在下次匹配里只是加分项而非必要条件。
+ */
+export function clearCallLink(id: number, dbPath?: string): boolean {
+  return withDb((db) => {
+    const r = db
+      .prepare(
+        `UPDATE call_recordings
+            SET call_id = NULL, android_call_id = NULL, bill_duration_sec = NULL,
+                updated_at = datetime('now','localtime')
+          WHERE id = ?`,
+      )
+      .run(id);
+    return r.changes > 0;
+  }, dbPath ?? undefined);
+}
+
+/** R4：手动补号。只写 number，其余（含话单关联）不变。 */
+export function patchRecordingNumber(id: number, number: string, dbPath?: string): boolean {
+  return withDb((db) => {
+    const r = db
+      .prepare(
+        `UPDATE call_recordings SET number = ?, updated_at = datetime('now','localtime') WHERE id = ?`,
+      )
+      .run(number, id);
+    return r.changes > 0;
+  }, dbPath ?? undefined);
 }
 
 export type { AsrStatus, CallRecordingRow, CallRecordingStatus };

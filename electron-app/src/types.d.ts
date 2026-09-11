@@ -274,6 +274,10 @@ interface ElectronAPI {
   callAudioAssignCase: (id: number, caseId: number | null) => Promise<{ ok: boolean; error: string | null }>;
   callAudioTranscribe: (id: number, opts?: { now?: boolean }) => Promise<{ ok: boolean; error?: string }>;
   callAudioDelete: (id: number) => Promise<{ ok: boolean; error?: string; rawPath?: string | null; masterPath?: string | null }>;
+  /** R1：重跑话单匹配（先清关联再按时间最近，保留已手动补过的号码） */
+  callAudioRelink: (id: number) => Promise<{ ok: boolean; error?: string; linked?: boolean; number?: string | null }>;
+  /** R4：手动补号（写回 number 并按真号改名，顺手再跑一次匹配） */
+  callAudioSetNumber: (id: number, number: string) => Promise<{ ok: boolean; error?: string; linked?: boolean; number?: string | null }>;
   callAudioStats: () => Promise<{ ok: boolean; error?: string; stats?: CallRecordingStats; storage?: CallStorageStats }>;
   callAudioGetSettings: () => Promise<{ ok: boolean; view: CallAudioSettingsView }>;
   callAudioUpdateSettings: (patch: Partial<CallAudioSettingsView> & { asrApiKey?: string }) => Promise<{ ok: boolean; error: string | null; view: CallAudioSettingsView }>;

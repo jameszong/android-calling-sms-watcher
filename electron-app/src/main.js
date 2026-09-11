@@ -13,7 +13,8 @@ import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMes
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
   callAudioState, callAudioList, callAudioGet, callAudioConfirm, callAudioAssignCase,
-  callAudioTranscribe, callAudioDelete, callAudioStats, callAudioReadSettings,
+  callAudioTranscribe, callAudioDelete, callAudioRelink, callAudioSetNumber,
+  callAudioStats, callAudioReadSettings,
   callAudioWriteSettings, callAudioOpen, callAudioTestCapture,
 } from './callAudio/bootstrap';
 
@@ -348,6 +349,9 @@ ipcMain.handle('callAudio:assignCase', async (_e, id, caseId) =>
   callAudioAssignCase(Number(id), caseId === null || caseId === undefined ? null : Number(caseId)));
 ipcMain.handle('callAudio:transcribe', async (_e, id, opts) => { try { return { ok: callAudioTranscribe(Number(id), opts || {}) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:delete', async (_e, id) => { try { return { ok: true, ...callAudioDelete(Number(id)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+// R1/R4：重跑话单匹配与手动补号（真机行错位与“对方=未知”的人工回收口）
+ipcMain.handle('callAudio:relink', (_e, id) => callAudioRelink(Number(id)));
+ipcMain.handle('callAudio:setNumber', (_e, id, number) => callAudioSetNumber(Number(id), String(number ?? '')));
 ipcMain.handle('callAudio:stats', async () => { try { return { ok: true, ...callAudioStats() }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:getSettings', async () => ({ ok: true, view: callAudioReadSettings() }));
 ipcMain.handle('callAudio:updateSettings', async (_e, patch) => callAudioWriteSettings(patch || {}));

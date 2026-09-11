@@ -161,10 +161,15 @@
         </template>
       </el-table-column>
 
-      <el-table-column label="对方" min-width="150">
+      <el-table-column label="对方" min-width="170">
         <template #default="{ row }">
           <div>{{ row.contact_name || row.number || '未知' }}</div>
           <div v-if="row.contact_name && row.number" class="cr-sub">{{ row.number }}</div>
+          <!-- R1/R4：关联没对上时不给“死”的未知，给两个回收入口（只看不背锅：重跑不成会告知） -->
+          <div v-if="!row.call_id || !row.number" class="cr-sub">
+            <el-link type="primary" :underline="false" :disabled="isBusy(row.id)" @click="onRelink(row)">重跑匹配</el-link>
+            <el-link type="primary" :underline="false" :disabled="isBusy(row.id)" @click="onSetNumber(row)">手动补号</el-link>
+          </div>
         </template>
       </el-table-column>
 
@@ -186,9 +191,14 @@
         </template>
       </el-table-column>
 
-      <el-table-column label="转写" width="90">
+      <el-table-column label="转写" width="260">
         <template #default="{ row }">
           <el-tag size="small" :type="asrTag(row.asr_status)">{{ asrLabel(row.asr_status) }}</el-tag>
+          <!-- 转写文本此前只在展开行里，列表上看不到（真机反馈“转录成功但找不到文本”） -->
+          <div v-if="row.asr_text" class="cr-sub cr-text-brief" :title="row.asr_text">
+            {{ row.asr_text.slice(0, 60) }}{{ row.asr_text.length > 60 ? '…' : '' }}
+          </div>
+          <div v-else-if="row.asr_status === 'failed'" class="cr-sub cr-err">{{ row.asr_error || '转写失败' }}</div>
         </template>
       </el-table-column>
 
@@ -260,6 +270,36 @@ const tableRef = ref<any>(null);
 /** 人工复核弹窗：弹窗内部用 store.openDetail 拉单条详情，这里只管开关与目标 id */
 const reviewVisible = ref(false);
 const reviewId = ref<number | null>(null);
+/** R1：重跑话单匹配 */
+async function onRelink(row: CallRecordingRow): Promise<void> {
+  const r = await store.relink(row.id);
+  if (!r.ok) {
+    ElMessage.error(r.error || '重跑匹配失败');
+    return;
+  }
+  if (r.linked) ElMessage.success('已关联到话单');
+  else ElMessage.warning('没找到±60 秒内的候选话单；可先“手动补号”，或确认开著监控、通话已写入话单');
+}
+
+/** R4：手动补号 */
+async function onSetNumber(row: CallRecordingRow): Promise<void> {
+  let input: string;
+  try {
+    const res = await ElMessageBox.prompt('输入对方号码（仅数字与 + - * #）', '手动补号', {
+      inputValue: row.number && row.number !== '未知' ? row.number : '',
+      inputPattern: /^[0-9+\-*#]{3,24}$/,
+      inputErrorMessage: '号码格式不对',
+    });
+    input = String(res.value ?? '').trim();
+  } catch {
+    return; // 用户取消
+  }
+  const r = await store.setNumber(row.id, input);
+  if (!r.ok) ElMessage.error(r.error || '补号失败');
+  else if (r.linked) ElMessage.success('已补号并关联到话单');
+  else ElMessage.success('已补号（仍未找到对应话单，可稍后再“重跑匹配”）');
+}
+
 function openReview(row: CallRecordingRow): void {
   reviewId.value = row.id;
   reviewVisible.value = true;
@@ -586,6 +626,13 @@ const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: '
 .cr-sub {
   font-size: 11px;
   color: #909399;
+}
+/* 转写摘要：单行省略，全文在 title 提示与展开行/复核弹窗里 */
+.cr-text-brief {
+  max-width: 250px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .cr-integrity pre {
   font-size: 11px;
