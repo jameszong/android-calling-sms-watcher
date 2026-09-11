@@ -297,14 +297,21 @@ export function confirmCallRecording(
       | { asr_text: string | null }
       | undefined;
     if (!cur) return;
-    const textChanged = patch.asrText !== undefined && patch.asrText !== (cur.asr_text ?? '');
+    // `null` 与 `undefined` 一律视为“未提供新文本”，不得覆盖已有转写；
+    // 人工真要清空文本请传 ''（空串是真实写入，COALESCE 不会过滤它）。
+    // 这层防护针对的事故：弹窗拿的是打开时的快照，后台转写完成后不会同步，
+    // 无条件上传空文本会把刚跑完的转写静默销毁并误标「人工校订」。
+    const provided = patch.asrText !== undefined && patch.asrText !== null;
+    const textChanged = provided && patch.asrText !== (cur.asr_text ?? '');
     const note = patch.note ?? (textChanged ? '人工校订转写' : null);
     db.prepare(
       `UPDATE call_recordings SET
          keep_decision = ?,
          case_id = COALESCE(?, case_id),
          asr_text = COALESCE(?, asr_text),
-         note = ?,
+         -- note 也不能无条件覆盖：不改文本也不写备注地保存一次，
+         -- 就会把已有备注清成 NULL（证据备注静默销毁）。要清空请传 ''。
+         note = COALESCE(?, note),
          status = CASE WHEN ? = 0 THEN 'discarded' ELSE status END,
          updated_at = ?
        WHERE id = ?`,

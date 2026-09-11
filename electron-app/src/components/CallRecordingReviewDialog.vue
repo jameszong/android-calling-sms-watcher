@@ -216,10 +216,13 @@ watch(
   ([visible, id]) => {
     if (!visible) {
       audioEl.value?.pause?.();
+      // 关闭即释放快照：否则 current 滞留上一条，重开同一行会命中下面
+      // “current.id === id” 分支而跳过重取，拿到过期快照覆盖刚完成的转写。
+      store.closeDetail();
       return;
     }
-    // 先让 openDetail 拉数据；current 到位后本 watch 会再次触发
-    if (id != null && store.current?.id !== id) {
+    // 每次打开都重新取数（不沿用上次的 current 快照）
+    if (id != null) {
       void store.openDetail(id);
       return;
     }
@@ -391,7 +394,8 @@ async function save(): Promise<void> {
     const res = await store.confirm(r.id, {
       keep: true,
       caseId: caseId.value,
-      asrText: text.value,
+      // 未动手改过就不上传（null=未提供）：避免用过期快照静默销毁刚跑完的转写
+      asrText: textDirty.value ? text.value : null,
       note: finalNote(),
     });
     if (res.ok) {
@@ -420,7 +424,7 @@ async function discard(): Promise<void> {
     const res = await store.confirm(r.id, {
       keep: false,
       caseId: caseId.value,
-      asrText: text.value,
+      asrText: textDirty.value ? text.value : null,
       note: finalNote(),
     });
     if (res.ok) {
