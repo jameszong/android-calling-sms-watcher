@@ -1,0 +1,734 @@
+/**
+ * 通话录音编排服务。
+ *
+ * 责任：
+ *  1. 每设备一路采集（多手机是第一维度，绝不跨设备合并状态）；
+ *  2. 轻量 500ms 通话态轮询把启动延迟压到 ≤0.5s（deviceMonitor 是 3s 轮询，会丢通话开头）；
+ *  3. 封存管线：停止采集 → 修 WAV 头 → 主档 → 双份 sha256 → 入库 → 回填 calls → 入 ASR 队列；
+ *  4. 进程重启恢复、原始件到期清理、可用性自检。
+ *
+ * 两条用真金白银换来的硬规则（docs/通话录音实测记录-2026-09-11.md）：
+ *  - **未 finalized 的记录不得给出可播路径**：未回填长度的 WAV 会被播放器当 0 长度，
+ *    表现为"录了但听不到"，对取证是事故级的；
+ *  - **绝不用 stderr 文字判定录音失败**（scrcpy 缺图标时会打无害 ERROR），
+ *    判据只有：产物是否存在 + RIFF 块链能否解析 + data 是否有字节。
+ */
+import {
+  type CaptureSession,
+  type ProcRunner,
+  type StopResult,
+} from './scrcpyRunner';
+import { repairWav, toMasterWav, wavDurationSec, parseWav } from './wavUtil';
+import { buildRecordingPaths, type RecordingPaths, type ScrcpyResolution } from './paths';
+import { AsrQueue, resolveGating, type AsrProgressEvent } from './asrQueue';
+import { applySettingsDefaults } from '../db/callRecordingService';
+import type { CallAudioSettings, CallRecordingIntegrity, CallRecordingRow } from '../db/types';
+
+export const CALL_STATE = { IDLE: 0, RINGING: 1, OFFHOOK: 2 } as const;
+export type CallState = 0 | 1 | 2 | -1;
+
+/** 看门狗：即使状态机漏了 IDLE 事件，进程也会自己退出（秒） */
+export const CAPTURE_WATCHDOG_SEC = 4 * 3600;
+/** 单路录音的最短可信长度（字节）：低于此认为没录到东西 */
+export const MIN_RECORDING_BYTES = 44 + 1600;
+
+/* ============================ 纯函数（单测覆盖） ============================ */
+
+/**
+ * 解析 `dumpsys telephony.registry` 里的通话态，取**最大值**
+ * （双卡/多通话时每个 subscription 各有一行 mCallState，任一非 0 即为在用）。
+ * 同时容忍 `mCallState=2` 与 `mCallState 2` 两种写法（部分 ROM/版本用空格）。
+ */
+export function parseCallStateMax(dump: string | null | undefined): CallState {
+  if (!dump) return -1;
+  let max = -1;
+  for (const line of dump.split('\n')) {
+    const m = /mCallState\s*[= ]\s*(\d)/.exec(line);
+    if (!m) continue;
+    const v = Number.parseInt(m[1], 10);
+    if (v >= 0 && v <= 2) max = Math.max(max, v);
+  }
+  return max === -1 ? -1 : (max as CallState);
+}
+
+export interface Transition {
+  kind: 'arm' | 'promote' | 'finalize' | 'multiCall' | 'noop';
+  reason?: 'ringing' | 'offhook' | 'idle' | 'disabled' | 'no-change' | 'already-active';
+  why?: string;
+}
+
+/**
+ * 给定「上一次态 → 本次态」与当前是否已有采集路，决定动作。
+ * 来电在 RINGING 就预启动（此时下行本就无声，不浪费内容，却能接住接通瞬间）。
+ */
+export function planTransitions(
+  prev: CallState,
+  next: CallState,
+  opts: { enabled: boolean; hasActive: boolean; preArmed: boolean },
+): Transition {
+  if (!opts.enabled) return { kind: 'noop', reason: 'disabled', why: '功能未开启' };
+  if (next === -1 || next === prev) return { kind: 'noop', reason: 'no-change' };
+  if (next === CALL_STATE.IDLE) {
+    return opts.hasActive ? { kind: 'finalize', reason: 'idle' } : { kind: 'noop', reason: 'no-change' };
+  }
+  if (!opts.hasActive) {
+    return {
+      kind: 'arm',
+      reason: next === CALL_STATE.RINGING ? 'ringing' : 'offhook',
+    };
+  }
+  // 已在录：2 表示预启动后真正接通；再出现 RINGING 说明有第二路（呼叫等待/三方）
+  if (next === CALL_STATE.OFFHOOK && opts.preArmed) return { kind: 'promote' };
+  if (next === CALL_STATE.RINGING) {
+    return { kind: 'multiCall', why: '同一设备出现第二路来电（呼叫等待/三方）' };
+  }
+  return { kind: 'noop', reason: 'already-active' };
+}
+
+/** 由原始字节得到缺尾秒数与“是否真缺”，完全复用 repairWav 的判定（避免两处事实）。
+ *  注意：ffmpeg 用 0xFFFFFFFF 表示“长度待定”，占位值不算缺尾。 */
+export function rawLoss(raw: Buffer): { lostSec: number; truncated: boolean } {
+  try {
+    const r = repairWav(raw);
+    return { lostSec: Math.round(r.lostSec * 10) / 10, truncated: r.truncated };
+  } catch {
+    return { lostSec: 0, truncated: true };
+  }
+}
+
+/** 只有这些状态才允许把文件路径交给 UI 播放 */
+const PLAYABLE_STATUS = new Set(['finalized', 'ready']);
+
+export function isPlayable(row: Pick<CallRecordingRow, 'status' | 'keep_decision' | 'master_path'>): boolean {
+  return PLAYABLE_STATUS.has(row.status) && row.keep_decision !== 0 && !!row.master_path;
+}
+
+/* ============================ 依赖注入面 ============================ */
+
+export interface ActiveInfo {
+  serial: string;
+  recordingId: number;
+  startedAt: number;
+  preArmed: boolean;
+  source: string;
+  outPath: string;
+  conflictSuspect: boolean;
+}
+
+export type CallAudioEvent =
+  | ({ type: 'capturing'; id: number; serial: string; startedAt: number; source: string; conflictSuspect: boolean } & Partial<Record<string, unknown>>)
+  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
+  | { type: 'capture-failed'; id: number | null; serial: string; error: string }
+  | { type: 'unavailable'; serial: string; error: string }
+  | AsrProgressEvent;
+
+export interface CallAudioDbPort {
+  insertCapturing(input: {
+    device_serial: string;
+    device_name?: string | null;
+    phone_number_owner?: string | null;
+    sim_slot?: number | null;
+    number?: string | null;
+    contact_name?: string | null;
+    direction?: string | null;
+    call_start_ms: number;
+    audio_source?: string | null;
+    raw_path?: string | null;
+    tmp_path?: string | null;
+    integrity?: CallRecordingIntegrity | null;
+  }): number;
+  finalizeRecording(
+    id: number,
+    patch: Record<string, unknown>,
+  ): void;
+  getCallRecording(id: number): CallRecordingRow | null;
+  markAbortedOnBoot(): { markedAborted: number; ids: number[] };
+  listAbortedForRepair(): Array<{ id: number; raw_path: string | null; device_serial: string; call_start_ms: number }>;
+  findCallIdNear(args: { device_id?: string | null; number?: string | null; timeLike: string; android_id?: string | null }): number | null;
+  purgeExpiredRaw(): { deletedFiles: number; freedBytes: number };
+}
+
+export interface CallAudioDeps {
+  loadSettings(): Partial<CallAudioSettings>;
+  /** 读设备通话态（真实现：adb dumpsys + parseCallStateMax） */
+  readCallState(serial: string): Promise<CallState>;
+  /** 设备展示信息（名称、本机号码、SIM 槽） */
+  deviceInfo(serial: string): { name: string | null; ownNumber: string | null; simSlot: number | null };
+  resolveExe(cfg: CallAudioSettings): ScrcpyResolution;
+  startCapture(input: {
+    exe: string;
+    serial: string;
+    outPath: string;
+    source: string;
+    maxSeconds?: number;
+    log?: (m: string) => void;
+    runner?: ProcRunner;
+  }): Promise<CaptureSession>;
+  stopCapture(session: CaptureSession, opts?: { gracefulMs?: number; log?: (m: string) => void }): Promise<StopResult>;
+  fs: {
+    readFile(p: string): Buffer;
+    writeFile(p: string, buf: Buffer): void;
+    exists(p: string): boolean;
+    size(p: string): number;
+    rm(p: string): void;
+    mkdir(p: string): void;
+  };
+  sha256(buf: Buffer): string;
+  db: CallAudioDbPort;
+  asr: Pick<AsrQueue, 'enqueue' | 'enqueueNow' | 'start' | 'stop' | 'processingId'>;
+  now(): number;
+  setTimer(ms: number, run: () => void): () => void;
+  log(msg: string): void;
+  emit(ev: CallAudioEvent): void;
+  /** 轮询间隔（单测里可缩短） */
+  pollMs?: number;
+}
+
+export interface StartResult {
+  enabled: boolean;
+  unavailable: string | null;
+  requeuedAsr: number;
+  repairedOnBoot: number;
+  purgedRawFiles: number;
+}
+
+interface ActiveState {
+  session: CaptureSession;
+  recordingId: number;
+  paths: RecordingPaths;
+  preArmed: boolean;
+  startedAt: number;
+  integrity: CallRecordingIntegrity;
+  dir: string;
+  numberHint: string | null;
+}
+
+/* ============================ 服务 ============================ */
+
+export class CallAudioService {
+  private readonly deps: CallAudioDeps;
+  private readonly pollMs: number;
+  private enabled = false;
+  private devices: string[] = [];
+  private lastState = new Map<string, CallState>();
+  private active = new Map<string, ActiveState>();
+  /** 每设备最后一次成功封存的 id，用于话单迟到时补关联 */
+  private lastFinalized = new Map<string, number>();
+  private cancelPoll: (() => void) | null = null;
+  private polling = false;
+  private unavailable: string | null = null;
+  private starting = false;
+  /** 恢复类动作（重排 ASR / 修头 / 清理）一个进程只能跑一次 */
+  private booted = false;
+
+  constructor(deps: CallAudioDeps) {
+    this.deps = deps;
+    this.pollMs = deps.pollMs ?? 500;
+  }
+
+  /* ---------- 生命周期 ---------- */
+
+  /** 主进程启动时调用：恢复残留 → 起轮询（是否真录由 enabled 决定） */
+  async boot(): Promise<StartResult> {
+    if (this.booted || this.starting) {
+      // 已恢复过：只补一次可用性检查，绝不重复跑恢复流程
+      this.unavailable = this.exeCheck();
+      return { enabled: this.enabled, unavailable: this.unavailable, requeuedAsr: 0, repairedOnBoot: 0, purgedRawFiles: 0 };
+    }
+    this.starting = true;
+    this.booted = true;
+    try {
+      const cfg = this.settings();
+      this.enabled = cfg.enabled;
+      const asrRes = this.deps.asr.start();
+      const aborted = this.deps.db.markAbortedOnBoot();
+      if (aborted.markedAborted) {
+        this.deps.log(`启动时发现 ${aborted.markedAborted} 条未封存录音（上次崩溃/退出遗留），尝试修复`);
+      }
+      let repairedOnBoot = 0;
+      for (const row of this.deps.db.listAbortedForRepair()) {
+        if (this.repairRow(row.id, row.raw_path, row.device_serial, row.call_start_ms)) repairedOnBoot++;
+      }
+      const purged = this.deps.db.purgeExpiredRaw();
+      if (this.enabled) this.startPolling();
+      this.unavailable = this.exeCheck();
+      return {
+        enabled: this.enabled,
+        unavailable: this.unavailable,
+        requeuedAsr: asrRes.requeued,
+        repairedOnBoot,
+        purgedRawFiles: purged.deletedFiles,
+      };
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    // 退出前把在录的全部封存，避免留下未 finalize 的文件
+    for (const serial of [...this.active.keys()]) {
+      try {
+        await this.finalize(serial, 'shutdown');
+      } catch (e) {
+        this.deps.log(`退出前封存失败 ${serial}：${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    this.stopPolling();
+    this.deps.asr.stop();
+  }
+
+  async setEnabled(on: boolean): Promise<{ enabled: boolean; unavailable: string | null }> {
+    this.enabled = on;
+    if (on) {
+      this.unavailable = this.exeCheck();
+      if (!this.unavailable) this.startPolling();
+    } else {
+      for (const serial of [...this.active.keys()]) await this.finalize(serial, 'disabled');
+      this.stopPolling();
+    }
+    return { enabled: this.enabled, unavailable: this.unavailable };
+  }
+
+  /** 设备开始/停止监控时由 main.js 通知（多手机：逐台登记） */
+  trackDevice(serial: string): void {
+    if (!this.devices.includes(serial)) this.devices.push(serial);
+    if (this.enabled) this.startPolling();
+  }
+
+  async untrackDevice(serial: string): Promise<void> {
+    this.devices = this.devices.filter((s) => s !== serial);
+    this.lastState.delete(serial);
+    if (this.active.has(serial)) await this.finalize(serial, 'device-gone');
+    if (!this.devices.length) this.stopPolling();
+  }
+
+  /** deviceMonitor 事件的第二路输入：与自轮询互为兜底（幂等，重复事件不会重复起录） */
+  async onCallState(serial: string, state: number, callData?: { number?: string | null; time?: string | null; android_id?: string | null; duration?: string | null; direction?: string | null }): Promise<void> {
+    const s = state === 0 || state === 1 || state === 2 ? (state as CallState) : -1;
+    if (s === -1) return;
+    if (callData?.number) {
+      const a = this.active.get(serial);
+      if (a) a.numberHint = callData.number;
+    }
+    await this.apply(serial, this.lastState.get(serial) ?? -1, s);
+    if (s === CALL_STATE.IDLE) {
+      const row = this.lastFinalized.get(serial);
+      if (row && callData) await this.linkCall(row, { serial, number: callData.number, timeLike: callData.time || '', androidId: callData.android_id, duration: callData.duration, direction: callData.direction });
+    }
+  }
+
+  getState(): {
+    enabled: boolean;
+    unavailable: string | null;
+    devices: string[];
+    active: ActiveInfo[];
+    asrProcessingId: number | null;
+    gating: { allowed: boolean; reason: string };
+  } {
+    const cfg = this.settings();
+    return {
+      enabled: this.enabled,
+      unavailable: this.unavailable,
+      devices: [...this.devices],
+      active: [...this.active.values()].map((a) => ({
+        serial: a.session.serial,
+        recordingId: a.recordingId,
+        startedAt: a.startedAt,
+        preArmed: a.preArmed,
+        source: a.session.source,
+        outPath: a.paths.masterPath,
+        conflictSuspect: !!a.session.conflictSuspect,
+      })),
+      asrProcessingId: this.deps.asr.processingId,
+      gating: resolveGating(cfg),
+    };
+  }
+
+  /** 只有已封存且未丢弃的记录才返回路径（未 finalize 一律 null） */
+  playablePath(id: number): string | null {
+    const row = this.deps.db.getCallRecording(id);
+    if (!row) return null;
+    return isPlayable(row) ? (row.master_path as string) : null;
+  }
+
+  /* ---------- 轮询 ---------- */
+
+  private startPolling(): void {
+    if (this.cancelPoll) return;
+    this.cancelPoll = this.deps.setTimer(this.pollMs, () => {
+      void this.tick();
+    });
+  }
+
+  private stopPolling(): void {
+    if (this.cancelPoll) this.cancelPoll();
+    this.cancelPoll = null;
+  }
+
+  private async tick(): Promise<void> {
+    this.cancelPoll = null;
+    if (!this.enabled || !this.devices.length) return;
+    if (this.polling) {
+      this.startPolling();
+      return;
+    }
+    this.polling = true;
+    try {
+      for (const serial of this.devices) {
+        const st = await this.deps.readCallState(serial);
+        if (st === -1) continue;
+        const prev = this.lastState.get(serial);
+        if (prev === undefined) {
+          // 首帧只记基线；但若一上来就在通话中，仍要立刻起录（否则整通漏录）
+          this.lastState.set(serial, st);
+          if (st !== CALL_STATE.IDLE) await this.apply(serial, -1, st);
+          continue;
+        }
+        if (st === prev) continue; // 同态不动作，避免重复起录
+        this.lastState.set(serial, st);
+        await this.apply(serial, prev, st);
+      }
+    } catch (e) {
+      this.deps.log(`通话态轮询异常：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      this.polling = false;
+      this.startPolling();
+    }
+  }
+
+  /* ---------- 状态机落地 ---------- */
+
+  private async apply(serial: string, prev: CallState, next: CallState): Promise<void> {
+    const a = this.active.get(serial);
+    const t = planTransitions(prev, next, {
+      enabled: this.enabled,
+      hasActive: !!a,
+      preArmed: !!a?.preArmed,
+    });
+    switch (t.kind) {
+      case 'arm':
+        await this.arm(serial, t.reason === 'ringing');
+        break;
+      case 'promote':
+        if (a) {
+          a.preArmed = false;
+          this.deps.log(`预启动采集转正：${serial} 已接通`);
+        }
+        break;
+      case 'multiCall':
+        if (a) {
+          a.integrity.multiCall = true;
+          this.deps.db.finalizeRecording(a.recordingId, { integrity: { multiCall: true }, truncated: true });
+          this.deps.log(`检测到第二路通话，已标记 multiCall：${serial}`);
+        }
+        break;
+      case 'finalize':
+        await this.finalize(serial, 'idle');
+        break;
+      default:
+        break;
+    }
+  }
+
+  private settings(): CallAudioSettings {
+    return applySettingsDefaults(this.deps.loadSettings() ?? {});
+  }
+
+  private exeCheck(): string | null {
+    const cfg = this.settings();
+    const res = this.deps.resolveExe(cfg);
+    return res.exe ? null : `未找到 scrcpy，通话录音不可用。已尝试：${res.tried.join('；')}`;
+  }
+
+  private async arm(serial: string, preArm: boolean): Promise<void> {
+    if (this.active.has(serial)) return;
+    const cfg = this.settings();
+    const res = this.deps.resolveExe(cfg);
+    if (!res.exe) {
+      this.unavailable = `未找到 scrcpy（已尝试：${res.tried.join('；')}）`;
+      this.deps.emit({ type: 'unavailable', serial, error: this.unavailable });
+      return;
+    }
+    const info = this.deps.deviceInfo(serial);
+    const startMs = this.deps.now();
+    const paths = buildRecordingPaths(cfg.dir || '.', info.name ?? serial, {
+      number: null,
+      direction: preArm ? 'in' : 'out',
+      startMs,
+    }, (p) => this.deps.fs.exists(p));
+    this.deps.fs.mkdir(paths.dir);
+    const id = this.deps.db.insertCapturing({
+      device_serial: serial,
+      device_name: info.name,
+      phone_number_owner: info.ownNumber,
+      sim_slot: info.simSlot,
+      call_start_ms: startMs,
+      audio_source: cfg.source,
+      raw_path: paths.rawPath,
+      tmp_path: paths.tmpPath,
+      integrity: { conflictSuspect: false },
+    });
+    try {
+      const session = await this.deps.startCapture({
+        exe: res.exe,
+        serial,
+        outPath: paths.tmpPath,
+        source: cfg.source,
+        maxSeconds: CAPTURE_WATCHDOG_SEC,
+        log: (m) => this.deps.log(m),
+      });
+      this.active.set(serial, {
+        session,
+        recordingId: id,
+        paths,
+        preArmed: preArm,
+        startedAt: startMs,
+        integrity: { conflictSuspect: session.conflictSuspect },
+        dir: paths.dir,
+        numberHint: null,
+      });
+      if (session.conflictSuspect) {
+        this.deps.db.finalizeRecording(id, { integrity: { conflictSuspect: true } });
+        this.deps.log(`⚠ 检测到外部 scrcpy 会话，本路音频可能被并发捕获策略静音：${serial}`);
+      }
+      this.deps.emit({
+        type: 'capturing',
+        id,
+        serial,
+        startedAt: startMs,
+        source: session.source,
+        conflictSuspect: !!session.conflictSuspect,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.deps.db.finalizeRecording(id, { status: 'failed', integrity: { error: msg } });
+      this.deps.emit({ type: 'capture-failed', id, serial, error: msg });
+      this.deps.log(`起录失败 ${serial}：${msg}`);
+    }
+  }
+
+  /** 停止 + 封存。fileMissing/不可解析都按失败处理，但绝不"假装成功" */
+  async finalize(serial: string, reason: string): Promise<CallRecordingRow | null> {
+    const a = this.active.get(serial);
+    if (!a) return null;
+    this.active.delete(serial);
+    let stop: StopResult | null = null;
+    try {
+      stop = await this.deps.stopCapture(a.session, { log: (m) => this.deps.log(m) });
+    } catch (e) {
+      this.deps.log(`停止采集异常 ${serial}：${e instanceof Error ? e.message : String(e)}`);
+    }
+    const endMs = this.deps.now();
+    const cfg = this.settings();
+
+    // 产物可用性一律走注入的 fs（不得直接读真实磁盘：既是测试需求，
+    // 也因为 scrcpy 的 stderr 有无害 ERROR 行，判据只能是字节与可解析性）
+    const present = this.deps.fs.exists(a.paths.tmpPath);
+    const size = present ? this.deps.fs.size(a.paths.tmpPath) : 0;
+    if (!present || size < MIN_RECORDING_BYTES) {
+      const msg = size === 0 ? '采集产物为空' : `采集产物过小（${size}B），未录到有效音频`;
+      this.deps.db.finalizeRecording(a.recordingId, {
+        status: 'failed',
+        call_end_ms: endMs,
+        captured_sec: 0,
+        truncated: true,
+        integrity: { ...a.integrity, ungracefulStop: !stop?.graceful, error: msg },
+      });
+      this.deps.emit({ type: 'capture-failed', id: a.recordingId, serial, error: msg });
+      return this.deps.db.getCallRecording(a.recordingId);
+    }
+
+    try {
+      const rawBuf = this.deps.fs.readFile(a.paths.tmpPath);
+      const loss = rawLoss(rawBuf);
+      const repaired = repairWav(rawBuf);
+      this.deps.fs.writeFile(a.paths.rawPath, repaired.buffer);
+      const master = toMasterWav(rawBuf);
+      this.deps.fs.writeFile(a.paths.masterPath, master.buffer);
+      try {
+        this.deps.fs.rm(a.paths.tmpPath);
+      } catch {
+        /* 临时文件删不掉不影响证据 */
+      }
+      const integrity: CallRecordingIntegrity = {
+        ...a.integrity,
+        ungracefulStop: !stop?.graceful,
+        repaired: !!repaired.repaired,
+        lostSec: loss.lostSec || undefined,
+      };
+      const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall;
+      this.deps.db.finalizeRecording(a.recordingId, {
+        status: 'finalized',
+        call_end_ms: endMs,
+        captured_sec: Math.round(master.durationSec * 10) / 10,
+        raw_path: a.paths.rawPath,
+        raw_size: this.deps.fs.size(a.paths.rawPath),
+        raw_sha256: this.deps.sha256(repaired.buffer),
+        master_path: a.paths.masterPath,
+        master_size: this.deps.fs.size(a.paths.masterPath),
+        master_sha256: this.deps.sha256(master.buffer),
+        raw_expires_ms: cfg.rawKeepDays > 0 ? endMs + cfg.rawKeepDays * 86_400_000 : endMs,
+        sample_rate: master.sampleRate,
+        channels: master.channels,
+        truncated,
+        integrity,
+        asr_status: resolveGating(cfg).allowed ? 'queued' : 'skipped',
+      });
+      this.lastFinalized.set(serial, a.recordingId);
+      this.deps.asr.enqueue(a.recordingId);
+      this.deps.emit({
+        type: 'finalized',
+        id: a.recordingId,
+        serial,
+        masterPath: a.paths.masterPath,
+        capturedSec: master.durationSec,
+        truncated,
+      });
+      this.deps.log(`已封存 ${a.paths.masterPath}（${master.durationSec.toFixed(1)}s，${reason}）`);
+      return this.deps.db.getCallRecording(a.recordingId);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.deps.db.finalizeRecording(a.recordingId, {
+        status: 'failed',
+        call_end_ms: endMs,
+        truncated: true,
+        integrity: { ...a.integrity, error: `封存失败：${msg}` },
+      });
+      this.deps.emit({ type: 'capture-failed', id: a.recordingId, serial, error: msg });
+      return this.deps.db.getCallRecording(a.recordingId);
+    }
+  }
+
+  /**
+   * 把录音挂到正确的话单上并回填 calls.recording_file。
+   * 话单由 deviceMonitor 在 IDLE 后异步拉取，所以这一步可能要等几百毫秒，
+   * 拿不到就不关联——**绝不猜一个塞进去**（多设备同号码时猜错会把证据挂到别人的案件上）。
+   */
+  async linkCall(
+    id: number,
+    args: { serial: string; number?: string | null; timeLike?: string | null; androidId?: string | null; duration?: string | null; direction?: string | null },
+  ): Promise<boolean> {
+    const row = this.deps.db.getCallRecording(id);
+    if (!row) return false;
+    if (row.call_id) return true;
+    const callId = this.deps.db.findCallIdNear({
+      device_id: args.serial,
+      number: args.number ?? row.number,
+      timeLike: args.timeLike || '',
+      android_id: args.androidId ?? null,
+    });
+    if (!callId) return false;
+    this.deps.db.finalizeRecording(id, {
+      call_id: callId,
+      bill_duration_sec: parseDurationToSec(args.duration),
+      direction: args.direction ?? row.direction,
+      number: args.number ?? row.number,
+      master_path: row.master_path,
+    });
+    return true;
+  }
+
+  /** 启动恢复：把 aborted 行的 WAV 头修好并重建主档，成功则升级为可播 */
+  private repairRow(id: number, storedPath: string | null, serial: string, startMs: number): boolean {
+    try {
+      const row = this.deps.db.getCallRecording(id);
+      const cand = [storedPath, row?.raw_path].filter((p): p is string => !!p);
+      // 原始件是 .raw.wav；崩溃时可能还停在 .capturing.wav
+      const tmpLike = cand.map((p) => p.replace(/\.raw\.wav$/, '.capturing.wav'));
+      const found = [...cand, ...tmpLike].find((p) => this.deps.fs.exists(p));
+      if (!found) return false;
+      const rawBuf = this.deps.fs.readFile(found);
+      if (rawBuf.length < MIN_RECORDING_BYTES) return false;
+      const info = parseWav(rawBuf);
+      if (info.dataUsable <= 0) return false;
+      const repaired = repairWav(rawBuf);
+      const rawPath = repaired.buffer === rawBuf ? found : found.replace(/\.capturing\.wav$/, '.raw.wav');
+      if (rawPath !== found) this.deps.fs.writeFile(rawPath, repaired.buffer);
+      const master = toMasterWav(rawBuf);
+      const masterPath = rawPath.replace(/\.raw\.wav$/, '.wav');
+      this.deps.fs.writeFile(masterPath, master.buffer);
+      this.deps.db.finalizeRecording(id, {
+        status: 'finalized',
+        raw_path: rawPath,
+        raw_size: this.deps.fs.size(rawPath),
+        raw_sha256: this.deps.sha256(repaired.buffer),
+        master_path: masterPath,
+        master_size: this.deps.fs.size(masterPath),
+        master_sha256: this.deps.sha256(master.buffer),
+        captured_sec: Math.round(master.durationSec * 10) / 10,
+        sample_rate: master.sampleRate,
+        channels: master.channels,
+        integrity: { repaired: true },
+        asr_status: resolveGating(this.settings()).allowed ? 'queued' : 'skipped',
+      });
+      this.deps.log(`启动恢复：#${id}（${serial} @${startMs}）已修头升级为可播`);
+      this.deps.asr.enqueue(id);
+      return true;
+    } catch (e) {
+      this.deps.log(`启动恢复 #${id} 失败：${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  }
+
+  /** 可用性自检：录 N 秒并回报字节/时长（通话源在无通话时注定静音，属预期） */
+  async testCapture(args: { serial: string; seconds?: number; source?: string }): Promise<{
+    ok: boolean;
+    bytes: number;
+    durationSec: number;
+    silent: boolean;
+    error: string | null;
+    conflictSuspect: boolean;
+  }> {
+    const cfg = this.settings();
+    const source = args.source || cfg.source;
+    const res = this.deps.resolveExe(cfg);
+    if (!res.exe) return { ok: false, bytes: 0, durationSec: 0, silent: true, conflictSuspect: false, error: `未找到 scrcpy（${res.tried.join('；')}）` };
+    const secs = Math.max(1, Math.min(30, args.seconds ?? 5));
+    const probePath = `${cfg.dir || '.'}${/[\\/]$/.test(cfg.dir || '') ? '' : '/'}` + `_selftest_${this.deps.now()}.wav`;
+    this.deps.fs.mkdir(probePath.replace(/[\\/][^\\/]+$/, ''));
+    let session: CaptureSession | null = null;
+    try {
+      session = await this.deps.startCapture({ exe: res.exe, serial: args.serial, outPath: probePath, source, maxSeconds: secs + 20, log: (m) => this.deps.log(m) });
+      await new Promise((r) => this.deps.setTimer(secs * 1000, () => r(undefined)));
+      await this.deps.stopCapture(session, { log: (m) => this.deps.log(m) });
+      const buf = this.deps.fs.readFile(probePath);
+      const durationSec = wavDurationSec(buf);
+      const bytes = this.deps.fs.size(probePath);
+      try {
+        this.deps.fs.rm(probePath);
+      } catch {
+        /* ignore */
+      }
+      return {
+        ok: true,
+        bytes,
+        durationSec,
+        // 电话通话源在没电话时静音是正常的，不算失败
+        silent: bytes < MIN_RECORDING_BYTES || durationSec <= 0.2,
+        conflictSuspect: !!session.conflictSuspect,
+        error: null,
+      };
+    } catch (e) {
+      if (session) {
+        try {
+          await this.deps.stopCapture(session);
+        } catch {
+          /* ignore */
+        }
+      }
+      return { ok: false, bytes: 0, durationSec: 0, silent: true, conflictSuspect: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+}
+
+/** `2:31` / `151` / `0:00:15` → 秒；解析不了返回 null（绝不猜 0） */
+export function parseDurationToSec(s: string | null | undefined): number | null {
+  if (s === null || s === undefined) return null;
+  const t = String(s).trim();
+  if (!t) return null;
+  if (/^\d+$/.test(t)) return Number.parseInt(t, 10);
+  const parts = t.split(':').map((p) => Number.parseInt(p, 10));
+  if (parts.some((n) => !Number.isFinite(n))) return null;
+  return parts.reduce((acc, n) => acc * 60 + n, 0);
+}
+

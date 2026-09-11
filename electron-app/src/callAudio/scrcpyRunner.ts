@@ -415,6 +415,31 @@ export function registerChild(pid: number, child: import('node:child_process').C
   child.once('close', () => liveChildren.delete(pid));
 }
 
+/**
+ * 兵底：强制收尾本工具自己 spawn 的全部采集子进程（App 退出 / 异常恢复用）。
+ *
+ * 只碰登记表里的 PID——绝不按进程名批量杀，那会误伤用户自己开的 scrcpy 镜像
+ * （任务书 §2.3 铁律）。返回实际发出信号的个数。
+ */
+export function killAllLiveChildren(): number {
+  let n = 0;
+  for (const [pid, child] of [...liveChildren.entries()]) {
+    try {
+      child.kill('SIGKILL');
+      n += 1;
+    } catch {
+      /* 已退出 */
+    }
+    liveChildren.delete(pid);
+  }
+  return n;
+}
+
+/** 当前存活的本工具采集子进程数（状态上报 / 单测断言用） */
+export function liveChildCount(): number {
+  return liveChildren.size;
+}
+
 /** 采集产物的可用性判定：至少有这么多字节才认为"确实录到了东西"（0.5 秒 16k 立体声 ≈ 88KB） */
 export const MIN_MEANINGFUL_BYTES = 44 + 8000;
 

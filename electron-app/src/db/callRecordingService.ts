@@ -20,6 +20,7 @@ import type {
   CallRecordingRow,
   CallRecordingStats,
   CallRecordingStatus,
+  CallAudioSettingsView,
   StorageStats,
 } from './types';
 
@@ -535,6 +536,59 @@ export function promoteToFinalized(id: number, patch: FinalizeInput, dbPath?: st
   finalizeRecording(id, { ...patch, status: patch.status ?? 'finalized' }, dbPath);
 }
 
+/** 启动恢复需要：“被标为 aborted 且文件可能还在”的行 */
+export function listAbortedForRepair(
+  dbPath?: string,
+): Array<{ id: number; raw_path: string | null; device_serial: string; call_start_ms: number }> {
+  return withDb(
+    (db) =>
+      db
+        .prepare(
+          `SELECT id, raw_path, device_serial, call_start_ms FROM call_recordings
+            WHERE status = 'aborted' ORDER BY call_start_ms ASC LIMIT 200`,
+        )
+        .all() as Array<{ id: number; raw_path: string | null; device_serial: string; call_start_ms: number }>,
+    dbPath,
+  );
+}
+
+/**
+ * 进程重启恢复：上一次进程死掉时，任务会永久停在 `running`，
+ * 而 `pendingAsrIds` 不拉 running → 必须显式回到 queued，否则该录音再也不会被转写。
+ * 只动“开始得早于 maxAgeMs 之前”的 running，避免抢掉当前进程正在跑的。
+ */
+export function requeueStaleAsr(maxAgeMs = 10 * 60_000, dbPath?: string): number {
+  return withDb((db) => {
+    const cutoff = Date.now() - Math.max(0, maxAgeMs);
+    const info = db
+      .prepare(
+        `UPDATE call_recordings
+            SET asr_status = 'queued',
+                asr_next_retry_ms = NULL,
+                updated_at = ?
+          WHERE asr_status = 'running'
+            AND (asr_requested_at IS NULL OR asr_requested_at <= ?)`,
+      )
+      .run(NOW(), cutoff);
+    return info.changes;
+  }, dbPath);
+}
+
+/** 是否存在“退避等待中”的转写任务（供队列自驱动重泵） */
+export function hasDeferredAsr(dbPath?: string): boolean {
+  return withDb(
+    (db) =>
+      !!db
+        .prepare(
+          `SELECT 1 AS x FROM call_recordings
+            WHERE asr_status = 'queued' AND asr_next_retry_ms IS NOT NULL AND asr_next_retry_ms > ?
+            LIMIT 1`,
+        )
+        .get(Date.now()),
+    dbPath,
+  );
+}
+
 /** 物理删除一条记录及其两个文件路径（保留 sha256 于返回值，便于日志/审计） */
 export function deleteCallRecording(
   id: number,
@@ -598,7 +652,7 @@ export function findCallIdNear(
   }, dbPath);
 }
 
-/** 供 service 层读取设置快照（真正的 KV 读写在 database.js） */
+/** 设置快照的默认值填充（真正的 KV 读写见下方 readCallAudioSettings） */
 export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioSettings {
   return {
     enabled: s.enabled ?? false,
@@ -616,6 +670,103 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
     warnOnConflict: s.warnOnConflict ?? true,
     pauseMirrorHint: s.pauseMirrorHint ?? true,
   };
+}
+
+/* ============================ 设置 KV（callAudio.* 前缀） ============================ */
+
+/**
+ * 设置的真正读写就在本模块直接走 `settings` 表，**不反向 import database.js**：
+ * 1. `src/*.js` 不在 tsconfig.include 里，TS 引入拿不到类型；
+ * 2. 与本文件已有约定一致（回填 calls.recording_file 也是直接写 SQL）；
+ * 3. 避开 database.js ⇄ 本模块的循环依赖。
+ * KV 统一用 `callAudio.` 前缀；布尔存 '1'/'0'，数字存字符串，读时逐键转型。
+ */
+export const SETTINGS_PREFIX = 'callAudio.';
+
+const SETTINGS_BOOL_KEYS = ['enabled', 'asrEnabled', 'warnOnConflict', 'pauseMirrorHint'] as const;
+const SETTINGS_NUM_KEYS = ['rawKeepDays', 'asrMaxSec'] as const;
+const SETTINGS_STR_KEYS = [
+  'source',
+  'dir',
+  'scrcpyPath',
+  'asrApiKey',
+  'asrBase',
+  'asrModel',
+  'asrLanguage',
+  'asrConsentAt',
+] as const;
+
+/** 读取全部 callAudio.* 设置（缺失的键不出现，交由 applySettingsDefaults 兜底） */
+export function readCallAudioSettings(): Partial<CallAudioSettings> {
+  return withDb((db) => {
+    const rows = db
+      .prepare('SELECT key, value FROM settings WHERE key LIKE ?')
+      .all(`${SETTINGS_PREFIX}%`) as Array<{ key: string; value: string | null }>;
+    const out: Record<string, unknown> = {};
+    for (const r of rows) {
+      const k = r.key.slice(SETTINGS_PREFIX.length);
+      const v = r.value ?? '';
+      if ((SETTINGS_BOOL_KEYS as readonly string[]).includes(k)) out[k] = v === '1' || v === 'true';
+      else if ((SETTINGS_NUM_KEYS as readonly string[]).includes(k)) out[k] = Number(v);
+      else if ((SETTINGS_STR_KEYS as readonly string[]).includes(k)) out[k] = v;
+      // 未知键丢弃：宁可用默认值，也不让脏数据进类型化对象
+    }
+    return out as Partial<CallAudioSettings>;
+  });
+}
+
+/** 写入设置（只接受已知键；undefined 跳过，空字符串照写以便“清空”） */
+export function writeCallAudioSettings(patch: Partial<CallAudioSettings>): Partial<CallAudioSettings> {
+  withDb((db) => {
+    const upsert = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      const known =
+        (SETTINGS_BOOL_KEYS as readonly string[]).includes(k) ||
+        (SETTINGS_NUM_KEYS as readonly string[]).includes(k) ||
+        (SETTINGS_STR_KEYS as readonly string[]).includes(k);
+      if (!known) continue;
+      const stored = typeof v === 'boolean' ? (v ? '1' : '0') : String(v ?? '');
+      upsert.run(`${SETTINGS_PREFIX}${k}`, stored);
+    }
+  });
+  return readCallAudioSettings();
+}
+
+/**
+ * 对外回显视图：**明文 key 不得穿过 IPC**，只回后 4 位与“是否已配”。
+ * 这是架构宪法第 4 条（密钥只来自设置）在展示层的延伸约束。
+ */
+export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettingsView {
+  const cfg = applySettingsDefaults(s);
+  const key = cfg.asrApiKey.trim();
+  return {
+    enabled: cfg.enabled,
+    source: cfg.source,
+    dir: cfg.dir,
+    rawKeepDays: cfg.rawKeepDays,
+    scrcpyPath: cfg.scrcpyPath,
+    asrEnabled: cfg.asrEnabled,
+    asrBase: cfg.asrBase,
+    asrModel: cfg.asrModel,
+    asrLanguage: cfg.asrLanguage,
+    asrMaxSec: cfg.asrMaxSec,
+    asrConsentAt: cfg.asrConsentAt,
+    warnOnConflict: cfg.warnOnConflict,
+    pauseMirrorHint: cfg.pauseMirrorHint,
+    asrApiKeyMasked: key ? `••••${key.slice(-4)}` : '',
+    asrKeyConfigured: key.length > 0,
+  };
+}
+
+/** 设备展示信息（device_names 表；本手机号码由主进程从 adb 缓存后注入） */
+export function getDeviceDisplayName(serial: string): string | null {
+  return withDb((db) => {
+    const row = db.prepare('SELECT display_name FROM device_names WHERE serial = ?').get(serial) as
+      | { display_name: string | null }
+      | undefined;
+    return row?.display_name ?? null;
+  });
 }
 
 export type { AsrStatus, CallRecordingRow, CallRecordingStatus };

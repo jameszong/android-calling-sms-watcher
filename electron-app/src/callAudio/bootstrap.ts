@@ -1,0 +1,393 @@
+/**
+ * 通话录音 · 接线层（production wiring）。
+ *
+ * 职责：把 `callAudioService` / `asrQueue` 的注入端口接上真实实现（adb、fs、crypto、
+ * scrcpy、SQLite），让 `main.js` 只做「注册 IPC + 转发生命周期」，不在主进程入口堆业务
+ * 逻辑（CLAUDE.md 第 5 条）。
+ *
+ * 为什么这里不 import database.js / adb.js：
+ *  - `src/*.js` 不在 tsconfig.include 内，TS 侧拿不到类型；
+ *  - 与 `src/db/callRecordingService.ts` 既有约定一致：需要跨层时用 connection.ts 的
+ *    短连接直连同一个 SQLite 文件，而不是反向 import，避免循环依赖。
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { app, BrowserWindow, shell } from 'electron';
+
+import { CallAudioService, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
+import { AsrQueue, createDefaultAsrPorts, type AsrQueueDeps } from './asrQueue';
+import { resolveScrcpy, type ScrcpyResolution } from './paths';
+import { startCapture, stopCapture, killAllLiveChildren } from './scrcpyRunner';
+import type { AsrParsed } from './mimoAsr';
+import {
+  applySettingsDefaults,
+  assignCase,
+  confirmCallRecording,
+  deleteCallRecording,
+  finalizeRecording,
+  findCallIdNear,
+  getCallRecording,
+  getDeviceDisplayName,
+  hasDeferredAsr,
+  insertCapturing,
+  listAbortedForRepair,
+  listCallRecordings,
+  markAbortedOnBoot,
+  pendingAsrIds,
+  purgeExpiredRaw,
+  readCallAudioSettings,
+  requeueStaleAsr,
+  statsCallRecordings,
+  storageStats,
+  toSettingsView,
+  updateAsr,
+  writeCallAudioSettings,
+  type AsrPatch,
+  type FinalizeInput,
+} from '../db/callRecordingService';
+import type { CallAudioSettings, CallAudioSettingsView, CallRecordingListOptions } from '../db/types';
+
+/** main.js 注入的一行式适配器（纯转发，不含逻辑） */
+export interface HostAdapters {
+  deviceName?(serial: string): string | null;
+  /** 本机号码：拿不到不报错，UI 显示为空 */
+  ownNumber?(serial: string): Promise<string | null>;
+}
+
+/** 录音根目录缺省值：settings.dir 为空时落 userData/通话录音 */
+export function defaultRecordingRoot(): string {
+  return path.join(app.getPath('userData'), '通话录音');
+}
+
+/**
+ * 设置快照。
+ * ⚠ 必须在这里补 dir 默认值：`callAudioService` 用 `cfg.dir || '.'` 决定落盘目录，
+ * 而 KV 里 dir 的默认值是空串 —— 不补就会把录音写进进程工作目录（安装目录，
+ * 通常无写权限且卸载即丢），所以默认值在本层落地而不是 KV 层。
+ */
+export function loadSettingsResolved(): CallAudioSettings {
+  const cfg = applySettingsDefaults(readCallAudioSettings());
+  if (!cfg.dir.trim()) cfg.dir = defaultRecordingRoot();
+  return cfg;
+}
+
+const ownNumberCache = new Map<string, string | null>();
+
+/** 一次 adb 调用：不继承 shell、超时强杀、超大输出截断 */
+function adbShell(serial: string, args: string[], timeoutMs = 6000): Promise<{ code: number; stdout: string }> {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn('adb', ['-s', serial, ...args], { windowsHide: true });
+    } catch {
+      resolve({ code: -1, stdout: '' });
+      return;
+    }
+    let out = '';
+    let settled = false;
+    const done = (code: number): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout: out });
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* 已退出 */
+      }
+      done(-1);
+    }, timeoutMs);
+    child.stdout?.on('data', (c: Buffer) => {
+      out += c.toString('utf8');
+      if (out.length > 2_000_000) done(0);
+    });
+    child.on('error', () => done(-1));
+    child.on('close', (code) => done(code ?? 0));
+  });
+}
+
+function sendToAll(channel: string, payload: unknown): void {
+  for (const w of BrowserWindow.getAllWindows()) {
+    try {
+      if (!w.isDestroyed()) w.webContents.send(channel, payload);
+    } catch {
+      /* 窗口正在关闭 */
+    }
+  }
+}
+
+let service: CallAudioService | null = null;
+let queue: AsrQueue | null = null;
+
+function buildAsrQueue(): AsrQueue {
+  const ports = createDefaultAsrPorts({
+    loadSettings: () => loadSettingsResolved(),
+    updateAsr: (id: number, patch: AsrPatch) => updateAsr(id, patch),
+    onEvent: (ev) => sendToAll('call-recording-event', ev),
+    log: (msg) => console.log(`[CallASR] ${msg}`),
+  });
+  const deps: AsrQueueDeps = {
+    ...ports,
+    pendingIds: (limit) => pendingAsrIds(limit),
+    loadJob: (id) => {
+      const r = getCallRecording(id);
+      if (!r) return null;
+      return { id: r.id, master_path: r.master_path, asr_attempts: r.asr_attempts, status: r.status };
+    },
+    requeueStale: (maxAgeMs) => requeueStaleAsr(maxAgeMs),
+    hasDeferred: () => hasDeferredAsr(),
+    // 定时器 unref：否则退出时会被自己的退避计时器拖住
+    setTimer: (ms, run) => {
+      const t = setTimeout(run, ms);
+      t.unref?.();
+      return () => clearTimeout(t);
+    },
+  };
+  return new AsrQueue(deps, { limit: 20 });
+}
+
+function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
+  return {
+    loadSettings: () => loadSettingsResolved(),
+    async readCallState(serial: string): Promise<CallState> {
+      const { code, stdout } = await adbShell(serial, ['shell', 'dumpsys', 'telephony.registry']);
+      if (code !== 0 || !stdout) return -1;
+      // 与 deviceMonitor.checkCallState 同源：双卡时任一 subscription 非 0 即为在用
+      const re = /mCallState\s*[= ]\s*(\d)/g;
+      let max: CallState = -1;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(stdout)) !== null) {
+        const n = Number(m[1]);
+        if (n === 0 || n === 1 || n === 2) max = max === -1 ? (n as CallState) : ((Math.max(max, n) as CallState));
+      }
+      return max;
+    },
+    deviceInfo(serial: string) {
+      return {
+        name: host.deviceName ? host.deviceName(serial) : getDeviceDisplayName(serial),
+        ownNumber: ownNumberCache.get(serial) ?? null,
+        // SIM 槽位与 subId 的映射在不同 ROM 上不一致，误判会把同一人的通话拆成两条
+        // 线索 → 宁可留空，UI 显示「未知」。
+        simSlot: null,
+      };
+    },
+    resolveExe(cfg: CallAudioSettings): ScrcpyResolution {
+      return resolveScrcpy({
+        configuredPath: cfg.scrcpyPath,
+        resourcesPath: process.resourcesPath,
+        appRoot: app.getAppPath(),
+        exists: (p) => fs.existsSync(p),
+      });
+    },
+    startCapture: (input) => startCapture(input),
+    stopCapture: (session, opts) => stopCapture(session, opts),
+    fs: {
+      readFile: (p) => fs.readFileSync(p),
+      writeFile: (p, buf) => {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, buf);
+      },
+      exists: (p) => fs.existsSync(p),
+      size: (p) => {
+        try {
+          return fs.statSync(p).size;
+        } catch {
+          return 0;
+        }
+      },
+      rm: (p) => {
+        try {
+          fs.rmSync(p, { force: true });
+        } catch {
+          /* 交给调用方计数 */
+        }
+      },
+      mkdir: (p) => fs.mkdirSync(p, { recursive: true }),
+    },
+    sha256: (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('hex'),
+    db: {
+      insertCapturing: (input) => insertCapturing(input),
+      // 端口签名是 Record<string, unknown>，DB 层要 FinalizeInput：由服务内部构造，字段集固定
+      finalizeRecording: (id, patch) => finalizeRecording(id, patch as FinalizeInput),
+      getCallRecording: (id) => getCallRecording(id),
+      markAbortedOnBoot: () => markAbortedOnBoot(),
+      listAbortedForRepair: () => listAbortedForRepair(),
+      findCallIdNear: (args) => findCallIdNear(args),
+      purgeExpiredRaw: () => purgeExpiredRaw(),
+    },
+    asr,
+    now: () => Date.now(),
+    setTimer: (ms, run) => {
+      const t = setTimeout(() => {
+        t.unref?.();
+        run();
+      }, ms);
+      return () => clearTimeout(t);
+    },
+    log: (msg) => console.log(`[CallAudio] ${msg}`),
+    emit: (ev) => sendToAll('call-recording-event', ev),
+    pollMs: 500,
+  };
+}
+
+/** 单例：主进程只持一个 service（内部按 serial 分设备，多手机互不串号） */
+export function getCallAudio(host: HostAdapters = {}): CallAudioService {
+  if (service) return service;
+  queue = buildAsrQueue();
+  service = new CallAudioService(buildDeps(host, queue));
+  return service;
+}
+
+/** 启动：boot 内部已做「遗留 ASR 恢复 + 未封存录音修头 + 过期原始件清理」 */
+export async function bootCallAudio(host: HostAdapters = {}): Promise<StartResult> {
+  return getCallAudio(host).boot();
+}
+
+/** 退出：停轮询与队列 → 封存所有在录 → 兜底杀掉仍活着的子进程 */
+export async function shutdownCallAudio(): Promise<{ activeFinalized: number; killed: number }> {
+  let activeFinalized = 0;
+  if (service) {
+    activeFinalized = service.getState().active.length;
+    await service.shutdown();
+  }
+  const killed = killAllLiveChildren();
+  return { activeFinalized, killed };
+}
+
+/** 设备接入时缓存本机号码（失败不影响录音，只影响 UI 显示） */
+export function primeOwnNumber(serial: string, host: HostAdapters): void {
+  if (!host.ownNumber) return;
+  void host
+    .ownNumber(serial)
+    .then((n) => ownNumberCache.set(serial, n || null))
+    .catch(() => ownNumberCache.set(serial, null));
+}
+
+/* ============================ IPC 用的薄封装 ============================ */
+
+export interface CallAudioStateView {
+  enabled: boolean;
+  unavailable: string | null;
+  devices: string[];
+  active: ReturnType<CallAudioService['getState']>['active'];
+  asrProcessingId: number | null;
+  gating: { allowed: boolean; reason: string };
+  settings: CallAudioSettingsView;
+  /** 当前生效的录音根目录（UI 要告诉用户文件落在哪） */
+  root: string;
+}
+
+export function callAudioState(host: HostAdapters = {}): CallAudioStateView {
+  const svc = getCallAudio(host);
+  const cfg = loadSettingsResolved();
+  return { ...svc.getState(), settings: toSettingsView(cfg), root: cfg.dir };
+}
+
+export function callAudioList(opts: Partial<CallRecordingListOptions> = {}) {
+  return listCallRecordings(opts as CallRecordingListOptions);
+}
+
+/**
+ * 取单条 + 可播放性。
+ * `playablePath` 是事故级门禁：未 finalize 的 WAV 播放器会「不报错也不发声」，
+ * 所以这里宁可不给路径，也不能把半成品交给 <audio>。
+ */
+export function callAudioGet(id: number) {
+  const row = getCallRecording(id);
+  if (!row) return { row: null, playable: false, path: null };
+  const p = getCallAudio().playablePath(id);
+  return { row, playable: p !== null, path: p };
+}
+
+export function callAudioConfirm(
+  id: number,
+  input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null },
+): { ok: boolean; error: string | null } {
+  try {
+    confirmCallRecording(id, {
+      keep: input.keep ? 1 : 0,
+      caseId: input.caseId === undefined ? undefined : input.caseId,
+      asrText: input.asrText,
+      note: input.note,
+    });
+    return { ok: true, error: null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+export function callAudioAssignCase(id: number, caseId: number | null): { ok: boolean; error: string | null } {
+  try {
+    assignCase(id, caseId);
+    return { ok: true, error: null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+export function callAudioTranscribe(id: number, opts: { now?: boolean } = {}): boolean {
+  if (!queue) return false;
+  if (opts.now) queue.enqueueNow(id);
+  else queue.enqueue(id);
+  return true;
+}
+
+export function callAudioDelete(id: number) {
+  return deleteCallRecording(id);
+}
+
+export function callAudioStats() {
+  return { stats: statsCallRecordings(), storage: storageStats() };
+}
+
+export function callAudioReadSettings(): CallAudioSettingsView {
+  return toSettingsView(loadSettingsResolved());
+}
+
+/**
+ * 写设置。两条隐私门禁在此处硬挡（架构宪法第 1/4 条）：
+ *  1. `asrEnabled=true` 必须已有合规确认时间 + 非空 key，否则拒绝且一次请求都不发；
+ *  2. 返回一律是 masked 视图，明文 key 不穿 IPC、不回显。
+ */
+export function callAudioWriteSettings(
+  patch: Partial<CallAudioSettings>,
+): { ok: boolean; error: string | null; view: CallAudioSettingsView } {
+  const before = loadSettingsResolved();
+  const merged = applySettingsDefaults({ ...before, ...patch });
+  if (patch.asrEnabled === true) {
+    if (!merged.asrConsentAt.trim()) {
+      return {
+        ok: false,
+        error: '开启云端转写前必须先勾选合规确认（通话录音属敏感个人信息，且本方式对方无提示音）',
+        view: toSettingsView(before),
+      };
+    }
+    if (!merged.asrApiKey.trim()) {
+      return { ok: false, error: '未填写 API Key，无法开启云端转写', view: toSettingsView(before) };
+    }
+  }
+  // 用户把目录清空 = 回到默认目录，不能让空串穿透到落盘层
+  if (patch.dir !== undefined && !patch.dir.trim()) writeCallAudioSettings({ dir: defaultRecordingRoot() });
+  writeCallAudioSettings(patch);
+  const after = loadSettingsResolved();
+  if (patch.enabled !== undefined) void getCallAudio().setEnabled(after.enabled);
+  return { ok: true, error: null, view: toSettingsView(after) };
+}
+
+/** 打开录音/所在目录：只允许打开 DB 登记过且已封存的路径，防任意路径打开 */
+export function callAudioOpen(id: number, mode: 'file' | 'folder'): { ok: boolean; error: string | null } {
+  const p = getCallAudio().playablePath(id);
+  if (!p) return { ok: false, error: '该录音尚未封存或已丢弃，不可播放' };
+  void shell.openPath(mode === 'folder' ? path.dirname(p) : p);
+  return { ok: true, error: null };
+}
+
+export async function callAudioTestCapture(args: { serial: string; seconds?: number; source?: string }) {
+  return getCallAudio().testCapture(args);
+}
+
+export type { AsrParsed };
