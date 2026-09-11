@@ -6,7 +6,8 @@
       <div class="cr-home-guide-body">
         <div class="cr-home-guide-title">通话录音未开启</div>
         <div class="cr-home-guide-sub">
-          开启后，本机连接的每台手机<b>每一通</b>蜂窝通话都会自动录下双向声音并异步转写；
+          开启后，本机连接的每台手机<b>每一通</b>蜂窝通话都会自动录下通话音频并异步转写
+          （默认<b>只录对端</b>；本机 HAL 的 VOICE_CALL 实测不含我方上行，可选「我方另存文件」）；
           转写完成后由你在「通话录音」页确认是否保存、归入哪个案件。
         </div>
         <div class="cr-home-guide-note">

@@ -314,7 +314,7 @@ function openReview(row: CallRecordingRow): void {
 const emptyText = computed(() => {
   if (store.loading) return '加载中…';
   if (store.unavailable) return '未找到 scrcpy —— 放好 resources/scrcpy/scrcpy.exe 或在设置里指定路径';
-  if (!store.enabled) return '通话录音未开启 —— 打开右上角「录音总开关」后，每通蜂窝通话会自动录制双向音频';
+  if (!store.enabled) return '通话录音未开启 —— 打开右上角「录音总开关」后，每通蜂窝通话会自动录制通话音频（默认仅对端）并异步转写';
   return '暂无录音 —— 功能已开启，接通下一通电话后会自动出现在这里';
 });
 

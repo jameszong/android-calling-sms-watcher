@@ -271,8 +271,15 @@ const hashFields = computed(() => {
   const r = row.value;
   if (!r) return [];
   return [
-    { label: '原始件 SHA-256（48kHz 立体声，到期清理后哈希仍留档）', sha: r.raw_sha256, size: r.raw_size, path: r.raw_path },
-    { label: '主档 SHA-256（16kHz 立体声 L=我方/R=对方，长期保留）', sha: r.master_sha256, size: r.master_size, path: r.master_path },
+    { label: '原始件 SHA-256（scrcpy 直写件，到期清理后哈希仍留档）', sha: r.raw_sha256, size: r.raw_size, path: r.raw_path },
+    // 取证留痕位罙不得写死声道/覆盖范围承诺（评审 P1-3）：本机 HAL 的 VOICE_CALL
+    // 实测只回吏对端，写「立体声 L=我方/R=对方」就是假描述。一律取实测字段。
+    {
+      label: `主档 SHA-256（${r.sample_rate ?? '?'}Hz ${r.channels === 2 ? '立体声' : '单声道'}·${store.coverageLabel(r).text}，长期保留）`,
+      sha: r.master_sha256,
+      size: r.master_size,
+      path: r.master_path,
+    },
   ];
 });
 const rawExpiresText = computed(() => {
