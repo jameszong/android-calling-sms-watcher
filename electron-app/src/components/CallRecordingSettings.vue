@@ -1,0 +1,455 @@
+<template>
+  <div class="crs">
+    <div class="page-header">
+      <h2>🎙️ 通话录音设置</h2>
+    </div>
+
+    <el-alert
+      type="warning"
+      show-icon
+      :closable="false"
+      class="crs-alert"
+      title="这种方式录到的声音，对方听不到任何提示音"
+      description="采集发生在系统特权层，不会触发电话应用的「正在录音」播报。因此告知义务与合规责任完全由使用者承担：请只录制你自己作为通话一方、且你已按当地法律要求履行告知的通话。"
+    />
+
+    <el-alert
+      v-if="store.unavailable"
+      type="error"
+      show-icon
+      :closable="false"
+      class="crs-alert"
+      :title="`采集能力不可用：${store.unavailable}`"
+      description="确认 scrcpy 已放在下面的路径，或用「scrcpy 路径」手工指定。"
+    />
+
+    <!-- ================= 采集 ================= -->
+    <el-card shadow="never" class="crs-card">
+      <template #header><span class="crs-h">通话采集</span></template>
+      <el-form label-width="150px" label-position="left">
+        <el-form-item label="启用通话录音">
+          <el-switch v-model="form.enabled" />
+          <span class="crs-tip">开启后每台受监控手机的每一通蜂窝通话自动录音，需保持连接电脑。</span>
+        </el-form-item>
+
+        <el-form-item label="采集源">
+          <el-select v-model="form.source" style="width: 250px">
+            <el-option label="双向（上行+下行，推荐）" value="voice-call" />
+            <el-option label="仅对端下行" value="voice-call-downlink" />
+            <el-option label="仅本端上行" value="voice-call-uplink" />
+            <el-option label="表演混音（含麦克风采样）" value="voice-performance" />
+          </el-select>
+          <span class="crs-tip">只影响蜂窝电话。微信/企业微信/钉钉等 VoIP 通话不在本功能范围内。</span>
+        </el-form-item>
+
+        <el-form-item label="录音目录">
+          <el-input v-model="form.dir" placeholder="留空 = 使用默认目录" style="width: 460px" />
+          <div class="crs-sub">当前生效：{{ store.state?.root || '（未就绪）' }} · 按 设备/日期 分子目录</div>
+        </el-form-item>
+
+        <el-form-item label="原始件保留天数">
+          <el-input-number v-model="form.rawKeepDays" :min="0" :max="365" />
+          <span class="crs-tip">
+            原始件（48kHz 立体声）到期自动清理；主档（16kHz 单声道）长期保留，
+            <b>清理后原始件的 SHA-256 与体积仍永久留在库中</b>，可比对证据未被篡改。设 0 = 封存后立即只留主档。
+          </span>
+        </el-form-item>
+
+        <el-form-item label="scrcpy 路径">
+          <el-input v-model="form.scrcpyPath" placeholder="留空 = 自动在应用目录/resources/scrcpy 与 PATH 中查找" style="width: 460px" />
+          <div class="crs-sub">
+            随包目录里<b>不要放 adb.exe</b>：否则 scrcpy 会用自带的新版 adb 重启 adb server，把本应用与手机的连接抓断。
+          </div>
+        </el-form-item>
+
+        <el-form-item label="冲突告警">
+          <el-switch v-model="form.warnOnConflict" />
+          <span class="crs-tip">检测到其它 scrcpy 会话时告警（Android 并发捕获策略可能把本路录音静音）。</span>
+        </el-form-item>
+
+        <el-form-item label="镜像占用提示">
+          <el-switch v-model="form.pauseMirrorHint" />
+          <span class="crs-tip">提示"录音期间尽量别开着镜像窗口"。</span>
+        </el-form-item>
+      </el-form>
+    </el-card>
+
+    <!-- ================= 转写 ================= -->
+    <el-card shadow="never" class="crs-card">
+      <template #header><span class="crs-h">云端转写（MiMo ASR）</span></template>
+      <el-alert
+        type="info"
+        show-icon
+        :closable="false"
+        class="crs-alert"
+        title="音频会离开本机"
+        description="通话内容属敏感个人信息。本功能只用你自己配置的 API Key，未配置或未勾选下面的合规确认时，一次请求都不会发出；关闭后录音功能照常工作。"
+      />
+      <el-form label-width="150px" label-position="left">
+        <el-form-item label="启用云端转写">
+          <el-switch v-model="form.asrEnabled" />
+          <span class="crs-tip">关闭时录音仍然完整保存，只是不出文字。</span>
+        </el-form-item>
+
+        <el-form-item label="API Key">
+          <el-input
+            v-model="apiKeyInput"
+            type="password"
+            show-password
+            autocomplete="off"
+            :placeholder="form.asrKeyConfigured ? `已配置（${form.asrApiKeyMasked}），留空则不修改` : 'sk-...'"
+            style="width: 420px"
+          />
+          <span class="crs-tip">明文密钥不穿 IPC、不回显，界面只保留后 4 位。</span>
+        </el-form-item>
+
+        <el-form-item label="接口地址">
+          <el-input v-model="form.asrBase" style="width: 420px" />
+        </el-form-item>
+
+        <el-form-item label="模型">
+          <el-input v-model="form.asrModel" style="width: 260px" />
+        </el-form-item>
+
+        <el-form-item label="语种">
+          <el-select v-model="form.asrLanguage" style="width: 180px">
+            <el-option label="自动检测" value="auto" />
+            <el-option label="中文" value="zh" />
+            <el-option label="英文" value="en" />
+          </el-select>
+          <span class="crs-tip">明确语种可提升准确率。</span>
+        </el-form-item>
+
+        <el-form-item label="单次分片上限">
+          <el-input-number v-model="form.asrMaxSec" :min="30" :max="230" :step="10" />
+          <span class="crs-tip">秒。接口限制 base64 后 ≤10MB，16kHz 单声道下约 230 秒封顶；长通话会自动按此切片串行上传再拼接。</span>
+        </el-form-item>
+
+        <el-form-item label="合规确认">
+          <el-checkbox v-model="consentChecked">
+            我确认：只录制我本人参与的通话，并已按当地法律与执业规范履行告知义务，自行承担录音的合规责任
+          </el-checkbox>
+          <div v-if="form.asrConsentAt" class="crs-sub">已记录确认时间：{{ form.asrConsentAt }}</div>
+          <div v-else-if="consentChecked" class="crs-sub">本次保存时会记录确认时间。</div>
+        </el-form-item>
+      </el-form>
+    </el-card>
+
+    <!-- ================= 自检 ================= -->
+    <el-card shadow="never" class="crs-card">
+      <template #header><span class="crs-h">通路自检</span></template>
+      <div class="crs-selftest">
+        <el-select v-model="testSerial" style="width: 250px" placeholder="选择设备" :disabled="store.deviceOptions.length === 0">
+          <el-option v-for="d in store.deviceOptions" :key="d.serial" :label="d.label" :value="d.serial" />
+        </el-select>
+        <el-input-number v-model="testSeconds" :min="2" :max="15" />
+        <span class="crs-tip">秒</span>
+        <el-checkbox v-model="testAllSources">测全部 4 个通话源</el-checkbox>
+        <el-button type="primary" :loading="testing" :disabled="!testSerial" @click="runSelfTest">立即自检</el-button>
+      </div>
+      <el-alert
+        type="info"
+        show-icon
+        :closable="false"
+        class="crs-alert"
+        title="自检说明"
+        description="自检在没有通话时通常只能验证「通路能打开、不报错」，因为通话下行在静音期不出包（实测墙钟 180 秒只产出 75.2 秒包时长）。要确认「真能录到对方声音」，请在自检期间拨一通自动语音（如 12368 / 10086）。"
+      />
+      <el-table v-if="testRows.length" :data="testRows" size="small" class="crs-table">
+        <el-table-column prop="source" label="采集源" width="200" />
+        <el-table-column label="结论" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.tagType" effect="plain">{{ row.tagText }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="字节 / 时长" width="150">
+          <template #default="{ row }">{{ row.bytes }} B / {{ row.durationSec.toFixed(1) }}s</template>
+        </el-table-column>
+        <el-table-column label="peak / meanAbs" width="150">
+          <template #default="{ row }">{{ row.peak }} / {{ row.meanAbs }}</template>
+        </el-table-column>
+        <el-table-column label="说明" min-width="240">
+          <template #default="{ row }">{{ row.note }}</template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <!-- ================= 存储 ================= -->
+    <el-card v-if="store.storage" shadow="never" class="crs-card">
+      <template #header><span class="crs-h">存储占用</span></template>
+      <div class="crs-store">
+        共 {{ (store.storage.rawFiles ?? 0) + (store.storage.masterFiles ?? 0) }} 个文件 /
+        {{ mb(totalBytes) }} MB
+        <el-divider direction="vertical" />
+        原始件 {{ mb(store.storage.rawBytes) }} MB
+        <el-divider direction="vertical" />
+        主档 {{ mb(store.storage.masterBytes) }} MB
+      </div>
+      <div v-for="d in store.storage.byDevice" :key="d.device_serial" class="crs-sub">
+        {{ deviceLabel(d.device_serial) }}：{{ d.files }} 个 / {{ mb(d.bytes) }} MB
+      </div>
+    </el-card>
+
+    <div class="crs-foot">
+      <el-button @click="reset">重置</el-button>
+      <el-button type="primary" :disabled="!dirty" :loading="saving" @click="save">保存设置</el-button>
+      <span v-if="dirty" class="crs-dirty">有未保存的修改</span>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { ElMessage } from 'element-plus';
+import { useCallRecordingsStore } from '../stores/callRecordings';
+import type { CallAudioSettingsView } from '../db/types';
+
+/**
+ * 录音设置页（契约 §5.4）。
+ *
+ * 刻意做「草稿 + 显式保存」而不是改动即写库：这里每一项都会真实影响
+ * 是否继续 spawn scrcpy、是否把音频发往云端，误触代价不对称。
+ * 三重隐私门禁（asrEnabled / 合规确认 / key）后端也已硬挡（bootstrap.ts），
+ * 前端的拦截只是把同一件事提前到人能看懂的地方。
+ */
+const store = useCallRecordingsStore();
+
+type BridgeTest = NonNullable<Awaited<ReturnType<typeof window.electronAPI.callAudioTestCapture>>['result']>;
+interface TestRow extends BridgeTest {
+  tagType: 'success' | 'warning' | 'danger' | 'info';
+  tagText: string;
+  note: string;
+}
+
+const form = reactive<CallAudioSettingsView>({
+  enabled: false,
+  source: 'voice-call',
+  dir: '',
+  rawKeepDays: 7,
+  scrcpyPath: '',
+  asrEnabled: false,
+  asrBase: 'https://api.xiaomimimo.com/v1',
+  asrModel: 'mimo-v2.5-asr',
+  asrLanguage: 'zh',
+  asrMaxSec: 180,
+  asrConsentAt: '',
+  warnOnConflict: true,
+  pauseMirrorHint: true,
+  asrApiKeyMasked: '',
+  asrKeyConfigured: false,
+});
+/** 服务端快照，用于算 dirty 与 diff；null = 尚未加载 */
+const original = ref<CallAudioSettingsView | null>(null);
+const apiKeyInput = ref('');
+const consentChecked = ref(false);
+const saving = ref(false);
+
+const testSerial = ref('');
+const testSeconds = ref(5);
+const testAllSources = ref(false);
+const testing = ref(false);
+const testRows = ref<TestRow[]>([]);
+
+const SOURCES = ['voice-call', 'voice-call-downlink', 'voice-call-uplink', 'voice-performance'];
+
+/** 会写回服务端的字段（asrConsentAt 单独处理，asrApiKey 走输入框） */
+const KEYS = [
+  'enabled',
+  'source',
+  'dir',
+  'rawKeepDays',
+  'scrcpyPath',
+  'asrEnabled',
+  'asrBase',
+  'asrModel',
+  'asrLanguage',
+  'asrMaxSec',
+  'warnOnConflict',
+  'pauseMirrorHint',
+] as const;
+
+const dirty = computed(() => {
+  if (!original.value) return false;
+  if (apiKeyInput.value.trim()) return true;
+  if (consentChecked.value !== Boolean(original.value.asrConsentAt.trim())) return true;
+  return KEYS.some((k) => form[k] !== original.value![k]);
+});
+
+function mb(bytes: number): string {
+  return (bytes / 1024 / 1024).toFixed(1);
+}
+
+/** 存储合计：raw 与 master 分开统计，这里相加只为一个总览数字 */
+const totalBytes = computed(() => (store.storage?.rawBytes ?? 0) + (store.storage?.masterBytes ?? 0));
+
+function deviceLabel(serial: string): string {
+  return store.deviceOptions.find((d) => d.serial === serial)?.label || serial;
+}
+
+function applyView(view: CallAudioSettingsView): void {
+  Object.assign(form, view);
+  original.value = { ...view };
+  consentChecked.value = Boolean(view.asrConsentAt.trim());
+  apiKeyInput.value = '';
+}
+
+async function reload(): Promise<void> {
+  const res = await window.electronAPI.callAudioGetSettings();
+  if (res?.ok) applyView(res.view);
+  else ElMessage.error('读取录音设置失败');
+}
+
+function reset(): void {
+  if (original.value) applyView({ ...original.value });
+  ElMessage.info('已重置为上次保存的值');
+}
+
+async function save(): Promise<void> {
+  if (!original.value) return;
+  // 前端预挡：开云端转写必须同时有合规确认与 key（后端也会硬挡）
+  if (form.asrEnabled && !consentChecked.value) {
+    ElMessage.error('开启云端转写前必须先勾选合规确认');
+    return;
+  }
+  if (form.asrEnabled && !form.asrKeyConfigured && !apiKeyInput.value.trim()) {
+    ElMessage.error('开启云端转写前必须先填写 API Key');
+    return;
+  }
+  const patch: Record<string, unknown> = {};
+  for (const k of KEYS) if (form[k] !== original.value[k]) patch[k] = form[k];
+  if (apiKeyInput.value.trim()) patch.asrApiKey = apiKeyInput.value.trim();
+  // 只在"从没确认过、这次刚勾上"时写确认时间；已确认过的不让它倒退
+  if (consentChecked.value && !original.value.asrConsentAt.trim()) {
+    patch.asrConsentAt = new Date().toISOString();
+  }
+  if (Object.keys(patch).length === 0) {
+    ElMessage.info('没有需要保存的修改');
+    return;
+  }
+  saving.value = true;
+  try {
+    const res = await window.electronAPI.callAudioUpdateSettings(patch);
+    if (res?.ok) {
+      applyView(res.view);
+      await store.loadState();
+      ElMessage.success('已保存');
+    } else {
+      ElMessage.error(res?.error || '保存失败');
+      if (res?.view) applyView(res.view);
+    }
+  } finally {
+    saving.value = false;
+  }
+}
+
+function judge(row: BridgeTest): Pick<TestRow, 'tagType' | 'tagText' | 'note'> {
+  if (!row.ok) return { tagType: 'danger', tagText: '打开失败', note: row.error || '采集器无法启动，或设备未连接' };
+  if (row.silent) {
+    return {
+      tagType: 'warning',
+      tagText: '通路已开',
+      note: '没有采到人声。若这期间确实没有通话，属正常（下行静音期不出包）；若通话中仍如此，说明该源被固件静音，换一个源再测。',
+    };
+  }
+  return { tagType: 'success', tagText: '有声音', note: `采到 ${row.durationSec.toFixed(1)} 秒、peak=${row.peak}，通路可用` };
+}
+
+async function runSelfTest(): Promise<void> {
+  if (!testSerial.value) return;
+  testing.value = true;
+  testRows.value = [];
+  const targets = testAllSources.value ? SOURCES : [form.source];
+  try {
+    for (const src of targets) {
+      const res = await window.electronAPI.callAudioTestCapture({
+        serial: testSerial.value,
+        seconds: testSeconds.value,
+        source: src,
+      });
+      if (!res?.ok) {
+        testRows.value.push({
+          ok: false,
+          bytes: 0,
+          durationSec: 0,
+          peak: 0,
+          meanAbs: 0,
+          silent: true,
+          error: res?.error || '自检调用失败',
+          source: src,
+          tagType: 'danger',
+          tagText: '打开失败',
+          note: res?.error || '自检调用失败',
+        });
+        continue;
+      }
+      const r = res.result as BridgeTest;
+      testRows.value.push({ ...r, ...judge(r) });
+    }
+  } finally {
+    testing.value = false;
+  }
+}
+
+// 首次进入时若还没有设备选中，抓一个可用的
+watch(
+  () => store.deviceOptions,
+  (list) => {
+    if (!testSerial.value && list.length > 0) testSerial.value = list[0].serial;
+  },
+  { deep: true },
+);
+
+onMounted(async () => {
+  await store.loadState();
+  if (!testSerial.value && store.deviceOptions.length > 0) testSerial.value = store.deviceOptions[0].serial;
+  await reload();
+});
+</script>
+
+<style scoped>
+.crs-card {
+  margin-bottom: 14px;
+}
+.crs-alert {
+  margin-bottom: 12px;
+}
+.crs-h {
+  font-weight: 600;
+  font-size: 14px;
+}
+.crs-tip {
+  margin-left: 10px;
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.crs-sub {
+  color: #909399;
+  font-size: 12px;
+  margin-top: 2px;
+  line-height: 1.6;
+}
+.crs-selftest {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.crs-table {
+  margin-top: 6px;
+}
+.crs-store {
+  font-size: 13px;
+}
+.crs-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0 20px;
+}
+.crs-dirty {
+  color: #e6a23c;
+  font-size: 12px;
+}
+</style>

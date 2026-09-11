@@ -39,6 +39,7 @@
           <el-menu-item index="rules"><span>📋 转发规则</span></el-menu-item>
           <el-menu-item index="settings"><span>⚙️ 推送设置</span></el-menu-item>
           <el-menu-item index="ai-config"><span>🤖 AI配置</span></el-menu-item>
+          <el-menu-item index="call-audio-settings"><span>🎙️ 录音设置</span></el-menu-item>
         </el-sub-menu>
       </el-menu>
     </el-aside>
@@ -91,6 +92,13 @@
             </div>
           </el-card>
         </div>
+
+        <!-- 通话录音待处理卡（数据与动作全在组件/store 内，此处只挂载与跳转） -->
+        <CallRecordingHomeCard
+          :visible="activeTab === 'dashboard'"
+          @navigate="activeTab = 'call-recordings'"
+          @settings="activeTab = 'call-audio-settings'"
+        />
 
         <!-- 主内容区 -->
         <div style="display:flex;gap:16px;margin-top:16px;align-items:flex-start;">
@@ -675,6 +683,11 @@
       </div>
 
       <!-- ===== 通话录音（ADB 采集 + 云端转写 + 人工归案）===== -->
+      <!-- ===== 录音设置 ===== -->
+      <div v-show="activeTab === 'call-audio-settings'">
+        <CallRecordingSettings />
+      </div>
+
       <div v-show="activeTab === 'call-recordings'">
         <CallRecordingsPage />
       </div>
@@ -1348,6 +1361,8 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import CasesPage from './components/CasesPage.vue'
 import CallRecordingsPage from './components/CallRecordingsPage.vue'
+import CallRecordingHomeCard from './components/CallRecordingHomeCard.vue'
+import CallRecordingSettings from './components/CallRecordingSettings.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
 
 // --- State ---
@@ -1753,7 +1768,7 @@ const initClock = () => {
 
 // Auto-expand settings sub-menu when activeTab is a settings child
 const settingsOpen = computed(() => {
-  const settingsChildren = ['devices', 'rules', 'settings', 'ai-config']
+  const settingsChildren = ['devices', 'rules', 'settings', 'ai-config', 'call-audio-settings']
   return settingsChildren.includes(activeTab.value) ? ['settings-group'] : []
 })
 
