@@ -742,7 +742,7 @@ export function pickNearestCall(
   if (!Number.isFinite(want.callStartMs)) return null;              // 锚点不可用就一律不匹配
   const excl = new Set(want.excludeCallIds ?? []);
   const wantDir = normalizeDirection(want.direction);
-  let best: { id: number; deltaMs: number; key: number } | null = null;
+  let best: { id: number; deltaMs: number; deltaSec: number; key: number } | null = null;
   for (const r of rows ?? []) {
     if (!r || typeof r.id !== 'number' || excl.has(r.id)) continue;
     const at = parseCallTimeToMs(r.time ?? null);
@@ -755,8 +755,17 @@ export function pickNearestCall(
     // 号码/方向一律只作同分时的消歧加分，绝不当必要条件：去电起录时手里根本没有号码，
     // 把「号码一致」当硬过滤会永假 —— 这正是真机 id=3 的 number/call_id/bill 全 NULL 的根因。
     const key = (numOk ? 0 : 2) + (dirOk ? 0 : 1);
-    if (!best || key < best.key || (key === best.key && delta < best.deltaMs)) {
-      best = { id: r.id, deltaMs: delta, key };
+    // 评审 P1-2：比较必须 **Δ 优先**，key 只能在 Δ 同一秒量化后参与消歧。
+    // 上一版的 key 字典序永远压过毫秒级 Δ，导致 60 秒窗口内的两通电话
+    // （真机 18:00:00 / 18:00:05 同构）可以凭“号码对得上”抢走离自己更近的那条话单，
+    // 违反 R1 字面契约（|Δ| 最小）。
+    const deltaSec = Math.floor(delta / 1000);
+    const better =
+      !best ||
+      deltaSec < best.deltaSec ||
+      (deltaSec === best.deltaSec && (key < best.key || (key === best.key && delta < best.deltaMs)));
+    if (better) {
+      best = { id: r.id, deltaMs: delta, deltaSec, key };
     }
   }
   return best ? { id: best.id, deltaMs: best.deltaMs } : null;
@@ -1050,9 +1059,26 @@ export function getDeviceDisplayName(serial: string): string | null {
 /**
  * R1：解除话单关联，供「重跑匹配」使用。只清关联与由话单派生的字段；
  * **保留 number**——手动补过的号不得被重跑洗掉，且它在下次匹配里只是加分项而非必要条件。
+ *
+ * 必须同步清掉 calls.recording_file 里指向**本行主档**的那条反向指针（评审 P1-1）。
+ * 不清的后果：finalizeRecording 只在 recording_file 为空时才写，所以错挂的旧指针会一直赖在
+ * calls 行上，并且之后本行改名时 renameRecording 会把这条**错误指针**一路同步到新文件名；
+ * 等正确的采集行挂上来时 recording_file 已非空 ⇒ 真正那通的录音在通话记录页永远不出现，
+ * 页面显示的却是另一通电话的音频。对律师取证是实质错误。
+ * 条件里带上 recording_file = 本行路径，是为了绝不误清别人（同一话单的另一次采集）的指针。
  */
 export function clearCallLink(id: number, dbPath?: string): boolean {
   return withDb((db) => {
+    const cur = db
+      .prepare('SELECT call_id, master_path FROM call_recordings WHERE id = ?')
+      .get(id) as { call_id: number | null; master_path: string | null } | undefined;
+    if (!cur) return false;
+    if (cur.call_id != null && cur.master_path) {
+      db.prepare('UPDATE calls SET recording_file = NULL WHERE id = ? AND recording_file = ?').run(
+        cur.call_id,
+        cur.master_path,
+      );
+    }
     const r = db
       .prepare(
         `UPDATE call_recordings

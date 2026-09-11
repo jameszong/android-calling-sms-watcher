@@ -11,6 +11,7 @@ import { CREATE_CASES_TABLE } from '../src/db/schema.js';
 import {
   applySettingsDefaults,
   assignCase,
+  clearCallLink,
   callRecordingsForCase,
   confirmCallRecording,
   deleteCallRecording,
@@ -511,22 +512,72 @@ describe('pickNearestCall（纯函数，行错位的守门人）', () => {
   it('超出容差全部拒绝（宁可留 NULL 下次再试）', () => {
     expect(pickNearestCall([mk(1, 400)], { callStartMs: T0, toleranceMs: 120_000 })).toBeNull();
   });
-  it('方向冲突的更近候选必须让位给方向一致的较远候选', () => {
+  it('Δ 优先：方向不一致的更近候选仍赢过方向一致的较远候选（评审 P1-2 改契约）', () => {
+    // 旧断言是“方向一致的较远候选胜出”，靠的是 key 字典序永远压过毫秒级 Δ。
+    // 那违反 R1 字面契约（|Δ| 最小），且真机 60 秒窗口内的两通电话可以凭“号码/方向对得上”
+    // 抢走离自己更近的话单。现在跨秒一律听时间，方向只能在同一秒内参与消歧。
     const rows = [mk(1, 2, { direction: 'in' }), mk(2, 6, { direction: 'out' })];
-    expect(pickNearestCall(rows, { callStartMs: T0, direction: 'out' })?.id).toBe(2);
+    expect(pickNearestCall(rows, { callStartMs: T0, direction: 'out' })?.id).toBe(1);
+    // 同一秒内才拿方向消歧：两条 Δ 都落在同一秒带时，方向一致者胜。
+    const same = [mk(1, 0, { direction: 'in' }), mk(2, 0, { direction: 'out' })];
+    expect(pickNearestCall(same, { callStartMs: T0, direction: 'out' })?.id).toBe(2);
   });
   it('号码只是加分项：唯一候选号码不一致仍要匹配（否则去电永远“未知”）', () => {
     // 旧断言是「号码不一致就不匹配」，而采集行在去电起录时手里根本没号码，
     // 硬过滤会永假，真机 id=3 的 number/call_id/bill 全 NULL 就是这么来的。
     expect(pickNearestCall([mk(1, 0, { number: '10010' })], { callStartMs: T0, number: '10086' })?.id).toBe(1);
-    // 但窗口内同时存在号码一致的候选时，必须优先选号码一致的那条（哪怕它晚 2 秒）
+    // 但号码**不得压过时间**（评审 P1-2）：离自己更近的那条即使号码对不上也不能被抢。
     expect(
       pickNearestCall(
         [mk(1, 2, { number: '10086' }), mk(2, 0, { number: '10010' })],
         { callStartMs: T0, number: '10086' },
       )?.id,
+    ).toBe(2);
+    // 同一秒内平分时，才由号码一致者胜出。
+    expect(
+      pickNearestCall(
+        [mk(1, 1, { number: '10086' }), mk(2, 1, { number: '10010' })],
+        { callStartMs: T0, number: '10086' },
+      )?.id,
     ).toBe(1);
   });
+  it('P1-1 重跑匹配必须清掉指向本行文件的反向指针（否则正确录音永远不出现）', () => {
+    // 真机路径：id=2 错挂了 22718 ⇒ relink 后 calls.recording_file 仍指 id=2 的主档，
+    // 而 finalizeRecording 只在 recording_file 为空时才写 ⇒ id=3 挂上来后通话记录页
+    // 显示的仍是 17:00 那通的音频。另外 renameRecording 会把这条错指针同步到新文件名。
+    const db = new Database(dbFile);
+    const r1 = db
+      .prepare("INSERT INTO calls (time, number, device_id, android_id) VALUES ('2026-09-11T09:00:00.000Z','10086','dev-A','C1')")
+      .run();
+    const r2 = db
+      .prepare("INSERT INTO calls (time, number, device_id, android_id) VALUES ('2026-09-11T09:05:00.000Z','10086','dev-A','C2')")
+      .run();
+    const callA = Number(r1.lastInsertRowid);
+    const callB = Number(r2.lastInsertRowid);
+    db.close();
+
+    const t = Date.parse('2026-09-11T09:00:00.000Z');
+    const wrong = insertCapturing({ device_serial: 'dev-A', call_start_ms: t, raw_path: 'X:/w.raw.wav' }, dbFile);
+    finalizeRecording(wrong, { status: 'finalized', master_path: 'X:/w.wav', call_id: callA }, dbFile);
+    // 另一条采集行已正当占用第二条话单，它的指针不得被误清
+    const right = insertCapturing({ device_serial: 'dev-A', call_start_ms: t + 5 * 60_000, raw_path: 'X:/r.raw.wav' }, dbFile);
+    finalizeRecording(right, { status: 'finalized', master_path: 'X:/r.wav', call_id: callB }, dbFile);
+
+    expect(clearCallLink(wrong, dbFile)).toBe(true);
+
+    const chk = new Database(dbFile);
+    expect(chk.prepare('SELECT recording_file FROM calls WHERE id = ?').get(callA)).toEqual({ recording_file: null });
+    expect(chk.prepare('SELECT recording_file FROM calls WHERE id = ?').get(callB)).toEqual({ recording_file: 'X:/r.wav' });
+    chk.close();
+
+    // 清完后新行必须能重新占上这个话单（不清则永远写不进去）
+    const later = insertCapturing({ device_serial: 'dev-A', call_start_ms: t, raw_path: 'X:/l.raw.wav' }, dbFile);
+    finalizeRecording(later, { status: 'finalized', master_path: 'X:/l.wav', call_id: callA }, dbFile);
+    const chk2 = new Database(dbFile);
+    expect(chk2.prepare('SELECT recording_file FROM calls WHERE id = ?').get(callA)).toEqual({ recording_file: 'X:/l.wav' });
+    chk2.close();
+  });
+
   it('excludeCallIds 生效：一条话单不会被两条采集行同时占用', () => {
     const rows = [mk(1, 0), mk(2, 1)];
     expect(pickNearestCall(rows, { callStartMs: T0, excludeCallIds: [1] })?.id).toBe(2);

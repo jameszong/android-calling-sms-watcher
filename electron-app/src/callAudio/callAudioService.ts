@@ -22,7 +22,7 @@ import { repairWav, toMasterWav, toStereoMasterWav, wavDurationSec, parseWav, ty
 import path from 'node:path';
 import { buildRecordingPaths, baseFileName, type RecordingPaths, type ScrcpyResolution } from './paths';
 import { AsrQueue, resolveGating, type AsrProgressEvent } from './asrQueue';
-import { applySettingsDefaults } from '../db/callRecordingService';
+import { applySettingsDefaults, parseCallTimeToMs } from '../db/callRecordingService';
 import type { CallAudioSettings, CallRecordingIntegrity, CallRecordingRow } from '../db/types';
 
 /** 一路起完后等多久算“真的在产字节”（实测冷启动中位数 3377ms，留余量） */
@@ -173,6 +173,28 @@ export type CallAudioEvent =
 const LINK_REUSE_MS = 10 * 60_000;
 /** 每设备最多缓存多少条待会合话单提示（FIFO 上限，防无界增长） */
 const PENDING_HINT_MAX = 8;
+
+/**
+ * 把 hint 下标按「与本采集行 call_start_ms 的 |Δ|」升序排（时间不可解的排最后但不丢）。
+ * 只决定**尝试顺序**；真正的容差门禁仍在 findCallIdNear/pickNearestCall，超窗的 hint
+ * 会被那边拒掉，本函数不代替它作判（评审 P1-2）。
+ */
+export function orderHintsByDelta(
+  hints: Array<{ time?: string | null }>,
+  callStartMs: number,
+): number[] {
+  return hints
+    .map((h, i) => {
+      const at = parseCallTimeToMs(h?.time ?? null);
+      const delta =
+        at === null || !Number.isFinite(callStartMs)
+          ? Number.POSITIVE_INFINITY
+          : Math.abs(at - callStartMs);
+      return { i, delta };
+    })
+    .sort((a, b) => a.delta - b.delta)
+    .map((x) => x.i);
+}
 
 export interface CallAudioDbPort {
   insertCapturing(input: {
@@ -949,7 +971,10 @@ export class CallAudioService {
     if (!rows.length) return;                              // 本行还没封存完，等下一个会合时刻
     const used = new Set<number>();
     for (const r of rows) {
-      for (let i = 0; i < hints.length; i++) {
+      // 评审 P1-2：hint 按与本行时间的 |Δ| 升序试，不按到达序。listUnlinkedForDevice 是 DESC
+      // （新行先）而 hints 是 FIFO（旧 hint 先），原来的 first-fit 会让新行先吃到旧 hint；
+      // 一条因自身行失败而永不消费的旧 hint 会在 10 分钟 TTL 窗内劫持后续所有会合。
+      for (const i of orderHintsByDelta(hints, r.call_start_ms)) {
         if (used.has(i)) continue;
         const h = hints[i];
         if (await this.linkCall(r.id, { serial, number: h.number ?? null, timeLike: h.time ?? '', androidId: h.android_id ?? null })) {
@@ -1010,7 +1035,9 @@ export class CallAudioService {
     this.deps.db.clearCallLink(id);
     const serial = row.device_serial;
     const hints = this.pendingCallData.get(serial) ?? [];
-    for (const h of hints) {
+    // 同样按 |Δ| 升序，不拿“最早到达”的 hint 先试（评审 P1-2）
+    for (const i of orderHintsByDelta(hints, row.call_start_ms)) {
+      const h = hints[i];
       if (
         await this.linkCall(id, {
           serial,
