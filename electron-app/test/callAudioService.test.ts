@@ -9,7 +9,8 @@
  *  - 话单没对上时宁可留空，绝不猜 call_id。
  */
 import { describe, it, expect, beforeEach } from 'vitest';
-import { pickNearestCall } from '../src/db/callRecordingService.js';
+import { pickNearestCall, parseCallTimeToMs } from '../src/db/callRecordingService.js';
+import { parseCallCounts, isMultiCall } from '../src/callAudio/callAudioService';
 import {
   CALL_STATE,
   CallAudioService,
@@ -142,7 +143,7 @@ interface Options {
   callId?: number | null;
   settings?: Partial<CallAudioSettings>;
   /** 注入的话单候选集：让服务层测试走真实的 pickNearestCall 时间窗口匹配 */
-  calls?: Array<{ id: number; time: string; number: string; duration: string | null; direction: string | null }>;
+  calls?: Array<{ id: number; time: string; number: string; duration: string | null; direction: string | null; android_id?: string; device_id?: string }>;
 }
 
 type SettingsLike = Partial<CallAudioSettings>;
@@ -189,13 +190,39 @@ function makeFake(opts: Options = {}) {
     getCallRecording: (id) => rows.get(id) ?? null,
     markAbortedOnBoot: () => ({ markedAborted: (opts.abortRows ?? []).length, ids: (opts.abortRows ?? []).map((r) => r.id) }),
     listAbortedForRepair: () => opts.abortRows ?? [],
+    // 复刻生产 findCallIdNear 的三分支顺序与统一门禁（评审 P1-2）。
+    // 此前只调 pickNearestCall，绕开了生产中几乎总会命中的 android_id / number+time 快路径，
+    // 于是"行错位"的回归测试在当前生产代码上是假绿灯。
     findCallIdNear: opts.calls
-      ? (a) => pickNearestCall(opts.calls ?? [], {
-          callStartMs: a.call_start_ms ?? 0,
-          number: a.number ?? null,
-          direction: a.direction ?? null,
-          excludeCallIds: a.exclude_call_ids ?? [],
-        })?.id ?? null
+      ? (a) => {
+          const cs = (opts.calls ?? []) as Array<Record<string, unknown>>;
+          const excl = new Set(a.exclude_call_ids ?? []);
+          const tol = a.tolerance_ms ?? 120_000;
+          const acc = (c: Record<string, unknown> | undefined): number | null => {
+            if (!c || excl.has(Number(c.id))) return null;
+            if (Number.isFinite(a.call_start_ms ?? NaN)) {
+              const at = parseCallTimeToMs(c.time ?? null);
+              if (at !== null && Math.abs(at - Number(a.call_start_ms)) > tol) return null;
+            }
+            return Number(c.id);
+          };
+          if (a.android_id) {
+            const pool = [...cs].reverse().filter((c) => String(c.android_id) === String(a.android_id)
+              && (!a.device_id || c.device_id === a.device_id));
+            const hit = acc(pool[0]);
+            if (hit) return hit;
+          }
+          if (a.number && a.device_id) {
+            const hit = acc(cs.find((c) => c.number === a.number && c.device_id === a.device_id && c.time === a.timeLike));
+            if (hit) return hit;
+          }
+          return pickNearestCall(cs as never, {
+            callStartMs: a.call_start_ms ?? 0,
+            number: a.number ?? null,
+            direction: a.direction ?? null,
+            excludeCallIds: a.exclude_call_ids ?? [],
+          })?.id ?? null;
+        }
       : () => opts.callId ?? null,
     linkedCallIds: (exceptRowId) =>
       [...rows.values()].filter((r) => r.call_id && r.id !== exceptRowId).map((r) => Number(r.call_id)),
@@ -680,6 +707,55 @@ describe('CallAudioService 会合与行错位回归（真机 P0）', () => {
     expect(isPlayable(r)).toBe(true);                             // 没话单也得能听录音
   });
 
+  /**
+   * 真机 P0-1 的直接复现：deviceMonitor 的 IDLE 事件**带 android_id**，
+   * 生产因此走优先级 1；该快路径此前既不看 exclude_call_ids 也不看时间窗，
+   * 加上 linkPending 命中后不 break ⇒ 同一条话单被两条采集行同时占用。
+   */
+  it('android_id 快路径下，一条话单仍不得匹配给两条采集行', async () => {
+    const T = new Date('2026/9/11 21:30:00').getTime();
+    const f = makeFake({
+      calls: [{ id: 711, time: '2026/9/11 21:30:00', number: '10086', duration: '15', direction: 'out', android_id: '777', device_id: 'A' }],
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    const id1 = await captureOnce(svc, 'A');
+    f.rows.get(id1)!.call_start_ms = T;
+    const id2 = await captureOnce(svc, 'A');
+    f.rows.get(id2)!.call_start_ms = T;                          // 同一时刻两行（病态）
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '10086', time: '2026/9/11 21:30:00', duration: '15', direction: '呼出', android_id: '777' });
+    const holders = [id1, id2].filter((i) => f.rows.get(i)!.call_id === 711);
+    expect(holders).toHaveLength(1);
+    expect(f.rows.get(holders[0])!.bill_duration_sec).toBe(15);
+  });
+
+  /** 两通相隔很近且各自带 android_id：必须各挂各的，不许串 */
+  it('两通各带 android_id 时按各自话单回填（真机 15s/86s 错位场景）', async () => {
+    const T1 = new Date('2026/9/11 16:56:54').getTime();
+    const T2 = new Date('2026/9/11 17:00:52').getTime();
+    const f = makeFake({
+      calls: [
+        { id: 801, time: '2026/9/11 16:56:54', number: '10086', duration: '15', direction: 'out', android_id: 'aaa', device_id: 'A' },
+        { id: 802, time: '2026/9/11 17:00:52', number: '10086', duration: '86', direction: 'out', android_id: 'bbb', device_id: 'A' },
+      ],
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    const r1 = await captureOnce(svc, 'A'); f.rows.get(r1)!.call_start_ms = T1;
+    const r2 = await captureOnce(svc, 'A'); f.rows.get(r2)!.call_start_ms = T2;
+    // 第二通的 IDLE 先到（第一通的话单当初没赶上的真机情形）
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '10086', time: '2026/9/11 17:00:52', duration: '86', direction: '呼出', android_id: 'bbb' });
+    expect(f.rows.get(r2)!.call_id).toBe(802);
+    expect(f.rows.get(r2)!.bill_duration_sec).toBe(86);
+    expect(f.rows.get(r1)!.call_id ?? null).toBeNull();           // 绝不能把 86s 挂到 15s 那通
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '10086', time: '2026/9/11 16:56:54', duration: '15', direction: '呼出', android_id: 'aaa' });
+    expect(f.rows.get(r1)!.call_id).toBe(801);
+    expect(f.rows.get(r1)!.bill_duration_sec).toBe(15);
+    expect(f.rows.get(r2)!.bill_duration_sec).toBe(86);           // 不被后到的提示覆写
+  });
+
   it('一条话单不得同时匹配给两条采集行', async () => {
     const T = new Date('2026/9/11 21:00:00').getTime();
     const f = makeFake({ calls: [{ id: 701, time: '2026/9/11 21:00:00', number: '10086', duration: '15', direction: 'out' }] });
@@ -693,6 +769,40 @@ describe('CallAudioService 会合与行错位回归（真机 P0）', () => {
     await svc.onCallState('A', CALL_STATE.IDLE, { number: '10086', time: '2026/9/11 21:00:00', duration: '15', direction: '呼出' });
     const holders = [id1, id2].filter((i) => f.rows.get(i)!.call_id === 701);
     expect(holders).toHaveLength(1);
+  });
+});
+
+describe('双卡/呼叫等待的第二路（评审 P1-7：只看 max 会吞掉并存事实）', () => {
+  const d = (states: number[]) =>
+    states.map((s, i) => `  mCallState=${s} subscription=${i}`).join('\n');
+
+  it('SIM1 OFFHOOK + SIM2 RINGING：max 仍是 2，但 counts 必须判出第二路', () => {
+    const c = parseCallCounts(d([2, 1]));
+    expect(c.max).toBe(2);
+    expect(c.offhook).toBe(1);
+    expect(c.ringing).toBe(1);
+    expect(isMultiCall(c)).toBe(true);
+  });
+
+  it('双卡同时通话（2+2）判为 multiCall', () => {
+    expect(isMultiCall(parseCallCounts(d([2, 2])))).toBe(true);
+  });
+
+  it('单卡通话 / 单卡振铃都不算第二路', () => {
+    expect(isMultiCall(parseCallCounts(d([2])))).toBe(false);
+    expect(isMultiCall(parseCallCounts(d([1])))).toBe(false);
+    expect(isMultiCall(parseCallCounts(d([0])))).toBe(false);
+  });
+
+  it('一路 idle 一路 offhook（挂断中）不算第二路', () => {
+    expect(isMultiCall(parseCallCounts(d([0, 2])))).toBe(false);
+  });
+
+  it('空格写法的 ROM 也能数出来（mCallState 2）', () => {
+    const c = parseCallCounts('mCallState 2\n  mCallState 1');
+    expect(c.offhook).toBe(1);
+    expect(c.ringing).toBe(1);
+    expect(isMultiCall(c)).toBe(true);
   });
 });
 

@@ -45,6 +45,56 @@ describe('interleaveStereo', () => {
   });
 });
 
+describe('双路墙钟对齐（评审 P1-5：后起一路必须按墙钟差补头部静音）', () => {
+  const rate = 16000;
+  const mk = (sec: number, amp: number, ch = 1) => {
+    const n = sec * 48000;
+    const mono = Int16Array.from({ length: n }, (_, i) => (i % 40 < 20 ? amp : -amp));
+    if (ch === 1) return encodeWav(mono, 48000, 1);
+    const st2 = new Int16Array(n * 2);
+    for (let i = 0; i < n; i++) { st2[i * 2] = mono[i]; st2[i * 2 + 1] = mono[i]; }
+    return encodeWav(st2, 48000, 2);
+  };
+  const pcm = (buf: Buffer, rate2: number) => {
+    const info = parseWav(buf) as unknown as { dataOffset?: number; dataHeaderOffset: number; dataLength?: number; channels: number };
+    const off = info.dataOffset ?? info.dataHeaderOffset + 8;      // data 块头偏移 + 8 字节块头
+    const len = info.dataLength ?? (buf.length - off);
+    const out: number[] = [];
+    for (let i = 0; i < len / 2; i++) out.push(buf.readInt16LE(off + i * 2));
+    return { frames: out.length / info.channels, rate: rate2, ch: info.channels, s: out };
+  };
+
+  it('legStartOffsetMs=1000 → 左路头部多出约 1 秒静音，右路不补', () => {
+    const mic = mk(2, 12000, 2);       // 我方 2s（48k 立体声 raw）
+    const far = mk(2, 8000, 1);        // 对方 2s
+    const a = pcm(toStereoMasterWav(mic, far).buffer, rate);
+    const b = pcm(toStereoMasterWav(mic, far, { legStartOffsetMs: 1000 }).buffer, rate);
+    expect(b.frames - a.frames).toBeGreaterThanOrEqual(rate - 200);   // 总长多约 1s
+    // 补零后左路前 1s 必须是静音，而右路一开始就有声
+    let silent = 0;
+    for (let i = 0; i < rate; i++) if (b.s[i * 2] === 0) silent++;
+    expect(silent).toBeGreaterThan(rate * 0.95);
+    let farOn = 0;
+    for (let i = 0; i < 400; i++) if (b.s[i * 2 + 1] !== 0) farOn++;
+    expect(farOn).toBeGreaterThan(200);
+  });
+
+  it('lateLeg=right 时补的是右路', () => {
+    const b = pcm(toStereoMasterWav(mk(2, 12000, 2), mk(2, 8000, 1), { legStartOffsetMs: 500, lateLeg: 'right' }).buffer, rate);
+    let silent = 0;
+    for (let i = 0; i < rate / 2; i++) if (b.s[i * 2 + 1] === 0) silent++;
+    expect(silent).toBeGreaterThan(rate / 2 * 0.95);
+  });
+
+  it('一路先退出：两路时长差被如实记录（不假装同长）', () => {
+    const r = toStereoMasterWav(mk(4, 12000, 2), mk(1, 8000, 1));
+    expect(r.legSeconds.left).toBeGreaterThan(3.5);
+    expect(r.legSeconds.right).toBeLessThan(1.5);
+    // 上层据此写 legGapSec / minLegSec，并把 captured_sec 取成两路都在的秒数
+    expect(Math.round((r.legSeconds.left - r.legSeconds.right) * 10) / 10).toBeGreaterThan(2.5);
+  });
+});
+
 describe('toStereoMasterWav', () => {
   const mic = fakeRaw(48000, 2, 12000);   // 我方：响
   const far = fakeRaw(48000, 1, 800);     // 对方：轻很多

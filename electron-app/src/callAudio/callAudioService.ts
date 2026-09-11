@@ -45,6 +45,33 @@ export function parseDialingActive(dump: string | null | undefined): boolean {
 }
 
 export const CALL_STATE = { IDLE: 0, RINGING: 1, OFFHOOK: 2 } as const;
+
+export interface CallCounts { max: CallState; ringing: number; offhook: number }
+
+/**
+ * 统计一份 dump 里各 subscription 的通话态数量。
+ * 只看 max 会吞掉并存事实：SIM1 OFFHOOK(2) + SIM2 RINGING(1) 的 max 仍是 2，
+ * 与上一拍相同 ⇒ noop，第二路来电既不标记也不告警（评审 P1-7）。
+ */
+export function parseCallCounts(dump: string | null | undefined): CallCounts {
+  const out: CallCounts = { max: -1, ringing: 0, offhook: 0 };
+  if (!dump) return out;
+  for (const line of dump.split('\n')) {
+    const m = /mCallState\s*[= ]\s*(\d)/.exec(line);
+    if (!m) continue;
+    const v = Number.parseInt(m[1], 10);
+    if (v < 0 || v > 2) continue;
+    if (v === 1) out.ringing++;
+    if (v === 2) out.offhook++;
+    if (v > (out.max === -1 ? -1 : out.max)) out.max = v as CallState;
+  }
+  return out;
+}
+
+/** 并存第二路：≥2 路通话中，或「一路通话中 + 一路振铃」（呼叫等待 / 双卡第二路来电） */
+export function isMultiCall(c: CallCounts): boolean {
+  return c.offhook >= 2 || (c.offhook >= 1 && c.ringing >= 1);
+}
 export type CallState = 0 | 1 | 2 | -1;
 
 /** 看门狗：即使状态机漏了 IDLE 事件，进程也会自己退出（秒） */
@@ -144,6 +171,8 @@ export type CallAudioEvent =
 
 /** 话单提示的复用窗口：超过这个时间的 IDLE 话单不再往新行上试挂 */
 const LINK_REUSE_MS = 10 * 60_000;
+/** 每设备最多缓存多少条待会合话单提示（FIFO 上限，防无界增长） */
+const PENDING_HINT_MAX = 8;
 
 export interface CallAudioDbPort {
   insertCapturing(input: {
@@ -206,6 +235,8 @@ export interface CallAudioDeps {
   loadSettings(): Partial<CallAudioSettings>;
   /** 设备是否处于 dialing/未接通拨号态（去电预启动用；未提供则不启用） */
   readDialingState?(serial: string): Promise<boolean>;
+  /** 同一份 telephony dump 里数出的各态数量（用于双卡第二路来电/呼叫等待） */
+  readCallCounts?(serial: string): Promise<CallCounts>;
   /** 等某一路开始产字节（错开启动与静默失败检测用）；未提供则视为立即成功 */
   waitProducing?(session: CaptureSession, outPath: string, timeoutMs: number): Promise<boolean>;
   /** 读设备通话态（真实现：adb dumpsys + parseCallStateMax） */
@@ -289,7 +320,7 @@ export class CallAudioService {
    */
   private pendingCallData = new Map<
     string,
-    { number?: string | null; time?: string | null; android_id?: string | null; duration?: string | null; direction?: string | null; atMs: number }
+    Array<{ number?: string | null; time?: string | null; android_id?: string | null; duration?: string | null; direction?: string | null; atMs: number }>
   >();
   private cancelPoll: (() => void) | null = null;
   private polling = false;
@@ -394,7 +425,7 @@ export class CallAudioService {
       // 绝不再用 lastFinalized 选行：那是“最近封存”的可变槽位，与 finalize 异步完成有竞态。
       // 真机 P0 行错位就是这么来的：call#1 的 IDLE 到时它自己还没封存完（槽位空→漏挂），
       // call#2 的 IDLE 到时槽位里仍是 id=1（→ 把 call#2 的话单挂到了 call#1 上）。
-      if (callData) this.pendingCallData.set(serial, { ...callData, atMs: this.deps.now() });
+      if (callData) this.pushCallHint(serial, { ...callData, atMs: this.deps.now() });
       await this.linkPending(serial);
     }
   }
@@ -458,6 +489,7 @@ export class CallAudioService {
     try {
       for (const serial of this.devices) {
         const st = await this.deps.readCallState(serial);
+        await this.checkMultiCall(serial);
         // 去电没有 RINGING，只能靠 dialing 态提前预启动（否则前 3.4s 冷启动必被吃掉）。
         // 放在 readCallState 之后：已经 OFFHOOK 就不必再查 dialing。
         if (st === CALL_STATE.IDLE && !this.active.has(serial) && !this.arming.has(serial)
@@ -758,12 +790,16 @@ export class CallAudioService {
           micBuf = null;
         }
       }      const stereo = micBuf !== null && cfg.source !== 'mic';
+      // 两路起点差（墙钟）：MIC 路等主路出首帧后才起，晚了几秒就必须补几秒头部静音，
+      // 否则"看起来同轴"的立体声是假的（评审 P1-5）
+      const legStartOffsetMs = a.sessionMic?.startedAt && a.startedAt ? Math.max(0, a.sessionMic.startedAt - a.startedAt) : 0;
       let master: MasterResult;
       let legs: { left: number; right: number } | undefined;
       if (stereo) {
-        const s = toStereoMasterWav(micBuf, rawBuf);
+        const s = toStereoMasterWav(micBuf, rawBuf, { legStartOffsetMs, lateLeg: 'left' });
         master = s;
         legs = s.legSeconds;
+        if (legStartOffsetMs) a.integrity.legStartOffsetMs = legStartOffsetMs;
       } else {
         master = toMasterWav(rawBuf);
       }
@@ -788,13 +824,17 @@ export class CallAudioService {
         streamMode: stereo ? 'stereo' : (cfg.source === 'mic' ? 'mono-mic' : 'mono-far'),
         uplinkMissing: stereo ? undefined : (cfg.source === 'mic' ? undefined : true),
         legSeconds: legs,
-        overlapSec: legs ? Math.round(Math.min(legs.left, legs.right) * 10) / 10 : undefined,
+        // 两路都在的最短秒数。原名 overlapSec 会被误读成"可信双向时长"，但它不是重叠窗口。
+        minLegSec: legs ? Math.round(Math.min(legs.left, legs.right) * 10) / 10 : undefined,
+        legGapSec: legs ? Math.round(Math.abs(legs.left - legs.right) * 10) / 10 : undefined,
       };
       const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall;
       this.deps.db.finalizeRecording(a.recordingId, {
         status: 'finalized',
         call_end_ms: endMs,
-        captured_sec: Math.round(master.durationSec * 10) / 10,
+        // 双路时取"两路都在"的秒数：MIC 路连续产包、下行路静音不产包，用 master 时长
+        // 会让 captured≈墙钟，"实收比话单少 N 秒"这条唯一可见提示就永远不出现了（评审 P1-4）
+        captured_sec: Math.round((legs ? Math.min(legs.left, legs.right) : master.durationSec) * 10) / 10,
         raw_path: a.paths.rawPath,
         raw_size: this.deps.fs.size(a.paths.rawPath),
         raw_sha256: rawSha,
@@ -838,28 +878,56 @@ export class CallAudioService {
   }
 
   /**
-   * 会合：把待处理话单试挂到本设备所有未关联的已封存行上。
-   * 匹配靠时间窗口（不是“最近封存”、也不是“最新一条话单”），挂不上就留着下次再试。
+   * 话单提示入队（per-serial FIFO）。此前是一个槽位：两通相隔很近且 bill#1 晚于 rec#1 封存时，
+   * bill#2 会直接覆盖 bill#1 ⇒ bill#1 永久丢失、rec#2 又去抢别人的话单（真机 P0-1 的一半）。
+   */
+  /** 录制中才查（空闲稳态不额外发命令），一旦判定为第二路就落库标记并告警 */
+  private async checkMultiCall(serial: string): Promise<void> {
+    const a = this.active.get(serial);
+    if (!a || a.integrity.multiCall || !this.deps.readCallCounts) return;
+    try {
+      const c = await this.deps.readCallCounts(serial);
+      if (!isMultiCall(c)) return;
+      a.integrity.multiCall = true;
+      a.integrity.callCounts = c;
+      this.deps.db.finalizeRecording(a.recordingId, { integrity: { multiCall: true, callCounts: c }, truncated: true });
+      this.deps.log(`检测到第二路通话（offhook=${c.offhook} ringing=${c.ringing}），已标记 multiCall：${serial}`);
+    } catch { /* 计数查不到不影响主链路 */ }
+  }
+
+  private pushCallHint(
+    serial: string,
+    hint: { number?: string | null; time?: string | null; android_id?: string | null; duration?: string | null; direction?: string | null; atMs: number },
+  ): void {
+    const q = (this.pendingCallData.get(serial) ?? []).filter((h) => this.deps.now() - h.atMs <= LINK_REUSE_MS);
+    q.push(hint);
+    this.pendingCallData.set(serial, q.slice(-PENDING_HINT_MAX));
+  }
+
+  /**
+   * 会合：逐行（新到老）取第一个能过门禁且未被消费的话单提示。
+   * 此前是逐提示扫全部行且命中后不 break ⇒ 同一个 hint 连挂多行，一条话单被两条采集行同时占用。
    */
   private async linkPending(serial: string): Promise<void> {
-    const hint = this.pendingCallData.get(serial);
-    if (!hint) return;
-    if (this.deps.now() - hint.atMs > LINK_REUSE_MS) {
-      this.pendingCallData.delete(serial);
-      return;
-    }
+    const now = this.deps.now();
+    const hints = (this.pendingCallData.get(serial) ?? []).filter((h) => now - h.atMs <= LINK_REUSE_MS);
+    if (!hints.length) { this.pendingCallData.delete(serial); return; }
+    this.pendingCallData.set(serial, hints);
     const rows = this.deps.db.listUnlinkedForDevice(serial, 5);
-    if (!rows.length) return;                                   // 本行还没封存完，等下一个会合时刻
-    let matched = false;
+    if (!rows.length) return;                              // 本行还没封存完，等下一个会合时刻
+    const used = new Set<number>();
     for (const r of rows) {
-      if (await this.linkCall(r.id, {
-        serial,
-        number: hint.number ?? null,
-        timeLike: hint.time ?? '',
-        androidId: hint.android_id ?? null,
-      })) matched = true;
+      for (let i = 0; i < hints.length; i++) {
+        if (used.has(i)) continue;
+        const h = hints[i];
+        if (await this.linkCall(r.id, { serial, number: h.number ?? null, timeLike: h.time ?? '', androidId: h.android_id ?? null })) {
+          used.add(i);
+          break;                                           // 一行只吃一个提示
+        }
+      }
     }
-    if (matched) this.pendingCallData.delete(serial);
+    const left = hints.filter((_, i) => !used.has(i));
+    if (left.length) this.pendingCallData.set(serial, left); else this.pendingCallData.delete(serial);
   }
 
   /**

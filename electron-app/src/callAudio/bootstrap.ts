@@ -1,3 +1,4 @@
+import { parseCallStateMax, parseCallCounts, type CallCounts } from './callAudioService';
 /**
  * 通话录音 · 接线层（production wiring）。
  *
@@ -154,27 +155,36 @@ function buildAsrQueue(): AsrQueue {
   return new AsrQueue(deps, { limit: 20 });
 }
 
+const DUMP_REUSE_MS = 220;
+const dumpCache = new Map<string, { at: number; out: string }>();
+
+/**
+ * 一次 dumpsys 同时供 readCallState / readDialingState / readCallCounts 使用。
+ * 此前空闲稳态每拍发两次全量 dumpsys（4 次/秒），与 deviceMonitor 的 3s 轮询抢 adb，
+ * 且 adbShell 有 2MB 截断，超大 dump 可能被砍掉尾部字段（评审 P2-9）。
+ */
+async function dumpTelephony(serial: string): Promise<string> {
+  const hit = dumpCache.get(serial);
+  if (hit && Date.now() - hit.at < DUMP_REUSE_MS) return hit.out;
+  const { code, stdout } = await adbShell(serial, ['shell', 'dumpsys', 'telephony.registry']);
+  const out = code === 0 && stdout ? stdout : '';
+  dumpCache.set(serial, { at: Date.now(), out });
+  return out;
+}
+
 function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
   return {
     loadSettings: () => loadSettingsResolved(),
     async readCallState(serial: string): Promise<CallState> {
-      const { code, stdout } = await adbShell(serial, ['shell', 'dumpsys', 'telephony.registry']);
-      if (code !== 0 || !stdout) return -1;
-      // 与 deviceMonitor.checkCallState 同源：双卡时任一 subscription 非 0 即为在用
-      const re = /mCallState\s*[= ]\s*(\d)/g;
-      let max: CallState = -1;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(stdout)) !== null) {
-        const n = Number(m[1]);
-        if (n === 0 || n === 1 || n === 2) max = max === -1 ? (n as CallState) : ((Math.max(max, n) as CallState));
-      }
-      return max;
+      return parseCallStateMax(await dumpTelephony(serial));
     },
     /** 去电 dialing（已拨未通）——把起录从 OFFHOOK 提前到拨号瞬间 */
     async readDialingState(serial: string): Promise<boolean> {
-      const { code, stdout } = await adbShell(serial, ['shell', 'dumpsys', 'telephony.registry']);
-      if (code !== 0 || !stdout) return false;
-      return parseDialingActive(stdout);
+      return parseDialingActive(await dumpTelephony(serial));
+    },
+    /** 双卡/呼叫等待：同一份 dump 里数出各态数量，不额外发 adb 命令 */
+    async readCallCounts(serial: string): Promise<CallCounts> {
+      return parseCallCounts(await dumpTelephony(serial));
     },
     /**
      * 等某一路真的开始产字节。用于：
@@ -262,7 +272,8 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
     },
     log: (msg) => console.log(`[CallAudio] ${msg}`),
     emit: (ev) => sendToAll('call-recording-event', ev),
-    pollMs: 500,
+    /* pollMs 故意不覆写：让 callAudioService 的默认 250ms 真正生效
+       （评审 P1-6：此前这里显式传 500，把服务默认值与文档承诺全部抵消） */
   };
 }
 

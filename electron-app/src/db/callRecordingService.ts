@@ -769,26 +769,44 @@ export function findCallIdNear(
   dbPath?: string,
 ): number | null {
   return withDb((db) => {
+    // 三分支统一过一道门禁：已被别的采集行占用的、或与本采集行起点超出时间窗的话单一律不接受。
+    // 此前优先级 1/2 命中即 return，既不看 exclude_call_ids 也不看时间窗，而生产几乎总走
+    // 优先级 1（deviceMonitor 的 IDLE 事件带 android_id）⇒ 同一个 hint 把一条话单同时挂给
+    // 多条采集行（真机 P0-1 行错位）。
+    const excl = new Set(args.exclude_call_ids ?? []);
+    const anchor = Number.isFinite(args.call_start_ms ?? NaN) ? Number(args.call_start_ms) : null;
+    const tol = Number.isFinite(args.tolerance_ms ?? NaN) ? Number(args.tolerance_ms) : 120_000;
+    const accept = (r: { id: number; time: string | null } | undefined): number | null => {
+      if (!r || excl.has(r.id)) return null;
+      if (anchor !== null) {
+        const at = parseCallTimeToMs(r.time);
+        if (at !== null && Math.abs(at - anchor) > tol) return null;
+      }
+      return r.id;
+    };
     if (args.android_id) {
       // 去重键是 (android_id, device_id)：_id 仅在单台手机内唯一，
       // 不加 device_id 约束会把录音挂到另一台手机的话单上（串号）。
       if (args.device_id) {
         const both = db
-          .prepare('SELECT id FROM calls WHERE android_id = ? AND device_id = ? LIMIT 1')
-          .get(args.android_id, args.device_id) as { id: number } | undefined;
-        if (both) return both.id;
+          .prepare('SELECT id, time FROM calls WHERE android_id = ? AND device_id = ? ORDER BY id DESC LIMIT 1')
+          .get(args.android_id, args.device_id) as { id: number; time: string | null } | undefined;
+        const hitBoth = accept(both);
+        if (hitBoth) return hitBoth;
       } else {
         const byAndroid = db
-          .prepare('SELECT id FROM calls WHERE android_id = ? LIMIT 1')
-          .get(args.android_id) as { id: number } | undefined;
-        if (byAndroid) return byAndroid.id;
+          .prepare('SELECT id, time FROM calls WHERE android_id = ? ORDER BY id DESC LIMIT 1')
+          .get(args.android_id) as { id: number; time: string | null } | undefined;
+        const hitAndroid = accept(byAndroid);
+        if (hitAndroid) return hitAndroid;
       }
     }
     if (args.number && args.device_id) {
       const row = db
-        .prepare('SELECT id FROM calls WHERE number = ? AND device_id = ? AND time = ? LIMIT 1')
-        .get(args.number, args.device_id, args.timeLike) as { id: number } | undefined;
-      if (row) return row.id;
+        .prepare('SELECT id, time FROM calls WHERE number = ? AND device_id = ? AND time = ? LIMIT 1')
+        .get(args.number, args.device_id, args.timeLike) as { id: number; time: string | null } | undefined;
+      const hitRow = accept(row);
+      if (hitRow) return hitRow;
     }
     // 3) 时间窗口。必须限定 device_id，否则多手机会串号；宁可返回 null 让后续重试。
     if (args.device_id && Number.isFinite(args.call_start_ms ?? NaN)) {
@@ -859,8 +877,8 @@ export function renameRecording(
   dbPath?: string,
 ): void {
   withDb((db) => {
-    const cur = db.prepare('SELECT integrity_json FROM call_recordings WHERE id = ?').get(id) as
-      | { integrity_json: string | null }
+    const cur = db.prepare('SELECT integrity_json, master_path FROM call_recordings WHERE id = ?').get(id) as
+      | { integrity_json: string | null; master_path: string | null }
       | undefined;
     db.prepare(
       `UPDATE call_recordings
@@ -868,6 +886,13 @@ export function renameRecording(
               updated_at = datetime('now','localtime')
         WHERE id = ?`,
     ).run(paths.master_path, paths.raw_path ?? null, mergeIntegrity(cur?.integrity_json ?? null, integrity), id);
+    // 证据链不能断：calls.recording_file 存的就是主档路径，改名必须同事务跟着改，
+    // 否则通话记录页/案件时间线指向一个已不存在的「…_未知号码_….wav」（评审 P1-3）。
+    // 必须取 UPDATE 之前的旧路径（先写后读会拿到新值，同步条件永远不成立）
+    const prevMaster = cur?.master_path ?? null;
+    if (prevMaster && prevMaster !== paths.master_path) {
+      db.prepare('UPDATE calls SET recording_file = ? WHERE recording_file = ?').run(paths.master_path, prevMaster);
+    }
   }, dbPath);
 }
 

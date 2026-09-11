@@ -620,4 +620,28 @@ describe('回填幂等与 recording_file 护栏（真库）', () => {
     expect(ij.conflictSuspect).toBe(true);
     expect(ij.renamedFrom).toBe("X:/o.wav");
   });
+
+  /**
+   * 真机链路：linkCall 先写 calls.recording_file = 旧主档路径，紧接着 applyNumberRename
+   * 把文件改名。renameRecording 若不动 calls，通话记录页/案件时间线就指向一个
+   * 已不存在的「…_未知号码_….wav」——证据链断在路径上（评审 P1-3）。
+   */
+  it('renameRecording 同步更新 calls.recording_file（不留失效路径）', () => {
+    const t0 = new Date(2026, 8, 11, 14, 0, 0).getTime();
+    const id = insertCapturing({ device_serial: 'dev-A', call_start_ms: t0, raw_path: 'X:/o.raw.wav' }, dbFile);
+    finalizeRecording(id, { status: 'finalized', master_path: 'X:/未知号码_out.wav', raw_path: 'X:/o.raw.wav' }, dbFile);
+    const db = new Database(dbFile);
+    db.prepare("INSERT INTO calls (time, direction, number, duration, device_id, recording_file) VALUES ('2026/9/11 14:00:00','out','10086','15','dev-A',?)")
+      .run('X:/未知号码_out.wav');
+    const callId = Number((db.prepare('SELECT id FROM calls LIMIT 1').get() as { id: number }).id);
+    db.close();
+    finalizeRecording(id, { call_id: callId }, dbFile);
+
+    renameRecording(id, { master_path: 'X:/10086_out.wav', raw_path: 'X:/o.raw.wav' }, { renamedFrom: 'X:/未知号码_out.wav' }, dbFile);
+
+    const db2 = new Database(dbFile);
+    const cf = (db2.prepare('SELECT recording_file FROM calls WHERE id = ?').get(callId) as { recording_file: string | null }).recording_file;
+    db2.close();
+    expect(cf).toBe('X:/10086_out.wav');
+  });
 });

@@ -233,6 +233,19 @@ export interface CallRecordingIntegrity {
   conflictSuspect?: boolean;
   /** 呼叫等待/三方：同一设备上第二路未单独升产进程 */
   multiCall?: boolean;
+  /** 判定 multiCall 时的各态计数（offhook/ringing 并存），便于事后复核 */
+  callCounts?: { max: number; ringing: number; offhook: number };
+  /**
+   * 双路各自的墙钟起点差（毫秒）。MIC 路要等主路出首帧才起，
+   * 组装立体声时按此值给后起一路补头部静音，否则 L/R 会随累计静音线性漂移。
+   */
+  legStartOffsetMs?: number;
+  /** 两路都在的最短秒数（原名 overlapSec，易被误读为"可信双向时长"） */
+  minLegSec?: number;
+  /** 两路包时长之差（秒）：>max(2s, 10% 话单) 必须计入完整性告警 */
+  legGapSec?: number;
+  /** 整程从未 promote 到 OFFHOOK（未接/拒接/忙音）：文件有声音但没有对话 */
+  noConnect?: boolean;
   /** 启动恢复时修复过 WAV 头 */
   repaired?: boolean;
   /** 强杀导致未优雅退出 */

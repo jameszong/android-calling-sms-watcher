@@ -386,10 +386,23 @@ export interface StereoMasterResult extends MasterResult {
  * 任一路传 null 则降级为单声道主档（调用方必须在 integrity 里记清楚缺了哪一路，
  * 绝不允许“只有对方”却标注双向）。
  */
+export interface StereoAssembleOptions {
+  /** 后起一路相对先起一路的墙钟起点差（毫秒） */
+  legStartOffsetMs?: number;
+  /** 哪一路是后起的（默认 left = 我方 MIC 路） */
+  lateLeg?: 'left' | 'right';
+}
+
+function concatInt16(a: Int16Array, b: Int16Array): Int16Array {
+  const out = new Int16Array(a.length + b.length);
+  out.set(a, 0); out.set(b, a.length);
+  return out;
+}
+
 export function toStereoMasterWav(
   micRaw: Buffer | null,
   farRaw: Buffer | null,
-  opts: MasterOptions = {},
+  opts: MasterOptions & StereoAssembleOptions = {},
 ): StereoMasterResult {
   const targetRate = opts.targetRate ?? 16000;
   if (!micRaw || !farRaw) {
@@ -398,8 +411,16 @@ export function toStereoMasterWav(
     const m = toMasterWav(only, opts);
     return { ...m, legSeconds: { left: m.durationSec, right: m.durationSec }, gains: { left: m.gain, right: m.gain } };
   }
-  const L = rawToMonoAtRate(micRaw, targetRate);
-  const R = rawToMonoAtRate(farRaw, targetRate);
+  // 两路并非同刻启动（主路要先出首帧才会起第二路，冷启动实测≈3.4s）。帧序号是
+  // "已产包累计时长"而非墙钟，直接 1:1 交织会让后起那路相对先起那路随累计静音线性前移
+  // （60 秒通话可漂到十几秒）⇒ 先按墙钟差给后起一路补头部静音。
+  const padMs = Math.max(0, Math.round(opts.legStartOffsetMs ?? 0));
+  const pad = padMs > 0 ? Math.round((padMs / 1000) * targetRate) : 0;
+  const L0 = rawToMonoAtRate(micRaw, targetRate);
+  const R0 = rawToMonoAtRate(farRaw, targetRate);
+  const lateRight = opts.lateLeg === 'right';
+  const L = pad > 0 && !lateRight ? concatInt16(new Int16Array(pad), L0) : L0;
+  const R = pad > 0 && lateRight ? concatInt16(new Int16Array(pad), R0) : R0;
   const skip = opts.targetDbfs === null;
   const nl = skip ? { samples: L, gain: 1 } : normalizePeak(L, opts.targetDbfs ?? -0.5);
   const nr = skip ? { samples: R, gain: 1 } : normalizePeak(R, opts.targetDbfs ?? -0.5);
