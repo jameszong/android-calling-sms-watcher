@@ -127,6 +127,13 @@ export interface FinalizeInput {
   call_id?: number | null;
   android_call_id?: string | null;
   asr_status?: AsrStatus;
+  /**
+   * 号码/方向在起录时往往还拿不到（deviceMonitor 只在挂断那一次带 callData），
+   * 故封存时补写，否则列表的号码列与号码检索永远是空。
+   */
+  number?: string | null;
+  direction?: string | null;
+  contact_name?: string | null;
 }
 
 /** 合并写入 integrity_json（保留已有键，只覆盖传入的） */
@@ -171,6 +178,9 @@ export function finalizeRecording(id: number, patch: FinalizeInput, dbPath?: str
          call_id = COALESCE(?, call_id),
          android_call_id = COALESCE(?, android_call_id),
          asr_status = COALESCE(?, asr_status),
+         number = COALESCE(?, number),
+         direction = COALESCE(?, direction),
+         contact_name = COALESCE(?, contact_name),
          updated_at = ?
        WHERE id = ?`,
     ).run(
@@ -192,6 +202,9 @@ export function finalizeRecording(id: number, patch: FinalizeInput, dbPath?: str
       patch.call_id ?? null,
       patch.android_call_id ?? null,
       patch.asr_status ?? null,
+      patch.number ?? null,
+      patch.direction ?? null,
+      patch.contact_name ?? null,
       NOW(),
       id,
     );

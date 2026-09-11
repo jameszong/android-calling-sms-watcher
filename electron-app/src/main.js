@@ -248,7 +248,14 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', async () => {
+let quitCleanupDone = false;
+app.on('before-quit', async (e) => {
+  // Electron 不会 await 异步的 before-quit handler：不 preventDefault 就是在和
+  // 进程终止赛跑。Windows 下 scrcpy 子进程不随父进程退出，会留下最长 4 小时
+  // 占住手机采集线程的孤儿（导致下次录音被并发策略静音）。
+  if (quitCleanupDone) return;
+  e.preventDefault();
+  quitCleanupDone = true;
   monitorManager.stopAll();
   // 通话录音：未 finalize 的 WAV 会让播放器「不报错也不发声」，退出前必须收尾
   //（见 docs/通话录音实测记录-2026-09-11.md §6）。最多等 8s，不拖慢退出。
@@ -273,6 +280,9 @@ app.on('before-quit', async () => {
   } catch (e) {
     console.error('[Main] flush hash queue failed:', e && e.message);
   }
+  // 不重置 quitCleanupDone：app.quit() 会再触发一次 before-quit，
+  // 第二次进入时早退且不再 preventDefault，退出才能正常完成。
+  app.quit();
 });
 
 // IPC Handlers for ADB operations

@@ -212,6 +212,10 @@ export class CallAudioService {
   private devices: string[] = [];
   private lastState = new Map<string, CallState>();
   private active = new Map<string, ActiveState>();
+  /** 正在起录的设备：占位必须在任何 await 之前落位，防并发起两路采集 */
+  private arming = new Set<string>();
+  /** 已停止：shutdown 后不得再复活轮询、不得再起新采集 */
+  private disposed = false;
   /** 每设备最后一次成功封存的 id，用于话单迟到时补关联 */
   private lastFinalized = new Map<string, number>();
   private cancelPoll: (() => void) | null = null;
@@ -265,6 +269,7 @@ export class CallAudioService {
   }
 
   async shutdown(): Promise<void> {
+    this.disposed = true; // 先置位：阻止 tick 在停止后复活轮询
     // 退出前把在录的全部封存，避免留下未 finalize 的文件
     for (const serial of [...this.active.keys()]) {
       try {
@@ -392,7 +397,9 @@ export class CallAudioService {
       this.deps.log(`通话态轮询异常：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       this.polling = false;
-      this.startPolling();
+      // shutdown 后不得复活轮询：否则一次正在 await readCallState 的 tick
+      // 会在 stopPolling() 之后把 500ms 轮询重新拉起，极端情况下退出阶段再 arm()
+      if (!this.disposed) this.startPolling();
     }
   }
 
@@ -441,7 +448,21 @@ export class CallAudioService {
   }
 
   private async arm(serial: string, preArm: boolean): Promise<void> {
-    if (this.active.has(serial)) return;
+    // 关键：`arming` 占位必须在第一个 await 之前同步落位。状态机有两个并发输入
+    // （500ms 自轮询 + deviceMonitor 的 callStateChanged），而 startCapture 内部含最长 4s
+    // 的设备侧探测；RINGING→OFFHOOK 相隔 <4s 是常态（接通）。若等 await 完再登记，
+    // 第二条路径会穿过 active.has() 检查再起一路 → 两路 scrcpy 互占采集线程、
+    // 两行 capturing，且其中一路 session 被覆盖后永远无人回收。
+    if (this.disposed || this.active.has(serial) || this.arming.has(serial)) return;
+    this.arming.add(serial);
+    try {
+      await this.armLocked(serial, preArm);
+    } finally {
+      this.arming.delete(serial);
+    }
+  }
+
+  private async armLocked(serial: string, preArm: boolean): Promise<void> {
     const cfg = this.settings();
     const res = this.deps.resolveExe(cfg);
     if (!res.exe) {
@@ -463,6 +484,8 @@ export class CallAudioService {
       phone_number_owner: info.ownNumber,
       sim_slot: info.simSlot,
       call_start_ms: startMs,
+      // 起录时就知道的方向（来电会在 RINGING 预启动）；号码要等挂断才有，见 finalize
+      direction: preArm ? 'in' : 'out',
       audio_source: cfg.source,
       raw_path: paths.rawPath,
       tmp_path: paths.tmpPath,
@@ -573,6 +596,8 @@ export class CallAudioService {
         truncated,
         integrity,
         asr_status: resolveGating(cfg).allowed ? 'queued' : 'skipped',
+        // 挂断时才拿到的号码补写在此；文件名里的号码需给 fs 端口加 rename，本轮未做
+        number: a.numberHint ?? null,
       });
       this.lastFinalized.set(serial, a.recordingId);
       this.deps.asr.enqueue(a.recordingId);
