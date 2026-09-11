@@ -209,7 +209,14 @@ export function finalizeRecording(id: number, patch: FinalizeInput, dbPath?: str
       id,
     );
     if (patch.call_id && patch.master_path) {
-      db.prepare('UPDATE calls SET recording_file = ? WHERE id = ?').run(patch.master_path, patch.call_id);
+      // 绝不覆盖已有 recording_file：一行话单可能对应多次采集（重录/修复），
+      // 无条件覆写会把先前有效证据的路径换成本次的。
+      db
+        .prepare(
+          `UPDATE calls SET recording_file = ?
+            WHERE id = ? AND (recording_file IS NULL OR recording_file = '')`,
+        )
+        .run(patch.master_path, patch.call_id);
     }
   }, dbPath);
 }
@@ -649,8 +656,116 @@ export function callRecordingsForCase(caseId: number, dbPath?: string): CallReco
 }
 
 /** 找某设备某时刻附近的话单 id，用于把录音挂到正确的通话记录上 */
+/**
+ * 宽容解析 calls.time（历史数据是字符串列，格式不唯一）。
+ * 支持：'2026/9/11 16:56:54' | '2026-09-11 16:56:54' | '2026-09-11T16:56:54' | 13 位毫秒 | 10 位秒。
+ * 解析不了返回 null（呸绝猜默认值）。
+ */
+export function parseCallTimeToMs(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (Number.isFinite(n) && String(n) === String(raw).trim()) {
+    if (n > 1e12) return n;              // 毫秒
+    if (n > 1e9) return n * 1000;        // 秒
+  }
+  const s = String(raw).trim().replace(/\//g, '-').replace('T', ' ');
+  const m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ +](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+  if (!m) return null;
+  // 必须拒约越界字段：Date 会把 2026-13-45 99:99:99 当成合法偏移量静默滚动，
+  // 那样会凭空造出一个“时间”，把错行的话单当成匹配得上。
+  const [, ys, mos, ds, hs = '0', mi = '0', ss = '0'] = m;
+  const mo = Number(mos), da = Number(ds), ho = Number(hs), miu = Number(mi), su = Number(ss);
+  if (mo < 1 || mo > 12 || da < 1 || da > 31 || ho > 23 || miu > 59 || su > 59) return null;
+  const d = new Date(Number(ys), mo - 1, da, ho, miu, su);
+  const t = d.getTime();
+  return Number.isFinite(t) ? t : null;
+}
+
+/** 方向归一：接受 in/out/missed 与中文写法；认不出返回 null（宁严松不错杀） */
+export function normalizeDirection(raw: unknown): 'in' | 'out' | 'missed' | null {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (!s) return null;
+  if (/^(in|incoming|呼入|来电|已接)$/.test(s)) return 'in';
+  if (/^(out|outgoing|dial|呼出|去电|拨出)$/.test(s)) return 'out';
+  if (/^(miss|missed|unanswered|未接)$/.test(s)) return 'missed';
+  const t = Number(s);
+  if (t === 1) return 'in';
+  if (t === 2) return 'out';
+  if (t === 3) return 'missed';
+  return null;
+}
+
+export interface CallCandidate {
+  id: number;
+  time?: string | number | null;
+  number?: string | null;
+  direction?: string | number | null;
+}
+
+/** 号码末位比对（+86 / 区号 / 分机差异不应导致匹配失败，但不同号必须不匹配） */
+function sameNumber(a: string | null | undefined, b: string | null | undefined): boolean {
+  const na = String(a ?? '').replace(/[^\d]/g, '');
+  const nb = String(b ?? '').replace(/[^\d]/g, '');
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const shorter = Math.min(na.length, nb.length);
+  return shorter >= 7 && na.slice(-shorter) === nb.slice(-shorter);
+}
+
+export interface NearestCallWant {
+  callStartMs: number;
+  /** 容差：话单可能在采集开始前后落库，默认 2 分钟 */
+  toleranceMs?: number;
+  number?: string | null;
+  direction?: string | null;
+  excludeCallIds?: number[];
+}
+
+/**
+ * 纯函数：从候选话单里挑「时间窗口内最近、方向一致、号码一致、未被别的采集行消费」的一条。
+ * 没有任何候选合格就返回 null —— 绝不“拿最新一条”兑凑（多手机同号码时猜错会把证据挂到别人的案件上）。
+ */
+export function pickNearestCall(
+  rows: CallCandidate[],
+  want: NearestCallWant,
+): { id: number; deltaMs: number } | null {
+  const tol = Number.isFinite(want.toleranceMs) ? Number(want.toleranceMs) : 120_000;
+  if (!Number.isFinite(want.callStartMs)) return null;              // 锚点不可用就一律不匹配
+  const excl = new Set(want.excludeCallIds ?? []);
+  const wantDir = normalizeDirection(want.direction);
+  let best: { id: number; deltaMs: number } | null = null;
+  for (const r of rows ?? []) {
+    if (!r || typeof r.id !== 'number' || excl.has(r.id)) continue;
+    const at = parseCallTimeToMs(r.time ?? null);
+    if (at === null) continue;
+    const delta = Math.abs(at - want.callStartMs);
+    if (delta > tol) continue;
+    const dir = normalizeDirection(r.direction ?? null);
+    if (wantDir && dir && dir !== wantDir) continue;                  // 两边都认得且不一致才排除
+    if (want.number && r.number && !sameNumber(want.number, r.number)) continue;
+    if (!best || delta < best.deltaMs) best = { id: r.id, deltaMs: delta };
+  }
+  return best;
+}
+
+/**
+ * 把采集行匹到正确的话单行。优先级：
+ *   1) android_id 精确（最强）
+ *   2) number + device_id + time 字符串精确（沿用旧行为）
+ *   3) 同设备 + 时间窗口内最近 + 方向/号码一致（排除已被别的采集行消费的话单）
+ * 第 3 条是修行错位新增的：此前只有字符串精确匹配，拿不到就沓沓无闻。
+ */
 export function findCallIdNear(
-  args: { device_id?: string | null; number?: string | null; timeLike: string; android_id?: string | null },
+  args: {
+    device_id?: string | null;
+    number?: string | null;
+    timeLike: string;
+    android_id?: string | null;
+    call_start_ms?: number | null;
+    direction?: string | null;
+    exclude_call_ids?: number[];
+    tolerance_ms?: number;
+  },
   dbPath?: string,
 ): number | null {
   return withDb((db) => {
@@ -671,13 +786,88 @@ export function findCallIdNear(
     }
     if (args.number && args.device_id) {
       const row = db
-        .prepare(
-          `SELECT id FROM calls WHERE number = ? AND device_id = ? AND time = ? LIMIT 1`,
-        )
+        .prepare('SELECT id FROM calls WHERE number = ? AND device_id = ? AND time = ? LIMIT 1')
         .get(args.number, args.device_id, args.timeLike) as { id: number } | undefined;
       if (row) return row.id;
     }
+    // 3) 时间窗口。必须限定 device_id，否则多手机会串号；宁可返回 null 让后续重试。
+    if (args.device_id && Number.isFinite(args.call_start_ms ?? NaN)) {
+      const rows = db
+        .prepare(
+          'SELECT id, time, number, direction FROM calls WHERE device_id = ? ORDER BY id DESC LIMIT 200',
+        )
+        .all(args.device_id) as CallCandidate[];
+      const pick = pickNearestCall(rows, {
+        callStartMs: Number(args.call_start_ms),
+        toleranceMs: args.tolerance_ms,
+        number: args.number,
+        direction: args.direction,
+        excludeCallIds: args.exclude_call_ids,
+      });
+      if (pick) return pick.id;
+    }
     return null;
+  }, dbPath);
+}
+
+/** 已被其它采集行占用的话单 id（一条话单不得同时匹配给两条采集行） */
+export function linkedCallIds(exceptRowId: number, dbPath?: string): number[] {
+  return withDb((db) => {
+    const rows = db
+      .prepare('SELECT call_id FROM call_recordings WHERE call_id IS NOT NULL AND id <> ?')
+      .all(exceptRowId) as Array<{ call_id: number }>;
+    return rows.map((r) => r.call_id);
+  }, dbPath) ?? [];
+}
+
+/** 匹配到的话单快照：回填字段只从这一行取，不接外部参数，结掉“从相邻行拿数据”的类别 */
+export function getCallSnapshot(
+  callId: number,
+  dbPath?: string,
+): { id: number; time: string | null; number: string | null; duration: string | null; direction: string | null; recording_file: string | null } | null {
+  return withDb((db) => {
+    const r = db
+      .prepare('SELECT id, time, number, duration, direction, recording_file FROM calls WHERE id = ?')
+      .get(callId) as { id: number; time: string | null; number: string | null; duration: string | null; direction: string | null; recording_file: string | null } | undefined;
+    return r ?? null;
+  }, dbPath);
+}
+
+/** 本设备上尚未关联话单的已封存录音（供会合重试） */
+export function listUnlinkedForDevice(
+  serial: string,
+  limit = 5,
+  dbPath?: string,
+): Array<{ id: number; call_start_ms: number; direction: string | null; number: string | null; master_path: string | null; raw_path: string | null }> {
+  return withDb((db) => {
+    return db
+      .prepare(
+        `SELECT id, call_start_ms, direction, number, master_path, raw_path
+           FROM call_recordings
+          WHERE device_serial = ? AND call_id IS NULL AND status IN ('finalized','ready')
+          ORDER BY call_start_ms DESC LIMIT ?`,
+      )
+      .all(serial, limit) as Array<{ id: number; call_start_ms: number; direction: string | null; number: string | null; master_path: string | null; raw_path: string | null }>;
+  }, dbPath) ?? [];
+}
+
+/** 号码回填后改名：同步更新路径字段，并在 integrity 里留下原名（合并，不覆盖其它完整度信息） */
+export function renameRecording(
+  id: number,
+  paths: { master_path: string; raw_path: string | null },
+  integrity: CallRecordingIntegrity,
+  dbPath?: string,
+): void {
+  withDb((db) => {
+    const cur = db.prepare('SELECT integrity_json FROM call_recordings WHERE id = ?').get(id) as
+      | { integrity_json: string | null }
+      | undefined;
+    db.prepare(
+      `UPDATE call_recordings
+          SET master_path = ?, raw_path = COALESCE(?, raw_path), integrity_json = ?,
+              updated_at = datetime('now','localtime')
+        WHERE id = ?`,
+    ).run(paths.master_path, paths.raw_path ?? null, mergeIntegrity(cur?.integrity_json ?? null, integrity), id);
   }, dbPath);
 }
 

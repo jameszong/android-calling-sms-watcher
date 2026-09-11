@@ -243,6 +243,8 @@ export interface CallRecordingIntegrity {
   error?: string;
   /** ASR 每片时长，便于事后校时 */
   chunkSeconds?: number[];
+  /** 号码回填后改过名：存旧路径，证据链上保留原名 */
+  renamedFrom?: string;
 }
 
 export interface CallRecordingListOptions {

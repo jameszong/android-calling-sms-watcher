@@ -19,7 +19,8 @@ import {
   type StopResult,
 } from './scrcpyRunner';
 import { repairWav, toMasterWav, wavDurationSec, parseWav } from './wavUtil';
-import { buildRecordingPaths, type RecordingPaths, type ScrcpyResolution } from './paths';
+import path from 'node:path';
+import { buildRecordingPaths, baseFileName, type RecordingPaths, type ScrcpyResolution } from './paths';
 import { AsrQueue, resolveGating, type AsrProgressEvent } from './asrQueue';
 import { applySettingsDefaults } from '../db/callRecordingService';
 import type { CallAudioSettings, CallRecordingIntegrity, CallRecordingRow } from '../db/types';
@@ -122,6 +123,9 @@ export type CallAudioEvent =
   | { type: 'unavailable'; serial: string; error: string }
   | AsrProgressEvent;
 
+/** 话单提示的复用窗口：超过这个时间的 IDLE 话单不再往新行上试挂 */
+const LINK_REUSE_MS = 10 * 60_000;
+
 export interface CallAudioDbPort {
   insertCapturing(input: {
     device_serial: string;
@@ -144,7 +148,38 @@ export interface CallAudioDbPort {
   getCallRecording(id: number): CallRecordingRow | null;
   markAbortedOnBoot(): { markedAborted: number; ids: number[] };
   listAbortedForRepair(): Array<{ id: number; raw_path: string | null; device_serial: string; call_start_ms: number }>;
-  findCallIdNear(args: { device_id?: string | null; number?: string | null; timeLike: string; android_id?: string | null }): number | null;
+  findCallIdNear(args: {
+    device_id?: string | null;
+    number?: string | null;
+    timeLike: string;
+    android_id?: string | null;
+    call_start_ms?: number | null;
+    direction?: string | null;
+    exclude_call_ids?: number[];
+    tolerance_ms?: number;
+  }): number | null;
+  /** 已被其它采集行占用的话单 id（一条话单不得同时挂两条录音） */
+  linkedCallIds(exceptRowId: number): number[];
+  /** 匹配到的话单快照：回填字段只从这一行取 */
+  getCallSnapshot(callId: number): {
+    id: number;
+    time: string | null;
+    number: string | null;
+    duration: string | null;
+    direction: string | null;
+    recording_file: string | null;
+  } | null;
+  /** 本设备上尚未关联话单的已封存行（会合重试用） */
+  listUnlinkedForDevice(
+    serial: string,
+    limit?: number,
+  ): Array<{ id: number; call_start_ms: number; direction: string | null; number: string | null; master_path: string | null; raw_path: string | null }>;
+  /** 号码回填后改名，integrity 合并写入 */
+  renameRecording(
+    id: number,
+    paths: { master_path: string; raw_path: string | null },
+    integrity: CallRecordingIntegrity,
+  ): void;
   purgeExpiredRaw(): { deletedFiles: number; freedBytes: number };
 }
 
@@ -172,6 +207,8 @@ export interface CallAudioDeps {
     size(p: string): number;
     rm(p: string): void;
     mkdir(p: string): void;
+    /** 号码回填后改名用 */
+    rename(from: string, to: string): void;
   };
   sha256(buf: Buffer): string;
   db: CallAudioDbPort;
@@ -218,6 +255,15 @@ export class CallAudioService {
   private disposed = false;
   /** 每设备最后一次成功封存的 id，用于话单迟到时补关联 */
   private lastFinalized = new Map<string, number>();
+  /**
+   * 本设备最近一通 IDLE 带回来的话单数据。
+   * 话单（deviceMonitor 异步拉取）与封存（本模块异步完成）谁先到都可能，
+   * 所以两边都只“存下自己的那一半”，然后跑一次会合匹配。
+   */
+  private pendingCallData = new Map<
+    string,
+    { number?: string | null; time?: string | null; android_id?: string | null; duration?: string | null; direction?: string | null; atMs: number }
+  >();
   private cancelPoll: (() => void) | null = null;
   private polling = false;
   private unavailable: string | null = null;
@@ -317,8 +363,11 @@ export class CallAudioService {
     }
     await this.apply(serial, this.lastState.get(serial) ?? -1, s);
     if (s === CALL_STATE.IDLE) {
-      const row = this.lastFinalized.get(serial);
-      if (row && callData) await this.linkCall(row, { serial, number: callData.number, timeLike: callData.time || '', androidId: callData.android_id, duration: callData.duration, direction: callData.direction });
+      // 绝不再用 lastFinalized 选行：那是“最近封存”的可变槽位，与 finalize 异步完成有竞态。
+      // 真机 P0 行错位就是这么来的：call#1 的 IDLE 到时它自己还没封存完（槽位空→漏挂），
+      // call#2 的 IDLE 到时槽位里仍是 id=1（→ 把 call#2 的话单挂到了 call#1 上）。
+      if (callData) this.pendingCallData.set(serial, { ...callData, atMs: this.deps.now() });
+      await this.linkPending(serial);
     }
   }
 
@@ -608,6 +657,8 @@ export class CallAudioService {
       });
       this.lastFinalized.set(serial, a.recordingId);
       this.deps.asr.enqueue(a.recordingId);
+      // 封存完成是第二个会合时刻：话单可能比本行更早到（那时本行还不存在），只能在这补挂。
+      await this.linkPending(serial);
       this.deps.emit({
         type: 'finalized',
         id: a.recordingId,
@@ -632,32 +683,98 @@ export class CallAudioService {
   }
 
   /**
+   * 会合：把待处理话单试挂到本设备所有未关联的已封存行上。
+   * 匹配靠时间窗口（不是“最近封存”、也不是“最新一条话单”），挂不上就留着下次再试。
+   */
+  private async linkPending(serial: string): Promise<void> {
+    const hint = this.pendingCallData.get(serial);
+    if (!hint) return;
+    if (this.deps.now() - hint.atMs > LINK_REUSE_MS) {
+      this.pendingCallData.delete(serial);
+      return;
+    }
+    const rows = this.deps.db.listUnlinkedForDevice(serial, 5);
+    if (!rows.length) return;                                   // 本行还没封存完，等下一个会合时刻
+    let matched = false;
+    for (const r of rows) {
+      if (await this.linkCall(r.id, {
+        serial,
+        number: hint.number ?? null,
+        timeLike: hint.time ?? '',
+        androidId: hint.android_id ?? null,
+      })) matched = true;
+    }
+    if (matched) this.pendingCallData.delete(serial);
+  }
+
+  /**
    * 把录音挂到正确的话单上并回填 calls.recording_file。
-   * 话单由 deviceMonitor 在 IDLE 后异步拉取，所以这一步可能要等几百毫秒，
-   * 拿不到就不关联——**绝不猜一个塞进去**（多设备同号码时猜错会把证据挂到别人的案件上）。
+   * 幂等：已挂过的行直接返回成功，绝不把已正确的值改成另一行；
+   * 回填值一律取自匹配到的那一行话单（getCallSnapshot），不吃调用方传参，
+   * 仍结掉“从相邻行拿数据”这一类错位。
    */
   async linkCall(
     id: number,
-    args: { serial: string; number?: string | null; timeLike?: string | null; androidId?: string | null; duration?: string | null; direction?: string | null },
+    args: { serial: string; number?: string | null; timeLike?: string | null; androidId?: string | null },
   ): Promise<boolean> {
     const row = this.deps.db.getCallRecording(id);
     if (!row) return false;
     if (row.call_id) return true;
     const callId = this.deps.db.findCallIdNear({
       device_id: args.serial,
-      number: args.number ?? row.number,
+      number: args.number ?? row.number ?? null,
       timeLike: args.timeLike || '',
       android_id: args.androidId ?? null,
+      call_start_ms: row.call_start_ms,
+      direction: row.direction ?? null,
+      exclude_call_ids: this.deps.db.linkedCallIds(id),
     });
     if (!callId) return false;
+    const snap = this.deps.db.getCallSnapshot(callId);
+    const number = snap?.number ?? args.number ?? row.number ?? null;
     this.deps.db.finalizeRecording(id, {
       call_id: callId,
-      bill_duration_sec: parseDurationToSec(args.duration),
-      direction: args.direction ?? row.direction,
-      number: args.number ?? row.number,
+      android_call_id: args.androidId ?? row.android_call_id ?? null,
+      // bill_duration_sec 只能来自匹配到的那一行，不得从参数/相邻行取
+      bill_duration_sec: parseDurationToSec(snap?.duration ?? null),
+      direction: row.direction ?? snap?.direction ?? null,
+      number,
       master_path: row.master_path,
     });
+    if (number) this.applyNumberRename(id, number);
     return true;
+  }
+
+  /**
+   * P2：号码回填后把文件名里的「未知号码」改成真号。
+   * 重名避让沿用 baseFileName + _n 后缀约定；原名写入 integrity.renamedFrom 以保留证据链。
+   */
+  private applyNumberRename(id: number, number: string): void {
+    const row = this.deps.db.getCallRecording(id);
+    if (!row?.master_path) return;
+    const dir = path.dirname(row.master_path);
+    const mk = (suffix?: string): string =>
+      path.join(dir, `${baseFileName({ number, direction: row.direction, startMs: row.call_start_ms })}${suffix ?? ''}.wav`);
+    let target = mk('');
+    if (target === row.master_path) return;                       // 已经是真号名，不动
+    for (let n = 2; this.deps.fs.exists(target); n++) {
+      target = path.join(dir, `${baseFileName({ number, direction: row.direction, startMs: row.call_start_ms })}_${n}.wav`);
+    }
+    const newRaw = mk('.raw');
+    try {
+      this.deps.fs.rename(row.master_path, target);
+      const oldRaw = row.raw_path;
+      let rawPath = row.raw_path;
+      if (oldRaw && oldRaw !== newRaw && this.deps.fs.exists(oldRaw)) {
+        this.deps.fs.rename(oldRaw, newRaw);
+        rawPath = newRaw;
+      }
+      this.deps.db.renameRecording(id, { master_path: target, raw_path: rawPath }, { renamedFrom: row.master_path });
+      this.deps.log(`已按真号改名 #${id}：${path.basename(target)}`);
+    } catch (e) {
+      // 改名失败不影响录音本身：路径字段保持原值，内容仍完整可听
+      this.deps.log(`录音改名失败 #${id}：${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /** 启动恢复：把 aborted 行的 WAV 头修好并重建主档，成功则升级为可播 */

@@ -9,6 +9,7 @@
  *  - 话单没对上时宁可留空，绝不猜 call_id。
  */
 import { describe, it, expect, beforeEach } from 'vitest';
+import { pickNearestCall } from '../src/db/callRecordingService.js';
 import {
   CALL_STATE,
   CallAudioService,
@@ -140,6 +141,8 @@ interface Options {
   abortRows?: Array<{ id: number; raw_path: string | null; device_serial: string; call_start_ms: number }>;
   callId?: number | null;
   settings?: Partial<CallAudioSettings>;
+  /** 注入的话单候选集：让服务层测试走真实的 pickNearestCall 时间窗口匹配 */
+  calls?: Array<{ id: number; time: string; number: string; duration: string | null; direction: string | null }>;
 }
 
 type SettingsLike = Partial<CallAudioSettings>;
@@ -183,7 +186,48 @@ function makeFake(opts: Options = {}) {
     getCallRecording: (id) => rows.get(id) ?? null,
     markAbortedOnBoot: () => ({ markedAborted: (opts.abortRows ?? []).length, ids: (opts.abortRows ?? []).map((r) => r.id) }),
     listAbortedForRepair: () => opts.abortRows ?? [],
-    findCallIdNear: () => opts.callId ?? null,
+    findCallIdNear: opts.calls
+      ? (a) => pickNearestCall(opts.calls ?? [], {
+          callStartMs: a.call_start_ms ?? 0,
+          number: a.number ?? null,
+          direction: a.direction ?? null,
+          excludeCallIds: a.exclude_call_ids ?? [],
+        })?.id ?? null
+      : () => opts.callId ?? null,
+    linkedCallIds: (exceptRowId) =>
+      [...rows.values()].filter((r) => r.call_id && r.id !== exceptRowId).map((r) => Number(r.call_id)),
+    getCallSnapshot: (callId) => {
+      const c = (opts.calls ?? []).find((k) => k.id === callId);
+      return c
+        ? { id: c.id, time: c.time, number: c.number, duration: c.duration, direction: c.direction, recording_file: null }
+        : { id: callId, time: null, number: opts.callId === callId ? '02112368' : null, duration: opts.callId === callId ? '38' : null, direction: null, recording_file: null };
+    },
+    listUnlinkedForDevice: (serial, limit = 5) =>
+      [...rows.values()]
+        .filter((r) => r.device_serial === serial && !r.call_id && (r.status === 'finalized' || r.status === 'ready'))
+        .sort((a, b) => Number(b.call_start_ms) - Number(a.call_start_ms))
+        .slice(0, limit)
+        .map((r) => ({
+          id: r.id,
+          call_start_ms: Number(r.call_start_ms),
+          direction: r.direction ?? null,
+          number: r.number ?? null,
+          master_path: r.master_path ?? null,
+          raw_path: r.raw_path ?? null,
+        })),
+    renameRecording: (id, paths, integrity) => {
+      const cur = rows.get(id);
+      if (!cur) return;
+      const prev = typeof cur.integrity_json === 'string'
+        ? JSON.parse(cur.integrity_json || '{}') as Record<string, unknown>
+        : (cur.integrity_json ?? {}) as unknown as Record<string, unknown>;
+      rows.set(id, {
+        ...cur,
+        master_path: paths.master_path,
+        raw_path: paths.raw_path ?? cur.raw_path,
+        integrity_json: { ...prev, ...integrity } as unknown as CallRecordingRow['integrity_json'],
+      } as CallRecordingRow);
+    },
     purgeExpiredRaw: () => ({ deletedFiles: 2, freedBytes: 123 }),
   };
 
@@ -232,6 +276,12 @@ function makeFake(opts: Options = {}) {
       size: (p) => files.get(p)?.length ?? 0,
       rm: (p) => void files.delete(p),
       mkdir: () => undefined,
+      rename: (from, to) => {
+        const b = files.get(from);
+        if (!b) throw new Error(`ENOENT ${from}`);
+        files.delete(from);
+        files.set(to, b);
+      },
     },
     sha256: (b) => crypto.createHash('sha256').update(b).digest('hex'),
     db,
@@ -492,7 +542,7 @@ describe('CallAudioService 话单关联', () => {
     await svc.onCallState('A', CALL_STATE.OFFHOOK);
     await svc.onCallState('A', CALL_STATE.IDLE);
     const id = Number((f.events.find((e) => e.type === 'finalized') as { id: number }).id);
-    const ok = await svc.linkCall(id, { serial: 'A', number: '02112368', timeLike: '2026/9/11 10:00:00', duration: '0:38' });
+    const ok = await svc.linkCall(id, { serial: 'A', number: '02112368', timeLike: '2026/9/11 10:00:00' });
     expect(ok).toBe(true);
     const p = f.patches.filter((x) => x.id === id).at(-1)!;
     expect(p.patch.call_id).toBe(777);
@@ -526,6 +576,187 @@ describe('CallAudioService 话单关联', () => {
     const n = f.patches.length;
     expect(await svc.linkCall(id, { serial: 'A', number: '1' })).toBe(true);
     expect(f.patches.length).toBe(n);
+  });
+});
+
+describe('CallAudioService 会合与行错位回归（真机 P0）', () => {
+  /** 跑完一次完整采集并返回记录 id（封存后仍未关联话单） */
+  async function captureOnce(svc: CallAudioService, serial: string): Promise<number> {
+    const before = svc['lastFinalized'].get(serial);
+    await svc.onCallState(serial, CALL_STATE.OFFHOOK);
+    await svc.onCallState(serial, CALL_STATE.IDLE);
+    const id = svc['lastFinalized'].get(serial);
+    expect(id).toBeTruthy();
+    expect(id).not.toBe(before);
+    return Number(id);
+  }
+
+  it('call#2 的话单不得挂到尚未会合的 call#1 行上', async () => {
+    const T1 = new Date('2026/9/11 16:56:54').getTime();
+    const T2 = new Date('2026/9/11 17:00:52').getTime();
+    const f = makeFake({
+      calls: [{ id: 902, time: '2026/9/11 17:00:52', number: '10086', duration: '86', direction: 'out' }],
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    const id1 = await captureOnce(svc, 'A');
+    f.rows.get(id1)!.call_start_ms = T1;                       // 上一通：话单当初没到，行留着
+    const id2 = await captureOnce(svc, 'A');
+    f.rows.get(id2)!.call_start_ms = T2;                       // 本通：话单现在才到
+
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '10086', time: '2026/9/11 17:00:52', duration: '86', direction: '呼出' });
+
+    expect(f.rows.get(id2)!.call_id).toBe(902);                // 挂到时间最近的本通行
+    expect(f.rows.get(id1)!.call_id ?? null).toBeNull();       // 不得回挂到上一通（就是用户看到的错位）
+    expect(f.rows.get(id2)!.bill_duration_sec).toBe(86);
+    expect(f.rows.get(id2)!.number).toBe('10086');
+    expect(f.rows.get(id1)!.bill_duration_sec ?? null).toBeNull();
+  });
+
+  it('两通间隔 5 秒且话单乱序到达：各自匹配到正确行', async () => {
+    const TA = new Date('2026/9/11 18:00:00').getTime();
+    const TB = TA + 5000;
+    const f = makeFake({
+      calls: [
+        { id: 501, time: '2026/9/11 18:00:00', number: '116114', duration: '20', direction: 'out' },
+        { id: 502, time: '2026/9/11 18:00:05', number: '10010', duration: '30', direction: 'in' },
+      ],
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    const idA = await captureOnce(svc, 'A');
+    f.rows.get(idA)!.call_start_ms = TA;
+    f.rows.get(idA)!.direction = 'out';
+    const idB = await captureOnce(svc, 'A');
+    f.rows.get(idB)!.call_start_ms = TB;
+    f.rows.get(idB)!.direction = 'in';
+
+    // 先到的话单是后一通（乱序）
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '10010', time: '2026/9/11 18:00:05', duration: '30', direction: '呼入' });
+    expect(f.rows.get(idB)!.call_id).toBe(502);
+    expect(f.rows.get(idA)!.call_id ?? null).toBeNull();
+
+    // 再补先一通的话单：应挂到 idA，而不是把 idB 改成另一条
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '116114', time: '2026/9/11 18:00:00', duration: '20', direction: '呼出' });
+    expect(f.rows.get(idA)!.call_id).toBe(501);
+    expect(f.rows.get(idA)!.number).toBe('116114');
+    expect(f.rows.get(idB)!.call_id).toBe(502);                // 不被覆写
+  });
+
+  it('同一行重复回填结果不变（幂等）', async () => {
+    const f = makeFake({ calls: [{ id: 601, time: '2026/9/11 19:00:00', number: '12368', duration: '44', direction: 'out' }] });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    const id = await captureOnce(svc, 'A');
+    f.rows.get(id)!.call_start_ms = new Date('2026/9/11 19:00:00').getTime();
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '12368', time: '2026/9/11 19:00:00', duration: '44', direction: '呼出' });
+    const snapshot = JSON.stringify(f.rows.get(id));
+    await svc.linkCall(id, { serial: 'A', number: '99999', timeLike: '2020/1/1 0:0:0' });
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '99999', time: '2020/1/1 00:00:00', duration: '1', direction: '呼入' });
+    expect(JSON.stringify(f.rows.get(id))).toBe(snapshot);
+  });
+
+  it('无话单可匹配时 call_id/number/bill 保持 NULL，但行仍为 finalized 可播', async () => {
+    const f = makeFake({ calls: [] });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    const id = await captureOnce(svc, 'A');
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '10086', time: '2026/9/11 20:00:00', duration: '12', direction: '呼出' });
+    const r = f.rows.get(id)!;
+    expect(r.call_id ?? null).toBeNull();
+    expect(r.bill_duration_sec ?? null).toBeNull();
+    expect(r.status).toBe('finalized');
+    expect(isPlayable(r)).toBe(true);                             // 没话单也得能听录音
+  });
+
+  it('一条话单不得同时匹配给两条采集行', async () => {
+    const T = new Date('2026/9/11 21:00:00').getTime();
+    const f = makeFake({ calls: [{ id: 701, time: '2026/9/11 21:00:00', number: '10086', duration: '15', direction: 'out' }] });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    const id1 = await captureOnce(svc, 'A');
+    f.rows.get(id1)!.call_start_ms = T;
+    const id2 = await captureOnce(svc, 'A');
+    f.rows.get(id2)!.call_start_ms = T;                        // 同一时刻的两行（病态情况）
+    await svc.onCallState('A', CALL_STATE.IDLE, { number: '10086', time: '2026/9/11 21:00:00', duration: '15', direction: '呼出' });
+    const holders = [id1, id2].filter((i) => f.rows.get(i)!.call_id === 701);
+    expect(holders).toHaveLength(1);
+  });
+});
+
+describe('CallAudioService P2 号码回填后改名', () => {
+  async function captureUnlinked(f: ReturnType<typeof makeFake>): Promise<number> {
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    return Number(svc['lastFinalized'].get('A'));
+  }
+
+  it('真号到位后：主档与原始件改名、DB 路径同步、原名进 integrity，不残留「未知号码」', async () => {
+    const T = new Date('2026/9/11 22:00:00').getTime();
+    const f = makeFake({ calls: [{ id: 801, time: '2026/9/11 22:00:00', number: '02112368', duration: '25', direction: 'out' }] });
+    const id = await captureUnlinked(f);
+    const row = f.rows.get(id)!;
+    row.call_start_ms = T;
+    row.direction = 'out';
+    const oldMaster = String(row.master_path);
+    const oldRaw = String(row.raw_path);
+    expect(oldMaster).toContain('未知号码');
+
+    await new CallAudioService(f.deps).linkCall(id, { serial: 'A', number: '02112368', timeLike: '2026/9/11 22:00:00' });
+
+    const after = f.rows.get(id)!;
+    expect(String(after.master_path)).toContain('02112368');
+    expect(String(after.master_path)).not.toContain('未知号码');
+    expect(f.files.has(String(after.master_path))).toBe(true);
+    expect(f.files.has(oldMaster)).toBe(false);                // 旧名不残留
+    expect(f.files.has(String(after.raw_path))).toBe(true);
+    expect(f.files.has(oldRaw)).toBe(false);
+    expect((after.integrity_json as unknown as { renamedFrom?: string }).renamedFrom).toBe(oldMaster);
+  });
+
+  it('目标名已被占用时追加 _2，不覆盖已有文件', async () => {
+    const T = new Date('2026/9/11 23:00:00').getTime();
+    const f = makeFake({ calls: [{ id: 802, time: '2026/9/11 23:00:00', number: '10086', duration: '9', direction: 'out' }] });
+    const id = await captureUnlinked(f);
+    const row = f.rows.get(id)!;
+    row.call_start_ms = T;
+    row.direction = 'out';
+    const full = String(row.master_path);
+    const sep = full.lastIndexOf(String.fromCharCode(92)) > full.lastIndexOf('/') ? String.fromCharCode(92) : '/';
+    const dir = full.slice(0, full.lastIndexOf(sep) + 1);
+    const clash = dir + '230000_10086_out.wav';
+    f.files.set(clash, Buffer.from('occupier'));
+
+    await new CallAudioService(f.deps).linkCall(id, { serial: 'A', number: '10086', timeLike: '2026/9/11 23:00:00' });
+
+    expect(String(f.rows.get(id)!.master_path)).toContain('_2');
+    expect(f.files.get(clash)).toEqual(Buffer.from('occupier'));  // 被占的文件分毫未动
+  });
+
+  it("已经按真号命名过则不重复改名（不产生 _2）", async () => {
+    const T = new Date("2026/9/11 23:30:00").getTime();
+    const f = makeFake({ calls: [{ id: 803, time: "2026/9/11 23:30:00", number: "10086", duration: "9", direction: "out" }] });
+    const id = await captureUnlinked(f);
+    const row = f.rows.get(id)!;
+    row.call_start_ms = T;
+    row.direction = "out";
+
+    await new CallAudioService(f.deps).linkCall(id, { serial: "A", number: "10086", timeLike: "2026/9/11 23:30:00" });
+    const afterFirst = String(f.rows.get(id)!.master_path);
+    expect(afterFirst).toContain("10086");
+
+    // 模拟话单再次会合：名字已是真号，不得再变成 _2
+    f.rows.get(id)!.call_id = null;
+    await new CallAudioService(f.deps).linkCall(id, { serial: "A", number: "10086", timeLike: "2026/9/11 23:30:00" });
+    expect(String(f.rows.get(id)!.master_path)).toBe(afterFirst);
   });
 });
 

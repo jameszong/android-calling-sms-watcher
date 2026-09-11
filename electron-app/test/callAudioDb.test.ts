@@ -28,6 +28,13 @@ import {
   statsCallRecordings,
   storageStats,
   updateAsr,
+  parseCallTimeToMs,
+  normalizeDirection,
+  pickNearestCall,
+  linkedCallIds,
+  getCallSnapshot,
+  listUnlinkedForDevice,
+  renameRecording,
 } from '../src/db/callRecordingService.js';
 
 let tmpDir: string;
@@ -438,5 +445,179 @@ describe('findCallIdNear', () => {
     expect(findCallIdNear({ android_id: 'A1', timeLike: 'T1' }, dbFile)).toBe(byAndroid);
     expect(findCallIdNear({ number: '02112368', device_id: 'dev-8', timeLike: 'T2' }, dbFile)).toBe(byNumber);
     expect(findCallIdNear({ number: '02112368', device_id: 'dev-8', timeLike: 'T9' }, dbFile)).toBeNull();
+  });
+});
+
+/* ───────────── 真机 P0「话单回填行错位」回归：时间窗口匹配 ───────────── */
+
+describe('parseCallTimeToMs（calls.time 是文本列，格式不唯一）', () => {
+  const T = new Date(2026, 8, 11, 16, 56, 54).getTime();
+  it.each([
+    ['2026/9/11 16:56:54', T],
+    ['2026-09-11 16:56:54', T],
+    ['2026-09-11T16:56:54', T],
+    ['2026-09-11 16:56:54', T],
+    [String(T), T],
+    [String(Math.floor(T / 1000)), Math.floor(T / 1000) * 1000],
+    [T, T],
+  ])('%s → %s', (raw, want) => {
+    expect(parseCallTimeToMs(raw)).toBe(want);
+  });
+  it('认不出的一律 null，绝不猜', () => {
+    for (const bad of ['', '   ', null, undefined, '未知', 'T1', '2026-13-45 99:99:99', 'abc']) {
+      expect(parseCallTimeToMs(bad)).toBeNull();
+    }
+  });
+});
+
+describe('normalizeDirection', () => {
+  it.each([
+    ['in', 'in'], ['呼入', 'in'], ['来电', 'in'], ['1', 'in'], [1, 'in'],
+    ['out', 'out'], ['呼出', 'out'], ['去电', 'out'], ['2', 'out'],
+    ['missed', 'missed'], ['未接', 'missed'], ['3', 'missed'],
+    ['', null], [null, null], ['乱七八糟', null],
+  ])('%s → %s', (raw, want) => expect(normalizeDirection(raw)).toBe(want));
+});
+
+describe('pickNearestCall（纯函数，行错位的守门人）', () => {
+  const T0 = new Date(2026, 8, 11, 17, 0, 52).getTime();
+  const mk = (id: number, secOffset: number, extra: Record<string, unknown> = {}) => ({
+    id, time: String(T0 + secOffset * 1000), number: '10086', direction: 'out', ...extra,
+  });
+  it('容差内取时间最近的一条，而不是最新一条', () => {
+    const rows = [mk(1, 0), mk(2, 30), mk(3, -8)];
+    expect(pickNearestCall(rows, { callStartMs: T0, number: '10086' })).toEqual({ id: 1, deltaMs: 0 });
+  });
+  it('超出容差全部拒绝（宁可留 NULL 下次再试）', () => {
+    expect(pickNearestCall([mk(1, 400)], { callStartMs: T0, toleranceMs: 120_000 })).toBeNull();
+  });
+  it('方向冲突的更近候选必须让位给方向一致的较远候选', () => {
+    const rows = [mk(1, 2, { direction: 'in' }), mk(2, 6, { direction: 'out' })];
+    expect(pickNearestCall(rows, { callStartMs: T0, direction: 'out' })?.id).toBe(2);
+  });
+  it('号码不一致时不得匹配', () => {
+    expect(pickNearestCall([mk(1, 0, { number: '10010' })], { callStartMs: T0, number: '10086' })).toBeNull();
+  });
+  it('excludeCallIds 生效：一条话单不会被两条采集行同时占用', () => {
+    const rows = [mk(1, 0), mk(2, 1)];
+    expect(pickNearestCall(rows, { callStartMs: T0, excludeCallIds: [1] })?.id).toBe(2);
+    expect(pickNearestCall(rows, { callStartMs: T0, excludeCallIds: [1, 2] })).toBeNull();
+  });
+  it('time 解析不出来的候选跳过，不抛错也不猜', () => {
+    expect(pickNearestCall([{ id: 9, time: 'T1' }, mk(10, 3)], { callStartMs: T0 })?.id).toBe(10);
+  });
+  it('空候选与缺参数都返回 null', () => {
+    expect(pickNearestCall([], { callStartMs: T0 })).toBeNull();
+    expect(pickNearestCall([mk(1, 0)], { callStartMs: NaN })).toBeNull();
+  });
+});
+
+describe('findCallIdNear 时间窗口（真库）', () => {
+  function seedCalls() {
+    const db = new Database(dbFile);
+    db.prepare("INSERT INTO calls (time, number, device_id, direction, duration) VALUES (?,?,?,?,?)")
+      .run('2026/9/11 16:56:54', '10086', 'dev-A', 'out', '15');
+    db.prepare("INSERT INTO calls (time, number, device_id, direction, duration) VALUES (?,?,?,?,?)")
+      .run('2026/9/11 17:00:52', '10086', 'dev-A', 'out', '86');
+    db.prepare("INSERT INTO calls (time, number, device_id, direction, duration) VALUES (?,?,?,?,?)")
+      .run('2026/9/11 17:00:52', '10086', 'dev-B', 'out', '86');   // 另一台手机，不得串号
+    db.close();
+  }
+  const T1 = new Date(2026, 8, 11, 16, 56, 54).getTime();
+  const T2 = new Date(2026, 8, 11, 17, 0, 52).getTime();
+
+  it('采集起点贴近哪通就挂哪通（两通同号，正是用户实测的场景）', () => {
+    seedCalls();
+    const near1 = findCallIdNear({ device_id: 'dev-A', timeLike: '', call_start_ms: T1, number: '10086', direction: 'out' }, dbFile);
+    const near2 = findCallIdNear({ device_id: 'dev-A', timeLike: '', call_start_ms: T2, number: '10086', direction: 'out' }, dbFile);
+    expect(near1).not.toBeNull();
+    expect(near2).not.toBeNull();
+    expect(near1).not.toBe(near2);
+    expect(getCallSnapshot(near2!, dbFile)!.duration).toBe('86');
+    expect(getCallSnapshot(near1!, dbFile)!.duration).toBe('15');
+  });
+  it('多手机：同时间同号码也只匹配本设备', () => {
+    seedCalls();
+    const a = findCallIdNear({ device_id: 'dev-A', timeLike: '', call_start_ms: T2, number: '10086' }, dbFile);
+    const b = findCallIdNear({ device_id: 'dev-B', timeLike: '', call_start_ms: T2, number: '10086' }, dbFile);
+    expect(a).not.toBeNull();
+    expect(b).not.toBeNull();
+    expect(a).not.toBe(b);
+    expect(findCallIdNear({ device_id: 'dev-NOPE', timeLike: '', call_start_ms: T2, number: '10086' }, dbFile)).toBeNull();
+  });
+  it('无 device_id 时不猜（防串号），时间窗口路径直接放弃', () => {
+    seedCalls();
+    expect(findCallIdNear({ timeLike: '', call_start_ms: T2, number: '10086' }, dbFile)).toBeNull();
+  });
+});
+
+describe('回填幂等与 recording_file 护栏（真库）', () => {
+  function makeCallRow(): { callId: number; t: number } {
+    const t = new Date(2026, 8, 11, 12, 0, 0).getTime();
+    const db = new Database(dbFile);
+    const r = db.prepare("INSERT INTO calls (time, number, device_id, direction, duration) VALUES (?,?,?,?,?)")
+      .run('2026/9/11 12:00:00', '10086', 'dev-A', 'out', '33');
+    db.close();
+    return { callId: Number(r.lastInsertRowid), t };
+  }
+
+  it('finalizeRecording 不得覆盖已有的 calls.recording_file', () => {
+    const { callId, t } = makeCallRow();
+    const id = insertCapturing({ device_serial: 'dev-A', call_start_ms: t, raw_path: 'X:/a.raw.wav' }, dbFile);
+    finalizeRecording(id, { status: 'finalized', master_path: 'X:/new.wav', call_id: callId }, dbFile);
+    const db = new Database(dbFile);
+    expect(db.prepare('SELECT recording_file FROM calls WHERE id = ?').get(callId)).toEqual({ recording_file: 'X:/new.wav' });
+    // 第二次带不同路径再挂：原值必须保持
+    finalizeRecording(id, { status: 'finalized', master_path: 'X:/other.wav', call_id: callId }, dbFile);
+    expect(db.prepare('SELECT recording_file FROM calls WHERE id = ?').get(callId)).toEqual({ recording_file: 'X:/new.wav' });
+    db.close();
+  });
+
+  it('同一行重复关联结果不变；另一行不得复用同一条话单', () => {
+    const { callId, t } = makeCallRow();
+    const id = insertCapturing({ device_serial: 'dev-A', call_start_ms: t, raw_path: 'X:/b.raw.wav' }, dbFile);
+    finalizeRecording(id, { status: 'finalized', master_path: 'X:/b.wav', call_id: callId, bill_duration_sec: 33, number: '10086' }, dbFile);
+    const before = JSON.stringify(getCallRecording(id, dbFile));
+    finalizeRecording(id, { status: 'finalized', master_path: 'X:/b.wav' }, dbFile);
+    expect(JSON.stringify(getCallRecording(id, dbFile))).toBe(before);   // 部分补丁不会动到已正确的关联
+    expect(linkedCallIds(-1, dbFile)).toContain(callId);
+    // 本行自己的话单不在“排除”名单里（允许重挂回同一行），但新行必须拿不到了
+    expect(linkedCallIds(id, dbFile)).not.toContain(callId);
+    const other = insertCapturing({ device_serial: 'dev-A', call_start_ms: t + 1000, raw_path: 'X:/c.raw.wav' }, dbFile);
+    expect(
+      findCallIdNear(
+        { device_id: 'dev-A', timeLike: '', call_start_ms: t + 1000, number: '10086', exclude_call_ids: linkedCallIds(other, dbFile) },
+        dbFile,
+      ),
+    ).toBeNull();
+  });
+
+  it('listUnlinkedForDevice 按设备分列、只给已封存且未关联的行、按时间倒序', () => {
+    const db = new Database(dbFile);
+    db.close();
+    const t0 = new Date(2026, 8, 11, 13, 0, 0).getTime();
+    const a = insertCapturing({ device_serial: 'dev-A', call_start_ms: t0, raw_path: 'X:/a1.raw.wav' }, dbFile);
+    const b = insertCapturing({ device_serial: 'dev-A', call_start_ms: t0 + 60_000, raw_path: 'X:/a2.raw.wav' }, dbFile);
+    const c = insertCapturing({ device_serial: 'dev-B', call_start_ms: t0, raw_path: 'X:/b1.raw.wav' }, dbFile);
+    finalizeRecording(a, { status: 'finalized', master_path: 'X:/a1.wav' }, dbFile);
+    finalizeRecording(c, { status: 'finalized', master_path: 'X:/b1.wav' }, dbFile);
+    const un = listUnlinkedForDevice('dev-A', 5, dbFile);
+    expect(un.map((r) => r.id)).toEqual([a]);            // b 还在 capturing 不算；c 属另一台设备
+    finalizeRecording(b, { status: 'finalized', master_path: 'X:/a2.wav' }, dbFile);
+    expect(listUnlinkedForDevice('dev-A', 5, dbFile).map((r) => r.id)).toEqual([b, a]);
+    expect(listUnlinkedForDevice('dev-A', 1, dbFile).map((r) => r.id)).toEqual([b]);
+  });
+
+  it("renameRecording 只改路径并合并 integrity，不丢已有完整度信息", () => {
+    const t0 = new Date(2026, 8, 11, 14, 0, 0).getTime();
+    const id = insertCapturing({ device_serial: "dev-A", call_start_ms: t0, raw_path: "X:/o.raw.wav", integrity: { conflictSuspect: true } }, dbFile);
+    finalizeRecording(id, { status: "finalized", master_path: "X:/o.wav", raw_path: "X:/o.raw.wav" }, dbFile);
+    renameRecording(id, { master_path: "X:/10086.wav", raw_path: "X:/10086.raw.wav" }, { renamedFrom: "X:/o.wav" }, dbFile);
+    const r = getCallRecording(id, dbFile)!;
+    expect(r.master_path).toBe("X:/10086.wav");
+    expect(r.raw_path).toBe("X:/10086.raw.wav");
+    const ij = (typeof r.integrity_json === "string" ? JSON.parse(r.integrity_json) : r.integrity_json) as Record<string, unknown>;
+    expect(ij.conflictSuspect).toBe(true);
+    expect(ij.renamedFrom).toBe("X:/o.wav");
   });
 });
