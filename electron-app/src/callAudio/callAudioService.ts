@@ -18,12 +18,31 @@ import {
   type ProcRunner,
   type StopResult,
 } from './scrcpyRunner';
-import { repairWav, toMasterWav, wavDurationSec, parseWav } from './wavUtil';
+import { repairWav, toMasterWav, toStereoMasterWav, wavDurationSec, parseWav, type MasterResult } from './wavUtil';
 import path from 'node:path';
 import { buildRecordingPaths, baseFileName, type RecordingPaths, type ScrcpyResolution } from './paths';
 import { AsrQueue, resolveGating, type AsrProgressEvent } from './asrQueue';
 import { applySettingsDefaults } from '../db/callRecordingService';
 import type { CallAudioSettings, CallRecordingIntegrity, CallRecordingRow } from '../db/types';
+
+/** 一路起完后等多久算“真的在产字节”（实测冷启动中位数 3377ms，留余量） */
+const LEG_PRODUCE_WAIT_MS = 9000;
+
+/**
+ * 从 `dumpsys telephony.registry` 判断是否处于**去电 dialing**（已拨号、尚未接通）。
+ * AOSP precise call state：foreground 1 = DIALING（去电建立中），2 = INCOMING。
+ * 去电没有 RINGING 态，只能靠这个信号把起录时间从 OFFHOOK 提前到拨号瞬间，
+ * 否则 scrcpy ≈3.4s 冷启动会直接吃掉通话开头。
+ */
+export function parseDialingActive(dump: string | null | undefined): boolean {
+  if (!dump) return false;
+  const re = /mForegroundCallState\s*[= ]\s*(\d)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(dump)) !== null) {
+    if (m[1] === '1') return true;
+  }
+  return false;
+}
 
 export const CALL_STATE = { IDLE: 0, RINGING: 1, OFFHOOK: 2 } as const;
 export type CallState = 0 | 1 | 2 | -1;
@@ -185,6 +204,10 @@ export interface CallAudioDbPort {
 
 export interface CallAudioDeps {
   loadSettings(): Partial<CallAudioSettings>;
+  /** 设备是否处于 dialing/未接通拨号态（去电预启动用；未提供则不启用） */
+  readDialingState?(serial: string): Promise<boolean>;
+  /** 等某一路开始产字节（错开启动与静默失败检测用）；未提供则视为立即成功 */
+  waitProducing?(session: CaptureSession, outPath: string, timeoutMs: number): Promise<boolean>;
   /** 读设备通话态（真实现：adb dumpsys + parseCallStateMax） */
   readCallState(serial: string): Promise<CallState>;
   /** 设备展示信息（名称、本机号码、SIM 槽） */
@@ -231,8 +254,12 @@ export interface StartResult {
 
 interface ActiveState {
   session: CaptureSession;
+  /** 上行（MIC）路；为 null 表示降级成单路（只有对方） */
+  sessionMic: CaptureSession | null;
   recordingId: number;
   paths: RecordingPaths;
+  /** 上行路的临时产物；与主路同生命周期启停 */
+  micTmpPath: string;
   preArmed: boolean;
   startedAt: number;
   integrity: CallRecordingIntegrity;
@@ -273,7 +300,8 @@ export class CallAudioService {
 
   constructor(deps: CallAudioDeps) {
     this.deps = deps;
-    this.pollMs = deps.pollMs ?? 500;
+    // 250ms：实测 scrcpy 冷启动≈3.4s，轮询间隔再大就是雪上加霜。
+    this.pollMs = deps.pollMs ?? 250;
   }
 
   /* ---------- 生命周期 ---------- */
@@ -430,6 +458,20 @@ export class CallAudioService {
     try {
       for (const serial of this.devices) {
         const st = await this.deps.readCallState(serial);
+        // 去电没有 RINGING，只能靠 dialing 态提前预启动（否则前 3.4s 冷启动必被吃掉）。
+        // 放在 readCallState 之后：已经 OFFHOOK 就不必再查 dialing。
+        if (st === CALL_STATE.IDLE && !this.active.has(serial) && !this.arming.has(serial)
+          && this.deps.readDialingState) {
+          try {
+            if (await this.deps.readDialingState(serial)) {
+              this.logDialingOnce(serial);
+              await this.arm(serial, false, { dialing: true });
+              continue;
+            }
+          } catch {
+            /* dialing 探测失败不影响主流程 */
+          }
+        }
         if (st === -1) continue;
         const prev = this.lastState.get(serial);
         if (prev === undefined) {
@@ -496,7 +538,63 @@ export class CallAudioService {
     return res.exe ? null : `未找到 scrcpy，通话录音不可用。已尝试：${res.tried.join('；')}`;
   }
 
-  private async arm(serial: string, preArm: boolean): Promise<void> {
+  private dialingLogged = new Set<string>();
+
+  /** 只在每个设备首次看到 dialing 时记一行，避免 250ms 轮询刷屏 */
+  private logDialingOnce(serial: string): void {
+    if (this.dialingLogged.has(serial)) return;
+    this.dialingLogged.add(serial);
+    this.deps.log(`检测到去电 dialing 态，提前起录：${serial}`);
+  }
+
+  /**
+   * 起一路采集，并等它真的开始产字节。
+   * 实测：约 1/5 会“进程活着但一字节不产”的静默失败，所以必须重试；
+   * 两路必须错开启动（同刻并发 spawn 会有一条 Server connection failed）。
+   */
+  private async startLeg(
+    exe: string,
+    serial: string,
+    outPath: string,
+    source: string,
+    opts: { retries: number; waitMs: number },
+  ): Promise<{ session: CaptureSession | null; retries: number; error?: string }> {
+    let lastErr: string | undefined;
+    for (let attempt = 0; attempt <= opts.retries; attempt++) {
+      if (this.disposed) return { session: null, retries: attempt, error: '服务已退出' };
+      try {
+        const s = await this.deps.startCapture({
+          exe,
+          serial,
+          outPath,
+          source,
+          maxSeconds: CAPTURE_WATCHDOG_SEC,
+          log: (m) => this.deps.log(m),
+        });
+        const produced = this.deps.waitProducing
+          ? await this.deps.waitProducing(s, outPath, opts.waitMs)
+          : true;
+        if (produced) return { session: s, retries: attempt };
+        lastErr = `${source} 路启动后 ${opts.waitMs}ms 内未产出音频（静默失败）`;
+        // 只回收自己刚起的这一路，重试前先把它停干净，否则两根采集线程并存
+        await this.stopOne(s, serial);
+      } catch (e) {
+        lastErr = e instanceof Error ? e.message : String(e);
+      }
+    }
+    return { session: null, retries: opts.retries, error: lastErr };
+  }
+
+  /** 停一路，异常不抛（用于重试与降级路径） */
+  private async stopOne(s: CaptureSession, serial: string): Promise<void> {
+    try {
+      await this.deps.stopCapture(s, { log: (m) => this.deps.log(m) });
+    } catch (e) {
+      this.deps.log(`停止采集异常 ${serial}：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  private async arm(serial: string, preArm: boolean, extra?: { dialing?: boolean }): Promise<void> {
     // 关键：`arming` 占位必须在第一个 await 之前同步落位。状态机有两个并发输入
     // （500ms 自轮询 + deviceMonitor 的 callStateChanged），而 startCapture 内部含最长 4s
     // 的设备侧探测；RINGING→OFFHOOK 相隔 <4s 是常态（接通）。若等 await 完再登记，
@@ -505,13 +603,13 @@ export class CallAudioService {
     if (this.disposed || this.active.has(serial) || this.arming.has(serial)) return;
     this.arming.add(serial);
     try {
-      await this.armLocked(serial, preArm);
+      await this.armLocked(serial, preArm, extra?.dialing);
     } finally {
       this.arming.delete(serial);
     }
   }
 
-  private async armLocked(serial: string, preArm: boolean): Promise<void> {
+  private async armLocked(serial: string, preArm: boolean, dialing?: boolean): Promise<void> {
     const cfg = this.settings();
     const res = this.deps.resolveExe(cfg);
     if (!res.exe) {
@@ -527,6 +625,7 @@ export class CallAudioService {
       startMs,
     }, (p) => this.deps.fs.exists(p));
     this.deps.fs.mkdir(paths.dir);
+    const micTmpPath = paths.tmpPath.replace(/\.capturing\.wav$/, '.mic.capturing.wav');
     const id = this.deps.db.insertCapturing({
       device_serial: serial,
       device_name: info.name,
@@ -538,45 +637,60 @@ export class CallAudioService {
       audio_source: cfg.source,
       raw_path: paths.rawPath,
       tmp_path: paths.tmpPath,
-      integrity: { conflictSuspect: false },
+      integrity: { conflictSuspect: false, ...(dialing ? { dialingPreArm: true } : {}) },
     });
-    try {
-      const session = await this.deps.startCapture({
-        exe: res.exe,
-        serial,
-        outPath: paths.tmpPath,
-        source: cfg.source,
-        maxSeconds: CAPTURE_WATCHDOG_SEC,
-        log: (m) => this.deps.log(m),
+    // 下行路（对方）：失败重试一次；上行路（我方 MIC）：错开启动、尽力而为。
+    const far = await this.startLeg(res.exe, serial, paths.tmpPath, cfg.source, {
+      retries: 1,
+      waitMs: LEG_PRODUCE_WAIT_MS,
+    });
+    if (!far.session) {
+      const msg = far.error ?? '起录失败';
+      this.deps.db.finalizeRecording(id, {
+        status: 'failed',
+        integrity: { conflictSuspect: false, error: msg, startRetries: far.retries },
       });
-      this.active.set(serial, {
-        session,
-        recordingId: id,
-        paths,
-        preArmed: preArm,
-        startedAt: startMs,
-        integrity: { conflictSuspect: session.conflictSuspect },
-        dir: paths.dir,
-        numberHint: null,
-      });
-      if (session.conflictSuspect) {
-        this.deps.db.finalizeRecording(id, { integrity: { conflictSuspect: true } });
-        this.deps.log(`⚠ 检测到外部 scrcpy 会话，本路音频可能被并发捕获策略静音：${serial}`);
-      }
-      this.deps.emit({
-        type: 'capturing',
-        id,
-        serial,
-        startedAt: startMs,
-        source: session.source,
-        conflictSuspect: !!session.conflictSuspect,
-      });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      this.deps.db.finalizeRecording(id, { status: 'failed', integrity: { error: msg } });
       this.deps.emit({ type: 'capture-failed', id, serial, error: msg });
       this.deps.log(`起录失败 ${serial}：${msg}`);
+      return;
     }
+    let mic: CaptureSession | null = null;
+    let micErr: string | undefined;
+    if (cfg.source === 'mic') {
+      micErr = '主路已选 MIC，不另开上行路';
+    } else {
+      const r = await this.startLeg(res.exe, serial, micTmpPath, 'mic', { retries: 0, waitMs: LEG_PRODUCE_WAIT_MS });
+      mic = r.session;
+      micErr = r.error;
+      if (!mic) this.deps.log(`⚠ 上行路（MIC）未起，本通只会录到对方：${serial} — ${micErr ?? '未知原因'}`);
+    }
+    this.active.set(serial, {
+      session: far.session,
+      sessionMic: mic,
+      recordingId: id,
+      paths,
+      micTmpPath,
+      preArmed: preArm,
+      startedAt: startMs,
+      integrity: {
+        conflictSuspect: !!far.session.conflictSuspect || !!mic?.conflictSuspect,
+      },
+      dir: paths.dir,
+      numberHint: null,
+    });
+    if (far.session.conflictSuspect) {
+      this.deps.db.finalizeRecording(id, { integrity: { conflictSuspect: true } });
+      this.deps.log(`⚠ 检测到外部 scrcpy 会话，本路音频可能被并发捕获策略静音：${serial}`);
+    }
+    this.deps.emit({
+      type: 'capturing',
+      id,
+      serial,
+      startedAt: startMs,
+      source: far.session.source,
+      conflictSuspect: !!far.session.conflictSuspect,
+    });
+    void micErr;
   }
 
   /** 停止 + 封存。fileMissing/不可解析都按失败处理，但绝不"假装成功" */
@@ -589,6 +703,15 @@ export class CallAudioService {
       stop = await this.deps.stopCapture(a.session, { log: (m) => this.deps.log(m) });
     } catch (e) {
       this.deps.log(`停止采集异常 ${serial}：${e instanceof Error ? e.message : String(e)}`);
+    }
+    // 上行路必须与主路同生命周期停掉，否则设备侧会留孤儿 app_process
+    let stopMic: StopResult | null = null;
+    if (a.sessionMic) {
+      try {
+        stopMic = await this.deps.stopCapture(a.sessionMic, { log: (m) => this.deps.log(m) });
+      } catch (e) {
+        this.deps.log(`停止上行路异常 ${serial}：${e instanceof Error ? e.message : String(e)}`);
+      }
     }
     const endMs = this.deps.now();
     const cfg = this.settings();
@@ -622,18 +745,50 @@ export class CallAudioService {
       const rawWasRepaired = repaired.repaired;
       const rawLostSec = repaired.lostSec;
       this.deps.fs.writeFile(a.paths.rawPath, repaired.buffer);
-      const master = toMasterWav(rawBuf);
+      // 上行路（我方）：可用则混成 L=我方/R=对方的立体声主档；
+      // 不可用则降级单声道并在 integrity 写清缺哪一路——绝不允许
+      // 只录到对方却标注“双向”。
+      const micPresent = !!a.sessionMic && this.deps.fs.exists(a.micTmpPath)
+        && this.deps.fs.size(a.micTmpPath) >= MIN_RECORDING_BYTES;
+      let micBuf: Buffer | null = null;
+      if (micPresent) {
+        try {
+          micBuf = this.deps.fs.readFile(a.micTmpPath);
+        } catch {
+          micBuf = null;
+        }
+      }      const stereo = micBuf !== null && cfg.source !== 'mic';
+      let master: MasterResult;
+      let legs: { left: number; right: number } | undefined;
+      if (stereo) {
+        const s = toStereoMasterWav(micBuf, rawBuf);
+        master = s;
+        legs = s.legSeconds;
+      } else {
+        master = toMasterWav(rawBuf);
+      }
       this.deps.fs.writeFile(a.paths.masterPath, master.buffer);
       try {
         this.deps.fs.rm(a.paths.tmpPath);
       } catch {
         /* 临时文件删不掉不影响证据 */
       }
+      if (micPresent) {
+        try {
+          this.deps.fs.rm(a.micTmpPath);
+        } catch {
+          /* 同上 */
+        }
+      }
       const integrity: CallRecordingIntegrity = {
         ...a.integrity,
-        ungracefulStop: !stop?.graceful,
+        ungracefulStop: !stop?.graceful || (stereo && !stopMic?.graceful) || undefined,
         repaired: rawWasRepaired,
         lostSec: loss.lostSec || undefined,
+        streamMode: stereo ? 'stereo' : (cfg.source === 'mic' ? 'mono-mic' : 'mono-far'),
+        uplinkMissing: stereo ? undefined : (cfg.source === 'mic' ? undefined : true),
+        legSeconds: legs,
+        overlapSec: legs ? Math.round(Math.min(legs.left, legs.right) * 10) / 10 : undefined,
       };
       const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall;
       this.deps.db.finalizeRecording(a.recordingId, {

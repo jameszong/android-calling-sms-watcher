@@ -11,7 +11,7 @@
  *  - 日志/错误里不得出现 API Key 明文，也不得出现音频内容。
  */
 import fs from 'node:fs';
-import { planAsrChunks, sliceWav, wavDurationSec, base64Length } from './wavUtil';
+import { planAsrChunks, sliceWav, toMonoWavForAsr, wavDurationSec, base64Length } from './wavUtil';
 import {
   buildAsrRequest,
   transcribeChunk,
@@ -209,7 +209,9 @@ export async function transcribeOne(
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'chunk-start', chunkIndex: i, chunkCount: plans.length });
     let parsed: AsrParsed;
     try {
-      const chunkBuf = sliceWav(buf, plan.startSec, plan.endSec);
+      // 先切片再混单声道：立体声主档（L=我方/R=对方）直传会使 base64 翻倍，
+      // 180s@16k 立体声≈15.4MB，直接超出接口 10MB 硬上限。
+      const chunkBuf = toMonoWavForAsr(sliceWav(buf, plan.startSec, plan.endSec));
       if (base64Length(chunkBuf.length) > MIMO_BASE64_LIMIT) {
         throw new Error(`分片 ${i + 1} 超出 base64 上限，需调小 asrMaxSec`);
       }

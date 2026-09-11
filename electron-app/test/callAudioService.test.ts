@@ -156,6 +156,9 @@ function makeFake(opts: Options = {}) {
   const timers: Array<{ ms: number; run: () => void }> = [];
   const enqueued: number[] = [];
   const sessions: CaptureSession[] = [];
+  // 双路改造后每通会有两路：主路（对方）与 mic 路（我方）。
+  // 既有断言全部指主路，mic 路单独记账，避免把语义改动和回归混在一起。
+  const micSessions: CaptureSession[] = [];
   let nextId = 100;
 
   const raw = opts.raw ?? deviceWav(6);
@@ -260,7 +263,8 @@ function makeFake(opts: Options = {}) {
         devicePids: [911],
         externalPcPids: [],
       };
-      sessions.push(s);
+      // 按产物路径归类（主路本身也可以配成 mic，按 source 归类会串）
+      if (input.outPath.endsWith('.mic.capturing.wav')) micSessions.push(s); else sessions.push(s);
       if (raw !== 'missing') files.set(input.outPath, raw);
       return s;
     },
@@ -301,7 +305,7 @@ function makeFake(opts: Options = {}) {
     emit: (ev) => events.push(ev),
     pollMs: 500,
   };
-  return { deps, files, rows, inserted, patches, events, timers, enqueued, sessions, db };
+  return { deps, files, rows, inserted, patches, events, timers, enqueued, sessions, micSessions, db };
 }
 
 describe('CallAudioService 来电全流程', () => {
@@ -334,7 +338,10 @@ describe('CallAudioService 来电全流程', () => {
     expect(last.patch.master_sha256).toBeTruthy();
     expect(last.patch.captured_sec).toBeCloseTo(6, 0);
     expect(last.patch.sample_rate).toBe(16000);
-    expect(last.patch.channels).toBe(1);
+    // 双路改造后主档是立体声：L=我方(MIC) R=对方(下行)
+    expect(last.patch.channels).toBe(2);
+    expect((last.patch.integrity as { streamMode?: string }).streamMode ??
+      (f.patches.at(-1)!.patch.integrity as { streamMode?: string }).streamMode).toBeDefined();
     expect(last.patch.truncated).toBeFalsy();
     expect(last.patch.asr_status).toBe('queued');
     expect(f.enqueued.length).toBe(1);
@@ -767,3 +774,72 @@ function parseWavSafe(b: Buffer): boolean {
     return false;
   }
 }
+
+describe('双路（L=我方/R=对方）降级与重试', () => {
+  it('上行路起不来：仍封存成功，但标记 mono-far + uplinkMissing，绝不谎称双向', async () => {
+    const f = makeFake();
+    const orig = f.deps.startCapture;
+    f.deps.startCapture = async (input) => {
+      if (input.source === 'mic') throw new Error('mic 路起不来');
+      return orig(input);
+    };
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const last = f.patches.at(-1)!;
+    expect(last.patch.status).toBe('finalized');
+    expect(last.patch.channels).toBe(1);
+    const ig = last.patch.integrity as { streamMode?: string; uplinkMissing?: boolean };
+    expect(ig.streamMode).toBe('mono-far');
+    expect(ig.uplinkMissing).toBe(true);
+    expect(f.micSessions).toHaveLength(0);
+    expect(f.sessions).toHaveLength(1); // 只有主路成功登记
+  });
+
+  it('主路静默失败（零字节）：重试一次，仍失败则整通标 failed 而不是产出空文件', async () => {
+    const f = makeFake();
+    f.deps.waitProducing = async () => false; // 模拟实测 1/5 的“进程活着但一字节不产”
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    // 两路都不会登记成功，因此不得留下可播的封存记录
+    const fails = f.patches.filter((p) => p.patch.status === 'failed');
+    expect(fails.length).toBe(1);
+    const ig = fails[0].patch.integrity as { startRetries?: number; error?: string };
+    expect(ig.startRetries).toBe(1);           // 确实重试过一次
+    expect(String(ig.error)).toContain('未产出音频');
+    expect(f.rows.size).toBe(1);               // 只建了一行，不重复建行
+    expect(svc.getState().active).toHaveLength(0);
+    // 重试路径必须把失败的那一路自己停掉，不能留孤儿采集线程
+    expect(f.sessions.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('主路选了 mic 时不再另开第二路（避免两路同源于 MIC）', async () => {
+    const f = makeFake({ settings: { source: 'mic' } });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    expect(f.sessions).toHaveLength(1);
+    expect(f.micSessions).toHaveLength(0);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const ig = f.patches.at(-1)!.patch.integrity as { streamMode?: string };
+    expect(ig.streamMode).toBe('mono-mic');
+  });
+
+  it('上行临时文件与主路文件不同路径，封存后两者都被清理', async () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    const paths = new Set([...f.sessions, ...f.micSessions].map((s) => s.outPath));
+    expect(paths.size).toBe(2);                       // 两路各写各的，互不覆盖
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const left = [...f.files.keys()].filter((p) => p.endsWith('.capturing.wav'));
+    expect(left).toHaveLength(0);                     // 封存完不留临时件
+  });
+});

@@ -268,7 +268,7 @@ const hashFields = computed(() => {
   if (!r) return [];
   return [
     { label: '原始件 SHA-256（48kHz 立体声，到期清理后哈希仍留档）', sha: r.raw_sha256, size: r.raw_size, path: r.raw_path },
-    { label: '主档 SHA-256（16kHz 单声道，长期保留）', sha: r.master_sha256, size: r.master_size, path: r.master_path },
+    { label: '主档 SHA-256（16kHz 立体声 L=我方/R=对方，长期保留）', sha: r.master_sha256, size: r.master_size, path: r.master_path },
   ];
 });
 const rawExpiresText = computed(() => {

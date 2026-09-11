@@ -245,6 +245,25 @@ export interface CallRecordingIntegrity {
   chunkSeconds?: number[];
   /** 号码回填后改过名：存旧路径，证据链上保留原名 */
   renamedFrom?: string;
+  /**
+   * 本次采到的声道形态。本机 HAL 的 VOICE_CALL 实测只回吏下行，
+   * 所以双向靠 downlink + mic 两路混成：L=我方，R=对方。
+   * mono-far = 只拿到对方（上行路失败），mono-mic = 只拿到我方。
+   * UI 与导出必须按此字段标注，不得一律写“双向”。
+   */
+  streamMode?: 'stereo' | 'mono-far' | 'mono-mic';
+  /** 上行（MIC）路失败或缺数据，仅含对方 */
+  uplinkMissing?: boolean;
+  /** 下行路失败或缺数据，仅含我方 */
+  downlinkMissing?: boolean;
+  /** 两路各自的包时长（秒），用于算重叠与空隙 */
+  legSeconds?: { left: number; right: number };
+  /** 两路都有数据的重叠时长（秒） */
+  overlapSec?: number;
+  /** 首路静默失败（实测 1/5）后的重试次数 */
+  startRetries?: number;
+  /** 去电靠 dialing 预启动而非 OFFHOOK，因此接前段也录到了 */
+  dialingPreArm?: boolean;
 }
 
 export interface CallRecordingListOptions {

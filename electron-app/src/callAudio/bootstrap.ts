@@ -16,7 +16,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { app, BrowserWindow, shell } from 'electron';
 
-import { CallAudioService, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
+import { CallAudioService, parseDialingActive, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
 import { AsrQueue, createDefaultAsrPorts, type AsrQueueDeps } from './asrQueue';
 import { resolveScrcpy, type ScrcpyResolution } from './paths';
 import { startCapture, stopCapture, killAllLiveChildren } from './scrcpyRunner';
@@ -169,6 +169,29 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
         if (n === 0 || n === 1 || n === 2) max = max === -1 ? (n as CallState) : ((Math.max(max, n) as CallState));
       }
       return max;
+    },
+    /** 去电 dialing（已拨未通）——把起录从 OFFHOOK 提前到拨号瞬间 */
+    async readDialingState(serial: string): Promise<boolean> {
+      const { code, stdout } = await adbShell(serial, ['shell', 'dumpsys', 'telephony.registry']);
+      if (code !== 0 || !stdout) return false;
+      return parseDialingActive(stdout);
+    },
+    /**
+     * 等某一路真的开始产字节。用于：
+     *  1) 错开两路启动（同刻并发 spawn 实测会有一条 Server connection failed）；
+     *  2) 识别“进程活着但零字节”的静默失败（实测 1/5），以便重试。
+     */
+    async waitProducing(_session, outPath: string, timeoutMs: number): Promise<boolean> {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          if (fs.existsSync(outPath) && fs.statSync(outPath).size > 44) return true;
+        } catch {
+          /* 文件还没建，继续等 */
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      return false;
     },
     deviceInfo(serial: string) {
       return {

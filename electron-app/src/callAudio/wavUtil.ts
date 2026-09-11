@@ -350,6 +350,91 @@ export function toMasterWav(raw: Buffer, opts: MasterOptions = {}): MasterResult
   };
 }
 
+/**
+ * 两路 16-bit 单声道按帧交织为立体声（L=左路，R=右路）。
+ * 长度不等时**较短一路尾部补零**：双路 scrcpy 的产帧起止必然不完全对齐
+ * （错开启动 + 静音期不产包），不能靠截断对齐，否则会整体错位。
+ */
+export function interleaveStereo(left: Int16Array, right: Int16Array): Int16Array {
+  const n = Math.max(left.length, right.length);
+  const out = new Int16Array(n * 2);
+  for (let i = 0; i < n; i++) {
+    out[i * 2] = i < left.length ? left[i] : 0;
+    out[i * 2 + 1] = i < right.length ? right[i] : 0;
+  }
+  return out;
+}
+
+/** 把 raw 解到目标采样率的单声道 Int16（回填头 → 混单声道 → 重采样） */
+function rawToMonoAtRate(raw: Buffer, targetRate: number): Int16Array {
+  const repaired = repairWav(raw);
+  const info = repaired.info;
+  const mono = downmixMono(info, readPcm16(raw, info));
+  return resample(mono, info.sampleRate, targetRate);
+}
+
+export interface StereoMasterResult extends MasterResult {
+  /** 两路各自的包时长（秒），供上层算重叠与空隙 */
+  legSeconds: { left: number; right: number };
+  /** 两路各自归一化增益 */
+  gains: { left: number; right: number };
+}
+
+/**
+ * 双路 raw → 立体声主档：**L=我方（MIC 路），R=对方（下行路）**。
+ * 两路独立峰值归一化（下行通常比 MIC 轻很多，共用一个增益会把一路压到听不清）。
+ * 任一路传 null 则降级为单声道主档（调用方必须在 integrity 里记清楚缺了哪一路，
+ * 绝不允许“只有对方”却标注双向）。
+ */
+export function toStereoMasterWav(
+  micRaw: Buffer | null,
+  farRaw: Buffer | null,
+  opts: MasterOptions = {},
+): StereoMasterResult {
+  const targetRate = opts.targetRate ?? 16000;
+  if (!micRaw || !farRaw) {
+    const only = micRaw ?? farRaw;
+    if (!only) throw new WavFormatError('双路主档需要至少一路音频');
+    const m = toMasterWav(only, opts);
+    return { ...m, legSeconds: { left: m.durationSec, right: m.durationSec }, gains: { left: m.gain, right: m.gain } };
+  }
+  const L = rawToMonoAtRate(micRaw, targetRate);
+  const R = rawToMonoAtRate(farRaw, targetRate);
+  const skip = opts.targetDbfs === null;
+  const nl = skip ? { samples: L, gain: 1 } : normalizePeak(L, opts.targetDbfs ?? -0.5);
+  const nr = skip ? { samples: R, gain: 1 } : normalizePeak(R, opts.targetDbfs ?? -0.5);
+  const interleaved = interleaveStereo(nl.samples, nr.samples);
+  const buffer = encodeWav(interleaved, targetRate, 2);
+  const frames = interleaved.length / 2;
+  return {
+    buffer,
+    sampleRate: targetRate,
+    channels: 2,
+    frames,
+    durationSec: frames / targetRate,
+    gain: Math.max(nl.gain, nr.gain),
+    bytesPerSec: targetRate * 2 * 2,
+    legSeconds: { left: L.length / targetRate, right: R.length / targetRate },
+    gains: { left: nl.gain, right: nr.gain },
+  };
+}
+
+/**
+ * ASR 上传前的单声道化：立体声会使 base64 体积翻倍（180s@16k 立体声≈15.4MB，
+ * 直接超接口 10MB 硬上限），且 ASR 不双声道受益。单声道输入原样返回。
+ */
+export function toMonoWavForAsr(buf: Buffer, targetRate?: number): Buffer {
+  try {
+    const info = parseWav(buf);
+    if (info.channels === 1) return buf;
+    const mono = downmixMono(info, readPcm16(buf, info));
+    const rate = targetRate ?? info.sampleRate;
+    return encodeWav(resample(mono, info.sampleRate, rate), rate, 1);
+  } catch {
+    return buf; // 不可解析就原样交给上游，由上游报错，不在这里静默改数据
+  }
+}
+
 /** 按秒切一段，返回独立可播的 WAV（ASR 分片用）。越界自动裁剪。 */
 export function sliceWav(buf: Buffer, startSec: number, endSec: number): Buffer {
   const info = parseWav(buf);

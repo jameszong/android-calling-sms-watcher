@@ -34,7 +34,7 @@
 
         <el-form-item label="采集源">
           <el-select v-model="form.source" style="width: 250px">
-            <el-option label="双向（上行+下行，推荐）" value="voice-call" />
+            <el-option label="对方路：双向源 voice-call（推荐）" value="voice-call" />
             <el-option label="仅对端下行" value="voice-call-downlink" />
             <el-option label="仅本端上行" value="voice-call-uplink" />
             <el-option label="表演混音（含麦克风采样）" value="voice-performance" />
@@ -50,7 +50,7 @@
         <el-form-item label="原始件保留天数">
           <el-input-number v-model="form.rawKeepDays" :min="0" :max="365" />
           <span class="crs-tip">
-            原始件（48kHz 立体声）到期自动清理；主档（16kHz 单声道）长期保留，
+            原始件（48kHz 立体声）到期自动清理；主档（16kHz 立体声，L=我方 / R=对方）长期保留，
             <b>清理后原始件的 SHA-256 与体积仍永久留在库中</b>，可比对证据未被篡改。设 0 = 封存后立即只留主档。
           </span>
         </el-form-item>
