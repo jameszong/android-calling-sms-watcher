@@ -98,7 +98,7 @@
       <el-button size="small" :loading="batching" @click="doBatch('discard')">批量丢弃</el-button>
       <el-select v-model="batchCaseId" size="small" style="width: 220px" placeholder="批量归入案件" clearable filterable
         @change="(v: number | null) => v != null && doBatch('assign')">
-        <el-option v-for="c in casesStore.rows" :key="c.id" :label="c.case_number" :value="c.id" />
+        <el-option v-for="c in caseOptions" :key="c.id" :label="c.case_number" :value="c.id" />
       </el-select>
     </div>
 
@@ -219,8 +219,8 @@
             <el-button link size="small">更多</el-button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="file">打开文件</el-dropdown-item>
-                <el-dropdown-item command="folder">打开所在目录</el-dropdown-item>
+                <el-dropdown-item command="file" :disabled="!canPlay(row)">打开文件</el-dropdown-item>
+                <el-dropdown-item command="folder" :disabled="!canPlay(row)">打开所在目录</el-dropdown-item>
                 <el-dropdown-item command="case" divided>归入案件…</el-dropdown-item>
                 <el-dropdown-item command="uncase" :disabled="row.case_id == null">移出案件</el-dropdown-item>
               </el-dropdown-menu>
@@ -243,15 +243,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
 import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
-import { useCasesStore } from '../stores/cases';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
-const casesStore = useCasesStore();
 const filters = store.filters;
 const enabledSw = ref(false);
 const toggling = ref(false);
@@ -276,14 +274,53 @@ const emptyText = computed(() => {
 });
 
 onMounted(async () => {
-  tickTimer = setInterval(() => (now.value = Date.now()), 1000);
-  await Promise.all([store.refresh(), casesStore.rows.length ? Promise.resolve() : casesStore.loadList()]);
+  ensureTick(); // 只在真的有录音在跑时才起 1s 计时器（本组件是 v-show 常驻）
+  await Promise.all([store.refresh(), loadCaseOptions()]);
   enabledSw.value = store.enabled;
 });
+
+/** 案件号映射：自己取一份无 keyword 的列表，不用 casesStore.rows——
+ * 后者带的是「案件页」上次的搜索/状态过滤，会让批量归案的下拉被无关页面掉空。 */
+const caseOptions = ref<Array<{ id: number; case_number: string }>>([]);
+async function loadCaseOptions(): Promise<void> {
+  try {
+    const res = await window.electronAPI.caseList({ limit: 300 });
+    caseOptions.value = (res?.rows ?? []).map((c) => ({ id: c.id, case_number: c.case_number }));
+  } catch {
+    caseOptions.value = [];
+  }
+}
+
+/* 表格勾选与 store.selectedIds 必须同进退：Element Plus 带 row-key 时会按 id
+ * 保留勾选，只置 selectedIds 会造成“看起来没选、下次批量丢弃却作用在旧行上”。
+ * 行集一变（翻页/改筛选/批量后刷新）就清一次视觉勾选，单一入口盖住所有路径。 */
+watch(
+  () => store.rows,
+  () => tableRef.value?.clearSelection?.(),
+);
+
+/* 录制时长计时：仅在录制中跑 */
+let tickWatchStop: (() => void) | null = null;
+function ensureTick(): void {
+  tickWatchStop?.();
+  tickWatchStop = watch(
+    () => store.isRecording,
+    (on) => {
+      if (on && !tickTimer) tickTimer = setInterval(() => (now.value = Date.now()), 1000);
+      if (!on && tickTimer) {
+        clearInterval(tickTimer);
+        tickTimer = null;
+      }
+    },
+    { immediate: true },
+  );
+}
 
 onBeforeUnmount(() => {
   if (tickTimer) clearInterval(tickTimer);
   tickTimer = null;
+  tickWatchStop?.();
+  tickWatchStop = null;
 });
 
 function onFilterChange() {
@@ -347,10 +384,10 @@ async function doDiscard(row: CallRecordingRow) {
 async function openCasePicker(row: CallRecordingRow) {
   try {
     const { value } = await ElMessageBox.prompt('输入案号（可留空以移出案件）', `归入案件 · #${row.id}`, {
-      inputPlaceholder: casesStore.rows[0]?.case_number || '(2024)沪0110民初1234号',
+      inputPlaceholder: caseOptions.value[0]?.case_number || '(2024)沪0110民初1234号',
       inputValue: row.case_id != null ? caseNoOf(row.case_id) : '',
     });
-    const hit = casesStore.rows.find((c) => c.case_number === (value || '').trim());
+    const hit = caseOptions.value.find((c) => c.case_number === (value || '').trim());
     if (!hit) {
       ElMessage.warning(value ? '未找到该案号的案件，请先在「案件」页创建' : '已取消归案');
       return;
@@ -402,9 +439,10 @@ function toggleExpand(row: CallRecordingRow) {
   tableRef.value?.toggleRowExpansion?.(row);
 }
 
-/** 可播判据：只有已封存（finalized/ready）且有主档路径的记录才允许出现播放器 */
+/** 可播判据：已封存 + 有主档 + 未被标丢弃（与后端 isPlayable 保持同一套条件，
+ *  否则会出现“展开行能播、「打开文件」被拒”这种互相打脸的观感） */
 function canPlay(row: CallRecordingRow) {
-  return (row.status === 'finalized' || row.status === 'ready') && !!row.master_path;
+  return (row.status === 'finalized' || row.status === 'ready') && !!row.master_path && row.keep_decision !== 0;
 }
 
 function audioSrc(row: CallRecordingRow) {
@@ -419,7 +457,7 @@ function labelOf(serial: string) {
 
 function caseNoOf(caseId: number | null) {
   if (caseId == null) return '';
-  return casesStore.rows.find((c) => c.id === caseId)?.case_number || `#${caseId}`;
+  return caseOptions.value.find((c) => c.id === caseId)?.case_number || `#${caseId}`;
 }
 
 function parseIntegrity(row: CallRecordingRow) {

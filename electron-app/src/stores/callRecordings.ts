@@ -17,7 +17,6 @@ import type {
   CallRecordingStats,
   CallRecordingListOptions,
   CallRecordingIntegrity,
-  CallRecordingStatus,
   AsrStatus,
   CallAudioSettingsView,
   StorageStats,
@@ -90,7 +89,6 @@ export type CallRecordingEvent =
 /** 列表筛选条件（界面态）；'' 表示不限 */
 interface Filters {
   deviceSerial: string;
-  status: CallRecordingStatus | '';
   asrStatus: AsrStatus | '';
   /** '' 不限 | 'pending' 待确认 | 'kept' 已保存 | 'discarded' 已丢弃 */
   decision: '' | 'pending' | 'kept' | 'discarded';
@@ -112,7 +110,6 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   const loading = ref(false);
   const filters = reactive<Filters>({
     deviceSerial: '',
-    status: '',
     asrStatus: '',
     decision: '',
     q: '',
@@ -157,6 +154,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   const deviceOptions = computed(() => {
     const map = new Map<string, string>();
     for (const s of state.value?.devices ?? []) map.set(s, s);
+    // 历史设备从**未按设备过滤**的存储统计取：否则按设备 A 筛选后，
+    // 离线设备 B 会从下拉里消失，“设备是第一维度”形同虚设。
+    for (const d of storage.value?.byDevice ?? []) if (!map.has(d.device_serial)) map.set(d.device_serial, d.device_serial);
     for (const r of rows.value) if (!map.has(r.device_serial)) map.set(r.device_serial, r.device_serial);
     return [...map.entries()].map(([serial, label]) => ({
       serial,
@@ -203,7 +203,6 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
       order: 'desc',
     };
     if (filters.deviceSerial) opts.deviceSerial = filters.deviceSerial;
-    if (filters.status) opts.status = filters.status;
     if (filters.asrStatus) opts.asrStatus = filters.asrStatus;
     if (filters.q.trim()) opts.q = filters.q.trim();
     if (filters.caseId != null) opts.caseId = filters.caseId;
@@ -255,7 +254,6 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
 
   function resetFilters(): void {
     filters.deviceSerial = '';
-    filters.status = '';
     filters.asrStatus = '';
     filters.decision = '';
     filters.q = '';
@@ -343,17 +341,8 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     }
   }
 
-  /** 软删（丢弃）；文件按保留策略延后清理 */
-  async function remove(id: number): Promise<{ ok: boolean; error?: string }> {
-    setBusy(id, true);
-    try {
-      const res = await api().callAudioDelete(id);
-      if (res?.ok) await refresh();
-      return { ok: res?.ok === true, error: res?.error ?? undefined };
-    } finally {
-      setBusy(id, false);
-    }
-  }
+  /** 硬删（含文件）由后端 IPC `callAudio:delete` 提供；契约 §5.1 的行内操作只有
+   *  「丢弃」（软删），所以本 store 不保留无人调用的 remove() 包装。 */
 
   async function openFile(id: number, mode: 'file' | 'folder'): Promise<{ ok: boolean; error?: string }> {
     const res = await api().callAudioOpen(id, mode);
@@ -437,6 +426,10 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
       case 'asr-progress':
         if (ev.phase === 'done' || ev.phase === 'failed' || ev.phase === 'gating-skipped') {
           if (ev.phase === 'failed') notice.value = { level: 'warn', text: `转写失败（#${ev.id}）：${ev.error || '未知原因'}` };
+          // 门禁未满足时后端只“入队”不会上传，不提示就会让用户以为已在转写
+          if (ev.phase === 'gating-skipped') {
+            notice.value = { level: 'warn', text: `未上传（#${ev.id}）：${ev.error || '云端转写门禁未满足'}` };
+          }
           refresh();
         } else {
           loadState();
@@ -484,7 +477,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     deviceOptions, mismatchSec, integrityHints, parseIntegrity,
     // actions
     load, loadState, loadStats, refresh, resetFilters, showPending, goPage,
-    openDetail, closeDetail, confirm, assignCase, transcribe, remove, openFile,
+    openDetail, closeDetail, confirm, assignCase, transcribe, openFile,
     updateSettings, testCapture,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,
