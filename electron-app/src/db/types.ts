@@ -156,3 +156,151 @@ export type {
   ArchiveOutFile,
   ArchiveOutFileKind,
 } from '../archive/archiveTypes';
+
+/* ===================== 通话录音 call_recordings ===================== */
+
+/**
+ * 采集状态。未走到 finalized 的记录不得交给可播列表：
+ * 未回填长度的 WAV 会被播放器当成 0 长度而“静默失败”（见实测记录 §6）。
+ */
+export type CallRecordingStatus =
+  | 'capturing'
+  | 'captured'
+  | 'finalized'
+  | 'ready'
+  | 'aborted'
+  | 'failed'
+  | 'discarded';
+
+export type AsrStatus = 'none' | 'skipped' | 'queued' | 'running' | 'done' | 'failed';
+
+/** 人工决策：null 待确认 / 1 保存 / 0 丢弃 */
+export type KeepDecision = 0 | 1 | null;
+
+export interface CallRecordingRow {
+  id: number;
+  device_serial: string;
+  device_name: string | null;
+  phone_number_owner: string | null;
+  sim_slot: number | null;
+  call_id: number | null;
+  android_call_id: string | null;
+  number: string | null;
+  contact_name: string | null;
+  direction: string | null;
+  call_start_ms: number;
+  call_end_ms: number | null;
+  bill_duration_sec: number | null;
+  captured_sec: number | null;
+  raw_path: string | null;
+  raw_size: number | null;
+  raw_sha256: string | null;
+  master_path: string | null;
+  master_size: number | null;
+  master_sha256: string | null;
+  raw_expires_ms: number | null;
+  sample_rate: number | null;
+  channels: number | null;
+  audio_source: string | null;
+  status: CallRecordingStatus;
+  truncated: number;
+  integrity_json: string | null;
+  asr_status: AsrStatus;
+  asr_text: string | null;
+  asr_error: string | null;
+  asr_provider: string | null;
+  asr_model: string | null;
+  asr_language: string | null;
+  asr_chunks: number | null;
+  asr_seconds: number | null;
+  asr_tokens: number | null;
+  asr_attempts: number;
+  asr_next_retry_ms: number | null;
+  asr_requested_at: number | null;
+  asr_completed_at: number | null;
+  keep_decision: KeepDecision;
+  case_id: number | null;
+  note: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+/** integrity_json 的结构（写入时序列化为 JSON 字符串） */
+export interface CallRecordingIntegrity {
+  /** 启动采集时检测到其他 scrcpy 会话，并发捕获策略可能把音频静音 */
+  conflictSuspect?: boolean;
+  /** 呼叫等待/三方：同一设备上第二路未单独升产进程 */
+  multiCall?: boolean;
+  /** 启动恢复时修复过 WAV 头 */
+  repaired?: boolean;
+  /** 强杀导致未优雅退出 */
+  ungracefulStop?: boolean;
+  /** 头声明长度 > 实际可用字节（缺尾） */
+  lostSec?: number;
+  /** 错误描述 */
+  error?: string;
+  /** ASR 每片时长，便于事后校时 */
+  chunkSeconds?: number[];
+}
+
+export interface CallRecordingListOptions {
+  deviceSerial?: string;
+  caseId?: number | null;
+  /** undefined = 不限；null = 仅要待确认（keep_decision IS NULL） */
+  keepDecision?: KeepDecision;
+  asrStatus?: AsrStatus | '';
+  status?: CallRecordingStatus | '';
+  /** 号码 / 转写文本关键词 */
+  q?: string;
+  fromMs?: number;
+  toMs?: number;
+  pendingOnly?: boolean;
+  limit?: number;
+  offset?: number;
+  /** 默认 DESC；首页最近几条用 ASC */
+  order?: 'asc' | 'desc';
+}
+
+export interface CallRecordingStats {
+  total: number;
+  pending: number;
+  kept: number;
+  discarded: number;
+  today: number;
+  asrRunning: number;
+  asrFailed: number;
+  asrQueued: number;
+}
+
+export interface StorageStats {
+  /** 字节 */
+  rawBytes: number;
+  masterBytes: number;
+  rawFiles: number;
+  masterFiles: number;
+  byDevice: Array<{ device_serial: string; files: number; bytes: number }>;
+}
+
+/** 设置 KV（前缀 callAudio.），真实存储仍是 settings 表的字符串 */
+export interface CallAudioSettings {
+  enabled: boolean;
+  source: string;
+  dir: string;
+  rawKeepDays: number;
+  scrcpyPath: string;
+  asrEnabled: boolean;
+  asrApiKey: string;
+  asrBase: string;
+  asrModel: string;
+  asrLanguage: 'auto' | 'zh' | 'en';
+  asrMaxSec: number;
+  asrConsentAt: string;
+  warnOnConflict: boolean;
+  pauseMirrorHint: boolean;
+}
+
+/** 可对外（渲染进程）回显的设置：密钥只留后 4 位 */
+export interface CallAudioSettingsView extends Omit<CallAudioSettings, 'asrApiKey'> {
+  asrApiKeyMasked: string;
+  asrKeyConfigured: boolean;
+}

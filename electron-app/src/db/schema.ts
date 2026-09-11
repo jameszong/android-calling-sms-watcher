@@ -72,6 +72,73 @@ export const COURT_DOCUMENTS_ADD_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_court_documents_archive_item ON court_documents(archive_item)`,
 ];
 
+/**
+ * 通话录音（2026-09 新增）。
+ *
+ * 多手机是第一维度：device_serial 必填且所有查询按其分列，禁止跨设备串号。
+ * 一条记录 = 一通电话的一次采集，含「原始件」与「主档」两套路径/哈希：
+ *   raw_*    = scrcpy 产出的 48kHz 立体声（修复头之后），保留 rawKeepDays 天；
+ *   master_* = 16kHz 单声道归一化，长期保留，用于试听与 ASR。
+ * 证据链要求：raw 文件被清理后，其 sha256/size 仍永久留在本表。
+ */
+export const CREATE_CALL_RECORDINGS_TABLE = `
+    CREATE TABLE IF NOT EXISTS call_recordings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_serial TEXT NOT NULL,
+      device_name TEXT,
+      phone_number_owner TEXT,
+      sim_slot INTEGER,
+      call_id INTEGER,
+      android_call_id TEXT,
+      number TEXT,
+      contact_name TEXT,
+      direction TEXT,
+      call_start_ms INTEGER NOT NULL,
+      call_end_ms INTEGER,
+      bill_duration_sec INTEGER,
+      captured_sec REAL,
+      raw_path TEXT,
+      raw_size INTEGER,
+      raw_sha256 TEXT,
+      master_path TEXT,
+      master_size INTEGER,
+      master_sha256 TEXT,
+      raw_expires_ms INTEGER,
+      sample_rate INTEGER,
+      channels INTEGER,
+      audio_source TEXT,
+      status TEXT NOT NULL,
+      truncated INTEGER DEFAULT 0,
+      integrity_json TEXT,
+      asr_status TEXT DEFAULT 'none',
+      asr_text TEXT,
+      asr_error TEXT,
+      asr_provider TEXT,
+      asr_model TEXT,
+      asr_language TEXT,
+      asr_chunks INTEGER,
+      asr_seconds REAL,
+      asr_tokens INTEGER,
+      asr_attempts INTEGER DEFAULT 0,
+      asr_next_retry_ms INTEGER,
+      asr_requested_at INTEGER,
+      asr_completed_at INTEGER,
+      keep_decision INTEGER,
+      case_id INTEGER REFERENCES cases(id),
+      note TEXT,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      updated_at TEXT DEFAULT (datetime('now','localtime'))
+    )
+`;
+
+export const CREATE_CALL_RECORDINGS_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_cr_dev_time ON call_recordings(device_serial, call_start_ms)`,
+  `CREATE INDEX IF NOT EXISTS idx_cr_pending ON call_recordings(keep_decision, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_cr_asr ON call_recordings(asr_status, asr_next_retry_ms)`,
+  `CREATE INDEX IF NOT EXISTS idx_cr_case ON call_recordings(case_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_cr_call ON call_recordings(call_id)`,
+];
+
 /** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */
 export function allCreateStatements(): string[] {
   return [
@@ -80,5 +147,7 @@ export function allCreateStatements(): string[] {
     ...CREATE_CASES_INDEXES,
     ...CREATE_ARCHIVE_RULES_INDEXES,
     ...COURT_DOCUMENTS_ADD_INDEXES,
+    CREATE_CALL_RECORDINGS_TABLE,
+    ...CREATE_CALL_RECORDINGS_INDEXES,
   ];
 }
