@@ -12,6 +12,9 @@
         <el-menu-item index="calls">
           <span>📞 通话记录</span>
         </el-menu-item>
+        <el-menu-item index="call-recordings">
+          <span>🎙️ 通话录音</span>
+        </el-menu-item>
         <el-menu-item index="sms">
           <span>💬 短信记录</span>
         </el-menu-item>
@@ -669,6 +672,11 @@
       <!-- ===== 案件（文书卷宗 / 时间线 / 一键归档）===== -->
       <div v-show="activeTab === 'cases'">
         <CasesPage />
+      </div>
+
+      <!-- ===== 通话录音（ADB 采集 + 云端转写 + 人工归案）===== -->
+      <div v-show="activeTab === 'call-recordings'">
+        <CallRecordingsPage />
       </div>
 
       <!-- ===== 批量下载法院文书 ===== -->
@@ -1339,9 +1347,12 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import CasesPage from './components/CasesPage.vue'
+import CallRecordingsPage from './components/CallRecordingsPage.vue'
+import { useCallRecordingsStore } from './stores/callRecordings'
 
 // --- State ---
 const activeTab = ref('dashboard')
+const callRecordings = useCallRecordingsStore()
 const devices = ref({})
 const deviceNames = ref({})
 const phoneNumber = ref('')
@@ -2995,6 +3006,8 @@ const repairMissingCourtDocs = async () => {
 
 // --- Event Listeners ---
 onMounted(() => {
+  // 通话录音：主进程事件走 store 订阅，页面只做展示（卸载时解除）
+  callRecordings.attach()
   loadIosDevices()
   window.electronAPI.onIosImportProgress((data) => onIosImportProgress(data))
   // BrowserWindow.hide()/show() is used by the system tray. Reload the
@@ -3119,6 +3132,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  callRecordings.detach()
   if (clockTimer) clearInterval(clockTimer)
   if (ntpRefreshTimer) clearInterval(ntpRefreshTimer)
 })

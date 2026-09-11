@@ -1,0 +1,474 @@
+/**
+ * 通话录音页状态（Pinia）
+ *
+ * 数据全部经 callAudio:* IPC 从主进程取，渲染层不直连数据库、不联网、不碰 adb。
+ * 后端契约：docs/开发任务书-通话录音.md §2.5 / §3 / §4。
+ *
+ * 两条来自实测的正确性约束（见 docs/通话录音实测记录-2026-09-11.md §6）：
+ *  1. 只有 playable=true（即 status 已 finalized/ready 且 WAV 头已回填）的记录
+ *     才允许渲染 <audio controls>，否则播放器会"静默失败"，用户以为没录到。
+ *  2. captured_sec 必然 ≤ 话单时长（VOICE_DOWNLINK 静音期不出包），
+ *     两者差值不是 bug，但需要作为完整性信号暴露给人工。
+ */
+import { defineStore } from 'pinia';
+import { ref, reactive, computed } from 'vue';
+import type {
+  CallRecordingRow,
+  CallRecordingStats,
+  CallRecordingListOptions,
+  CallRecordingIntegrity,
+  CallRecordingStatus,
+  AsrStatus,
+  CallAudioSettingsView,
+  StorageStats,
+} from '../db/types';
+
+/**
+ * 渲染层视图类型。权威声明在 src/types.d.ts 的 ElectronAPI 里，
+ * 但那份 .d.ts 中这些 interface 是模块局部的、无法 import，故此处按同构形状复述。
+ * 字段含义以 types.d.ts 与 src/callAudio/callAudioService.ts 为准。
+ */
+export interface CallAudioActiveInfo {
+  serial: string;
+  recordingId: number;
+  startedAt: number;
+  preArmed: boolean;
+  source: string;
+  outPath: string;
+  conflictSuspect: boolean;
+}
+
+export interface CallAudioState {
+  enabled: boolean;
+  unavailable: string | null;
+  devices: string[];
+  active: CallAudioActiveInfo[];
+  asrProcessingId: number | null;
+  gating: { allowed: boolean; reason: string };
+  settings: CallAudioSettingsView;
+  root: string;
+}
+
+export interface CallAudioTestResult {
+  ok: boolean;
+  bytes: number;
+  durationSec: number;
+  peak: number;
+  meanAbs: number;
+  silent: boolean;
+  error: string | null;
+  source: string;
+}
+
+export type CallRecordingEvent =
+  | { type: 'boot'; enabled: boolean; unavailable: string | null; requeuedAsr: number; repairedOnBoot: number; purgedRawFiles: number }
+  | { type: 'error'; error: string }
+  | { type: 'capturing'; id: number; serial: string; startedAt: number; source: string; conflictSuspect: boolean }
+  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
+  | { type: 'capture-failed'; id: number | null; serial: string; error: string }
+  | { type: 'unavailable'; serial: string; error: string }
+  | { type: 'asr-progress'; id: number; phase: 'start' | 'gating-skipped' | 'chunk-start' | 'chunk-done' | 'done' | 'failed' | 'retry-scheduled'; chunkIndex?: number; chunkCount?: number; error?: string };
+
+/** 列表筛选条件（界面态）；'' 表示不限 */
+interface Filters {
+  deviceSerial: string;
+  status: CallRecordingStatus | '';
+  asrStatus: AsrStatus | '';
+  /** '' 不限 | 'pending' 待确认 | 'kept' 已保存 | 'discarded' 已丢弃 */
+  decision: '' | 'pending' | 'kept' | 'discarded';
+  q: string;
+  /** el-date-picker 的 [from, to]，'YYYY-MM-DD' */
+  range: [string, string] | null;
+  caseId: number | null;
+}
+
+const PAGE_SIZE = 50;
+
+function api(): any {
+  return (window as any).electronAPI;
+}
+
+export const useCallRecordingsStore = defineStore('callRecordings', () => {
+  // ---- 列表 ----
+  const rows = ref<CallRecordingRow[]>([]);
+  const loading = ref(false);
+  const filters = reactive<Filters>({
+    deviceSerial: '',
+    status: '',
+    asrStatus: '',
+    decision: '',
+    q: '',
+    range: null,
+    caseId: null,
+  });
+  const page = ref(1);
+  const pageSize = ref(PAGE_SIZE);
+  /** 后端无 total 计数，多取一条判断"还有下一页" */
+  const hasMore = ref(false);
+  const selectedIds = ref<number[]>([]);
+
+  // ---- 统计 / 运行态 ----
+  const stats = ref<CallRecordingStats | null>(null);
+  const storage = ref<StorageStats | null>(null);
+  const state = ref<CallAudioState | null>(null);
+  /** 主进程推来的最近一条异常，供页面横幅展示（不弹 toast，避免打扰） */
+  const notice = ref<{ level: 'warn' | 'error'; text: string } | null>(null);
+
+  // ---- 详情弹窗 ----
+  const current = ref<CallRecordingRow | null>(null);
+  const currentPlayable = ref(false);
+  const currentPath = ref<string | null>(null);
+  const detailLoading = ref(false);
+  const dialogVisible = ref(false);
+  const busyIds = ref<number[]>([]);
+
+  let unsubscribe: (() => void) | null = null;
+
+  // ===================== getters =====================
+
+  const isRecording = computed(() => (state.value?.active?.length ?? 0) > 0);
+  const activeList = computed<CallAudioActiveInfo[]>(() => state.value?.active ?? []);
+  /** 任意一路采集检测到其它 scrcpy 会话 → 并发捕获可能把音频静音，需要黄色告警 */
+  const conflictSuspect = computed(() => activeList.value.some((a) => a.conflictSuspect));
+  const pendingCount = computed(() => stats.value?.pending ?? 0);
+  const asrBusy = computed(() => (stats.value?.asrQueued ?? 0) + (stats.value?.asrRunning ?? 0));
+  const enabled = computed(() => state.value?.enabled === true);
+  const unavailable = computed(() => state.value?.unavailable ?? null);
+
+  /** 设备下拉：运行态里的受控设备 ∪ 历史里出现过的设备（含已拔线的） */
+  const deviceOptions = computed(() => {
+    const map = new Map<string, string>();
+    for (const s of state.value?.devices ?? []) map.set(s, s);
+    for (const r of rows.value) if (!map.has(r.device_serial)) map.set(r.device_serial, r.device_serial);
+    return [...map.entries()].map(([serial, label]) => ({
+      serial,
+      label: `${label}${state.value?.devices?.includes(serial) ? '' : '（离线）'}`,
+    }));
+  });
+
+  /** 话单时长与实收时长的差（秒）。返回 null 表示无法比较。 */
+  function mismatchSec(row: CallRecordingRow): number | null {
+    if (row.bill_duration_sec == null || row.captured_sec == null) return null;
+    return row.bill_duration_sec - row.captured_sec;
+  }
+
+  function parseIntegrity(row: CallRecordingRow): CallRecordingIntegrity | null {
+    if (!row.integrity_json) return null;
+    try {
+      return JSON.parse(row.integrity_json) as CallRecordingIntegrity;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 需要黄警的完整性问题（不含"静音期不出包"这种预期内的差值细节） */
+  function integrityHints(row: CallRecordingRow): string[] {
+    const out: string[] = [];
+    const it = parseIntegrity(row);
+    if (row.truncated) out.push('录音被截断（进程异常退出或未优雅停止）');
+    if (it?.ungracefulStop) out.push('非优雅停止：WAV 头由本工具回填');
+    if (it?.repaired) out.push('启动时修复过 WAV 头');
+    if (it?.multiCall) out.push('期间存在呼叫等待/三方，可能多路混成一档');
+    if (it?.lostSec && it.lostSec > 0.5) out.push(`头部声明比实际音频多 ${it.lostSec.toFixed(1)}s`);
+    if (it?.conflictSuspect) out.push('采集时检测到其它 scrcpy 会话，音频可能被并发策略静音');
+    const d = mismatchSec(row);
+    if (d != null && d > 3) out.push(`实收比话单少 ${Math.round(d)}s（静音期不出包属正常，差过大请试听确认）`);
+    return out;
+  }
+
+  // ===================== actions =====================
+
+  function buildOpts(): CallRecordingListOptions {
+    const opts: CallRecordingListOptions = {
+      limit: pageSize.value + 1, // 多取一条用于判断是否有下一页
+      offset: (page.value - 1) * pageSize.value,
+      order: 'desc',
+    };
+    if (filters.deviceSerial) opts.deviceSerial = filters.deviceSerial;
+    if (filters.status) opts.status = filters.status;
+    if (filters.asrStatus) opts.asrStatus = filters.asrStatus;
+    if (filters.q.trim()) opts.q = filters.q.trim();
+    if (filters.caseId != null) opts.caseId = filters.caseId;
+    if (filters.decision === 'pending') opts.keepDecision = null;
+    else if (filters.decision === 'kept') opts.keepDecision = 1;
+    else if (filters.decision === 'discarded') opts.keepDecision = 0;
+    if (filters.range?.[0]) opts.fromMs = new Date(`${filters.range[0]}T00:00:00`).getTime();
+    if (filters.range?.[1]) opts.toMs = new Date(`${filters.range[1]}T23:59:59.999`).getTime();
+    return opts;
+  }
+
+  async function load(): Promise<void> {
+    loading.value = true;
+    try {
+      const res = await api().callAudioList(buildOpts());
+      if (res?.ok === false) {
+        notice.value = { level: 'error', text: res.error || '列表读取失败' };
+        rows.value = [];
+        hasMore.value = false;
+        return;
+      }
+      const list: CallRecordingRow[] = res?.rows ?? [];
+      hasMore.value = list.length > pageSize.value;
+      rows.value = list.slice(0, pageSize.value);
+      // 切页后清掉跨页选择，避免"看不见的行被批量操作"
+      selectedIds.value = selectedIds.value.filter((id) => rows.value.some((r) => r.id === id));
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  async function loadState(): Promise<void> {
+    const res = await api().callAudioGetState();
+    if (res?.ok !== false) state.value = res as unknown as CallAudioState;
+  }
+
+  async function loadStats(): Promise<void> {
+    const res = await api().callAudioStats();
+    if (res?.ok !== false) {
+      stats.value = res.stats ?? null;
+      storage.value = res.storage ?? null;
+    }
+  }
+
+  /** 一次拉齐列表 + 运行态 + 统计。任何写操作后都应调用它。 */
+  async function refresh(): Promise<void> {
+    await Promise.all([load(), loadState(), loadStats()]);
+  }
+
+  function resetFilters(): void {
+    filters.deviceSerial = '';
+    filters.status = '';
+    filters.asrStatus = '';
+    filters.decision = '';
+    filters.q = '';
+    filters.range = null;
+    filters.caseId = null;
+    page.value = 1;
+  }
+
+  /** 首页卡片"待确认 N 条"点进来的深链 */
+  async function showPending(): Promise<void> {
+    resetFilters();
+    filters.decision = 'pending';
+    await load();
+  }
+
+  async function goPage(delta: number): Promise<void> {
+    const next = page.value + delta;
+    if (next < 1) return;
+    page.value = next;
+    await load();
+  }
+
+  async function openDetail(id: number): Promise<void> {
+    detailLoading.value = true;
+    dialogVisible.value = true;
+    try {
+      const res = await api().callAudioGet(id);
+      current.value = res?.row ?? null;
+      currentPlayable.value = res?.playable === true;
+      currentPath.value = res?.path ?? null;
+    } finally {
+      detailLoading.value = false;
+    }
+  }
+
+  function closeDetail(): void {
+    dialogVisible.value = false;
+    current.value = null;
+    currentPlayable.value = false;
+    currentPath.value = null;
+  }
+
+  function setBusy(id: number, on: boolean): void {
+    const s = new Set(busyIds.value);
+    if (on) s.add(id);
+    else s.delete(id);
+    busyIds.value = [...s];
+  }
+
+  /** 人工确认：保存/丢弃 + 归案 + 可校订的转写文本 */
+  async function confirm(
+    id: number,
+    input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null },
+  ): Promise<{ ok: boolean; error?: string }> {
+    setBusy(id, true);
+    try {
+      const res = await api().callAudioConfirm(id, input);
+      if (res?.ok) await refresh();
+      return { ok: res?.ok === true, error: res?.error ?? undefined };
+    } finally {
+      setBusy(id, false);
+    }
+  }
+
+  async function assignCase(id: number, caseId: number | null): Promise<{ ok: boolean; error?: string }> {
+    setBusy(id, true);
+    try {
+      const res = await api().callAudioAssignCase(id, caseId);
+      if (res?.ok) await refresh();
+      return { ok: res?.ok === true, error: res?.error ?? undefined };
+    } finally {
+      setBusy(id, false);
+    }
+  }
+
+  /** 触发/重试一次转写。后端门禁不满足时返回 gating 原因，不会发网络请求。 */
+  async function transcribe(id: number, opts?: { now?: boolean }): Promise<{ ok: boolean; error?: string }> {
+    setBusy(id, true);
+    try {
+      const res = await api().callAudioTranscribe(id, opts);
+      if (res?.ok) await loadState();
+      return { ok: res?.ok === true, error: res?.error ?? undefined };
+    } finally {
+      setBusy(id, false);
+    }
+  }
+
+  /** 软删（丢弃）；文件按保留策略延后清理 */
+  async function remove(id: number): Promise<{ ok: boolean; error?: string }> {
+    setBusy(id, true);
+    try {
+      const res = await api().callAudioDelete(id);
+      if (res?.ok) await refresh();
+      return { ok: res?.ok === true, error: res?.error ?? undefined };
+    } finally {
+      setBusy(id, false);
+    }
+  }
+
+  async function openFile(id: number, mode: 'file' | 'folder'): Promise<{ ok: boolean; error?: string }> {
+    const res = await api().callAudioOpen(id, mode);
+    return { ok: res?.ok === true, error: res?.error ?? undefined };
+  }
+
+  async function updateSettings(patch: Partial<CallAudioSettingsView> & { asrApiKey?: string }): Promise<{ ok: boolean; error?: string }> {
+    const res = await api().callAudioUpdateSettings(patch);
+    if (res?.ok && state.value) state.value = { ...state.value, settings: res.view };
+    else await loadState();
+    return { ok: res?.ok === true, error: res?.error ?? undefined };
+  }
+
+  async function testCapture(serial: string, seconds = 5, source?: string): Promise<CallAudioTestResult | null> {
+    const res = await api().callAudioTestCapture({ serial, seconds, source });
+    return res?.ok ? (res.result as CallAudioTestResult) : null;
+  }
+
+  // ===================== 批量（后端无批量接口，前端串行调用单条）=====================
+
+  /** 串行而非并发：ASR 队列与采集本身就是单路，并发只会互相排队并放大失败面 */
+  async function runBatch(
+    ids: number[],
+    fn: (id: number) => Promise<{ ok: boolean; error?: string }>,
+  ): Promise<{ done: number; failed: Array<{ id: number; error: string }> }> {
+    const failed: Array<{ id: number; error: string }> = [];
+    let done = 0;
+    for (const id of ids) {
+      setBusy(id, true);
+      try {
+        const r = await fn(id);
+        if (r.ok) done += 1;
+        else failed.push({ id, error: r.error || '失败' });
+      } catch (e: any) {
+        failed.push({ id, error: e?.message || '异常' });
+      } finally {
+        setBusy(id, false);
+      }
+    }
+    await refresh();
+    return { done, failed };
+  }
+
+  function targets(ids?: number[]): number[] {
+    return ids && ids.length ? ids : [...selectedIds.value];
+  }
+
+  async function batchTranscribe(ids?: number[]) {
+    return runBatch(targets(ids), (id) => transcribeQuiet(id));
+  }
+
+  /** 批量里不逐条刷新运行态，避免 N 次 IPC；统一交给 runBatch 末尾的 refresh */
+  async function transcribeQuiet(id: number): Promise<{ ok: boolean; error?: string }> {
+    const res = await api().callAudioTranscribe(id);
+    return { ok: res?.ok === true, error: res?.error ?? undefined };
+  }
+
+  async function batchAssign(caseId: number | null) {
+    return runBatch(targets(), (id) => api().callAudioAssignCase(id, caseId).then((r: any) => ({ ok: r?.ok === true, error: r?.error })));
+  }
+
+  async function batchKeep(keep: boolean) {
+    return runBatch(targets(), (id) => api().callAudioConfirm(id, { keep }).then((r: any) => ({ ok: r?.ok === true, error: r?.error })));
+  }
+
+  // ===================== 事件 =====================
+
+  function onEvent(ev: CallRecordingEvent): void {
+    switch (ev.type) {
+      case 'capturing':
+        loadState();
+        load();
+        break;
+      case 'finalized':
+      case 'capture-failed':
+      case 'unavailable':
+        if (ev.type === 'capture-failed') notice.value = { level: 'error', text: `${ev.serial}：${ev.error}` };
+        if (ev.type === 'unavailable') notice.value = { level: 'error', text: `${ev.serial}：${ev.error}` };
+        refresh();
+        break;
+      case 'asr-progress':
+        if (ev.phase === 'done' || ev.phase === 'failed' || ev.phase === 'gating-skipped') {
+          if (ev.phase === 'failed') notice.value = { level: 'warn', text: `转写失败（#${ev.id}）：${ev.error || '未知原因'}` };
+          refresh();
+        } else {
+          loadState();
+        }
+        break;
+      case 'boot':
+        if (ev.unavailable) notice.value = { level: 'warn', text: ev.unavailable };
+        refresh();
+        break;
+      case 'error':
+        notice.value = { level: 'error', text: ev.error };
+        break;
+    }
+  }
+
+  /** App.vue 挂载时调用一次；重复调用安全（先卸再装） */
+  function attach(): void {
+    if (unsubscribe) return;
+    unsubscribe = api().onCallRecordingEvent(onEvent) ?? null;
+    loadState();
+  }
+
+  function detach(): void {
+    if (unsubscribe) {
+      try {
+        unsubscribe();
+      } catch {
+        /* 渲染层卸载时的订阅失效可忽略 */
+      }
+      unsubscribe = null;
+    }
+  }
+
+  function clearNotice(): void {
+    notice.value = null;
+  }
+
+  return {
+    // state
+    rows, loading, filters, page, pageSize, hasMore, selectedIds,
+    stats, storage, state, notice,
+    current, currentPlayable, currentPath, detailLoading, dialogVisible, busyIds,
+    // getters
+    isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
+    deviceOptions, mismatchSec, integrityHints, parseIntegrity,
+    // actions
+    load, loadState, loadStats, refresh, resetFilters, showPending, goPage,
+    openDetail, closeDetail, confirm, assignCase, transcribe, remove, openFile,
+    updateSettings, testCapture,
+    batchTranscribe, batchAssign, batchKeep,
+    attach, detach, clearNotice,
+  };
+});
