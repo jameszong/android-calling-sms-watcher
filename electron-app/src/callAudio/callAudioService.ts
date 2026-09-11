@@ -565,6 +565,13 @@ export class CallAudioService {
       const rawBuf = this.deps.fs.readFile(a.paths.tmpPath);
       const loss = rawLoss(rawBuf);
       const repaired = repairWav(rawBuf);
+      // 先把 repaired 的一切用途在此处用尽（哈希、标量、落盘），后面不再引用它：
+      // V8 以“最后一次使用”为变量生命期终点，这样 raw 副本在算主档前就可回收，
+      // 30 分钟通话的 48k 立体声 raw 约 345MB，少一份同时存活的大拷贝。
+      // （彻底解法是流式写 + 分段落盘，已记入剩余风险）
+      const rawSha = this.deps.sha256(repaired.buffer);
+      const rawWasRepaired = repaired.repaired;
+      const rawLostSec = repaired.lostSec;
       this.deps.fs.writeFile(a.paths.rawPath, repaired.buffer);
       const master = toMasterWav(rawBuf);
       this.deps.fs.writeFile(a.paths.masterPath, master.buffer);
@@ -576,7 +583,7 @@ export class CallAudioService {
       const integrity: CallRecordingIntegrity = {
         ...a.integrity,
         ungracefulStop: !stop?.graceful,
-        repaired: !!repaired.repaired,
+        repaired: rawWasRepaired,
         lostSec: loss.lostSec || undefined,
       };
       const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall;
@@ -586,7 +593,7 @@ export class CallAudioService {
         captured_sec: Math.round(master.durationSec * 10) / 10,
         raw_path: a.paths.rawPath,
         raw_size: this.deps.fs.size(a.paths.rawPath),
-        raw_sha256: this.deps.sha256(repaired.buffer),
+        raw_sha256: rawSha,
         master_path: a.paths.masterPath,
         master_size: this.deps.fs.size(a.paths.masterPath),
         master_sha256: this.deps.sha256(master.buffer),
@@ -719,11 +726,6 @@ export class CallAudioService {
       const buf = this.deps.fs.readFile(probePath);
       const durationSec = wavDurationSec(buf);
       const bytes = this.deps.fs.size(probePath);
-      try {
-        this.deps.fs.rm(probePath);
-      } catch {
-        /* ignore */
-      }
       return {
         ok: true,
         bytes,
@@ -742,6 +744,14 @@ export class CallAudioService {
         }
       }
       return { ok: false, bytes: 0, durationSec: 0, silent: true, conflictSuspect: false, error: e instanceof Error ? e.message : String(e) };
+    } finally {
+      // 自检产物不入库，purgeExpiredRaw 永远清不到；任何抛错路径（最常见是
+      // scrcpy 起不来）都得在 finally 里删，否则永久留在录音根目录
+      try {
+        this.deps.fs.rm(probePath);
+      } catch {
+        /* 不存在或删除失败均忽略 */
+      }
     }
   }
 }

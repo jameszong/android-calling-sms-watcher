@@ -694,7 +694,12 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
     asrBase: s.asrBase || '',
     asrModel: s.asrModel || '',
     asrLanguage: s.asrLanguage || 'zh',
-    asrMaxSec: Number.isFinite(s.asrMaxSec) ? Math.max(10, Number(s.asrMaxSec)) : 180,
+    /**
+     * 上限 200 秒不是拍脑袋：16k 单声道 PCM16 分片后走 base64，
+     * 200s ≈ 6.1MB → base64 ≈ 8.2MB，仍在 MiMo 的 10,000,000 字符上限内；
+     * 不钗上界时用户填 3600 会先把 ~115MB WAV + ~154MB 字符串造出来再报错。
+     */
+    asrMaxSec: Number.isFinite(s.asrMaxSec) ? Math.min(200, Math.max(10, Number(s.asrMaxSec))) : 180,
     asrConsentAt: s.asrConsentAt || '',
     warnOnConflict: s.warnOnConflict ?? true,
     pauseMirrorHint: s.pauseMirrorHint ?? true,
