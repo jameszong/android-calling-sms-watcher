@@ -90,3 +90,6 @@ typings/
 
 # Electron-Forge
 out/
+
+# 通话录音：scrcpy 随包目录（二进制不入库，见 docs/开发任务书-通话录音.md §2.1）
+resources/scrcpy/
