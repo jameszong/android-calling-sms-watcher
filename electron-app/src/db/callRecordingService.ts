@@ -635,10 +635,19 @@ export function findCallIdNear(
 ): number | null {
   return withDb((db) => {
     if (args.android_id) {
-      const byAndroid = db
-        .prepare('SELECT id FROM calls WHERE android_id = ? LIMIT 1')
-        .get(args.android_id) as { id: number } | undefined;
-      if (byAndroid) return byAndroid.id;
+      // 去重键是 (android_id, device_id)：_id 仅在单台手机内唯一，
+      // 不加 device_id 约束会把录音挂到另一台手机的话单上（串号）。
+      if (args.device_id) {
+        const both = db
+          .prepare('SELECT id FROM calls WHERE android_id = ? AND device_id = ? LIMIT 1')
+          .get(args.android_id, args.device_id) as { id: number } | undefined;
+        if (both) return both.id;
+      } else {
+        const byAndroid = db
+          .prepare('SELECT id FROM calls WHERE android_id = ? LIMIT 1')
+          .get(args.android_id) as { id: number } | undefined;
+        if (byAndroid) return byAndroid.id;
+      }
     }
     if (args.number && args.device_id) {
       const row = db

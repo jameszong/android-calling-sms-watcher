@@ -721,6 +721,10 @@ class DeviceMonitor extends EventEmitter {
             direction: logData.direction || '未知',
             number: logData.number || '未知',
             duration: logData.formatted_duration || '0:00:00',
+            // 通话录音需要这两个字段把录音行挂到话单行上（findCallIdNear）：
+            // time 必须与 addCall 写入 calls.time 的格式一致，android_id 是去重键的一部分。
+            time: logData.formatted_time || new Date().toISOString(),
+            android_id: logData._id || null,
             isNew: result.isNew,
           };
 

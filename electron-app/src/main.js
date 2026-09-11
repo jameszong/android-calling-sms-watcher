@@ -331,7 +331,7 @@ ipcMain.handle('isMonitoring', async (_event, serial) => {
 // 约定：一律返回可序列化对象，失败走 { ok:false, error } 而不抛出
 //（抛出会变成渲染进程里看不懂的 IPC rejection）。
 ipcMain.handle('callAudio:getState', async () => { try { return { ok: true, ...callAudioState(callAudioHost) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
-ipcMain.handle('callAudio:list', async (_e, opts) => { try { return { ok: true, rows: callAudioList(opts || {}) }; } catch (e) { return { ok: false, error: String((e && e.message) || e), rows: [] }; } });
+ipcMain.handle('callAudio:list', async (_e, opts) => { try { const r = callAudioList(opts || {}); return { ok: true, rows: r.rows, total: r.total }; } catch (e) { return { ok: false, error: String((e && e.message) || e), rows: [], total: 0 }; } });
 ipcMain.handle('callAudio:get', async (_e, id) => { try { return { ok: true, ...callAudioGet(Number(id)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:confirm', async (_e, id, input) => callAudioConfirm(Number(id), input || {}));
 ipcMain.handle('callAudio:assignCase', async (_e, id, caseId) =>
