@@ -97,14 +97,20 @@ export interface NameInput {
   /** in | out | missed */
   direction: string | null | undefined;
   startMs: number;
+  /**
+   * 录音覆盖范围标（写进文件名）：本机默认只能录到对端，文件名必须跟随这个事实，
+   * 不得让一个仅含对端的文件看起来像“完整通话录音”。
+   */
+  coverageTag?: string;
 }
 
 /** 不含扩展名的基名，例：`143012_02112368_in` */
-export function baseFileName({ number, direction, startMs }: NameInput): string {
+export function baseFileName({ number, direction, startMs, coverageTag }: NameInput): string {
   const { timeStr } = localStamp(startMs);
   const num = sanitizePathSegment((number || '').replace(/[^\d+\-]/g, '') || '未知号码');
   const dir = ['in', 'out', 'missed'].includes(String(direction)) ? String(direction) : '未知';
-  return `${timeStr}_${num}_${dir}`;
+  const tag = coverageTag ? `_${sanitizePathSegment(coverageTag)}` : '';
+  return `${timeStr}_${num}_${dir}${tag}`;
 }
 
 export interface RecordingPaths {

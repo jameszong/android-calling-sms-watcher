@@ -165,6 +165,11 @@
         <template #default="{ row }">
           <div>{{ row.contact_name || row.number || '未知' }}</div>
           <div v-if="row.contact_name && row.number" class="cr-sub">{{ row.number }}</div>
+          <div class="cr-sub">
+            <el-tooltip :content="store.coverageNote(row)" placement="top">
+              <el-tag size="small" :type="store.coverageLabel(row).type">{{ store.coverageLabel(row).text }}</el-tag>
+            </el-tooltip>
+          </div>
           <!-- R1/R4：关联没对上时不给“死”的未知，给两个回收入口（只看不背锅：重跑不成会告知） -->
           <div v-if="!row.call_id || !row.number" class="cr-sub">
             <el-link type="primary" :underline="false" :disabled="isBusy(row.id)" @click="onRelink(row)">重跑匹配</el-link>

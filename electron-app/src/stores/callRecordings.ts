@@ -180,6 +180,34 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   }
 
   /** 需要黄警的完整性问题（不含"静音期不出包"这种预期内的差值细节） */
+  /**
+   * R2：本条到底录到了谁。默认（coverage 缺失也当 peer-only）就是“仅对端”：
+   * 本机实测 VOICE_* 源只回吐下行，且 MIC 并发被系统静音，
+   * 所以绝不得把主档描述成“双方通话录音”。
+   */
+  function coverageLabel(row: CallRecordingRow): { text: string; type: 'info' | 'warning' | 'success' } {
+    const it = parseIntegrity(row);
+    switch (it?.coverage) {
+      case 'mixed-self-peer':
+        return { text: '双方混音（未验证）', type: 'warning' };
+      case 'peer + mic-file':
+        return { text: '主档仅对端 + 我方另存', type: 'warning' };
+      default:
+        return { text: '仅对端', type: 'info' };
+    }
+  }
+
+  function coverageNote(row: CallRecordingRow): string {
+    const it = parseIntegrity(row);
+    if (it?.coverage === 'mixed-self-peer') {
+      return '本条把 MIC 路混到了左声道。两路时间基准不同（MIC 连续产包、下行静音期不产包），左右声道会时间错位且两路均可能削顶，仅供本机试验，勿当同轴双轨使用。';
+    }
+    if (it?.coverage === 'peer + mic-file') {
+      return `主档只有对端。我方声音在独立文件（不同时间基准，不可当成同轴双轨）：${it.micFilePath ?? '未生成'}`;
+    }
+    return '主档只有对方声音。实测：本机 voice-call 单路只拿到对端；再开一路 MIC 虽也有声音，但两路时间基准不同（MIC 连续产包、下行静音期不产包），混音会时间错位，所以默认不混。';
+  }
+
   function integrityHints(row: CallRecordingRow): string[] {
     const out: string[] = [];
     const it = parseIntegrity(row);
@@ -508,7 +536,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     current, currentPlayable, currentPath, detailLoading, dialogVisible, busyIds,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
-    deviceOptions, mismatchSec, integrityHints, parseIntegrity,
+    deviceOptions, mismatchSec, integrityHints, parseIntegrity, coverageLabel, coverageNote,
     // actions
     load, loadState, loadStats, refresh, resetFilters, showPending, goPage,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,

@@ -75,6 +75,10 @@
             <el-descriptions-item label="采集参数">
               {{ row.sample_rate || '?' }}Hz · {{ row.channels || '?' }}声道 · {{ row.audio_source || '?' }}
             </el-descriptions-item>
+            <el-descriptions-item label="录到了谁">
+              <el-tag size="small" :type="store.coverageLabel(row).type">{{ store.coverageLabel(row).text }}</el-tag>
+              <div class="crd-cov-note">{{ store.coverageNote(row) }}</div>
+            </el-descriptions-item>
           </el-descriptions>
 
           <h4 class="crd-h4">证据固定</h4>

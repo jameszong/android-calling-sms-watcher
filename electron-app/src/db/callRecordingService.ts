@@ -943,6 +943,8 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
     asrConsentAt: s.asrConsentAt || '',
     warnOnConflict: s.warnOnConflict ?? true,
     pauseMirrorHint: s.pauseMirrorHint ?? true,
+    // 默认不采我方：本机实测 MIC 并发被系统静音，双路混音只会多出一条死轨
+    uplinkMode: s.uplinkMode === 'mix' || s.uplinkMode === 'separate-file' ? s.uplinkMode : 'off',
   };
 }
 
@@ -961,6 +963,7 @@ const SETTINGS_BOOL_KEYS = ['enabled', 'asrEnabled', 'warnOnConflict', 'pauseMir
 const SETTINGS_NUM_KEYS = ['rawKeepDays', 'asrMaxSec'] as const;
 const SETTINGS_STR_KEYS = [
   'source',
+  'uplinkMode',
   'dir',
   'scrcpyPath',
   'asrApiKey',
@@ -1028,6 +1031,7 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
     asrConsentAt: cfg.asrConsentAt,
     warnOnConflict: cfg.warnOnConflict,
     pauseMirrorHint: cfg.pauseMirrorHint,
+    uplinkMode: cfg.uplinkMode,
     asrApiKeyMasked: key ? `••••${key.slice(-4)}` : '',
     asrKeyConfigured: key.length > 0,
   };

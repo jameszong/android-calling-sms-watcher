@@ -659,6 +659,8 @@ export class CallAudioService {
       number: null,
       direction: preArm ? 'in' : 'out',
       startMs,
+      // 默认 off ⇒ 只有对端；文件名就写“仅对端”，不给人“完整通话录音”的错觉
+      coverageTag: cfg.uplinkMode === 'mix' ? '双方混音未验证' : '仅对端',
     }, (p) => this.deps.fs.exists(p));
     this.deps.fs.mkdir(paths.dir);
     const micTmpPath = paths.tmpPath.replace(/\.capturing\.wav$/, '.mic.capturing.wav');
@@ -692,7 +694,12 @@ export class CallAudioService {
     }
     let mic: CaptureSession | null = null;
     let micErr: string | undefined;
-    if (cfg.source === 'mic') {
+    // 默认 off：不再无条件开第二路。实测两路各自都有声音，但时间基准不同
+    // （MIC 连续产包、下行静音期不产包：left=106.07s / right=51.88s）且两路都削顶，
+    // 混在一起只会得到时间错位的假双轨。需混音或另存文件都要用户显式选择。
+    if (cfg.uplinkMode === 'off') {
+      micErr = 'uplinkMode=off（默认不采我方）';
+    } else if (cfg.source === 'mic') {
       micErr = '主路已选 MIC，不另开上行路';
     } else {
       const r = await this.startLeg(res.exe, serial, micTmpPath, 'mic', { retries: 0, waitMs: LEG_PRODUCE_WAIT_MS });
@@ -779,9 +786,8 @@ export class CallAudioService {
       // （彻底解法是流式写 + 分段落盘，已记入剩余风险）
       const rawSha = this.deps.sha256(repaired.buffer);
       const rawWasRepaired = repaired.repaired;
-      const rawLostSec = repaired.lostSec;
       this.deps.fs.writeFile(a.paths.rawPath, repaired.buffer);
-      // 上行路（我方）：可用则混成 L=我方/R=对方的立体声主档；
+      // 默认单路：主档只含对端。仅当用户显式选择时才走混音（mix）或另存独立文件（separate-file）。
       // 不可用则降级单声道并在 integrity 写清缺哪一路——绝不允许
       // 只录到对方却标注“双向”。
       const micPresent = !!a.sessionMic && this.deps.fs.exists(a.micTmpPath)
@@ -793,7 +799,22 @@ export class CallAudioService {
         } catch {
           micBuf = null;
         }
-      }      const stereo = micBuf !== null && cfg.source !== 'mic';
+      }
+      // 默认 off：实测 voice-call 单路只含对端；MIC 路有声音但与主档时间基准不同，
+      // 混音会时间错位（106.1s vs 51.9s）且两路都削顶，因此两种双路模式都只能显式开启。
+      const mixMode = cfg.uplinkMode === 'mix' && micBuf !== null && cfg.source !== 'mic';
+      const separateMode = cfg.uplinkMode === 'separate-file' && micBuf !== null && cfg.source !== 'mic';
+      let micFilePath: string | undefined;
+      if (separateMode) {
+        micFilePath = a.paths.masterPath.replace(/(_仅对端|_双方混音未验证)?\.wav$/, '_我方MIC.wav');
+      } else if (micBuf !== null) {
+        try {
+          this.deps.fs.rm(a.micTmpPath);
+        } catch {
+          /* 第二路产物不需要时清掉，避免垃圾 */
+        }
+      }
+      const stereo = mixMode;
       // 两路起点差（墙钟）：MIC 路等主路出首帧后才起，晚了几秒就必须补几秒头部静音，
       // 否则"看起来同轴"的立体声是假的（评审 P1-5）
       const legStartOffsetMs = a.sessionMic?.startedAt && a.startedAt ? Math.max(0, a.sessionMic.startedAt - a.startedAt) : 0;
@@ -808,6 +829,10 @@ export class CallAudioService {
         master = toMasterWav(rawBuf);
       }
       this.deps.fs.writeFile(a.paths.masterPath, master.buffer);
+      // 独立“我方”文件：自己一个时间基准，不与主档对齐、不声称声道
+      if (separateMode && micBuf !== null && micFilePath) {
+        this.deps.fs.writeFile(micFilePath, toMasterWav(micBuf).buffer);
+      }
       try {
         this.deps.fs.rm(a.paths.tmpPath);
       } catch {
@@ -827,6 +852,9 @@ export class CallAudioService {
         lostSec: loss.lostSec || undefined,
         streamMode: stereo ? 'stereo' : (cfg.source === 'mic' ? 'mono-mic' : 'mono-far'),
         uplinkMissing: stereo ? undefined : (cfg.source === 'mic' ? undefined : true),
+        coverage: mixMode ? 'mixed-self-peer' : micFilePath ? ('peer + mic-file' as const) : ('peer-only' as const),
+        micFilePath,
+        micFileOffsetMs: micFilePath ? (legStartOffsetMs || undefined) : undefined,
         legSeconds: legs,
         // 两路都在的最短秒数。原名 overlapSec 会被误读成"可信双向时长"，但它不是重叠窗口。
         minLegSec: legs ? Math.round(Math.min(legs.left, legs.right) * 10) / 10 : undefined,
@@ -1027,12 +1055,14 @@ export class CallAudioService {
     const row = this.deps.db.getCallRecording(id);
     if (!row?.master_path) return;
     const dir = path.dirname(row.master_path);
+    // 改名不能把覆盖范围标弄丢（它只存在于文件名里）
+    const keptTag = /_(仅对端|双方混音未验证)\.wav$/.exec(row.master_path)?.[1];
     const mk = (suffix?: string): string =>
-      path.join(dir, `${baseFileName({ number, direction: row.direction, startMs: row.call_start_ms })}${suffix ?? ''}.wav`);
+      path.join(dir, `${baseFileName({ number, direction: row.direction, startMs: row.call_start_ms, coverageTag: keptTag })}${suffix ?? ''}.wav`);
     let target = mk('');
     if (target === row.master_path) return;                       // 已经是真号名，不动
     for (let n = 2; this.deps.fs.exists(target); n++) {
-      target = path.join(dir, `${baseFileName({ number, direction: row.direction, startMs: row.call_start_ms })}_${n}.wav`);
+      target = path.join(dir, `${baseFileName({ number, direction: row.direction, startMs: row.call_start_ms, coverageTag: keptTag })}_${n}.wav`);
     }
     const newRaw = mk('.raw');
     try {

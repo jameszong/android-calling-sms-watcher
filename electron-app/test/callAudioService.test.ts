@@ -349,6 +349,9 @@ describe('CallAudioService 来电全流程', () => {
 
   it('响铃即预启动并落一行 capturing', () => {
     expect(f.sessions).toHaveLength(1);
+    // R2：默认 uplinkMode=off，绝不偷偷开第二路 MIC（它会被系统静音，只能得到死轨）
+    expect(f.micSessions).toHaveLength(0);
+    expect(f.sessions.every((s) => s.source !== 'mic')).toBe(true);
     expect(f.inserted).toHaveLength(1);
     const ev = f.events.find((e) => e.type === 'capturing');
     expect(ev).toBeTruthy();
@@ -365,10 +368,13 @@ describe('CallAudioService 来电全流程', () => {
     expect(last.patch.master_sha256).toBeTruthy();
     expect(last.patch.captured_sec).toBeCloseTo(6, 0);
     expect(last.patch.sample_rate).toBe(16000);
-    // 双路改造后主档是立体声：L=我方(MIC) R=对方(下行)
-    expect(last.patch.channels).toBe(2);
-    expect((last.patch.integrity as { streamMode?: string }).streamMode ??
-      (f.patches.at(-1)!.patch.integrity as { streamMode?: string }).streamMode).toBeDefined();
+    // R2 回归：默认不开第二路，主档回到单声道——不再产出“L=我方”那种实际是死轨的立体声
+    expect(last.patch.channels).toBe(1);
+    const ig0 = last.patch.integrity as { streamMode?: string; coverage?: string; legSeconds?: unknown };
+    expect(ig0.streamMode).toBe('mono-far');
+    expect(ig0.coverage).toBe('peer-only');
+    expect(ig0.legSeconds).toBeUndefined();   // 单路不得出现 left/right 不同步剖面
+    expect((last.patch.integrity as { streamMode?: string }).streamMode).toBeDefined();
     expect(last.patch.truncated).toBeFalsy();
     expect(last.patch.asr_status).toBe('queued');
     expect(f.enqueued.length).toBe(1);
@@ -849,7 +855,10 @@ describe('CallAudioService P2 号码回填后改名', () => {
     const full = String(row.master_path);
     const sep = full.lastIndexOf(String.fromCharCode(92)) > full.lastIndexOf('/') ? String.fromCharCode(92) : '/';
     const dir = full.slice(0, full.lastIndexOf(sep) + 1);
-    const clash = dir + '230000_10086_out.wav';
+    // 占位名必须从“自然目标名”推导（同时间戳 + 真号 + 保留文件名里的覆盖范围标），
+    // 写死一个理名会因为命名规则变化而测不到“冲突追 _2”这条真路径。
+    const base = full.slice(full.lastIndexOf(sep) + 1);
+    const clash = dir + base.replace(/^\d{6}/, '230000').replace('未知号码', '10086');
     f.files.set(clash, Buffer.from('occupier'));
 
     await new CallAudioService(f.deps).linkCall(id, { serial: 'A', number: '10086', timeLike: '2026/9/11 23:00:00' });
@@ -886,7 +895,53 @@ function parseWavSafe(b: Buffer): boolean {
 }
 
 describe('双路（L=我方/R=对方）降级与重试', () => {
-  it('上行路起不来：仍封存成功，但标记 mono-far + uplinkMissing，绝不谎称双向', async () => {
+  it('默认 off：不起第二路，主档单声道且数据层标为仅对端', async () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const last = f.patches.at(-1)!;
+    expect(f.micSessions).toHaveLength(0);
+    expect(last.patch.channels).toBe(1);
+    const ig = last.patch.integrity as { coverage?: string; legSeconds?: unknown };
+    expect(ig.coverage).toBe('peer-only');
+    expect(ig.legSeconds).toBeUndefined();
+    // “仅对端”要能从文件名看到，不让人拿一个只有对方的文件当完整通话录音
+    expect(String(last.patch.master_path)).toContain('仅对端');
+  });
+
+  it('显式 uplinkMode=mix 才产出立体声，并如实标 mixed-self-peer（不谎称已验证）', async () => {
+    const f = makeFake({ settings: { uplinkMode: 'mix' } });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const last = f.patches.at(-1)!;
+    expect(f.micSessions).toHaveLength(1);            // 只有显式开启才起第二路
+    expect(last.patch.channels).toBe(2);
+    const ig = last.patch.integrity as { coverage?: string };
+    expect(ig.coverage).toBe('mixed-self-peer');
+  });
+
+  it('显式 separate-file：主档仍单声道，我方另存一份独立文件，不做声道承诺', async () => {
+    const f = makeFake({ settings: { uplinkMode: 'separate-file' } });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const last = f.patches.at(-1)!;
+    expect(last.patch.channels).toBe(1);
+    const ig = last.patch.integrity as { coverage?: string; micFilePath?: string; legSeconds?: unknown };
+    expect(ig.coverage).toBe('peer + mic-file');
+    expect(String(ig.micFilePath)).toContain('我方MIC');
+    expect(ig.legSeconds).toBeUndefined();            // 不混音就不会出现 L/R 秒数剖面
+  });
+
+  it('上行路起不来（显式 mix 下）：仍封存成功，但标记 mono-far + uplinkMissing，绝不谎称双向', async () => {
     const f = makeFake();
     const orig = f.deps.startCapture;
     f.deps.startCapture = async (input) => {
@@ -941,7 +996,8 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
   });
 
   it('上行临时文件与主路文件不同路径，封存后两者都被清理', async () => {
-    const f = makeFake();
+    // R2 后默认不开第二路；本例考的就是“两路各写各的”，所以必须显式开启
+    const f = makeFake({ settings: { uplinkMode: 'mix' } });
     const svc = new CallAudioService(f.deps);
     await svc.boot();
     svc.trackDevice('A');

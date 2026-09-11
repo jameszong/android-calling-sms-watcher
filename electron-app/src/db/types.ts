@@ -231,6 +231,19 @@ export interface CallRecordingRow {
 export interface CallRecordingIntegrity {
   /** 启动采集时检测到其他 scrcpy 会话，并发捕获策略可能把音频静音 */
   conflictSuspect?: boolean;
+  /**
+   * 本条录音到底收录了谁（数据层的唯一真值，UI 必须按它标注，不得自行推定）：
+   *  - `peer-only`         主档只有对端（默认。本机实测：VOICE_CALL 单路只听得到对方）
+   *  - `mixed-self-peer`   用户显式开混音：L=我方 MIC / R=对端。**实验性质**：实测两路时间
+   *                        基准不同（MIC 连续产包 106.1s vs 下行静音期不产包 51.9s，两路 peak
+   *                        均撞 32768 削顶），混在一起会时间错位，不得当同轴双轨使用。
+   *  - `peer + mic-file`   主档仅对端，我方声音另存独立文件（各自时间基准，绝不混音）
+   */
+  coverage?: 'peer-only' | 'mixed-self-peer' | 'peer + mic-file';
+  /** 第二份「我方」独立录音文件路径（coverage = peer + mic-file 时存在） */
+  micFilePath?: string;
+  /** 独立我方文件与主档的起点差（毫秒）；两者时间基准不同，不可直接对齐播放 */
+  micFileOffsetMs?: number;
   /** 呼叫等待/三方：同一设备上第二路未单独升产进程 */
   multiCall?: boolean;
   /** 判定 multiCall 时的各态计数（offhook/ringing 并存），便于事后复核 */
@@ -333,6 +346,13 @@ export interface CallAudioSettings {
   asrConsentAt: string;
   warnOnConflict: boolean;
   pauseMirrorHint: boolean;
+  /**
+   * 我方声音的采集方式。默认 `off`：只录对端，不产出任何“双向”承诺。
+   *  - `off`            单路，主档只有对端（默认）
+   *  - `mix`            双路混成 L=我方/R=对方（实验性质，本机已实测左轨被系统静音）
+   *  - `separate-file`  双路但各自成档，不混音、不做声道承诺
+   */
+  uplinkMode: 'off' | 'mix' | 'separate-file';
 }
 
 /** 可对外（渲染进程）回显的设置：密钥只留后 4 位 */

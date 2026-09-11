@@ -34,12 +34,25 @@
 
         <el-form-item label="采集源">
           <el-select v-model="form.source" style="width: 250px">
-            <el-option label="对方路：双向源 voice-call（推荐）" value="voice-call" />
-            <el-option label="仅对端下行" value="voice-call-downlink" />
+            <el-option label="系统双向源 voice-call（本机实测只回吏对端）" value="voice-call" />
+            <el-option label="仅对端下行（与实获一致，语义最明确）" value="voice-call-downlink" />
             <el-option label="仅本端上行" value="voice-call-uplink" />
-            <el-option label="表演混音（含麦克风采样）" value="voice-performance" />
+            <el-option label="表演混音源 voice-performance（候选：可能含双方，未真机证实）" value="voice-performance" />
           </el-select>
           <span class="crs-tip">只影响蜂窝电话。微信/企业微信/钉钉等 VoIP 通话不在本功能范围内。</span>
+        </el-form-item>
+
+        <el-form-item label="我方声音">
+          <el-radio-group v-model="form.uplinkMode">
+            <el-radio-button value="off">不采（默认）</el-radio-button>
+            <el-radio-button value="separate-file">另存独立文件</el-radio-button>
+            <el-radio-button value="mix">混成左声道</el-radio-button>
+          </el-radio-group>
+          <div class="crs-sub">
+            为何默认只录对方：本机（SM-G9880 / Android 13）实测单路 voice-call 只拿到<b>对端</b>；再开一路 MIC
+            虽然也有声音，但两路<b>时间基准不同</b>（MIC 连续产包，下行在静音期根本不产包，实测 106.1s vs 51.9s），
+            混成左右声道会<b>时间错位</b>且两路都削顶。因此默认单路 + 如实标注，不做任何声道承诺。
+          </div>
         </el-form-item>
 
         <el-form-item label="录音目录">
@@ -235,6 +248,7 @@ const form = reactive<CallAudioSettingsView>({
   asrConsentAt: '',
   warnOnConflict: true,
   pauseMirrorHint: true,
+  uplinkMode: 'off',
   asrApiKeyMasked: '',
   asrKeyConfigured: false,
 });
@@ -265,6 +279,7 @@ const KEYS = [
   'asrLanguage',
   'asrMaxSec',
   'warnOnConflict',
+'uplinkMode',
   'pauseMirrorHint',
 ] as const;
 
