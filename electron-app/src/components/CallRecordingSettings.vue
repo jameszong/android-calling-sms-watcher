@@ -34,8 +34,8 @@
 
         <el-form-item label="采集源">
           <el-select v-model="form.source" style="width: 250px">
-            <el-option label="系统双向源 voice-call（本机实测只回吏对端）" value="voice-call" />
-            <el-option label="仅对端下行（与实获一致，语义最明确）" value="voice-call-downlink" />
+            <el-option label="系统通话源 voice-call（本机实测：同一条流已分好左右声道）" value="voice-call" />
+            <el-option label="仅对端下行（语义最明确，必获单声道）" value="voice-call-downlink" />
             <el-option label="仅本端上行" value="voice-call-uplink" />
             <el-option label="表演混音源 voice-performance（候选：可能含双方，未真机证实）" value="voice-performance" />
           </el-select>
@@ -44,14 +44,17 @@
 
         <el-form-item label="我方声音">
           <el-radio-group v-model="form.uplinkMode">
-            <el-radio-button value="off">不采（默认）</el-radio-button>
-            <el-radio-button value="separate-file">另存独立文件</el-radio-button>
-            <el-radio-button value="mix">混成左声道</el-radio-button>
+            <el-radio-button value="off">不另采（默认）</el-radio-button>
+            <el-radio-button value="mic-fallback">MIC 兜底：另存一份我方录音</el-radio-button>
           </el-radio-group>
           <div class="crs-sub">
-            为何默认只录对方：本机（SM-G9880 / Android 13）实测单路 voice-call 只拿到<b>对端</b>；再开一路 MIC
-            虽然也有声音，但两路<b>时间基准不同</b>（MIC 连续产包，下行在静音期根本不产包，实测 106.1s vs 51.9s），
-            混成左右声道会<b>时间错位</b>且两路都削顶。因此默认单路 + 如实标注，不做任何声道承诺。
+            默认不开第二路的依据是**本机实测**：SM-G9880 / Android 13 的 HAL 已在**单条** voice-call 流里
+            把双方分进左右声道（19:02 那通：L 基频 122Hz=我方、R 239Hz=对端 IVR，两声道相关系数 0）。
+            旧实现无条件混单声道 + 共用一个峰值增益，把这个分离当场销毁、还把轻的一方压住——那就是“只有机器人声音”的真因，已改。
+            <b>分轨与否由每通实测判定</b>，不靠推定。只有当你怀疑自己那台机器分不出来时才开 MIC 兜底：
+            它会另起一路 MIC，封存成**独立文件**（`_我方MIC.wav`）。**绝不混进主档**：
+            两路时间基准不同（MIC 连续产包、下行静音期不产包，实测 106.1s vs 51.9s，偏过 89.7s），
+            拿墙钟差去补包序号轴得到的“同轴双轨”是假的，该路径已删除。
           </div>
         </el-form-item>
 
@@ -64,8 +67,9 @@
           <el-input-number v-model="form.rawKeepDays" :min="0" :max="365" />
           <span class="crs-tip">
             原始件（scrcpy 直写件，典型 48kHz）到期自动清理；主档长期保留——
-            默认（上行方案=不录）为 <b>16kHz 单声道，内容只有对方</b>；选「混入同一文件」才会变成立体声（且两轨时刻未对齐），
-            选「另存独立文件」则我方声音落在旁边的 _我方MIC.wav。详情见每条记录的「录音内容」标注。
+            主档形态由**每通实测**决定：声道里确属两个说话人才留 16kHz 立体声（L=我方/R=对方），
+            否则降 16kHz 单声道。无论哪种，每条记录的「录音内容」徽标都按实测如实标注，
+            不拿“双向”做默认承诺。
             <b>清理后原始件的 SHA-256 与体积仍永久留在库中</b>，可比对证据未被篡改。设 0 = 封存后立即只留主档。
           </span>
         </el-form-item>

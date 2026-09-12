@@ -953,8 +953,23 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
     warnOnConflict: s.warnOnConflict ?? true,
     pauseMirrorHint: s.pauseMirrorHint ?? true,
     // 默认不采我方：本机实测 MIC 并发被系统静音，双路混音只会多出一条死轨
-    uplinkMode: s.uplinkMode === 'mix' || s.uplinkMode === 'separate-file' ? s.uplinkMode : 'off',
+    // 旧值兼容：'mix'（混音）与 'separate-file'（另存）都收敛成 'mic-fallback'（需要 MIC 兜底）。
+    // 混音路径已删除——拿墙钟差补包序号轴会做出时间错位的假双轨。
+    uplinkMode: normalizeUplinkMode(s.uplinkMode),
   };
+}
+
+/**
+ * 设置项 `uplinkMode` 的历史值收敛（KV 里可能存着任意年代的字串，故入参按 string 处理）：
+ *  - `mix`（旧「混成左声道」）与 `separate-file`（旧「另存独立文件」）
+ *    都收敛成 `mic-fallback`：语义都是“需要 MIC 兜底”。
+ *    混音路径本身已删除——上一版拿墙钟差去补包序号时间轴，60 秒通话能漂 89.7 秒，
+ *    产出的立体声是假的（真机离线复算，见 docs/通话录音真机缺陷诊断）。
+ *  - 其余（含空值/脏值）一律 `off`：本机 HAL 已在单条 voice-call 流内分好左右声道，
+ *    默认不需要第二路。
+ */
+export function normalizeUplinkMode(v: unknown): 'off' | 'mic-fallback' {
+  return v === 'mix' || v === 'separate-file' || v === 'mic-fallback' ? 'mic-fallback' : 'off';
 }
 
 /* ============================ 设置 KV（callAudio.* 前缀） ============================ */

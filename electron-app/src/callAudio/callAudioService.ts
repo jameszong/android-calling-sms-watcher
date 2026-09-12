@@ -18,7 +18,7 @@ import {
   type ProcRunner,
   type StopResult,
 } from './scrcpyRunner';
-import { repairWav, toMasterWav, toStereoMasterWav, wavDurationSec, parseWav, type MasterResult } from './wavUtil';
+import { repairWav, toMasterWav, wavDurationSec, parseWav, coverageOfVerdict, type MasterResult } from './wavUtil';
 import path from 'node:path';
 import { buildRecordingPaths, baseFileName, type RecordingPaths, type ScrcpyResolution } from './paths';
 import { AsrQueue, resolveGating, type AsrProgressEvent } from './asrQueue';
@@ -322,6 +322,10 @@ interface ActiveState {
   integrity: CallRecordingIntegrity;
   dir: string;
   numberHint: string | null;
+  /** 主路首包到达墙钟（重建时间轴用；旧版拿它去补包序号轴是错的，已删） */
+  firstPacketAtMs?: number;
+  /** 上行（MIC）路首包到达墙钟 */
+  micFirstPacketAtMs?: number;
 }
 
 /* ============================ 服务 ============================ */
@@ -616,7 +620,7 @@ export class CallAudioService {
     outPath: string,
     source: string,
     opts: { retries: number; waitMs: number },
-  ): Promise<{ session: CaptureSession | null; retries: number; error?: string }> {
+  ): Promise<{ session: CaptureSession | null; retries: number; error?: string; firstPacketAtMs?: number }> {
     let lastErr: string | undefined;
     for (let attempt = 0; attempt <= opts.retries; attempt++) {
       if (this.disposed) return { session: null, retries: attempt, error: '服务已退出' };
@@ -632,7 +636,7 @@ export class CallAudioService {
         const produced = this.deps.waitProducing
           ? await this.deps.waitProducing(s, outPath, opts.waitMs)
           : true;
-        if (produced) return { session: s, retries: attempt };
+        if (produced) return { session: s, retries: attempt, firstPacketAtMs: this.deps.now() };
         lastErr = `${source} 路启动后 ${opts.waitMs}ms 内未产出音频（静默失败）`;
         // 只回收自己刚起的这一路，重试前先把它停干净，否则两根采集线程并存
         await this.stopOne(s, serial);
@@ -681,8 +685,10 @@ export class CallAudioService {
       number: null,
       direction: preArm ? 'in' : 'out',
       startMs,
-      // 默认 off ⇒ 只有对端；文件名就写“仅对端”，不给人“完整通话录音”的错觉
-      coverageTag: cfg.uplinkMode === 'mix' ? '双方混音未验证' : '仅对端',
+      // 不在文件名里声称收录了谁：声道形态要等封存后实测才知道（本机 HAL 实测会在
+      // 同一条 voice-call 里分好 L=我方 / R=对方），提前写“仅对端”是错的。
+      // 覆盖范围只落在 DB 的 integrity.coverage 与 UI 徽标上。
+      coverageTag: undefined,
     }, (p) => this.deps.fs.exists(p));
     this.deps.fs.mkdir(paths.dir);
     const micTmpPath = paths.tmpPath.replace(/\.capturing\.wav$/, '.mic.capturing.wav');
@@ -715,17 +721,19 @@ export class CallAudioService {
       return;
     }
     let mic: CaptureSession | null = null;
+    let micFirstPacketMs: number | undefined;
     let micErr: string | undefined;
     // 默认 off：不再无条件开第二路。实测两路各自都有声音，但时间基准不同
     // （MIC 连续产包、下行静音期不产包：left=106.07s / right=51.88s）且两路都削顶，
     // 混在一起只会得到时间错位的假双轨。需混音或另存文件都要用户显式选择。
-    if (cfg.uplinkMode === 'off') {
-      micErr = 'uplinkMode=off（默认不采我方）';
+    if (cfg.uplinkMode !== 'mic-fallback') {
+      micErr = 'uplinkMode=off（默认不采我方：HAL 已在单条流内分好左右声道）';
     } else if (cfg.source === 'mic') {
       micErr = '主路已选 MIC，不另开上行路';
     } else {
       const r = await this.startLeg(res.exe, serial, micTmpPath, 'mic', { retries: 0, waitMs: LEG_PRODUCE_WAIT_MS });
       mic = r.session;
+      micFirstPacketMs = r.firstPacketAtMs;
       micErr = r.error;
       if (!mic) this.deps.log(`⚠ 上行路（MIC）未起，本通只会录到对方：${serial} — ${micErr ?? '未知原因'}`);
     }
@@ -741,6 +749,8 @@ export class CallAudioService {
         conflictSuspect: !!far.session.conflictSuspect || !!mic?.conflictSuspect,
       },
       dir: paths.dir,
+      firstPacketAtMs: far.firstPacketAtMs,
+      micFirstPacketAtMs: micFirstPacketMs,
       numberHint: null,
     });
     if (far.session.conflictSuspect) {
@@ -809,9 +819,6 @@ export class CallAudioService {
       const rawSha = this.deps.sha256(repaired.buffer);
       const rawWasRepaired = repaired.repaired;
       this.deps.fs.writeFile(a.paths.rawPath, repaired.buffer);
-      // 默认单路：主档只含对端。仅当用户显式选择时才走混音（mix）或另存独立文件（separate-file）。
-      // 不可用则降级单声道并在 integrity 写清缺哪一路——绝不允许
-      // 只录到对方却标注“双向”。
       const micPresent = !!a.sessionMic && this.deps.fs.exists(a.micTmpPath)
         && this.deps.fs.size(a.micTmpPath) >= MIN_RECORDING_BYTES;
       let micBuf: Buffer | null = null;
@@ -822,38 +829,26 @@ export class CallAudioService {
           micBuf = null;
         }
       }
-      // 默认 off：实测 voice-call 单路只含对端；MIC 路有声音但与主档时间基准不同，
-      // 混音会时间错位（106.1s vs 51.9s）且两路都削顶，因此两种双路模式都只能显式开启。
-      const mixMode = cfg.uplinkMode === 'mix' && micBuf !== null && cfg.source !== 'mic';
-      const separateMode = cfg.uplinkMode === 'separate-file' && micBuf !== null && cfg.source !== 'mic';
+      // 主档布局由**实测**决定，不再无条件混单声道、也不再混第二路 MIC：
+      // 本机 HAL 已在一条 voice-call 流里把双方分好左右声道（离线复算：L 基频 122Hz
+      // 男声=我方、R 236Hz 女声=IVR，两路相关系数 0、相同样本比 0.00），旧实现
+      // 无条件 downmix + 整条峰值归一化，既销毁分离又把响的一方压住 ⇒ "只有机器人"。
+      const master: MasterResult = toMasterWav(rawBuf);
+      const an = master.analysis;
+      const coverage = coverageOfVerdict(an, cfg.source, master.layout);
+      this.deps.fs.writeFile(a.paths.masterPath, master.buffer);
+      // 只有用户显式选"MIC 兜底"时才把我方另存为**独立文件**（各自时间基准，
+      // 绝不混音、绝不声称同轴双轨）。混音路径已删除：拿墙钟差补包序号轴是错的。
       let micFilePath: string | undefined;
-      if (separateMode) {
-        micFilePath = a.paths.masterPath.replace(/(_仅对端|_双方混音未验证)?\.wav$/, '_我方MIC.wav');
+      if (micBuf !== null && cfg.uplinkMode === 'mic-fallback' && cfg.source !== 'mic') {
+        micFilePath = a.paths.masterPath.replace(/(_仅对端|_双方混音未验证|_仅对端或我方)?\.wav$/, '_我方MIC.wav');
+        this.deps.fs.writeFile(micFilePath, toMasterWav(micBuf).buffer);
       } else if (micBuf !== null) {
         try {
           this.deps.fs.rm(a.micTmpPath);
         } catch {
           /* 第二路产物不需要时清掉，避免垃圾 */
         }
-      }
-      const stereo = mixMode;
-      // 两路起点差（墙钟）：MIC 路等主路出首帧后才起，晚了几秒就必须补几秒头部静音，
-      // 否则"看起来同轴"的立体声是假的（评审 P1-5）
-      const legStartOffsetMs = a.sessionMic?.startedAt && a.startedAt ? Math.max(0, a.sessionMic.startedAt - a.startedAt) : 0;
-      let master: MasterResult;
-      let legs: { left: number; right: number } | undefined;
-      if (stereo) {
-        const s = toStereoMasterWav(micBuf, rawBuf, { legStartOffsetMs, lateLeg: 'left' });
-        master = s;
-        legs = s.legSeconds;
-        if (legStartOffsetMs) a.integrity.legStartOffsetMs = legStartOffsetMs;
-      } else {
-        master = toMasterWav(rawBuf);
-      }
-      this.deps.fs.writeFile(a.paths.masterPath, master.buffer);
-      // 独立“我方”文件：自己一个时间基准，不与主档对齐、不声称声道
-      if (separateMode && micBuf !== null && micFilePath) {
-        this.deps.fs.writeFile(micFilePath, toMasterWav(micBuf).buffer);
       }
       try {
         this.deps.fs.rm(a.paths.tmpPath);
@@ -867,20 +862,36 @@ export class CallAudioService {
           /* 同上 */
         }
       }
+      // 墙钟覆盖 vs 包时长必须分开记账：voice-call 源在拨号/未接通/双方沉默时
+      // **根本不产包**，所以"文件比通话短"是结构性正常，只有墙钟缺口才是真丢。
+      const wallSec = Math.max(0, (endMs - a.startedAt) / 1000);
       const integrity: CallRecordingIntegrity = {
         ...a.integrity,
-        ungracefulStop: !stop?.graceful || (stereo && !stopMic?.graceful) || undefined,
+        ungracefulStop: !stop?.graceful || (micFilePath && a.sessionMic ? !stopMic?.graceful : undefined),
         repaired: rawWasRepaired,
         lostSec: loss.lostSec || undefined,
-        streamMode: stereo ? 'stereo' : (cfg.source === 'mic' ? 'mono-mic' : 'mono-far'),
-        uplinkMissing: stereo ? undefined : (cfg.source === 'mic' ? undefined : true),
-        coverage: mixMode ? 'mixed-self-peer' : micFilePath ? ('peer + mic-file' as const) : ('peer-only' as const),
+        streamMode: master.layout === 'stereo' ? 'stereo-self-peer' : (cfg.source === 'mic' ? 'mono-mic' : 'mono-far'),
+        coverage,
+        uplinkMissing: coverage === 'stereo-self-peer' || coverage === 'self-only' || coverage === 'both-mixed'
+          ? undefined : true,
         micFilePath,
-        micFileOffsetMs: micFilePath ? (legStartOffsetMs || undefined) : undefined,
-        legSeconds: legs,
-        // 两路都在的最短秒数。原名 overlapSec 会被误读成"可信双向时长"，但它不是重叠窗口。
-        minLegSec: legs ? Math.round(Math.min(legs.left, legs.right) * 10) / 10 : undefined,
-        legGapSec: legs ? Math.round(Math.abs(legs.left - legs.right) * 10) / 10 : undefined,
+        // 首包/末包到达墙钟：只有这两个量加包时长才能重建时间轴（旧字段
+        // legStartOffsetMs 拿它去补包序号轴，是上一版立体声错位的根因，已删）
+        firstPacketAtMs: a.firstPacketAtMs,
+        wallEndMs: endMs,
+        wallSec: Math.round(wallSec * 10) / 10,
+        packetSec: Math.round(master.durationSec * 10) / 10,
+        voicedSec: Math.round(an.voicedSec * 10) / 10,
+        overlapSec: Math.round(an.overlapSec * 10) / 10,
+        verdict: an.verdict,
+        correlation: an.correlation,
+        channelStats: an.channels.map((c) => ({
+          voicedSec: Math.round(c.voicedSec * 10) / 10,
+          rms: c.rms,
+          peak: c.peak,
+          f0MedianHz: c.f0MedianHz,
+        })),
+        channelGains: master.channelGains,
       };
       const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall;
       this.deps.db.finalizeRecording(a.recordingId, {
@@ -888,7 +899,10 @@ export class CallAudioService {
         call_end_ms: endMs,
         // 双路时取"两路都在"的秒数：MIC 路连续产包、下行路静音不产包，用 master 时长
         // 会让 captured≈墙钟，"实收比话单少 N 秒"这条唯一可见提示就永远不出现了（评审 P1-4）
-        captured_sec: Math.round((legs ? Math.min(legs.left, legs.right) : master.durationSec) * 10) / 10,
+        // 墙钟覆盖时长：与话单同量纲，才能判断“是不是真漏录了一段”。包时长/有声时长
+        // 另记 integrity.packetSec / voicedSec —— 静音期不产包是结构性的，拿包时长去比
+        // 话单会让每一通正常电话都报“少了 N 秒”。
+        captured_sec: Math.round(wallSec * 10) / 10,
         raw_path: a.paths.rawPath,
         raw_size: this.deps.fs.size(a.paths.rawPath),
         raw_sha256: rawSha,
@@ -913,10 +927,10 @@ export class CallAudioService {
         id: a.recordingId,
         serial,
         masterPath: a.paths.masterPath,
-        capturedSec: master.durationSec,
+        capturedSec: Math.round(wallSec * 10) / 10,
         truncated,
       });
-      this.deps.log(`已封存 ${a.paths.masterPath}（${master.durationSec.toFixed(1)}s，${reason}）`);
+      this.deps.log(`已封存 ${a.paths.masterPath}（墙钟 ${wallSec.toFixed(1)}s / 音频 ${master.durationSec.toFixed(1)}s / 有声 ${an.voicedSec.toFixed(1)}s · ${coverage} · ${reason}）`);
       return this.deps.db.getCallRecording(a.recordingId);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

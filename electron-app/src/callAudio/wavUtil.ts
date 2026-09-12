@@ -225,7 +225,27 @@ export function repairWav(buf: Buffer): RepairResult {
   };
 }
 
-/** 取多声道均值降为单声道（实测两声道完全相同，均值等价于取一路） */
+/**
+ * 拆为每声道一条采样。与 `downmixMono` 相反：**不合并**。
+ *
+ * 为什么需要（真机离线复算 2026-09-11）：本机 HAL 在**单条** `voice-call` 流里
+ * 就把双方分好了声道（`190236…raw.wav`：48kHz 立体声，L 基频 122Hz=男声（我方）、
+ * R 基频 236Hz=女声（IVR），两声道相关系数 0、相同样本比 0.00）。
+ * 无条件 `downmixMono` 会当场销毁这个分离信息，而且共用一个峰值增益时
+ * 响的一方（RMS 约为 L 的 1.9 倍）会把轻的一方压到听不见 ——
+ * 这就是用户报告“只有机器人声音”的真因。
+ */
+export function splitChannels(info: WavInfo, samples: Int16Array): Int16Array[] {
+  const out: Int16Array[] = [];
+  for (let c = 0; c < info.channels; c++) {
+    const one = new Int16Array(info.frames);
+    for (let i = 0; i < info.frames; i++) one[i] = samples[i * info.channels + c];
+    out.push(one);
+  }
+  return out;
+}
+
+/** 取多声道均值降为单声道（仅当分析判定两路内容相同/不可分离时才用） */
 export function downmixMono(info: WavInfo, samples: Int16Array): Int16Array {
   if (info.channels === 1) return samples;
   const frames = Math.floor(samples.length / info.channels);
@@ -309,7 +329,16 @@ export function readPcm16(buf: Buffer, info: WavInfo): Int16Array {
 export interface MasterOptions {
   /** 目标采样率，默认 16000 */
   targetRate?: number;
-  /** 归一化目标，默认 −0.5dBFS；传 null 跳过归一化 */
+  /**
+   * 声道布局：`auto`（默认）按实测判定决定；`mono` 强制单声道；`stereo` 强制保留两声道。
+   * auto 下只有实测判定为 `separable-speakers`（两声道确属两个说话人）才保留立体声，
+   * 其余（复制轨/双方混在同一路/单侧有声）一律降单声道，不白付一倍体积。
+   */
+  channelMode?: 'auto' | 'mono' | 'stereo';
+  /** 增益模式，默认 `adaptive`（分帧独立增益 + 限幅）；`none` 原样输出 */
+  gainMode?: 'adaptive' | 'peak' | 'none';
+  /** 归一化目标 dBFS：adaptive 为帧 RMS 目标（默认 −20），peak 为峰值目标（默认 −0.5）；
+   *  传 `null` 等价于 gainMode:'none'（不做任何增益），兼容旧调用方 */
   targetDbfs?: number | null;
 }
 
@@ -319,41 +348,101 @@ export interface MasterResult {
   channels: number;
   frames: number;
   durationSec: number;
+  /** 各声道实际用到的最大线性增益（多声道取其一） */
   gain: number;
-  /** 单声道 16bit 下的字节/秒，用于估算体积 */
+  /** 每声道每秒字节数，用于估算体积 */
   bytesPerSec: number;
+  /** 声道形态实测结论（唯一真值来源，UI / integrity 必须按它标注，不得自行推定） */
+  analysis: ChannelAnalysis;
+  /** 主档最终采用的布局 */
+  layout: 'mono' | 'stereo';
+  /** 每声道实际增益范围，写进 integrity 供事后校听 */
+  channelGains: Array<{ min: number; max: number }>;
+  /** 有声总时长（秒），来自 analysis */
+  voicedSec: number;
+}
+
+/** 多条声道求均值（调用方已重采样到同一采样率，长度按最短路算） */
+export function mixChannelsMono(channels: Int16Array[]): Int16Array {
+  if (!channels.length) return new Int16Array(0);
+  if (channels.length === 1) return channels[0];
+  const n = Math.min(...channels.map((c) => c.length));
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let c = 0; c < channels.length; c++) s += channels[c][i];
+    out[i] = Math.round(s / channels.length);
+  }
+  return out;
 }
 
 /**
- * 原始采集 → 主档：回填头 → 混单声道 → 16k → 峰值归一化 → 规范 WAV。
- * 一次做完，调用方不必关心中间态。
+ * 原始采集 → 主档：回填头 → 拆声道 → 逐声道 16k → **实测声道形态** →
+ * 决定布局（可分离就保留 L=我方/R=对方，否则降单声道）→ 分帧独立增益 + 限幅 → 规范 WAV。
+ *
+ * 两次返工的来由（docs/通话录音实测记录 与 docs/通话录音真机缺陷诊断）：
+ *  1. 旧实现无条件 `downmixMono` + 整条峰值归一化 ⇒ HAL 已经分好的左右声道当场销毁，
+ *     且响的一方把轻的一方压住，用户听到"只有机器人"。
+ *  2. 更早一版试图用「第二路 MIC + 墙钟差补头部静音」造立体声 ⇒ 那是拿墙钟差去补
+ *     **包序号时间轴**（主路只在有声时产包），60 秒通话可漂 89.7 秒，产出的立体声是错的。
+ *     现在不再混两路，也不再有那个补丁。
  */
 export function toMasterWav(raw: Buffer, opts: MasterOptions = {}): MasterResult {
   const targetRate = opts.targetRate ?? 16000;
-  const repaired = repairWav(raw);
-  const info = repaired.info;
-  const mono = downmixMono(info, readPcm16(raw, info));
-  const resampled = resample(mono, info.sampleRate, targetRate);
-  const norm =
-    opts.targetDbfs === null
-      ? { samples: resampled, gain: 1 }
-      : normalizePeak(resampled, opts.targetDbfs);
-  const buffer = encodeWav(norm.samples, targetRate, 1);
+  const { channels: src } = rawToChannelsAtRate(raw, targetRate);
+  const analysis = analyzeChannels(src, targetRate);
+  const wantStereo =
+    opts.channelMode === 'stereo' ||
+    (opts.channelMode !== 'mono' && analysis.verdict === 'separable-speakers' && src.length >= 2);
+  const gainMode = opts.targetDbfs === null ? 'none' : (opts.gainMode ?? 'adaptive');
+  const targetDb = typeof opts.targetDbfs === 'number' ? opts.targetDbfs : undefined;
+  const gains: Array<{ min: number; max: number }> = [];
+  const shape = (x: Int16Array): Int16Array => {
+    if (gainMode === 'none') {
+      gains.push({ min: 1, max: 1 });
+      return x;
+    }
+    if (gainMode === 'peak') {
+      const r = normalizePeak(x, targetDb ?? -0.5);
+      gains.push({ min: r.gain, max: r.gain });
+      return r.samples;
+    }
+    const r = applyAdaptiveGain(x, targetRate, targetDb === undefined ? {} : { targetDbfs: targetDb });
+    gains.push(r.gainApplied);
+    return r.samples;
+  };
+  let body: Int16Array;
+  let channels: number;
+  if (wantStereo && src.length >= 2) {
+    body = interleaveStereo(shape(src[0]), shape(src[1]));
+    channels = 2;
+  } else {
+    const pick =
+      analysis.verdict === 'one-sided' && analysis.activeChannel != null && src[analysis.activeChannel]
+        ? src[analysis.activeChannel]
+        : mixChannelsMono(src);
+    body = shape(pick);
+    channels = 1;
+  }
+  const frames = Math.floor(body.length / channels);
   return {
-    buffer,
+    buffer: encodeWav(body, targetRate, channels),
     sampleRate: targetRate,
-    channels: 1,
-    frames: norm.samples.length,
-    durationSec: norm.samples.length / targetRate,
-    gain: norm.gain,
-    bytesPerSec: targetRate * 2,
+    channels,
+    frames,
+    durationSec: frames / targetRate,
+    gain: Math.max(1, ...gains.map((g) => g.max)),
+    bytesPerSec: targetRate * 2 * channels,
+    analysis,
+    layout: channels === 2 ? 'stereo' : 'mono',
+    channelGains: gains,
+    voicedSec: Math.max(...analysis.channels.map((c) => c.voicedSec)),
   };
 }
 
 /**
  * 两路 16-bit 单声道按帧交织为立体声（L=左路，R=右路）。
- * 长度不等时**较短一路尾部补零**：双路 scrcpy 的产帧起止必然不完全对齐
- * （错开启动 + 静音期不产包），不能靠截断对齐，否则会整体错位。
+ * 长度不等时**较短一路尾部补零**。
  */
 export function interleaveStereo(left: Int16Array, right: Int16Array): Int16Array {
   const n = Math.max(left.length, right.length);
@@ -365,79 +454,278 @@ export function interleaveStereo(left: Int16Array, right: Int16Array): Int16Arra
   return out;
 }
 
-/** 把 raw 解到目标采样率的单声道 Int16（回填头 → 混单声道 → 重采样） */
-function rawToMonoAtRate(raw: Buffer, targetRate: number): Int16Array {
+/** 把 raw 解到目标采样率的**每声道** Int16（回填头 → 拆声道 → 逐声道重采样） */
+export function rawToChannelsAtRate(raw: Buffer, targetRate: number): { channels: Int16Array[]; sampleRate: number } {
   const repaired = repairWav(raw);
   const info = repaired.info;
-  const mono = downmixMono(info, readPcm16(raw, info));
-  return resample(mono, info.sampleRate, targetRate);
+  const parts = splitChannels(info, readPcm16(raw, info));
+  return { channels: parts.map((c) => resample(c, info.sampleRate, targetRate)), sampleRate: targetRate };
 }
 
-export interface StereoMasterResult extends MasterResult {
-  /** 两路各自的包时长（秒），供上层算重叠与空隙 */
-  legSeconds: { left: number; right: number };
-  /** 两路各自归一化增益 */
-  gains: { left: number; right: number };
+/* ============================ 声道形态分析（纯函数，零 IO） ============================ */
+
+export interface ChannelStat {
+  /** 有声时长（秒）：帧 RMS 超过阈值的累计 */
+  voicedSec: number;
+  /** 有声帧数（100ms 帧） */
+  voicedFrames: number;
+  rms: number;
+  peak: number;
+  /** 浊音帧基频中位数（Hz）；无浊音帧为 null。只用于判定与事后排障 */
+  f0MedianHz: number | null;
+  /** 施加的归一化增益（封存后回填） */
+  gain?: number;
 }
 
 /**
- * 双路 raw → 立体声主档：**L=我方（MIC 路），R=对方（下行路）**。
- * 两路独立峰值归一化（下行通常比 MIC 轻很多，共用一个增益会把一路压到听不清）。
- * 任一路传 null 则降级为单声道主档（调用方必须在 integrity 里记清楚缺了哪一路，
- * 绝不允许“只有对方”却标注双向）。
+ * 声道形态判定的取值（数据层唯一真值，UI 不得自行推定）：
+ *  - `separable-speakers` 两声道分属两个不同说话人（L=我方 / R=对方）⇒ 主档保留立体声
+ *  - `duplicated`        两声道是同一内容的复制 ⇒ 降单声道，不白付一倍体积
+ *  - `one-sided`         只有一路有声（activeChannel 指出是哪路）
+ *  - `mixed-in-both`     两路都有声但内容高度相关/同音高 ⇒ 分轨无价值，降单声道
+ *  - `silent`            全部在阈值以下（**有字节但没声音**，必须告警）
  */
-export interface StereoAssembleOptions {
-  /** 后起一路相对先起一路的墙钟起点差（毫秒） */
-  legStartOffsetMs?: number;
-  /** 哪一路是后起的（默认 left = 我方 MIC 路） */
-  lateLeg?: 'left' | 'right';
+export type ChannelVerdict = 'separable-speakers' | 'duplicated' | 'one-sided' | 'mixed-in-both' | 'silent';
+
+export interface ChannelAnalysis {
+  sampleRate: number;
+  durationSec: number;
+  channels: ChannelStat[];
+  /** 全流最响一声道的有声时长（秒）——各声道值在 channels[] 里，这是跨声道最大值 */
+  voicedSec: number;
+  /** 两路同时有声的秒数（真实重叠，不是“输出长减主路长”这种假指标） */
+  overlapSec: number;
+  /** 只在**有声样本**上算的两路相同样本比（静音段两边都是 0，计入会把假 duplicated 抬到 1） */
+  identicalRatio: number;
+  /** 归一化互相关（lag 0） */
+  correlation: number;
+  verdict: ChannelVerdict;
+  /** verdict=one-sided 时有声的那一路下标 */
+  activeChannel: number | null;
 }
 
-function concatInt16(a: Int16Array, b: Int16Array): Int16Array {
-  const out = new Int16Array(a.length + b.length);
-  out.set(a, 0); out.set(b, a.length);
-  return out;
-}
+/** 有声帧阈值：−55dBFS 与噪声地板经验值，写死为常量便于单测 */
+const VOICE_FLOOR_RMS = 290;
+/** F0 搜索最多看这么多个有声帧（长通话不至于把 CPU 花光） */
+const F0_MAX_FRAMES = 300;
 
-export function toStereoMasterWav(
-  micRaw: Buffer | null,
-  farRaw: Buffer | null,
-  opts: MasterOptions & StereoAssembleOptions = {},
-): StereoMasterResult {
-  const targetRate = opts.targetRate ?? 16000;
-  if (!micRaw || !farRaw) {
-    const only = micRaw ?? farRaw;
-    if (!only) throw new WavFormatError('双路主档需要至少一路音频');
-    const m = toMasterWav(only, opts);
-    return { ...m, legSeconds: { left: m.durationSec, right: m.durationSec }, gains: { left: m.gain, right: m.gain } };
+/** 100ms 帧的每声道统计 + 真实重叠 */
+function frameStats(channels: Int16Array[], rate: number): { stats: ChannelStat[]; overlapSec: number; perVoiced: boolean[][] } {
+  const frame = Math.max(1, Math.round(rate * 0.1));
+  const nFrames = Math.floor(Math.min(...channels.map((c) => c.length), Infinity) / frame);
+  const perVoiced: boolean[][] = channels.map(() => new Array<boolean>(nFrames).fill(false));
+  const stats: ChannelStat[] = [];
+  for (let c = 0; c < channels.length; c++) {
+    let sum = 0, peak = 0, voiced = 0;
+    const x = channels[c];
+    for (let f = 0; f < nFrames; f++) {
+      let e = 0;
+      for (let i = 0; i < frame; i++) {
+        const v = x[f * frame + i];
+        e += v * v;
+        const a = v < 0 ? -v : v;
+        if (a > peak) peak = a;
+      }
+      const rms = Math.sqrt(e / frame);
+      const on = rms > VOICE_FLOOR_RMS;
+      perVoiced[c][f] = on;
+      if (on) voiced++;
+      sum += rms;
+    }
+    stats.push({ voicedSec: (voiced * frame) / rate, voicedFrames: voiced, rms: Math.round(sum / Math.max(1, nFrames)), peak, f0MedianHz: null });
   }
-  // 两路并非同刻启动（主路要先出首帧才会起第二路，冷启动实测≈3.4s）。帧序号是
-  // "已产包累计时长"而非墙钟，直接 1:1 交织会让后起那路相对先起那路随累计静音线性前移
-  // （60 秒通话可漂到十几秒）⇒ 先按墙钟差给后起一路补头部静音。
-  const padMs = Math.max(0, Math.round(opts.legStartOffsetMs ?? 0));
-  const pad = padMs > 0 ? Math.round((padMs / 1000) * targetRate) : 0;
-  const L0 = rawToMonoAtRate(micRaw, targetRate);
-  const R0 = rawToMonoAtRate(farRaw, targetRate);
-  const lateRight = opts.lateLeg === 'right';
-  const L = pad > 0 && !lateRight ? concatInt16(new Int16Array(pad), L0) : L0;
-  const R = pad > 0 && lateRight ? concatInt16(new Int16Array(pad), R0) : R0;
-  const skip = opts.targetDbfs === null;
-  const nl = skip ? { samples: L, gain: 1 } : normalizePeak(L, opts.targetDbfs ?? -0.5);
-  const nr = skip ? { samples: R, gain: 1 } : normalizePeak(R, opts.targetDbfs ?? -0.5);
-  const interleaved = interleaveStereo(nl.samples, nr.samples);
-  const buffer = encodeWav(interleaved, targetRate, 2);
-  const frames = interleaved.length / 2;
-  return {
-    buffer,
-    sampleRate: targetRate,
-    channels: 2,
-    frames,
-    durationSec: frames / targetRate,
-    gain: Math.max(nl.gain, nr.gain),
-    bytesPerSec: targetRate * 2 * 2,
-    legSeconds: { left: L.length / targetRate, right: R.length / targetRate },
-    gains: { left: nl.gain, right: nr.gain },
-  };
+  let overlap = 0;
+  for (let f = 0; f < nFrames; f++) if (perVoiced.every((v) => v[f])) overlap++;
+  return { stats, overlapSec: (overlap * frame) / rate, perVoiced };
+}
+
+/** 自相关找基频（60–400Hz）；帧太轻或无显著周期返回 null */
+function frameF0(x: Int16Array, start: number, len: number, rate: number): number | null {
+  const w = new Float64Array(len);
+  let mean = 0;
+  for (let i = 0; i < len; i++) mean += x[start + i];
+  mean /= len;
+  let e0 = 0;
+  for (let i = 0; i < len; i++) { w[i] = x[start + i] - mean; e0 += w[i] * w[i]; }
+  if (e0 / len < VOICE_FLOOR_RMS * VOICE_FLOOR_RMS) return null;
+  const lo = Math.max(2, Math.floor(rate / 400)), hi = Math.min(Math.floor(rate / 60), len - 8);
+  let best = 0, bestLag = 0;
+  for (let lag = lo; lag <= hi; lag++) {
+    let ac = 0;
+    for (let i = 0; i < len - lag; i++) ac += w[i] * w[i + lag];
+    const v = ac / (e0 + 1e-9);
+    if (v > best) { best = v; bestLag = lag; }
+  }
+  return best > 0.45 && bestLag > 0 ? rate / bestLag : null;
+}
+
+function median(nums: number[]): number | null {
+  if (!nums.length) return null;
+  const a = [...nums].sort((p, q) => p - q);
+  return Math.round(a[Math.floor(a.length / 2)]);
+}
+
+/**
+ * 分析声道形态。入参是**已重采样到目标率的每声道数据**（保证开销有界）。
+ * 测量本身必须能同时被 testCapture 与常规封存路径复用（不得一处算一套）。
+ */
+export function analyzeChannels(channels: Int16Array[], sampleRate: number): ChannelAnalysis {
+  const len = Math.min(...channels.map((c) => c.length));
+  const { stats, overlapSec } = frameStats(channels, sampleRate);
+  // F0：取每声道最响的有限个有声帧（单帧 100ms）
+  const frame = Math.max(1, Math.round(sampleRate * 0.1));
+  for (let c = 0; c < channels.length; c++) {
+    const x = channels[c];
+    // F0 只为判定与排障服务，开销必须有界：最多看 F0_MAX_FRAMES 帧（100ms/帧）
+    const found: number[] = [];
+    for (let s = 0; s + frame <= x.length && found.length < 120 && s / frame < F0_MAX_FRAMES; s += frame) {
+      const g = frameF0(x, s, frame, sampleRate);
+      if (g) found.push(g);
+    }
+    stats[c].f0MedianHz = median(found);
+  }
+  // 全流 lag-0 相关与相同样本比（只看至少一路有声的样本）
+  let num = 0, dl = 0, dr = 0, same = 0, act = 0;
+  for (let i = 0; i < len; i++) {
+    const a = channels[0][i], b = channels.length > 1 ? channels[1][i] : a;
+    num += a * b; dl += a * a; dr += b * b;
+    if (Math.abs(a) > 64 || Math.abs(b) > 64) { act++; if (a === b) same++; }
+  }
+  const correlation = dl > 0 && dr > 0 ? num / Math.sqrt(dl * dr) : 0;
+  const identicalRatio = act > 0 ? same / act : 0;
+  const durationSec = len / sampleRate;
+  const voiced = stats.map((s) => s.voicedSec);
+  const maxV = Math.max(...voiced), minV = Math.min(...voiced);
+  let verdict: ChannelVerdict;
+  let activeChannel: number | null = null;
+  if (maxV < 0.3) verdict = 'silent';
+  else if (channels.length < 2) verdict = 'mixed-in-both';
+  else if (identicalRatio > 0.9 || correlation > 0.97) verdict = 'duplicated';
+  else if (minV < 0.2 * maxV && maxV > 0.5) {
+    verdict = 'one-sided';
+    activeChannel = voiced[0] >= voiced[1] ? 0 : 1;
+  } else {
+    const f = stats.map((s) => s.f0MedianHz);
+    const both = f[0] != null && f[1] != null;
+    const f0Apart = both ? Math.abs(f[0]! - f[1]!) / Math.max(f[0]!, f[1]!) > 0.12 : false;
+    const indepEnvelope = correlation < 0.3 || overlapSec < 0.6 * minV;
+    verdict = f0Apart || indepEnvelope ? 'separable-speakers' : 'mixed-in-both';
+  }
+  return { sampleRate, durationSec, channels: stats, voicedSec: Math.max(...voiced), overlapSec, identicalRatio: +identicalRatio.toFixed(3), correlation: +correlation.toFixed(3), verdict, activeChannel };
+}
+
+/**
+ * 声道形态 → 对外的覆盖范围标注。**这是 coverage 的唯一来源**，
+ * 服务层与 UI 一律不得自行推定（历史上"以为只录到对方"就是推定出来的错判）。
+ * @param source 采集源，用于 one-sided/duplicated 时判断有声那一路是谁
+ */
+export function coverageOfVerdict(
+  a: Pick<ChannelAnalysis, 'verdict' | 'activeChannel'>,
+  source: string,
+  layout: 'mono' | 'stereo',
+): 'stereo-self-peer' | 'peer-only' | 'self-only' | 'both-mixed' | 'duplicated-mono' | 'silent' {
+  const micIsSelf = source === 'mic';
+  switch (a.verdict) {
+    case 'separable-speakers':
+      return layout === 'stereo' ? 'stereo-self-peer' : 'both-mixed';
+    case 'one-sided':
+      // 约定：voice-call 家族里 L=上行(我方)、R=下行(对方)；mic 源则整条都是我方
+      if (micIsSelf) return 'self-only';
+      return a.activeChannel === 0 ? 'self-only' : 'peer-only';
+    case 'duplicated':
+      return micIsSelf ? 'self-only' : 'duplicated-mono';
+    case 'silent':
+      return 'silent';
+    default:
+      return micIsSelf ? 'self-only' : 'both-mixed';
+  }
+}
+
+/** Buffer → 声道分析（解析失败返回 null，调用方如何处理由上层决定） */
+export function analyzeWavBuffer(buf: Buffer, targetRate = 16000): ChannelAnalysis | null {
+  try {
+    const { channels, sampleRate } = rawToChannelsAtRate(buf, targetRate);
+    return analyzeChannels(channels, sampleRate);
+  } catch {
+    return null;
+  }
+}
+
+/* ============================ 分帧增益 + 限幅 ============================ */
+
+export interface AdaptiveGainOptions {
+  /** 目标帧 RMS（dBFS），默认 −20 */
+  targetDbfs?: number;
+  /** 单帧最大提升量（dB），默认 +18：再轻也不无限抬，不然底噪会被拉出来 */
+  maxGainDb?: number;
+  /** 最大衰减（dB），默认 −12：已经轻到阈值下的帧不靠它抬，避开数字静音被拉成噪声 */
+  minGainDb?: number;
+  /** 帧长 ms，默认 50 */
+  frameMs?: number;
+  /** 帧间增益平滑（单极点系数，0=不平滑），默认 0.35。防“呼吸感” */
+  smooth?: number;
+}
+
+export interface GainResult {
+  samples: Int16Array;
+  peakBefore: number;
+  peakAfter: number;
+  /** 实际用过的最大/最小线性增益，写进 integrity 供事后校听 */
+  gainApplied: { min: number; max: number };
+}
+
+/**
+ * 分帧独立增益 + 限幅。
+ *
+ * 为什么不用整条流一个峰值增益：实测 L(RMS 484) 与 R(RMS 897) 共存于一条流，
+ * 共用增益时轻的一路永久比响的一路低 ~5dB；而单路内部的强弱差（IVR 播报
+ * vs 人声应答）也比 10dB 大。整条归一化只照最大峰值，安静句段依旧埋着。
+ * 这里逐帧算增益并平滑夹到 ±18/−12dB，最后用硬限幅兼并刹住尖峰。
+ */
+export function applyAdaptiveGain(samples: Int16Array, sampleRate: number, opts: AdaptiveGainOptions = {}): GainResult {
+  const targetDb = opts.targetDbfs ?? -20;
+  const maxGain = Math.pow(10, (opts.maxGainDb ?? 18) / 20);
+  const minGain = Math.pow(10, (opts.minGainDb ?? -12) / 20);
+  const frame = Math.max(16, Math.round((sampleRate * (opts.frameMs ?? 50)) / 1000));
+  const smooth = Math.max(0, Math.min(0.95, opts.smooth ?? 0.35));
+  const target = Math.pow(10, targetDb / 20) * 32767;
+  const ceiling = 32000; // 软限幅天花板，留出余量避免写 Int16 时绕负
+  let peakBefore = 0, peakAfter = 0, gMin = Infinity, gMax = 0;
+  const out = new Int16Array(samples.length);
+  let prev = 1;
+  for (let start = 0; start < samples.length; start += frame) {
+    const end = Math.min(samples.length, start + frame);
+    let e = 0, fpk = 0;
+    for (let i = start; i < end; i++) {
+      const v = samples[i];
+      e += v * v;
+      const a = v < 0 ? -v : v;
+      if (a > fpk) fpk = a;
+      if (a > peakBefore) peakBefore = a;
+    }
+    const rms = Math.sqrt(e / (end - start));
+    // 安静帧不抬：否则把数字静音/底噪拉成人造噪声，ASR 更容易出幻觉词
+    let want = rms > VOICE_FLOOR_RMS ? target / rms : 1;
+    want = Math.max(minGain, Math.min(maxGain, want));
+    // 预限幅：抬完不能越天花板
+    const room = fpk > 0 ? ceiling / fpk : 1;
+    want = Math.min(want, room);
+    const g = prev * smooth + want * (1 - smooth);
+    prev = g;
+    if (g < gMin) gMin = g;
+    if (g > gMax) gMax = g;
+    for (let i = start; i < end; i++) {
+      // 软限幅：小信号原样过，接近天花板时逐次压缩（tanh 形）而非直接削平
+      let v = samples[i] * g;
+      const a = v > 0 ? v : -v;
+      if (a > ceiling) v = (v / a) * (ceiling + (a - ceiling) * 0.25 * (1 - Math.min(1, (a - ceiling) / ceiling)));
+      const cl = Math.max(-32768, Math.min(32767, Math.round(v)));
+      out[i] = cl;
+      const ca = cl < 0 ? -cl : cl;
+      if (ca > peakAfter) peakAfter = ca;
+    }
+  }
+  return { samples: out, peakBefore, peakAfter, gainApplied: { min: +(Number.isFinite(gMin) ? gMin : 1).toFixed(3), max: +gMax.toFixed(3) } };
 }
 
 /**

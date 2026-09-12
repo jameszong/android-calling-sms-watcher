@@ -239,7 +239,7 @@ export interface CallRecordingIntegrity {
    *                        均撞 32768 削顶），混在一起会时间错位，不得当同轴双轨使用。
    *  - `peer + mic-file`   主档仅对端，我方声音另存独立文件（各自时间基准，绝不混音）
    */
-  coverage?: 'peer-only' | 'mixed-self-peer' | 'peer + mic-file';
+  coverage?: 'peer-only' | 'self-only' | 'stereo-self-peer' | 'both-mixed' | 'duplicated-mono' | 'silent' | 'mixed-self-peer' | 'peer + mic-file';
   /** 第二份「我方」独立录音文件路径（coverage = peer + mic-file 时存在） */
   micFilePath?: string;
   /** 独立我方文件与主档的起点差（毫秒）；两者时间基准不同，不可直接对齐播放 */
@@ -277,12 +277,33 @@ export interface CallRecordingIntegrity {
    * mono-far = 只拿到对方（上行路失败），mono-mic = 只拿到我方。
    * UI 与导出必须按此字段标注，不得一律写“双向”。
    */
-  streamMode?: 'stereo' | 'mono-far' | 'mono-mic';
+  streamMode?: 'stereo' | 'stereo-self-peer' | 'mono-far' | 'mono-mic';
+  /** 主路首包到达墙钟（毫秒）。重建时间轴只能靠墙钟，不能拿它去补包序号轴 */
+  firstPacketAtMs?: number;
+  /** 封存时刻的墙钟（毫秒） */
+  wallEndMs?: number;
+  /** 采集窗口的墙钟秒数（与话单同量纲，可比） */
+  wallSec?: number;
+  /** 已产出音频包的秒数（静音期不产包 ⇒ 必然 ≤ wallSec，不是丢录） */
+  packetSec?: number;
+  /** 实测有声时长（秒）：全流最响一声道的有声秒数 */
+  voicedSec?: number;
+  /** 声道形态实测判定（analyzeChannels 的 verdict） */
+  verdict?: 'separable-speakers' | 'duplicated' | 'one-sided' | 'mixed-in-both' | 'silent';
+  /** 两声道 lag-0 归一化互相关 */
+  correlation?: number;
+  /** 每声道实测统计（有声秒数/RMS/峰值/基频中位数） */
+  channelStats?: Array<{ voicedSec: number; rms: number; peak: number; f0MedianHz: number | null }>;
+  /** 每声道实际施加的增益范围 */
+  channelGains?: Array<{ min: number; max: number }>;
   /** 上行（MIC）路失败或缺数据，仅含对方 */
   uplinkMissing?: boolean;
   /** 下行路失败或缺数据，仅含我方 */
   downlinkMissing?: boolean;
-  /** 两路各自的包时长（秒），用于算重叠与空隙 */
+  /**
+   * 旧双路混音遗留字段（仅存于历史行，新数据不再写）：上一版拿墙钟差去补
+   * **包序号时间轴**，60 秒通话可漂 89.7 秒，产出的立体声是错的，已删该路径。
+   */
   legSeconds?: { left: number; right: number };
   /** 两路都有数据的重叠时长（秒） */
   overlapSec?: number;
@@ -352,7 +373,7 @@ export interface CallAudioSettings {
    *  - `mix`            双路混成 L=我方/R=对方（实验性质，本机已实测左轨被系统静音）
    *  - `separate-file`  双路但各自成档，不混音、不做声道承诺
    */
-  uplinkMode: 'off' | 'mix' | 'separate-file';
+  uplinkMode: 'off' | 'mic-fallback';
 }
 
 /** 可对外（渲染进程）回显的设置：密钥只留后 4 位 */

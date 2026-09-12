@@ -31,6 +31,18 @@ import type { CallAudioSettings, CallRecordingRow } from '../src/db/types.js';
 import crypto from 'node:crypto';
 
 /** scrcpy 产物的样子：48kHz 立体声 PCM16 */
+/** 48k 立体声、两声道为两个不同音高的“说话人”（复刻真机 HAL 的实测形态） */
+function deviceWavSeparable(seconds: number): Buffer {
+  const n = Math.round(seconds * 48000);
+  const s = new Int16Array(n * 2);
+  for (let i = 0; i < n; i++) {
+    const mod = 0.75 + 0.25 * Math.sin((2 * Math.PI * i) / 48000 / 6);
+    s[i * 2] = Math.round(Math.sin((2 * Math.PI * 120 * i) / 48000) * 5200 * mod);
+    s[i * 2 + 1] = Math.round(Math.sin((2 * Math.PI * 240 * i) / 48000) * 8600 * mod);
+  }
+  return encodeWav(s, 48000, 2);
+}
+
 function deviceWav(seconds: number): Buffer {
   const n = Math.round(seconds * 48000);
   const s = new Int16Array(n * 2);
@@ -160,6 +172,8 @@ function makeFake(opts: Options = {}) {
   // 双路改造后每通会有两路：主路（对方）与 mic 路（我方）。
   // 既有断言全部指主路，mic 路单独记账，避免把语义改动和回归混在一起。
   const micSessions: CaptureSession[] = [];
+  /** 假时钟当前值；测试用 advanceClock() 模拟通话经过的墙钟时间 */
+  let clockMs = 1_700_000_000_000;
   let nextId = 100;
 
   const raw = opts.raw ?? deviceWav(6);
@@ -323,7 +337,9 @@ function makeFake(opts: Options = {}) {
       stop: () => undefined,
       processingId: null,
     },
-    now: () => 1_700_000_000_000,
+    // 可推进的假时钟：封存要算墙钟覆盖时长（captured_sec = endMs - startedAt），
+    // 固定时钟会让这个量恒为 0，测不出「起录偏晚」这类真缺陷。
+    now: () => clockMs,
     setTimer: (ms, run) => {
       timers.push({ ms, run });
       return () => undefined;
@@ -332,7 +348,8 @@ function makeFake(opts: Options = {}) {
     emit: (ev) => events.push(ev),
     pollMs: 500,
   };
-  return { deps, files, rows, inserted, patches, events, timers, enqueued, sessions, micSessions, db };
+  const advanceClock = (ms: number): void => { clockMs += ms; };
+  return { advanceClock, deps, files, rows, inserted, patches, events, timers, enqueued, sessions, micSessions, db };
 }
 
 describe('CallAudioService 来电全流程', () => {
@@ -349,7 +366,9 @@ describe('CallAudioService 来电全流程', () => {
 
   it('响铃即预启动并落一行 capturing', () => {
     expect(f.sessions).toHaveLength(1);
-    // R2：默认 uplinkMode=off，绝不偷偷开第二路 MIC（它会被系统静音，只能得到死轨）
+    // 默认 uplinkMode=off：绝不偷偷开第二路 MIC。原因不是“MIC 被系统静音”
+    // （那轮判断已被分声道能量实测推翻：MIC 路一直在录），而是两路时间基准不同、
+    // 混音会做出时间错位的假双轨 ⇒ 要第二路必须用户显式选 MIC 兜底。
     expect(f.micSessions).toHaveLength(0);
     expect(f.sessions.every((s) => s.source !== 'mic')).toBe(true);
     expect(f.inserted).toHaveLength(1);
@@ -360,19 +379,26 @@ describe('CallAudioService 来电全流程', () => {
 
   it('接通→挂断：修头、出主档、双 sha256、入 ASR 队列', async () => {
     await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    f.advanceClock(9000); // 通话经过 9 秒墙钟，其中只有 6 秒产包
     await svc.onCallState('A', CALL_STATE.IDLE);
     const last = f.patches.at(-1)!;
     expect(last.patch.status).toBe('finalized');
     expect(typeof last.patch.raw_sha256).toBe('string');
     expect(String(last.patch.raw_sha256).length).toBe(64);
     expect(last.patch.master_sha256).toBeTruthy();
-    expect(last.patch.captured_sec).toBeCloseTo(6, 0);
+    // captured_sec = 墙钟覆盖时长（与话单同量纲），包时长另记 integrity.packetSec：
+    // 真机静音期不产包，两者必然不等，混用会让每通正常电话都误报「少了 N 秒」
+    expect(last.patch.captured_sec).toBeCloseTo(9, 0);
+    expect((last.patch.integrity as { packetSec?: number }).packetSec).toBeCloseTo(6, 0);
     expect(last.patch.sample_rate).toBe(16000);
     // R2 回归：默认不开第二路，主档回到单声道——不再产出“L=我方”那种实际是死轨的立体声
     expect(last.patch.channels).toBe(1);
     const ig0 = last.patch.integrity as { streamMode?: string; coverage?: string; legSeconds?: unknown };
     expect(ig0.streamMode).toBe('mono-far');
-    expect(ig0.coverage).toBe('peer-only');
+    // smart-mix：主档形态由实测决定。假 raw 两声道完全相同 ⇒ 判 duplicated ⇒ 降单声道，
+    // 并如实标 duplicated-mono（不写死“仅对端”，那是不靠测量的推定）。
+    // 注：本条口径在「决策 C」里会再拆成 coverage（管线口径）+ selfBleedSuspected（串音检测）。
+    expect(ig0.coverage).toBe('duplicated-mono');
     expect(ig0.legSeconds).toBeUndefined();   // 单路不得出现 left/right 不同步剖面
     expect((last.patch.integrity as { streamMode?: string }).streamMode).toBeDefined();
     expect(last.patch.truncated).toBeFalsy();
@@ -905,15 +931,56 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
     const last = f.patches.at(-1)!;
     expect(f.micSessions).toHaveLength(0);
     expect(last.patch.channels).toBe(1);
-    const ig = last.patch.integrity as { coverage?: string; legSeconds?: unknown };
-    expect(ig.coverage).toBe('peer-only');
+    const ig = last.patch.integrity as { coverage?: string; legSeconds?: unknown; verdict?: string };
+    // 假 raw 两声道完全相同 ⇒ 实测判为 duplicated，降单声道并如实标 duplicated-mono。
+    // 不得再写死“仅对端”：那是不靠测量的推定，真机复算证明 HAL 会在单条流里分好左右声道。
+    expect(ig.coverage).toBe('duplicated-mono');
+    expect(ig.verdict).toBe('duplicated');
     expect(ig.legSeconds).toBeUndefined();
-    // “仅对端”要能从文件名看到，不让人拿一个只有对方的文件当完整通话录音
-    expect(String(last.patch.master_path)).toContain('仅对端');
+    // 文件名不再声称覆盖范围；覆盖范围只存在于 DB 的 integrity.coverage 与 UI 徽标
+    expect(String(last.patch.master_path)).not.toMatch(/仅对端|双方混音/);
   });
 
-  it('显式 uplinkMode=mix 才产出立体声，并如实标 mixed-self-peer（不谎称已验证）', async () => {
-    const f = makeFake({ settings: { uplinkMode: 'mix' } });
+  it('真机形态回归：单条 voice-call 里 L/R 是两个说话人 ⇒ 主档必须保立体声并标 stereo-self-peer', async () => {
+    // 这是“只有机器人声音”那个缺陷的端到端防线：旧实现无条件 downmix 会在这里退回单声道
+    const f = makeFake({ raw: deviceWavSeparable(6) });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const last = f.patches.at(-1)!;
+    expect(last.patch.channels).toBe(2);
+    const ig = last.patch.integrity as { coverage?: string; verdict?: string; streamMode?: string };
+    expect(ig.verdict).toBe('separable-speakers');
+    expect(ig.coverage).toBe('stereo-self-peer');
+    expect(ig.streamMode).toBe('stereo-self-peer');
+    // 覆盖范围不得再写进文件名（它只存在于 DB，改名时也不会丢）
+    expect(String(last.patch.master_path)).not.toMatch(/仅对端|双方混音/);
+  });
+
+  it('墙钟/包时长/有声时长三个量分开记账（拿包时长比话单会让每通正常电话都告警）', async () => {
+    const f = makeFake({ raw: deviceWavSeparable(6) });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    f.advanceClock(9000);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const last = f.patches.at(-1)!;
+    const ig = last.patch.integrity as { wallSec?: number; packetSec?: number; voicedSec?: number; firstPacketAtMs?: number };
+    expect(typeof ig.wallSec).toBe('number');
+    expect(typeof ig.packetSec).toBe('number');
+    expect(typeof ig.voicedSec).toBe('number');
+    expect(ig.firstPacketAtMs).toBeGreaterThan(0);
+    expect(ig.wallSec).toBeCloseTo(9, 0);
+    expect(ig.packetSec).toBeCloseTo(6, 0);
+    expect(Number(last.patch.captured_sec)).toBeCloseTo(Number(ig.wallSec), 1);
+    expect(ig.wallSec).toBeGreaterThan(Number(ig.packetSec)); // 三个量各归各，不许互相顶替
+  });
+
+  it('显式 mic 兜底：主档仍按实测布局，我方另存独立文件，绝不做混音双轨', async () => {
+    const f = makeFake({ settings: { uplinkMode: 'mic-fallback' } });
     const svc = new CallAudioService(f.deps);
     await svc.boot();
     svc.trackDevice('A');
@@ -921,13 +988,15 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
     await svc.onCallState('A', CALL_STATE.IDLE);
     const last = f.patches.at(-1)!;
     expect(f.micSessions).toHaveLength(1);            // 只有显式开启才起第二路
-    expect(last.patch.channels).toBe(2);
-    const ig = last.patch.integrity as { coverage?: string };
-    expect(ig.coverage).toBe('mixed-self-peer');
+    // 主档布局只取决于主路实测（假 raw 两声道相同 ⇒ 单声道），第二路绝不参与混音
+    expect(last.patch.channels).toBe(1);
+    const ig = last.patch.integrity as { coverage?: string; micFilePath?: string };
+    expect(ig.micFilePath).toBeTruthy();
+    expect(String(ig.micFilePath)).toContain('我方MIC');
   });
 
-  it('显式 separate-file：主档仍单声道，我方另存一份独立文件，不做声道承诺', async () => {
-    const f = makeFake({ settings: { uplinkMode: 'separate-file' } });
+  it('mic-fallback 时 coverage 仍按实测判定，不因开了兜底就谎称双向', async () => {
+    const f = makeFake({ settings: { uplinkMode: 'mic-fallback' } });
     const svc = new CallAudioService(f.deps);
     await svc.boot();
     svc.trackDevice('A');
@@ -936,12 +1005,12 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
     const last = f.patches.at(-1)!;
     expect(last.patch.channels).toBe(1);
     const ig = last.patch.integrity as { coverage?: string; micFilePath?: string; legSeconds?: unknown };
-    expect(ig.coverage).toBe('peer + mic-file');
+    expect(ig.coverage).toBe('duplicated-mono');
     expect(String(ig.micFilePath)).toContain('我方MIC');
     expect(ig.legSeconds).toBeUndefined();            // 不混音就不会出现 L/R 秒数剖面
   });
 
-  it('上行路起不来（显式 mix 下）：仍封存成功，但标记 mono-far + uplinkMissing，绝不谎称双向', async () => {
+  it('上行路起不来（显式兜底下）：仍封存成功，但标记 mono-far + uplinkMissing，绝不谎称双向', async () => {
     const f = makeFake();
     const orig = f.deps.startCapture;
     f.deps.startCapture = async (input) => {
@@ -997,7 +1066,7 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
 
   it('上行临时文件与主路文件不同路径，封存后两者都被清理', async () => {
     // R2 后默认不开第二路；本例考的就是“两路各写各的”，所以必须显式开启
-    const f = makeFake({ settings: { uplinkMode: 'mix' } });
+    const f = makeFake({ settings: { uplinkMode: 'mic-fallback' } });
     const svc = new CallAudioService(f.deps);
     await svc.boot();
     svc.trackDevice('A');

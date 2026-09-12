@@ -98,8 +98,13 @@ export interface NameInput {
   direction: string | null | undefined;
   startMs: number;
   /**
-   * 录音覆盖范围标（写进文件名）：本机默认只能录到对端，文件名必须跟随这个事实，
-   * 不得让一个仅含对端的文件看起来像“完整通话录音”。
+   * 录音覆盖范围标（写进文件名）。
+   *
+   * **新数据一律不传**：声道形态要等封存后实测才知道（本机 HAL 会在同一条 voice-call
+   * 里分好 L=我方/R=对方，也可能两声道同源），采集起点就写“仅对端”是错的推定。
+   * 覆盖范围的唯一事实源是 `integrity.coverage` + `integrity.selfBleedSuspected` 与 UI 徽标。
+   * 保留本参数只为让**存量文件**（名字里带 `_仅对端` / `_双方混音未验证`）在号码回填改名时
+   * 不把已有的覆盖标弄丢。
    */
   coverageTag?: string;
 }
