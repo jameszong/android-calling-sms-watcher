@@ -13,6 +13,19 @@
 import { defineStore } from 'pinia';
 import { ref, reactive, computed } from 'vue';
 import { coverageDisplay, type CoverageDisplay, type CoverageTone } from '../callAudio/coverageDisplay';
+import type { MirrorState } from '../callAudio/mirrorService';
+
+/** 后端未就绪时的空态（与 mirrorService 的 MIRROR_OFF 同形状；type-only 导入不进运行时） */
+const MIRROR_OFF_STATE: MirrorState = {
+  status: 'off',
+  serial: null,
+  deviceName: null,
+  pid: null,
+  startedAt: null,
+  error: null,
+  instances: 0,
+  watchdogSec: 6 * 3600,
+};
 import type {
   CallRecordingRow,
   CallRecordingStats,
@@ -65,6 +78,8 @@ export interface CallAudioState {
   gating: { allowed: boolean; reason: string };
   settings: CallAudioSettingsView;
   root: string;
+  /** 投影模式（单实例镜像）状态；type-only 导入，不会把主进程代码带进渲染层 */
+  mirror: MirrorState;
 }
 
 export interface CallAudioTestResult {
@@ -85,6 +100,8 @@ export type CallRecordingEvent =
   | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
   | { type: 'capture-failed'; id: number | null; serial: string; error: string }
   | { type: 'unavailable'; serial: string; error: string }
+  /** 投影模式状态变更（开/收/失败） */
+  | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
   | { type: 'asr-progress'; id: number; phase: 'start' | 'gating-skipped' | 'chunk-start' | 'chunk-done' | 'done' | 'failed' | 'retry-scheduled'; chunkIndex?: number; chunkCount?: number; error?: string };
 
 /** 列表筛选条件（界面态）；'' 表示不限 */
@@ -137,6 +154,8 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   const detailLoading = ref(false);
   const dialogVisible = ref(false);
   const busyIds = ref<number[]>([]);
+  /** 投影模式开/收请求进行中（防连点：连点会“搬家”两次，窗口闪来闪去） */
+  const mirrorBusy = ref(false);
 
   let unsubscribe: (() => void) | null = null;
 
@@ -144,8 +163,11 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
 
   const isRecording = computed(() => (state.value?.active?.length ?? 0) > 0);
   const activeList = computed<CallAudioActiveInfo[]>(() => state.value?.active ?? []);
-  /** 任意一路采集检测到其它 scrcpy 会话 → 并发捕获可能把音频静音，需要黄色告警 */
+  /** 任意一路采集检测到**别人**的 scrcpy 会话 → 并发捕获可能把音频静音，需要黄色告警。
+   * 本工具自己的投影窗口已被后端「自己人」登记表排除，不会被误报成冲突。 */
   const conflictSuspect = computed(() => activeList.value.some((a) => a.conflictSuspect));
+  /** 投影模式（单实例镜像）状态。后端未就绪时给恒定 off，UI 不用到处判空 */
+  const mirror = computed<MirrorState>(() => state.value?.mirror ?? MIRROR_OFF_STATE);
   const pendingCount = computed(() => stats.value?.pending ?? 0);
   const asrBusy = computed(() => (stats.value?.asrQueued ?? 0) + (stats.value?.asrRunning ?? 0));
   const enabled = computed(() => state.value?.enabled === true);
@@ -425,6 +447,35 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     return res?.ok ? (res.result as CallAudioTestResult) : null;
   }
 
+  // ===================== 投影模式（单实例镜像）=====================
+
+  /**
+   * 开/换镜像窗口。后端保证单实例：同设备幂等、异设备先收旧窗口再起新的，
+   * 镜像带 `--no-audio` ⇒ 不抢录音的采集通路，录音照常自动进行。
+   */
+  async function mirrorStart(serial: string): Promise<{ ok: boolean; error?: string; alreadyRunning?: boolean }> {
+    mirrorBusy.value = true;
+    try {
+      const res = await api().callAudioMirrorStart(serial);
+      await loadState();
+      return { ok: res?.ok === true, error: res?.error ?? undefined, alreadyRunning: res?.alreadyRunning === true };
+    } finally {
+      mirrorBusy.value = false;
+    }
+  }
+
+  /** 只收本工具自己开的那一路，用户自己双开的 scrcpy 窗口不会被碰 */
+  async function mirrorStop(): Promise<{ ok: boolean; error?: string }> {
+    mirrorBusy.value = true;
+    try {
+      const res = await api().callAudioMirrorStop();
+      await loadState();
+      return { ok: res?.ok === true, error: res?.error ?? undefined };
+    } finally {
+      mirrorBusy.value = false;
+    }
+  }
+
   // ===================== 批量（后端无批量接口，前端串行调用单条）=====================
 
   /** 串行而非并发：ASR 队列与采集本身就是单路，并发只会互相排队并放大失败面 */
@@ -479,6 +530,11 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
       case 'capturing':
         loadState();
         load();
+        break;
+      case 'mirror':
+        // 投影窗口开/关不成都会影响顶部状态牌；失败时还要说人话
+        if (ev.status === 'error' && ev.error) notice.value = { level: 'error', text: `投影模式：${ev.error}` };
+        loadState();
         break;
       case 'finalized':
       case 'capture-failed':
@@ -539,10 +595,11 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
     deviceOptions, mismatchSec, integrityHints, parseIntegrity, coverageLabel, coverageNote,
+    mirror, mirrorBusy,
     // actions
     load, loadState, loadStats, refresh, resetFilters, showPending, goPage,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
-    updateSettings, testCapture,
+    updateSettings, testCapture, mirrorStart, mirrorStop,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,
   };

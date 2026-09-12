@@ -16,6 +16,7 @@ import {
   callAudioTranscribe, callAudioDelete, callAudioRelink, callAudioSetNumber,
   callAudioStats, callAudioReadSettings,
   callAudioWriteSettings, callAudioOpen, callAudioTestCapture,
+  callAudioMirrorStart, callAudioMirrorStop, callAudioUntrackDevice,
 } from './callAudio/bootstrap';
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
@@ -323,7 +324,8 @@ ipcMain.handle('startMonitoring', async (_event, serial) => {
 ipcMain.handle('stopMonitoring', async (_event, serial) => {
   monitorManager.stopDevice(serial);
   try {
-    await getCallAudio(callAudioHost).untrackDevice(serial);
+    // 设备不再监控：先收挂在它上面的投影窗口，再停录音跟踪（包装在 bootstrap，主进程不堆逻辑）
+    await callAudioUntrackDevice(serial, callAudioHost);
   } catch (e) {
     console.error('[CallAudio] untrackDevice failed:', e && e.message);
   }
@@ -357,6 +359,9 @@ ipcMain.handle('callAudio:getSettings', async () => ({ ok: true, view: callAudio
 ipcMain.handle('callAudio:updateSettings', async (_e, patch) => callAudioWriteSettings(patch || {}));
 ipcMain.handle('callAudio:open', async (_e, id, mode) => callAudioOpen(Number(id), mode === 'folder' ? 'folder' : 'file'));
 ipcMain.handle('callAudio:testCapture', async (_e, args) => { try { return { ok: true, result: await callAudioTestCapture(args || {}) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+// 投影模式（单实例镜像）：开/收。镜像状态本身随 callAudio:getState 一起返回，不另开轮询。
+ipcMain.handle('callAudio:mirrorStart', async (_e, serial) => { try { return { ok: true, ...(await callAudioMirrorStart(String(serial ?? ''), callAudioHost)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:mirrorStop', async () => { try { return { ok: true, ...(await callAudioMirrorStop()) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 
 // 通话态 → 采集状态机。独立监听，不动既有 callStateChanged 处理（通知/已读/入库照旧）。
 monitorManager.on('callStateChanged', (state, serial, callData) => {

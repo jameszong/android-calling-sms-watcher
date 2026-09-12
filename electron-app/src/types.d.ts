@@ -283,6 +283,10 @@ interface ElectronAPI {
   callAudioUpdateSettings: (patch: Partial<CallAudioSettingsView> & { asrApiKey?: string }) => Promise<{ ok: boolean; error: string | null; view: CallAudioSettingsView }>;
   callAudioOpen: (id: number, mode: 'file' | 'folder') => Promise<{ ok: boolean; error: string | null }>;
   callAudioTestCapture: (args: { serial: string; seconds?: number; source?: string }) => Promise<{ ok: boolean; error?: string; result?: CallAudioTestResult }>;
+  /** 投影模式：开（或换）镜像窗口。单实例——同设备幂等，异设备先收旧窗口 */
+  callAudioMirrorStart: (serial: string) => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState; alreadyRunning?: boolean; movedFrom?: string | null }>;
+  /** 投影模式：收掉本工具自己开的镜像窗口 */
+  callAudioMirrorStop: () => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState }>;
   onCallRecordingEvent: (callback: (ev: CallRecordingEvent) => void) => () => void;
 }
 
@@ -320,6 +324,20 @@ interface CallAudioState {
   gating: { allowed: boolean; reason: string };
   settings: CallAudioSettingsView;
   root: string;
+  /** 投影模式（单实例镜像）状态；随 getState 一起返回，前端不另开轮询 */
+  mirror: CallAudioMirrorState;
+}
+
+/** 与 src/callAudio/mirrorService.ts 的 MirrorState 对齐 */
+interface CallAudioMirrorState {
+  status: 'off' | 'starting' | 'running' | 'error';
+  serial: string | null;
+  deviceName: string | null;
+  pid: number | null;
+  startedAt: number | null;
+  error: string | null;
+  instances: number;
+  watchdogSec: number;
 }
 
 interface CallAudioTestResult {
@@ -354,6 +372,8 @@ type CallRecordingEvent =
   | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
   | { type: 'capture-failed'; id: number | null; serial: string; error: string }
   | { type: 'unavailable'; serial: string; error: string }
+  /** 投影模式状态变更（开/收/失败）：前端只要重新拉一次 getState 就能拿到完整状态 */
+  | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
   | {
       type: 'asr-progress';
       id: number;

@@ -88,7 +88,10 @@
 
         <el-form-item label="镜像占用提示">
           <el-switch v-model="form.pauseMirrorHint" />
-          <span class="crs-tip">提示"录音期间尽量别开着镜像窗口"。</span>
+          <span class="crs-tip">
+            提醒“带音频的镜像窗口会和录音抢采集通路”。只有**你自己另外开的** scrcpy（带音频）会触发该告警；
+            本工具录音页里的「投影模式」刻意不带音频，不在此列。
+          </span>
         </el-form-item>
       </el-form>
     </el-card>

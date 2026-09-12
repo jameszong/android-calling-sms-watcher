@@ -18,9 +18,10 @@ import crypto from 'node:crypto';
 import { app, BrowserWindow, shell } from 'electron';
 
 import { CallAudioService, parseDialingActive, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
+import { MirrorManager, MIRROR_OFF, type MirrorActionResult, type MirrorState } from './mirrorService';
 import { AsrQueue, createDefaultAsrPorts, type AsrQueueDeps } from './asrQueue';
 import { resolveScrcpy, type ScrcpyResolution } from './paths';
-import { startCapture, stopCapture, killAllLiveChildren } from './scrcpyRunner';
+import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren } from './scrcpyRunner';
 import type { AsrParsed } from './mimoAsr';
 import {
   applySettingsDefaults,
@@ -129,6 +130,36 @@ function sendToAll(channel: string, payload: unknown): void {
 
 let service: CallAudioService | null = null;
 let queue: AsrQueue | null = null;
+let mirror: MirrorManager | null = null;
+
+/**
+ * 投影模式管理器（单实例）。
+ *
+ * 与录音共用同一套 scrcpyRunner 回收纪律：只杀本工具自己 spawn 的 PID 与自己那路 scid。
+ * 它**故意不是单例在 callAudioService 里**：录音是自动状态机，镜像是人手动开的窗口，
+ * 两者的生命周期与失败后果不同（镜像起不来不影响录音，只影响一个窗口）。
+ */
+export function getMirror(host: HostAdapters = {}): MirrorManager {
+  if (mirror) return mirror;
+  mirror = new MirrorManager({
+    loadSettings: () => loadSettingsResolved(),
+    resolveExe: (cfg) =>
+      resolveScrcpy({
+        configuredPath: cfg.scrcpyPath,
+        resourcesPath: process.resourcesPath,
+        appRoot: app.getAppPath(),
+        exists: (p) => fs.existsSync(p),
+      }),
+    deviceInfo: (serial) => ({ name: host.deviceName ? host.deviceName(serial) : getDeviceDisplayName(serial) }),
+    startMirror: (input) => startMirror(input),
+    stopMirror: (session, opts) => stopCapture(session, opts),
+    isAlive: (pid) => isChildAlive(pid),
+    log: (msg) => console.log(`[CallMirror] ${msg}`),
+    emit: (ev) => sendToAll('call-recording-event', ev),
+    now: () => Date.now(),
+  });
+  return mirror;
+}
 
 function buildAsrQueue(): AsrQueue {
   const ports = createDefaultAsrPorts({
@@ -294,13 +325,15 @@ export async function bootCallAudio(host: HostAdapters = {}): Promise<StartResul
   return getCallAudio(host).boot();
 }
 
-/** 退出：停轮询与队列 → 封存所有在录 → 兜底杀掉仍活着的子进程 */
+/** 退出：停轮询与队列 → 封存所有在录 → 收掉投影窗口 → 兜底杀掉仍活着的子进程 */
 export async function shutdownCallAudio(): Promise<{ activeFinalized: number; killed: number }> {
   let activeFinalized = 0;
   if (service) {
     activeFinalized = service.getState().active.length;
     await service.shutdown();
   }
+  // 投影窗口是本工具开的 ⇒ 退出前必须自己收干净（只能按 PID+scid，不得按名字杀）
+  if (mirror) await mirror.shutdown();
   const killed = killAllLiveChildren();
   return { activeFinalized, killed };
 }
@@ -326,12 +359,39 @@ export interface CallAudioStateView {
   settings: CallAudioSettingsView;
   /** 当前生效的录音根目录（UI 要告诉用户文件落在哪） */
   root: string;
+  /** 投影模式（单实例镜像）当前状态；UI 靠它渲染按钮/状态牌，不另开 IPC 轮询 */
+  mirror: MirrorState;
 }
 
 export function callAudioState(host: HostAdapters = {}): CallAudioStateView {
   const svc = getCallAudio(host);
   const cfg = loadSettingsResolved();
-  return { ...svc.getState(), settings: toSettingsView(cfg), root: cfg.dir };
+  return { ...svc.getState(), settings: toSettingsView(cfg), root: cfg.dir, mirror: getMirror(host).status() };
+}
+
+/** 开/换投影窗口（单实例：同设备幂等、异设备先收旧的） */
+export function callAudioMirrorStart(serial: string, host: HostAdapters = {}): Promise<MirrorActionResult> {
+  return getMirror(host).start(serial);
+}
+
+/** 收掉本工具开的投影窗口（没开过就是空操作） */
+export function callAudioMirrorStop(): Promise<MirrorActionResult> {
+  if (!mirror) return Promise.resolve({ ok: true, error: null, state: MIRROR_OFF });
+  return mirror.stop();
+}
+
+/** 镜像状态（不含副作用以外的读；status() 会自纠“窗口已被用户关掉”） */
+export function callAudioMirrorState(host: HostAdapters = {}): MirrorState {
+  return mirror ? getMirror(host).status() : MIRROR_OFF;
+}
+
+/**
+ * 设备不再监控：先收掉挂在它上面的投影窗口，再停录音跟踪。
+ * 逻辑放在这里而不是 main.js，是为了不让主进程入口继续堆业务（CLAUDE.md 第 5 条）。
+ */
+export async function callAudioUntrackDevice(serial: string, host: HostAdapters = {}): Promise<void> {
+  if (mirror) await mirror.stopFor(serial);
+  await getCallAudio(host).untrackDevice(serial);
 }
 
 export function callAudioList(opts: Partial<CallRecordingListOptions> = {}) {

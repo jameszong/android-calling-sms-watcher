@@ -224,6 +224,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   callAudioUpdateSettings: (patch) => ipcRenderer.invoke('callAudio:updateSettings', patch),
   callAudioOpen: (id, mode) => ipcRenderer.invoke('callAudio:open', id, mode),
   callAudioTestCapture: (args) => ipcRenderer.invoke('callAudio:testCapture', args),
+  // 投影模式（单实例镜像 + 录音并存）
+  callAudioMirrorStart: (serial) => ipcRenderer.invoke('callAudio:mirrorStart', serial),
+  callAudioMirrorStop: () => ipcRenderer.invoke('callAudio:mirrorStop'),
   // 录制中 / 已封存 / 转写进度 / 失败 都走这一条事件；返回反订阅函数避免监听器堆积
   onCallRecordingEvent: (callback) => {
     const listener = (_event, data) => callback(data);

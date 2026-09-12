@@ -318,6 +318,7 @@ function makeFake(opts: Options = {}) {
         pid: 4242,
         outPath: input.outPath,
         source: input.source,
+        kind: 'capture',
         startedAt: 1000,
         conflictSuspect: !!opts.conflictSuspect,
         foreignDeviceServers: [],

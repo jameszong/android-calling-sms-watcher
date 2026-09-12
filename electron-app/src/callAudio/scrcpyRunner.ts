@@ -67,6 +67,43 @@ export function buildScrcpyArgs(i: ScrcpyArgsInput): string[] {
   return args;
 }
 
+export interface MirrorArgsInput {
+  serial: string;
+  /** 窗口标题（让人能认出是本工具开的，不是自己双开的） */
+  title?: string;
+  /** 看门狗：即使我们没停下来也会自己退，防 App 崩了以后留孤儿窗口 */
+  maxSeconds?: number;
+  /** 限制分辨率（两边同时跑时少抢设备编码资源；默认 1024） */
+  maxSize?: number;
+  /** 只镜像不可控（默认 false：投影模式下用户可以操作手机） */
+  readOnly?: boolean;
+}
+
+/**
+ * 投影模式命令行。**与录音共存的关键只有一条：`--no-audio`。**
+ *
+ * 镜像只要视频、不开 AudioRecord ⇒ 不进入 Android 并发捕获策略的适用面，
+ * 也不会把正在跑的录音采集路静音（实测两路**音频**并发才会）。因此投影模式下
+ * 录音仍然照常自动进行，不需要任何“先停镜像再录音”的协调。
+ *
+ * 刻意不传的：`--no-window`/`--no-video`/`--record`（那都是采集路的参数），
+ * 也不传 `--no-audio-playback`（不采音频就不存在外放问题）。
+ */
+export function buildMirrorArgs(i: MirrorArgsInput): string[] {
+  const args = [
+    '--serial',
+    i.serial,
+    '--no-audio',
+    '--max-size',
+    String(i.maxSize && i.maxSize > 0 ? Math.floor(i.maxSize) : 1024),
+    '--window-title',
+    i.title && i.title.trim() ? i.title.trim().slice(0, 80) : '通话录音设备投影',
+  ];
+  if (i.readOnly) args.push('--no-control');
+  args.push('--time-limit', String(Math.floor(i.maxSeconds && i.maxSeconds > 0 ? i.maxSeconds : 6 * 3600)));
+  return args;
+}
+
 export function newScid(): string {
   return randomBytes(4).toString('hex');
 }
@@ -117,14 +154,24 @@ export interface DeviceScrcpyProc {
  * `content query` / `am` / `pm` 都以它运行（本项目的 deviceMonitor 轮询就是
  * `app_process ... com.android.commands.content.Content`）。按名字或按 PID 差集杀
  * 会误伤自家轮询与用户自己的 scrcpy。因此必须读 cmdline 按签名认人。
+ *
+ * 两条用真机测出来的硬约束（2026-09-13 验投影模式时发现，docs/通话录音真机缺陷诊断 末节）：
+ *  1. **不得逐进程 fork `tr`/`basename`**：旧写法对 /proc 每个条目 fork 两次，SM-G9880 实测
+ *     **单轮 24.2 秒**，而学习本路 scid 的窗口只有 4 秒 ⇒ scid 永远学不到、设备侧遗留 server
+ *     清不掉、起录还白等两轮扫描（≈48 秒，才是“起录晚”的真正大头）。免 fork 写法
+ *     （`$(< file)` + `${d#/proc/}`）同样输出实测 **0.76 秒**（≈32×），tr 只对命中的几个进程跑。
+ *  2. **探测脚本必须排除自己**：脚本里含 `com.genymobile.scrcpy` 这个模式，而 `sh -c` 的 cmdline
+ *     包含整段脚本 ⇒ 旧写法每次扫描都把自己匹配成 scrcpy 进程：conflictSuspect 恒为真
+ *     （真机那个 true 的真因就是它，不是真的并发冲突），scid 还可能 latch 到临时 shell PID。
+ *     现在用 `[ "$p" = "$$" ]` 把自己剔掉。
  */
 export async function listScrcpyProcsOnDevice(
   serial: string,
   runner: ProcRunner = defaultRunner,
 ): Promise<DeviceScrcpyProc[]> {
   const script =
-    'for d in /proc/[0-9]*; do c=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null); ' +
-    'case "$c" in *com.genymobile.scrcpy*) echo "$(basename "$d")|$c";; esac; done';
+    'for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = "$$" ] && continue; ' +
+    'c=$(< "$d/cmdline"); case "$c" in *scrcpy*) printf "%s|" "$p"; tr "\\0" " " < "$d/cmdline"; printf "\\n";; esac; done 2>/dev/null';
   const { code, stdout } = await runner('adb', ['-s', serial, 'shell', script]);
   if (code !== 0) return [];
   const out: DeviceScrcpyProc[] = [];
@@ -205,6 +252,8 @@ export interface CaptureSession {
   pid: number;
   outPath: string;
   source: string;
+  /** 会话类型：录音采集路 / 投影镜像路（镜像路不写文件，source=''） */
+  kind: 'capture' | 'mirror';
   startedAt: number;
   /** 启动时检测到外部 scrcpy 会话（手机侧或 PC 侧），并发捕获可能致静音 */
   conflictSuspect: boolean;
@@ -226,42 +275,118 @@ export class ScrcpyUnavailableError extends Error {
   }
 }
 
+/* ---------------- 本工具自己起的会话登记（冲突探测要靠它认人） ---------------- */
+
+export interface OwnInstance {
+  pcPid: number;
+  serial: string;
+  kind: 'capture' | 'mirror';
+  deviceScid: string | null;
+  devicePids: number[];
+}
+
+const ownInstances = new Map<number, OwnInstance>();
+
+/** 本工具自己起的 scrcpy 会话快照（只读，供状态展示与单测断言） */
+export function ownInstancesSnapshot(): OwnInstance[] {
+  return [...ownInstances.values()].map((o) => ({ ...o, devicePids: [...o.devicePids] }));
+}
+
+export function isOwnPcPid(pid: number): boolean {
+  return ownInstances.has(pid);
+}
+
 /**
- * 启动一路采集。返回 session 供 stopCapture 精确回收。
- * 失败抛错（调用方负责把记录标 failed，不在这里静默降级）。
+ * 设备侧进程是不是本工具自己的（纯函数，便于单测）：
+ * PID 已登记，或 scid 能对上某一路自有会话。
  */
-export async function startCapture(input: StartCaptureInput): Promise<CaptureSession> {
-  const { exe, serial, outPath, source } = input;
+export function ownDeviceProcMatches(own: OwnInstance[], p: { pid: number; scid: string | null }): boolean {
+  for (const o of own) {
+    if (o.devicePids.includes(p.pid)) return true;
+    if (p.scid && o.deviceScid && p.scid === o.deviceScid) return true;
+  }
+  return false;
+}
+
+/** 从设备侧进程列表里滤出“外人”（滤掉本工具自己的镜像与录音路） */
+export function foreignDeviceProcs(own: OwnInstance[], procs: { pid: number; scid: string | null }[]): number[] {
+  return procs.filter((p) => !ownDeviceProcMatches(own, p)).map((p) => p.pid);
+}
+
+/** PC 侧 scrcpy PID 里属于“外人”的那部分（排除自己进程与本工具登记的子进程） */
+export function foreignPcPids(own: OwnInstance[], pids: number[], selfPid = process.pid): number[] {
+  const mine = new Set(own.map((o) => o.pcPid));
+  return pids.filter((p) => p !== selfPid && !mine.has(p));
+}
+
+/**
+ * 冲突计数只看 Server：`CleanUp` 是每路 scrcpy 收尾时才出现的子进程，
+ * 既不带 scid 也总是与自己的 Server 同时存在。把它算成"外部会话"会让
+ * 投影模式下每一通录音都被贴一个假的 conflictSuspect（真机复现过）。
+ */
+export function foreignServerPids(
+  own: OwnInstance[],
+  procs: Array<{ pid: number; scid: string | null; kind: DeviceScrcpyProc['kind'] }>,
+): number[] {
+  return procs
+    .filter((p) => p.kind === 'Server' && !ownDeviceProcMatches(own, p))
+    .map((p) => p.pid);
+}
+
+/** 设备侧进程是否属于本工具（读登记表） */
+export function isOwnDeviceProc(p: { pid: number; scid: string | null }): boolean {
+  return ownDeviceProcMatches([...ownInstances.values()], p);
+}
+
+interface SpawnSessionInput {
+  exe: string;
+  serial: string;
+  args: string[];
+  source: string;
+  outPath: string;
+  kind: 'capture' | 'mirror';
+  runner?: ProcRunner;
+  log?: (msg: string) => void;
+}
+
+/**
+ * 起一路本工具自己的 scrcpy 会话（录音路与投影路共用）：
+ * 拍“别人已有”的快照 → spawn → 从设备侧 cmdline 学回本路 scid/PID → 登记为本工具自有会话。
+ * 失败抛错（调用方负责降级与留痕，不在这里静默）。
+ */
+async function spawnSession(input: SpawnSessionInput): Promise<CaptureSession> {
+  const { exe, serial, args, source, outPath, kind } = input;
   const runner = input.runner ?? defaultRunner;
   const log = input.log ?? (() => undefined);
   if (!exe || !fs.existsSync(exe)) {
     throw new ScrcpyUnavailableError(`找不到 scrcpy 可执行文件：${exe || '(未配置)'}`);
   }
-  fs.mkdirSync(outPath.replace(/[\\/][^\\/]+$/, ''), { recursive: true });
+  if (outPath) fs.mkdirSync(outPath.replace(/[\\/][^\\/]+$/, ''), { recursive: true });
 
   const scid = newScid();
-  const prefixed = (m: string): void => log(`[capture ${scid}] ${m}`);
+  const prefixed = (m: string): void => log(`[${kind} ${scid}] ${m}`);
 
   // 启动前先拍“别人已有的 scrcpy 进程”快照：之后只允许动不在这份快照里、
-  // 且 scid 能对上本路的进程。
-  const foreign = await listScrcpyProcsOnDevice(serial, runner);
-  const foreignDevicePids = foreign.map((p) => p.pid);
-  const foreignScids = new Set(foreign.map((p) => p.scid).filter((s): s is string => !!s));
-  const externalPcPids = (await listPcScrcpyPids()).filter((p) => p !== process.pid);
-  const conflictSuspect = foreignDevicePids.length > 0 || externalPcPids.length > 0;
+  // 且 scid 能对上本路的进程。**自己的另一路（如投影）不算外人**——否则投影模式下
+  // 每一通录音都会被贴一个假的“并发可能被静音”告警（真机复现过）。
+  const foreignAll = await listScrcpyProcsOnDevice(serial, runner);
+  const ownNow = ownInstancesSnapshot();
+  const foreignDevicePids = foreignDeviceProcs(ownNow, foreignAll);
+  // 冲突判定只数 Server：CleanUp 是每路 scrcpy 自己的收尾进程，不带 scid 也总是与
+  // 自己的 Server 同时出现，算进去只会造成假告警。
+  const foreignServers = foreignServerPids(ownNow, foreignAll);
+  const foreignScids = new Set(
+    foreignAll.filter((p) => foreignDevicePids.includes(p.pid)).map((p) => p.scid).filter((s): s is string => !!s),
+  );
+  const externalPcPids = foreignPcPids(ownNow, await listPcScrcpyPids());
+  const conflictSuspect = foreignServers.length > 0 || externalPcPids.length > 0;
   if (conflictSuspect) {
     prefixed(
-      `已有外部 scrcpy（设备侧 ${foreignDevicePids.length} 个 / PC 侧 ${externalPcPids.length} 个），` +
+      `已有外部 scrcpy（设备侧 ${foreignServers.length} 个 server / PC 侧 ${externalPcPids.length} 个），` +
         'Android 并发捕获策略可能把本路音频静音',
     );
   }
 
-  const args = buildScrcpyArgs({
-    serial,
-    outPath,
-    source,
-    maxSeconds: input.maxSeconds ?? 4 * 3600,
-  });
   const child = spawn(exe, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   child.stderr?.on('data', (d: Buffer | string) => {
     const line = String(d).replace(/\s+$/, '');
@@ -273,6 +398,7 @@ export async function startCapture(input: StartCaptureInput): Promise<CaptureSes
   }
   // 登记到本模块唯一持有者，stopCapture 才能精确杀“自己生的”那一个
   registerChild(pid, child);
+  ownInstances.set(pid, { pcPid: pid, serial, kind, deviceScid: null, devicePids: [] });
 
   // 从设备侧 cmdline 学回于本路对应的 scid（scrcpy 4.1 无 --scid CLI 选项，
   // scid 由客户端自己生成后传给 server，我们只能从 /proc/<pid>/cmdline 读到）。
@@ -282,8 +408,11 @@ export async function startCapture(input: StartCaptureInput): Promise<CaptureSes
   while (Date.now() < deadline) {
     const procs = await listScrcpyProcsOnDevice(serial, runner);
     const mine = procs.filter(
-      (p) => p.kind === 'Server' && !foreignDevicePids.includes(p.pid) && (!p.scid || !foreignScids.has(p.scid)),
-    );
+      (p) =>
+        p.kind === 'Server' &&
+        !foreignDevicePids.includes(p.pid) &&
+        (!p.scid || !foreignScids.has(p.scid)) &&
+        !isOwnDeviceProc(p),    );
     if (mine.length) {
       deviceScid = mine[0].scid;
       const scidOf = deviceScid;
@@ -294,6 +423,7 @@ export async function startCapture(input: StartCaptureInput): Promise<CaptureSes
     }
     await new Promise((r) => setTimeout(r, 250));
   }
+  ownInstances.set(pid, { pcPid: pid, serial, kind, deviceScid, devicePids });
   if (!deviceScid) {
     prefixed('未能从设备侧识别本路 scrcpy server 的 scid，停止时将只能按已学到的 PID 回收');
   }
@@ -304,6 +434,7 @@ export async function startCapture(input: StartCaptureInput): Promise<CaptureSes
     pid,
     outPath,
     source,
+    kind,
     startedAt: Date.now(),
     conflictSuspect,
     foreignDeviceServers: foreignDevicePids,
@@ -312,6 +443,65 @@ export async function startCapture(input: StartCaptureInput): Promise<CaptureSes
     devicePids,
     externalPcPids,
   };
+}
+
+/**
+ * 启动一路录音采集。返回 session 供 stopCapture 精确回收。
+ * 失败抛错（调用方负责把记录标 failed，不在这里静默降级）。
+ */
+export async function startCapture(input: StartCaptureInput): Promise<CaptureSession> {
+  const args = buildScrcpyArgs({
+    serial: input.serial,
+    outPath: input.outPath,
+    source: input.source,
+    maxSeconds: input.maxSeconds ?? 4 * 3600,
+  });
+  return spawnSession({
+    exe: input.exe,
+    serial: input.serial,
+    args,
+    source: input.source,
+    outPath: input.outPath,
+    kind: 'capture',
+    runner: input.runner,
+    log: input.log,
+  });
+}
+
+export interface StartMirrorInput {
+  exe: string;
+  serial: string;
+  title?: string;
+  maxSize?: number;
+  readOnly?: boolean;
+  maxSeconds?: number;
+  runner?: ProcRunner;
+  log?: (m: string) => void;
+}
+
+/**
+ * 启动一路**投影镜像**（有窗口、只要视频）。
+ * 与录音的共存靠 `--no-audio`：不占 AudioRecord ⇒ 不触发并发捕获静音。
+ * 回收与录音路走同一个 stopCapture（只杀本 PID + 本 scid，绝不按名字批量杀）。
+ */
+export async function startMirror(input: StartMirrorInput): Promise<CaptureSession> {
+  const args = buildMirrorArgs({
+    serial: input.serial,
+    title: input.title,
+    maxSize: input.maxSize,
+    readOnly: input.readOnly,
+    maxSeconds: input.maxSeconds,
+  });
+  return spawnSession({
+    exe: input.exe,
+    serial: input.serial,
+    args,
+    source: '',
+    outPath: '',
+    kind: 'mirror',
+    runner: input.runner,
+    log: input.log,
+  });
 }
 
 export interface StopResult {
@@ -370,6 +560,7 @@ export async function stopCapture(
       graceful = true; // 已经不在了
     }
   } catch (e) {
+    ownInstances.delete(session.pid);
     return {
       graceful: false,
       killedDevicePids: [],
@@ -394,6 +585,8 @@ export async function stopCapture(
     if (r.code === 0) killedDevicePids.push(p.pid);
     else log(`设备侧 PID ${p.pid} 回收失败：${r.stderr.slice(0, 120)}`);
   }
+  // 本路不再存在：从“自己人”名单里摘掉，下次冲突探测才能把后来者当外人
+  ownInstances.delete(session.pid);
   return { graceful, killedDevicePids, untouchedDevicePids: untouched };
 }
 
@@ -425,6 +618,11 @@ export function registerChild(pid: number, child: import('node:child_process').C
   child.once('close', () => liveChildren.delete(pid));
 }
 
+/** 本工具登记的某路子进程是否还活着（投影窗口被用户手关时要靠它自纠状态） */
+export function isChildAlive(pid: number): boolean {
+  return liveChildren.has(pid);
+}
+
 /**
  * 兵底：强制收尾本工具自己 spawn 的全部采集子进程（App 退出 / 异常恢复用）。
  *
@@ -441,6 +639,7 @@ export function killAllLiveChildren(): number {
       /* 已退出 */
     }
     liveChildren.delete(pid);
+    ownInstances.delete(pid);
   }
   return n;
 }
