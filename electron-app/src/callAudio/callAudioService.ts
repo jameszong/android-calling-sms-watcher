@@ -1212,7 +1212,7 @@ export class CallAudioService {
     voicedSec: number;
     verdict: string;
     coverage: string;
-    selfBleedSuspected: boolean;
+    selfBleedSuspected?: boolean;
     clustersHz: number[];
     separation: number;
   }> {
@@ -1220,7 +1220,7 @@ export class CallAudioService {
     const source = args.source || cfg.source;
     const empty = {
       bytes: 0, durationSec: 0, channels: 0, peak: 0, rms: 0, voicedSec: 0,
-      verdict: 'unknown', coverage: 'unknown', selfBleedSuspected: false, clustersHz: [], separation: 0,
+      verdict: 'unknown', coverage: 'unknown', clustersHz: [], separation: 0,
     };
     const res = this.deps.resolveExe(cfg);
     if (!res.exe) {

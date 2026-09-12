@@ -8,24 +8,33 @@
  *
  * 决策 C（用户 2026-09-12 拍板）：
  *  - `coverage` 只说**管线口径**（从哪条通路、什么声道形态产出）；
- *  - `selfBleedSuspected` 只说**串音实测**（那条轨里是不是还有第二个说话人）；
+ *  - `selfBleedSuspected` 只说**串音实测**（那条轨里是不是还有第二人）；
  *  - 界面必须两个都说：既不得只写「仅对端」（藏起实测到的串音），
  *    也不得只写 `duplicated-mono`/`both-mixed`（拿测量结果冒充分支口径）。
+ *
+ * 本文件刻意零依赖（连 wavUtil 都不 import）：它会被渲染层打包进去，
+ * 而阈值这类数字在这里只用来"分开说三种状态"，不参与测量。
  */
 
 export type CoverageTone = 'info' | 'warning' | 'success';
+
+/** 与 wavUtil.SPEAKER_MIN_TOTAL 同值：少于这么多浊音帧就没有结论（≈2.4 秒人声） */
+export const SPEAKER_MIN_TOTAL = 24;
 
 /** 参与判定的最小行形状（integrity_json 解出来的字段 + channels） */
 export interface CoverageInput {
   /** 管线口径；缺失 = 该行进 DB 时还没有这个字段（历史数据） */
   coverage?: string | null;
-  /** 串音实测旗标；缺失 = 没测过（历史数据），不得当成 false 报“确认无串音” */
+  /** 串音实测旗标；缺失 = 没测过或**样本不够没有结论**，不得当成 false 报“确认无串音” */
   selfBleedSuspected?: boolean | null;
-  /** 串音实测证据 */
+  /** 串音实测证据（framesSampled < SPEAKER_MIN_TOTAL 或只分出一簇 ⇒ 无结论） */
   selfBleedEvidence?: { separation?: number; clustersHz?: number[]; framesSampled?: number } | null;
   channels?: number | string | null;
   micFilePath?: string | null;
-  /** 声道形态实测判定（新数据都有；用于 note 里给排障线索） */
+  /**
+   * 声道形态实测判定。只用于 note 末尾给排障线索：同样标「仅对端通道」的两条，
+   * 后面是 `duplicated`（两声道同源）还是 `mixed-in-both`（部分相关）差得很远。
+   */
   verdict?: string | null;
 }
 
@@ -57,6 +66,30 @@ function clustersText(hz: Array<number | null | undefined> | undefined): string 
 }
 
 /**
+ * 串音实测到底算不算"有结论"。**没结论的情况必须与“测过且未检出”分开说**：
+ *  1. 历史行/失败行根本没跑过这个检测（无证据）；
+ *  2. 浊音帧不足 SPEAKER_MIN_TOTAL（短通话、安静下行、被噪声地板压住的件）。
+ * 注意：分得出浊音帧但只分出一个簇 = “单一说话人”，那是**结论**而不是“无结论”。
+ */
+export type BleedVerdict = 'suspected' | 'clear' | 'inconclusive';
+
+export function bleedVerdict(input: Pick<CoverageInput, 'selfBleedSuspected' | 'selfBleedEvidence'>): BleedVerdict {
+  if (input.selfBleedSuspected === true) return 'suspected';
+  const ev = input.selfBleedEvidence;
+  if (input.selfBleedSuspected === false) {
+    if (!ev) return 'inconclusive';
+    if (ev.framesSampled == null || ev.framesSampled < SPEAKER_MIN_TOTAL) return 'inconclusive';
+    return 'clear';
+  }
+  return 'inconclusive';
+}
+
+/** 排障线索后缀（有 verdict 才加；不写“大概是”这种猜话） */
+function verdictHint(verdict?: string | null): string {
+  return verdict ? `（声道形态实测：${verdict}）` : '';
+}
+
+/**
  * 双字段 → 用户可见文案。
  * 输入是 `integrity_json` 解析结果 + `channels`；任何字段缺失都按“未知”处理，
  * 未知就宁可少说，绝不能把未知渲染成承诺。
@@ -64,11 +97,11 @@ function clustersText(hz: Array<number | null | undefined> | undefined): string 
 export function coverageDisplay(input: CoverageInput): CoverageDisplay {
   const cov = input.coverage && CALIBERS.has(input.coverage) ? input.coverage : null;
   const ch2 = Number(input.channels) === 2;
-  const bleed = input.selfBleedSuspected === true;
-  const bledChecked = input.selfBleedSuspected === true || input.selfBleedSuspected === false;
+  const bleed = bleedVerdict(input);
   const ev = input.selfBleedEvidence;
   const evText = ev ? clustersText(ev.clustersHz) : '';
   const sepText = ev?.separation ? `，分离度 ${ev.separation.toFixed(2)}` : '';
+  const hint = verdictHint(input.verdict);
 
   switch (cov) {
     case 'stereo-self-peer':
@@ -85,7 +118,7 @@ export function coverageDisplay(input: CoverageInput): CoverageDisplay {
         type: 'info',
         note:
           '管线口径：本条只取到我方这一路（采集源是我方侧，或实测只有上行那一路有声）。'
-          + '对方声音不在主档里。',
+          + '对方声音不在主档里。' + hint,
       };
     case 'both-mixed':
       return {
@@ -104,8 +137,8 @@ export function coverageDisplay(input: CoverageInput): CoverageDisplay {
           + '这通常意味着通路被并发占用或被系统策略静音，请做「立即自检」再打一通验证。',
       };
     case 'peer-only':
-      return bleed
-        ? {
+      if (bleed === 'suspected') {
+        return {
           text: '仅对端通道，检测到疑似我方串音',
           type: 'warning',
           note:
@@ -114,17 +147,30 @@ export function coverageDisplay(input: CoverageInput): CoverageDisplay {
             + '最常见成因是听筒/外放声被回采进对端通路。'
             + '因此本条既不能当“完整双向录音”（两方不同轨、未对齐），也不能当“只有对方”。'
             + '引用前请先试听确认。',
-        }
-        : {
+        };
+      }
+      if (bleed === 'clear') {
+        return {
           text: '仅对端通道',
           type: 'info',
           note:
             '管线口径：主档只有一条通路（对端侧）降成的单声道。'
-            + (bledChecked
-              ? '实测该轨内只有单一说话人音高特征，未见第二人串音。'
-              : '本条未做串音检测（早于该检测上线），只保证口径如实。')
-            + ' 同性别两人（基频差小于约 8 半音）本方法分不出来，所以“未检出”不等于“确定没有”。',
+            + '串音实测已跑且只测出单一说话人的音高特征。'
+            + ' 边界：同性别两人（基频差小于约 8 半音）本方法分不出来；'
+            + '音高估计抖动（同一个人的倍频跳变）也可能造成误报，所以这条只写“疑似”。' + hint,
         };
+      }
+      // 没结论就说没结论——把“没测出来”写成“实测未见”是决策 C 要消灭的那类错话的反向版本
+      return {
+        text: '仅对端通道（未做串音判定）',
+        type: 'info',
+        note:
+          '管线口径：主档只有一条通路（对端侧）降成的单声道。'
+          + (ev?.framesSampled != null
+            ? `但浊音帧只有 ${ev.framesSampled} 帧（不足 ${SPEAKER_MIN_TOTAL} 帧），样本不足以判定有没有第二个人。`
+            : '本条没有可用的串音实测结果（早于该检测上线，或封存时未测）。')
+          + ' 因此既不说“只有对方”，也不说“检出串音”。' + hint,
+      };
     case 'duplicated-mono':
       return {
         text: '单声道（两声道同源·旧口径）',

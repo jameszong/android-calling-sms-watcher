@@ -229,8 +229,10 @@ describe('describeCoverage · 只说管线口径，不拿测量冒充口径', ()
   it('可分离 + 立体声 ⇒ stereo-self-peer（L=我方/R=对方）', () => {
     const c = describeCoverage({ analysis: { verdict: 'separable-speakers', activeChannel: null }, source: 'voice-call', layout: 'stereo' });
     expect(c.coverage).toBe('stereo-self-peer');
-    // 已分轨就不必、也不得再报“疑似串音”
-    expect(c.selfBleedSuspected).toBe(false);
+    // 已分轨就不必、也不得再报“疑似串音”：串音字段根本不该写（不是 false，
+    // false 会被读成“对端通路里没串音”这种没做过的结论）
+    expect(c.selfBleedSuspected).toBeUndefined();
+    expect(c.bleed).toBeNull();
   });
   it('可分离但被强制降为单路 ⇒ 只能算 both-mixed，不承诺分轨', () => {
     expect(describeCoverage({ analysis: { verdict: 'separable-speakers', activeChannel: null }, source: 'voice-call', layout: 'mono' }).coverage).toBe('both-mixed');
@@ -252,13 +254,24 @@ describe('describeCoverage · 只说管线口径，不拿测量冒充口径', ()
   it('全静音 ⇒ silent（有字节无声音必须告警，不得默默当成“录到了”）', () => {
     expect(describeCoverage({ analysis: { verdict: 'silent', activeChannel: null }, source: 'voice-call', layout: 'mono' }).coverage).toBe('silent');
   });
-  it('串音旗标只在 peer-only 下成立，其余口径一律 false', () => {
-    const two = { twoSpeakers: true } as ReturnType<typeof detectSpeakers>;
+  it('串音实测只在 peer-only 下参评，其余口径连证据也不带', () => {
+    const two = { twoSpeakers: true, framesSampled: 200, separation: 2, clusters: [] } as ReturnType<typeof detectSpeakers>;
     expect(describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'voice-call', layout: 'mono', bleed: two }).selfBleedSuspected).toBe(true);
-    expect(describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'mic', layout: 'mono', bleed: two }).selfBleedSuspected).toBe(false);
-    expect(describeCoverage({ analysis: { verdict: 'silent', activeChannel: null }, source: 'voice-call', layout: 'mono', bleed: two }).selfBleedSuspected).toBe(false);
-    // 未测（bleed 缺失）不得被当成“检出”
-    expect(describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'voice-call', layout: 'mono' }).selfBleedSuspected).toBe(false);
+    const selfOnly = describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'mic', layout: 'mono', bleed: two });
+    expect(selfOnly.selfBleedSuspected).toBeUndefined();
+    expect(selfOnly.bleed).toBeNull();          // 不写进库，避免“false + 两个簇”自相矛盾
+    const silenced = describeCoverage({ analysis: { verdict: 'silent', activeChannel: null }, source: 'voice-call', layout: 'mono', bleed: two });
+    expect(silenced.bleed).toBeNull();
+  });
+
+  // 评审 P1-1：没跑出来结论的必须三态地写成 undefined，UI 才能区分“未检出”
+  it('浊音帧不足 SPEAKER_MIN_TOTAL ⇒ 没有结论（undefined），不得当成 false 报“实测未见”', () => {
+    const thin = { twoSpeakers: false, framesSampled: 7, separation: 0, clusters: [] } as ReturnType<typeof detectSpeakers>;
+    const c = describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'voice-call', layout: 'mono', bleed: thin });
+    expect(c.coverage).toBe('peer-only');
+    expect(c.selfBleedSuspected).toBeUndefined();
+    // 但证据保留（带帧数），UI 才能说出“只有 7 帧”这句话
+    expect(c.bleed?.framesSampled).toBe(7);
   });
 });
 
@@ -279,6 +292,19 @@ describe('detectSpeakers · 串音（第二说话人）实测', () => {
     expect(r.twoSpeakers).toBe(false);
     expect(r.framesSampled).toBeGreaterThan(20);
   });
+
+  // 评审 P2-1：阀值只被正例钉住过——把 SPEAKER_SEP_MIN 改小到 1.3 时，
+  // 真机 170052（单人对端 IVR，sep≈1.46~1.50）会复活成假告警而测试全绿。
+  it('分离度不够（真机 170052 那一档）⇒ 必须不报：阀值下界被钉住', () => {
+    const s = [...Array(200).fill(190), ...Array(200).fill(286)];
+    const r = detectSpeakersInSeries(s);
+    expect(r.separation).toBeLessThan(SPEAKER_SEP_MIN);
+    expect(r.twoSpeakers).toBe(false);
+    // 刚好越过阀值的对照（真机 mix 实测 1.84）必须报，否则下界钉过头
+    const over = detectSpeakersInSeries([...Array(102).fill(136), ...Array(166).fill(250)]);
+    expect(over.separation).toBeGreaterThanOrEqual(SPEAKER_SEP_MIN);
+    expect(over.twoSpeakers).toBe(true);
+  });
   it('男女声先后出现在同一条轨 ⇒ 报“疑似第二人”', () => {
     const r = detectSpeakers(alternating([120, 240, 120, 240]), RATE);
     expect(r.twoSpeakers).toBe(true);
@@ -288,6 +314,21 @@ describe('detectSpeakers · 串音（第二说话人）实测', () => {
   it('零星几帧异音高不算（支持度不足：帧数与占比都要达标）', () => {
     const s = Array.from({ length: 60 }, (_, i) => (i % 20 === 0 ? 239 : 120));
     expect(detectSpeakersInSeries(s).twoSpeakers).toBe(false);
+  });
+
+  // 评审 P2-2：frameF0 没有谐波/连续性约束，同一个人完全可能某些帧被估成倍频，
+  // 逐帧在 240/480 之间跳 ⇒ 不剔野就会被聚成“假第二人”。
+  it('同一人的基频估计逐帧跳倍频 ⇒ 不得报成两个人（邻帧一致性剔野）', () => {
+    const jitter = Array.from({ length: 200 }, (_, i) => (i % 2 ? 480 : 240));
+    const r = detectSpeakersInSeries(jitter);
+    expect(r.twoSpeakers).toBe(false);
+    // 跳变序列被剃光后达不到样本要求 ⇒ 应该是“无结论”而不是“检出”
+    expect(r.framesSampled).toBeLessThan(24);
+    // 对照：成段轮替的两个说话人（真人轮流说话）仍必须报得出
+    const turns = [...Array(100).fill(122), ...Array(100).fill(239)];
+    const t = detectSpeakersInSeries(turns);
+    expect(t.twoSpeakers).toBe(true);
+    expect(t.framesSampled).toBeGreaterThanOrEqual(150);
   });
   it('浊音帧太少（不足 24 帧）不结论：宁可不报', () => {
     const r = detectSpeakersInSeries(Array.from({ length: 12 }, (_, i) => (i < 6 ? 120 : 250)));

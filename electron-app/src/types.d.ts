@@ -359,8 +359,8 @@ interface CallAudioTestResult {
   coverage: string;
   /** 声道形态实测判定 */
   verdict: string;
-  /** 串音实测旗标 */
-  selfBleedSuspected: boolean;
+  /** 串音实测旗标；undefined = 没结论（无麦克风/样本不足），不等于 false */
+  selfBleedSuspected?: boolean;
   clustersHz: number[];
   separation: number;
 }

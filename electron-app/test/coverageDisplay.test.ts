@@ -31,18 +31,43 @@ describe('coverageDisplay · 双字段各说各事', () => {
     expect(d.note).toContain('请先试听');
   });
 
-  it('仅对端通道 + 实测未检出 ⇒ 不提串音，且不说"保证没有"', () => {
-    const d = coverageDisplay({ coverage: 'peer-only', selfBleedSuspected: false, channels: 1 });
+  it('仅对端通道 + 样本够且未检出 ⇒ 说“测过了”，并把两个方向的边界都写出来', () => {
+    const d = coverageDisplay({
+      coverage: 'peer-only',
+      selfBleedSuspected: false,
+      channels: 1,
+      selfBleedEvidence: { separation: 1.5, clustersHz: [190], framesSampled: 335 },
+    });
     expect(d.text).toBe('仅对端通道');
     expect(d.type).toBe('info');
-    expect(d.note).toContain('单一说话人');
-    expect(d.note).toContain('不等于');
+    expect(d.note).toContain('只测出单一说话人');
+    expect(d.note).toContain('分不出来');   // 假阴性边界写在脸上
+    expect(d.note).toContain('误报');       // 假阳性来源也写在脸上
   });
 
-  it('串音字段缺失（历史行）⇒ 只说口径，并明说未做检测', () => {
+  // 评审 P1-1：这是决策 C 那类错话的**反向**版本——把“没测出来”说成“实测未见”
+  it('浊音帧不足 24 ⇒ 必须写“未做串音判定 + 样本不足”，不得写成“实测未见”', () => {
+    const d = coverageDisplay({
+      coverage: 'peer-only',
+      selfBleedSuspected: false,
+      channels: 1,
+      selfBleedEvidence: { separation: 0, clustersHz: [], framesSampled: 7 },
+    });
+    expect(d.text).toBe('仅对端通道（未做串音判定）');
+    expect(d.note).toContain('浊音帧只有 7 帧');
+    expect(d.note).not.toContain('只测出单一说话人');
+    expect(d.note).not.toContain('存在两个基频可分开的说话人');
+  });
+
+  it('旗标 false 但证据整体缺失 ⇒ 也算无结论（不假设它测过）', () => {
+    const d = coverageDisplay({ coverage: 'peer-only', selfBleedSuspected: false, channels: 1 });
+    expect(d.text).toBe('仅对端通道（未做串音判定）');
+  });
+
+  it('串音字段缺失（历史行）⇒ 只说口径，并明说本条没有可用实测', () => {
     const d = coverageDisplay({ coverage: 'peer-only', channels: 1 });
-    expect(d.text).toBe('仅对端通道');
-    expect(d.note).toContain('未做串音检测');
+    expect(d.text).toBe('仅对端通道（未做串音判定）');
+    expect(d.note).toContain('没有可用的串音实测结果');
   });
 
   it.each([
@@ -60,6 +85,10 @@ describe('coverageDisplay · 双字段各说各事', () => {
     const d = coverageDisplay({ coverage: 'stereo-self-peer', selfBleedSuspected: true, channels: 2 });
     expect(d.text).toBe('双声道：L=我方 / R=对方');
     expect(d.text).not.toContain('串音');
+    // 非“仅对端通路”的口径下连证据都不该带（服务层不写，这里也不读）：
+    // 写了就会库里躺在“selfBleedSuspected=false”旁边两个簇，互相矛盾
+    const noEv = coverageDisplay({ coverage: 'stereo-self-peer', channels: 2 });
+    expect(noEv.note).not.toContain('基频簇');
   });
 
   it('self-only 口径下串音旗标同样不外显（第二人是对方漏音，不是我方串进对端轨）', () => {

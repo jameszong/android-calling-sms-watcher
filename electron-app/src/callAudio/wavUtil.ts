@@ -625,18 +625,49 @@ export function analyzeChannels(channels: Int16Array[], sampleRate: number): Cha
 }
 
 /**
- * 基频序列：在整个流上**等步长**取至多 F0_MAX_FRAMES 个 100ms 帧。
+ * 基频序列：在整个流上**等步长**取至多 F0_MAX_FRAMES 个 100ms 帧，再做**邻帧一致性剔野**。
  * 步长用 `ceil`（不是 floor）：否则 660 帧只降到 stride=1 ⇒ 长通话把 CPU 花光；
  * 上限因此严格有界，而覆盖范围仍是全流。
+ *
+ * 邻帧剔野是 P2-2 的补丁：`frameF0` 只取“自相关最大的那个 lag”，没有谐波/连续性约束，
+ * 所以同一个人的某一帧完全可能估成倍频（真人 240Hz ↔ 480Hz 跳一下）。
+ * 一串这种跳变会让 2-均值聚类分出一个“假第二人”。真人轮流说话时音高是**成段稳定**的，
+ * 而估计抖动是**逐帧翻转**的 ⇒ 保留“与相邻任一帧不成倍频/半倍频关系”的孤立估计。
  */
 export function pitchSeries(x: Int16Array, sampleRate: number, frameMs = 100): number[] {
   const frame = Math.max(16, Math.round((sampleRate * frameMs) / 1000));
   const n = Math.floor(x.length / frame);
   const stride = Math.max(1, Math.ceil(n / F0_MAX_FRAMES));
-  const out: number[] = [];
+  const raw: number[] = [];
   for (let f = 0; f < n; f += stride) {
     const g = frameF0(x, f * frame, frame, sampleRate);
-    if (g !== null) out.push(g);
+    if (g !== null) raw.push(g);
+  }
+  // 不在这里过滤：`detectSpeakersInSeries` 自己会过，两处各过一次只会多删样本
+  return raw;
+}
+
+/** 两个音高是否成倍频/半倍频关系（八度歧义域：1.85–2.15） */
+function octaveRelated(a: number, b: number): boolean {
+  const hi = Math.max(a, b), lo = Math.min(a, b);
+  return lo > 0 && hi / lo >= 1.85 && hi / lo <= 2.15;
+}
+
+/**
+ * 丢弃“孤立且与邻帧成倍频关系”的估计：两边邻居都不支持它、而它又恰好是邻居的
+ * 倍频/半倍频 ⇒ 典型八度估计错误。真第二人讲话是成段的，不会只出现在一帧里。
+ */
+export function dropOctaneOutliers(series: number[]): number[] {
+  if (series.length < 5) return series;
+  const out: number[] = [];
+  for (let i = 0; i < series.length; i++) {
+    const prev = series[i - 1];
+    const next = series[i + 1];
+    const near = [prev, next].filter((v): v is number => typeof v === 'number');
+    const isOctaveOfAll = near.length > 0 && near.every((v) => octaveRelated(series[i], v));
+    const agreesWithAny = near.some((v) => !octaveRelated(series[i], v));
+    if (isOctaveOfAll && !agreesWithAny) continue;
+    out.push(series[i]);
   }
   return out;
 }
@@ -670,7 +701,11 @@ export const SPEAKER_SEP_MIN = 1.6;
 /** 每一簇的最小支持度：帧数与占比同时达标，防“零星噪声帧造出假第二人” */
 const SPEAKER_MIN_FRAMES = 12;
 const SPEAKER_MIN_SHARE = 0.15;
-const SPEAKER_MIN_TOTAL = 24;
+/**
+ * 少于这么多浊音帧就**没有结论**（≈2.4 秒人声）。导出是给 UI 用的：
+ * “测了、没检出”与“样本不够、没测出来”在质证时是两回事，不得共用一句话。
+ */
+export const SPEAKER_MIN_TOTAL = 24;
 
 function logMedian(a: number[]): number {
   const b = [...a].sort((p, q) => p - q);
@@ -701,7 +736,8 @@ function singleCluster(v: number[], centerLog: number): SpeakerDetection {
  * 已知边界：音高差小于 ≈8 半音（同性别、尤其两个成年男声）分不出来。
  */
 export function detectSpeakersInSeries(series: number[]): SpeakerDetection {
-  const v = series.filter((x) => Number.isFinite(x) && x > 0);
+  // 先过一道邻帧一致性：否则“同一个人被估成 240/480 跳变”会被分出一个假第二人（评审 P2-2）
+  const v = dropOctaneOutliers(series.filter((x) => Number.isFinite(x) && x > 0));
   if (v.length < SPEAKER_MIN_TOTAL) {
     return { framesSampled: v.length, clusters: [], separation: 0, twoSpeakers: false };
   }
@@ -771,7 +807,7 @@ export interface CoverageVerdict {
    * **两个基频可分开的说话人** ⇒ 对端通路里疑似串进了我方声音。
    * 口径上它仍是“仅对端通道”，不得因为这一面旗标就改口说“双向录音”。
    */
-  selfBleedSuspected: boolean;
+  selfBleedSuspected?: boolean;
   /** 串音实测证据（未测时为 null） */
   bleed: SpeakerDetection | null;
 }
@@ -788,19 +824,25 @@ export function describeCoverage(input: {
 }): CoverageVerdict {
   const { analysis: a, source, layout } = input;
   const bleed = input.bleed ?? null;
-  if (a.verdict === 'silent') return { coverage: 'silent', selfBleedSuspected: false, bleed };
-  if (layout === 'stereo') return { coverage: 'stereo-self-peer', selfBleedSuspected: false, bleed };
-  if (SELF_SIDE_SOURCES.has(source)) return { coverage: 'self-only', selfBleedSuspected: false, bleed };
+  // 非“仅对端通路”的口径下串音判定没有意义（两方已分轨、或整条就是我方那一路），
+  // 连证据一起不写：写了就会得出“旗标 false 但库里躺着两个簇”的自相矛盾行。
+  const noBleed = (coverage: CoverageCaliber): CoverageVerdict => ({ coverage, bleed: null });
+  if (a.verdict === 'silent') return noBleed('silent');
+  if (layout === 'stereo') return noBleed('stereo-self-peer');
+  if (SELF_SIDE_SOURCES.has(source)) return noBleed('self-only');
   // 约定：voice-call 家族里 L=上行（我方）、R=下行（对方）；整条只有一路有声时，
   // 口径就是“HAL 只给到了那一侧”。
   if (a.verdict === 'one-sided' && a.activeChannel === 0) {
-    return { coverage: 'self-only', selfBleedSuspected: false, bleed };
+    return noBleed('self-only');
   }
   // auto 模式下可分离内容一定保留为立体声；走到单声道 + 可分离只可能是上层强制降轨
-  if (a.verdict === 'separable-speakers') return { coverage: 'both-mixed', selfBleedSuspected: false, bleed };
+  if (a.verdict === 'separable-speakers') return noBleed('both-mixed');
+  // 三态：浊音帧不足 SPEAKER_MIN_TOTAL 时 **没有结论**（undefined），不得写成 false：
+  // “测了没检出”与“样本不够、没测出来”在质证时是两回事（评审 P1-1）。
+  const measured = !!bleed && bleed.framesSampled >= SPEAKER_MIN_TOTAL;
   return {
     coverage: 'peer-only',
-    selfBleedSuspected: !!bleed?.twoSpeakers,
+    selfBleedSuspected: measured ? bleed.twoSpeakers : undefined,
     bleed,
   };
 }
