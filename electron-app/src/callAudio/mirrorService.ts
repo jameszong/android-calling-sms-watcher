@@ -32,6 +32,8 @@ export interface MirrorState {
   /** 本工具当前存活的镜像路数（设计上恒 ≤1，>1 就说明单实例约束被破坏） */
   instances: number;
   watchdogSec: number;
+  /** status=off 但并非用户主动收起时写原因（例：看门狗到点、窗口被关掉） */
+  endedReason?: string | null;
 }
 
 export const MIRROR_OFF: MirrorState = {
@@ -43,6 +45,7 @@ export const MIRROR_OFF: MirrorState = {
   error: null,
   instances: 0,
   watchdogSec: MIRROR_WATCHDOG_SEC,
+  endedReason: null,
 };
 
 export interface MirrorDeps {
@@ -88,6 +91,15 @@ export class MirrorManager {
 
   private lastError: string | null = null;
 
+  /** 窗口不是被用户“收起”而是自己没了时的说明（看门狗到点 / 窗口被手关） */
+  private endedReason: string | null = null;
+
+  /**
+   * 启动过程中被要求取消的目标（设备被 untrack，评审 P2-5）：
+   * stopFor() 看不见还没成型的 session，只能标取消，由 start() 在提交前复查并丢弃。
+   */
+  private cancelSerial: string | null = null;
+
   constructor(private readonly deps: MirrorDeps) {}
 
   /**
@@ -102,11 +114,18 @@ export class MirrorManager {
         status: this.startingSerial ? 'starting' : this.lastError ? 'error' : 'off',
         serial: this.startingSerial,
         error: this.lastError,
+        endedReason: this.endedReason,
       };
     }
     if (!this.deps.isAlive(s.pid)) {
+      // 进程没了：区分“看门狗到点”与“用户自己关窗口”，两者都得说人话（评审 P2-8）
+      const watchdogHit =
+        this.deps.now() - s.startedAt >= MIRROR_WATCHDOG_SEC * 1000 - 5000;
+      this.endedReason = watchdogHit
+        ? `投影已达 ${MIRROR_WATCHDOG_SEC / 3600} 小时自动收尾（防孤儿进程），需要重新打开`
+        : '投影窗口已关闭（窗口被关掉或 scrcpy 自行退出）';
       this.session = null;
-      return { ...MIRROR_OFF };
+      return { ...MIRROR_OFF, endedReason: this.endedReason };
     }
     return {
       status: 'running',
@@ -117,6 +136,7 @@ export class MirrorManager {
       error: null,
       instances: 1,
       watchdogSec: MIRROR_WATCHDOG_SEC,
+      endedReason: null,
     };
   }
 
@@ -136,23 +156,27 @@ export class MirrorManager {
     if (cur.status === 'running' && cur.serial === target) {
       return { ok: true, error: null, state: cur, alreadyRunning: true };
     }
-    const cfg = this.deps.loadSettings();
-    const res = this.deps.resolveExe(cfg);
-    if (!res.exe) {
-      this.lastError = `未找到 scrcpy（已尝试：${res.tried.join('；')}）`;
-      return { ok: false, error: this.lastError, state: this.status() };
-    }
-    let movedFrom: string | null = null;
-    if (cur.status === 'running') {
-      // 单实例：换设备 = 搬家。旧窗口是本工具开的，所以允许收；
-      // 收失败也不能起新的，否则会同时存在两个窗口。
-      const stopped = await this.stop();
-      if (!stopped.ok) return { ok: false, error: stopped.error, state: stopped.state };
-      movedFrom = cur.serial;
-    }
+    // 闩必须在**任何 await 之前**上（评审 P2-4）：旧代码先 await stop() 再设闩，
+    // 而 stop() 进门就把 session 置 null ⇒ 搬家期间 status() 读到 off，
+    // 第二个 start() 会跳过收旧、直接 spawn，第一个调用恢复后又 spawn 一次 ⇒ 两个窗口。
     this.startingSerial = target;
+    this.endedReason = null;
     this.deps.emit?.({ type: 'mirror', status: 'starting', serial: target, error: null });
+    let movedFrom: string | null = null;
     try {
+      const cfg = this.deps.loadSettings();
+      const res = this.deps.resolveExe(cfg);
+      if (!res.exe) {
+        this.lastError = `未找到 scrcpy（已尝试：${res.tried.join('；')}）`;
+        return { ok: false, error: this.lastError, state: this.status() };
+      }
+      if (cur.status === 'running') {
+        // 单实例：换设备 = 搬家。旧窗口是本工具开的，所以允许收；
+        // 收失败也不能起新的，否则会同时存在两个窗口。
+        const stopped = await this.stop();
+        if (!stopped.ok) return { ok: false, error: stopped.error, state: stopped.state };
+        movedFrom = cur.serial;
+      }
       const name = this.deps.deviceInfo(target).name;
       const session = await this.deps.startMirror({
         exe: res.exe,
@@ -162,6 +186,15 @@ export class MirrorManager {
         maxSeconds: MIRROR_WATCHDOG_SEC,
         log: (m) => this.deps.log(m),
       });
+      // 启动期间设备被停止监控了（untrackDevice 只能标取消）⇒ 不提交这路窗口
+      if (this.cancelSerial === target) {
+        this.cancelSerial = null;
+        this.startingSerial = null;
+        await this.deps.stopMirror(session, { log: (m) => this.deps.log(m) }).catch(() => undefined);
+        this.session = null;
+        this.lastError = null;
+        return { ok: false, error: '设备已停止监控，投影已取消', state: this.status() };
+      }
       this.session = session;
       this.lastError = null;
       // scrcpy 在设备不在线/adb 报错时会“启动即退”，不查就会报一句错谎。
@@ -170,9 +203,8 @@ export class MirrorManager {
         this.session = null;
         await this.deps.stopMirror(session, { log: (m) => this.deps.log(m) }).catch(() => undefined);
         this.lastError = '镜像窗口启动后立即退出：多为设备已拔线/adb 连接断开，或 scrcpy 不可用（看日志里 scrcpy 自己的报错）';
-        this.startingSerial = null;
-        // 搬家搬到一半发现新设备起不来 ⇒ 原窗口已被收掉，尽力搬回去
-        const restored = movedFrom ? await this.restore(movedFrom, res.exe!) : null;
+        // 搬家搬到一半发现新设备起不来 ⇒ 原窗口已被收掉，尽力搬回去（闩仍持住，不起第二路）
+        const restored = movedFrom ? await this.restore(movedFrom, res.exe) : null;
         if (restored) this.lastError += `（已重新打开原设备 ${this.deps.deviceInfo(restored).name || restored} 的投影）`;
         const st = this.status();
         this.deps.emit?.({ type: 'mirror', status: st.status, serial: st.serial, error: this.lastError });
@@ -184,15 +216,16 @@ export class MirrorManager {
       return { ok: true, error: null, state, movedFrom };
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : String(e);
-      this.startingSerial = null;
       // 搬家搬到一半失败 ⇒ 原来的窗口已经被收了。尽力搬回去：
       // 不能因为选错一台设备，就把用户本来能用的投影弄丢。
-      const restored = movedFrom ? await this.restore(movedFrom, res.exe!) : null;
+      const exe = this.deps.resolveExe(this.deps.loadSettings()).exe;
+      const restored = movedFrom && exe ? await this.restore(movedFrom, exe) : null;
       if (restored) this.lastError += `（已重新打开原设备 ${this.deps.deviceInfo(restored).name || restored} 的投影）`;
       const stAfterFail = this.status();
       this.deps.emit?.({ type: 'mirror', status: stAfterFail.status, serial: stAfterFail.serial, error: this.lastError });
       return { ok: false, error: this.lastError, state: stAfterFail, movedFrom: restored ? null : movedFrom };
     } finally {
+      // 闩只在 finally 里落（评审 P2-4）：之前任何一处提前清除都会给并发 start 开窗
       this.startingSerial = null;
     }
   }
@@ -230,8 +263,10 @@ export class MirrorManager {
     const s = this.session;
     if (!s) {
       this.lastError = null;
+      this.cancelSerial = null;
       return { ok: true, error: null, state: MIRROR_OFF };
     }
+    this.endedReason = null; // 用户主动收起 ⇒ 不再报“自己没了”的原因
     this.session = null; // 先摘掉：并发调用 stop() 不会重复杀
     try {
       const r = await this.deps.stopMirror(s, { log: (m) => this.deps.log(m) });
@@ -256,11 +291,18 @@ export class MirrorManager {
     }
   }
 
-  /** 设备被移除/停止监控时：只有镜像正挂在这台设备上才收掉 */
+  /** 设备被移除/停止监控时：只收挂在这台设备上的窗口（包括正在启动中的那一路） */
   async stopFor(serial: string): Promise<boolean> {
-    if (this.session?.serial !== serial) return false;
-    await this.stop();
-    return true;
+    if (this.session?.serial === serial) {
+      await this.stop();
+      return true;
+    }
+    if (this.startingSerial === serial) {
+      // 正在 spawn：标取消，start() 会在提交前把刚起的那路收掉
+      this.cancelSerial = serial;
+      return true;
+    }
+    return false;
   }
 
   /** 退出前收尾（bootstrap 的 shutdown 调） */

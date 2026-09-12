@@ -989,6 +989,27 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
     expect(String(last.patch.master_path)).not.toMatch(/仅对端|双方混音/);
   });
 
+  // 评审 P2-9：采集器半路死了，墙钟与修好的 WAV 头都会把它伪装成“完整录音”
+  it('采集进程在挂断前就自己退出 ⇒ 必须标 truncated + collectorDiedEarly', async () => {
+    const f = makeFake();
+    f.deps.stopCapture = async () => ({
+      graceful: true, killedDevicePids: [], untouchedDevicePids: [], exitedEarly: true,
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    f.advanceClock(9000);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const last = f.patches.at(-1)!;
+    expect(last.patch.status).toBe('finalized');      // 文件仍可用（不该丢证据）
+    expect(last.patch.truncated).toBeTruthy();        // 但必须按截断处理
+    const ig = last.patch.integrity as { collectorDiedEarly?: boolean; ungracefulStop?: boolean };
+    expect(ig.collectorDiedEarly).toBe(true);
+    // 只靠 ungracefulStop 是看不出来的：graceful:true 时它就是 undefined
+    expect(ig.ungracefulStop).toBeFalsy();
+  });
+
   it('决策 C 端到端：口径=仅对端 + 串音实测=检出第二人 ⇒ 两个字段同时落库', async () => {
     // 物理场景：HAL 只给一条对端通路（两声道同源），但我方讲话被听筒/外放回采混了进去。
     // 旧写法要么只写 peer-only（把实测藏了），要么写 duplicated-mono（把测量当口径）——都不行。

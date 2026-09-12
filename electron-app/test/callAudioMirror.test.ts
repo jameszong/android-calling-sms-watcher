@@ -175,8 +175,11 @@ interface Fake {
   stopped: CaptureSession[];
   events: Array<{ status: string; serial: string | null; error: string | null }>;
   setAlive(v: boolean): void;
+  advance(ms: number): void;
   blockNextStart(): void;
   unblockNextStart(): void;
+  blockNextStop(): void;
+  unblockNextStop(): void;
   setExe(v: string | null): void;
 }
 
@@ -184,8 +187,11 @@ function fake(): Fake {
   let alive = true;
   let exe: string | null = 'D:/scrcpy/scrcpy.exe';
   let nextPid = 5000;
+  let nowMs = 1_700_000_000_000;
   let gate: Promise<void> = Promise.resolve();
   let release: (() => void) | null = null;
+  let stopGate: Promise<void> = Promise.resolve();
+  let releaseStop: (() => void) | null = null;
   const started: Fake['started'] = [];
   const stopped: Fake['stopped'] = [];
   const events: Fake['events'] = [];
@@ -214,6 +220,7 @@ function fake(): Fake {
       return s;
     },
     stopMirror: async (session) => {
+      await stopGate;
       stopped.push(session);
       const r: StopResult = { graceful: true, killedDevicePids: [9], untouchedDevicePids: [] };
       return r;
@@ -221,7 +228,7 @@ function fake(): Fake {
     isAlive: () => alive,
     log: () => undefined,
     emit: (ev) => events.push({ status: ev.status, serial: ev.serial, error: ev.error }),
-    now: () => 1_700_000_000_000,
+    now: () => nowMs,
   };
   return {
     deps,
@@ -230,10 +237,15 @@ function fake(): Fake {
     events,
     setAlive: (v) => { alive = v; },
     setExe: (v) => { exe = v; },
+    advance: (ms) => { nowMs += ms; },
     blockNextStart: () => {
       gate = new Promise((res) => { release = res; });
     },
-    unblockNextStart: () => { release?.(); release = null; },
+    unblockNextStart: () => { release?.(); release = null; gate = Promise.resolve(); },
+    blockNextStop: () => {
+      stopGate = new Promise((res) => { releaseStop = res; });
+    },
+    unblockNextStop: () => { releaseStop?.(); releaseStop = null; stopGate = Promise.resolve(); },
   };
 }
 
@@ -349,6 +361,53 @@ describe('MirrorManager · 单实例', () => {
     expect(r.error).not.toContain('已重新打开');  // 回退没成功就不说这个话
     expect(m.status().status).toBe('error');
     expect(m.status().instances).toBe(0);
+  });
+
+  it('搬家中（await stop 期间）并发 start 不得开窗：闩上在任何 await 之前（评审 P2-4）', async () => {
+    const f = fake();
+    const m = new MirrorManager(f.deps);
+    await m.start('A');
+    // 收旧窗口这个 await 就是旧实现的漏风口：此时 session 已被置 null
+    f.blockNextStop();
+    const moving = m.start('B');
+    expect(m.status().status).toBe('starting'); // 不得读到 off
+    const r2 = await m.start('C');
+    expect(r2.ok).toBe(false);
+    expect(r2.error).toContain('启动中');
+    f.unblockNextStop();
+    await moving;
+    // 全程只 spawn 过两次（A 与 B），没有第三个窗口
+    expect(f.started.map((s) => s.serial)).toEqual(['A', 'B']);
+  });
+
+  it('设备在启动过程中被 untrack ⇒ 刚起的那路窗口当场收掉（评审 P2-5）', async () => {
+    const f = fake();
+    const m = new MirrorManager(f.deps);
+    f.blockNextStart();
+    const p = m.start('A');
+    expect(await m.stopFor('A')).toBe(true); // 看不见 session 也不能放行
+    f.unblockNextStart();
+    const r = await p;
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('已停止监控');
+    expect(f.stopped).toHaveLength(1);        // 新窗口当场被收
+    expect(m.status().instances).toBe(0);
+  });
+
+  it('窗口是自己没的 ⇒ 状态牌说得出原因（看门狗到点 vs 用户手关）（评审 P2-8）', async () => {
+    const f = fake();
+    const m = new MirrorManager(f.deps);
+    await m.start('A');
+    f.setAlive(false);
+    const off = m.status();
+    expect(off.status).toBe('off');
+    expect(off.endedReason).toContain('投影窗口已关闭');
+    // 跑满 6 小时后同样是“没了”，但原因不一样；deps.now() 得真被用上
+    f.setAlive(true);
+    await m.start('A');
+    f.advance(6 * 3600 * 1000 + 1000);
+    f.setAlive(false);
+    expect(m.status().endedReason).toContain('自动收尾');
   });
 
   it('stop ⇒ 只收自己那一路；重复 stop 不重复杀', async () => {

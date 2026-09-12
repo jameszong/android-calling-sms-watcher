@@ -276,6 +276,11 @@ export interface CallRecordingIntegrity {
   repaired?: boolean;
   /** 强杀导致未优雅退出 */
   ungracefulStop?: boolean;
+  /**
+   * 采集子进程在我们叫停**之前**就自己没了（被杀/崩/看门狗到点）。
+   * 墙钟与修好的 WAV 头都会把这种情形伪装成完整录音，必须单独记账并计入 truncated。
+   */
+  collectorDiedEarly?: boolean;
   /** 头声明长度 > 实际可用字节（缺尾） */
   lostSec?: number;
   /** 错误描述 */

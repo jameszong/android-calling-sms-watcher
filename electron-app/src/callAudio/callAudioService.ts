@@ -874,6 +874,9 @@ export class CallAudioService {
       const integrity: CallRecordingIntegrity = {
         ...a.integrity,
         ungracefulStop: !stop?.graceful || (micFilePath && a.sessionMic ? !stopMic?.graceful : undefined),
+        // 采集器半路自己死了（被杀/崩/看门狗）：墙钟照旧算得满、WAV 头也可能完好，
+        // 不另记一笔就会以“完整录音”的面目入库（评审 P2-9，取证工具不可有这种静默完整）。
+        collectorDiedEarly: stop?.exitedEarly || (micFilePath ? !!stopMic?.exitedEarly : undefined) || undefined,
         repaired: rawWasRepaired,
         lostSec: loss.lostSec || undefined,
         streamMode: master.layout === 'stereo' ? 'stereo-self-peer' : (cfg.source === 'mic' ? 'mono-mic' : 'mono-far'),
@@ -909,7 +912,7 @@ export class CallAudioService {
         })),
         channelGains: master.channelGains,
       };
-      const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall;
+      const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall || !!stop?.exitedEarly;
       this.deps.db.finalizeRecording(a.recordingId, {
         status: 'finalized',
         call_end_ms: endMs,

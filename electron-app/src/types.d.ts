@@ -338,6 +338,8 @@ interface CallAudioMirrorState {
   error: string | null;
   instances: number;
   watchdogSec: number;
+  /** status=off 但不是用户主动收起时的原因（看门狗到点 / 窗口被关） */
+  endedReason?: string | null;
 }
 
 interface CallAudioTestResult {

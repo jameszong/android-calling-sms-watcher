@@ -168,12 +168,19 @@ export interface DeviceScrcpyProc {
 export async function listScrcpyProcsOnDevice(
   serial: string,
   runner: ProcRunner = defaultRunner,
+  /** 扫描本身坏了（adb 失败/语法不被接受）时说一声：它与“设备上确实没有 scrcpy”
+   *  返回同一个 []，不区分就会让 conflictSuspect 恒 false、scid 永远学不到（评审 P2-10） */
+  onDiag?: (msg: string) => void,
 ): Promise<DeviceScrcpyProc[]> {
   const script =
     'for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = "$$" ] && continue; ' +
     'c=$(< "$d/cmdline"); case "$c" in *scrcpy*) printf "%s|" "$p"; tr "\\0" " " < "$d/cmdline"; printf "\\n";; esac; done 2>/dev/null';
-  const { code, stdout } = await runner('adb', ['-s', serial, 'shell', script]);
-  if (code !== 0) return [];
+  const { code, stdout, stderr } = await runner('adb', ['-s', serial, 'shell', script]);
+  if (code !== 0) {
+    onDiag?.(`设备侧 scrcpy 扫描失败（adb code=${code}）：${(stderr || '').slice(0, 160) || '无 stderr'}——` +
+      '本轮按“无外部会话”处理，冲突探测与 scid 学习会失准');
+    return [];
+  }
   const out: DeviceScrcpyProc[] = [];
   for (const line of stdout.split('\n')) {
     const idx = line.indexOf('|');
@@ -369,7 +376,7 @@ async function spawnSession(input: SpawnSessionInput): Promise<CaptureSession> {
   // 启动前先拍“别人已有的 scrcpy 进程”快照：之后只允许动不在这份快照里、
   // 且 scid 能对上本路的进程。**自己的另一路（如投影）不算外人**——否则投影模式下
   // 每一通录音都会被贴一个假的“并发可能被静音”告警（真机复现过）。
-  const foreignAll = await listScrcpyProcsOnDevice(serial, runner);
+  const foreignAll = await listScrcpyProcsOnDevice(serial, runner, prefixed);
   const ownNow = ownInstancesSnapshot();
   const foreignDevicePids = foreignDeviceProcs(ownNow, foreignAll);
   // 冲突判定只数 Server：CleanUp 是每路 scrcpy 自己的收尾进程，不带 scid 也总是与
@@ -399,21 +406,32 @@ async function spawnSession(input: SpawnSessionInput): Promise<CaptureSession> {
   // 登记到本模块唯一持有者，stopCapture 才能精确杀“自己生的”那一个
   registerChild(pid, child);
   ownInstances.set(pid, { pcPid: pid, serial, kind, deviceScid: null, devicePids: [] });
+  // 子进程**自己退出**（用户手关窗口、--time-limit 到点、scrcpy 自己崩）也必须摘登记。
+  // 只删 liveChildren 不删 ownInstances 会留下陈旧的 devicePids：Android PID 会回绕复用，
+  // 一旦某个真外部 server 拿到那个 PID，就会被当成“自己人”收养，
+  // 后续 stopCapture 会去 kill 别人的设备侧进程（任务书 §2.3 铁律）。
+  child.once('close', () => ownInstances.delete(pid));
 
   // 从设备侧 cmdline 学回于本路对应的 scid（scrcpy 4.1 无 --scid CLI 选项，
   // scid 由客户端自己生成后传给 server，我们只能从 /proc/<pid>/cmdline 读到）。
   let deviceScid: string | null = null;
   let devicePids: number[] = [];
   const deadline = Date.now() + 4000;
+  // 候选必须**连续两轮都在**才采纳（评审 P2-7）：外部快照只在 spawn 前拍过一次，
+  // 用户恰好在这 4 秒里启动他自己的 scrcpy 时，它的 server 也会“不在基线里”，
+  // 单轮判定就会把它收养成本路 ⇒ 后续 stopCapture 会按那个 scid 去 kill 别人的 server。
+  let lastCandidate: number | null = null;
   while (Date.now() < deadline) {
-    const procs = await listScrcpyProcsOnDevice(serial, runner);
+    const procs = await listScrcpyProcsOnDevice(serial, runner, prefixed);
     const mine = procs.filter(
       (p) =>
         p.kind === 'Server' &&
         !foreignDevicePids.includes(p.pid) &&
         (!p.scid || !foreignScids.has(p.scid)) &&
-        !isOwnDeviceProc(p),    );
-    if (mine.length) {
+        !isOwnDeviceProc(p),
+    );
+    const candidate = mine.length ? mine[0].pid : null;
+    if (candidate !== null && candidate === lastCandidate) {
       deviceScid = mine[0].scid;
       const scidOf = deviceScid;
       devicePids = procs
@@ -421,6 +439,7 @@ async function spawnSession(input: SpawnSessionInput): Promise<CaptureSession> {
         .map((p) => p.pid);
       break;
     }
+    lastCandidate = candidate;
     await new Promise((r) => setTimeout(r, 250));
   }
   ownInstances.set(pid, { pcPid: pid, serial, kind, deviceScid, devicePids });
@@ -511,6 +530,12 @@ export interface StopResult {
   killedDevicePids: number[];
   /** 没杀、只是报告的其它 PID（绝不触碰） */
   untouchedDevicePids: number[];
+  /**
+   * **子进程在我们叫停之前就已经没了**（评审 P2-9）。
+   * 旧实现下这种情形会回 `graceful:true`（“已经不在了”），而墙钟计时照常用挂断时刻，
+   * 于是“采集器半路死了”的录音会以完整、无告警的形式入库——取证工具最不能有的错。
+   */
+  exitedEarly?: boolean;
   error?: string;
 }
 
@@ -526,6 +551,8 @@ export async function stopCapture(
   const runner = opts.runner ?? defaultRunner;
   const log = opts.log ?? (() => undefined);
   const gracefulMs = opts.gracefulMs ?? 1500;
+  // 叫停前先看一眼：进程已经没了 = 采集器半路死了，不是“优雅退出”（评审 P2-9）
+  const exitedEarly = !findLiveChild(session.pid);
 
     // 尽力优雅：关 stdin 并写一个 q，等它自己收尾（Windows 下通常无效但不致命）
   let graceful = false;
@@ -565,13 +592,14 @@ export async function stopCapture(
       graceful: false,
       killedDevicePids: [],
       untouchedDevicePids: [],
+      exitedEarly,
       error: e instanceof Error ? e.message : String(e),
     };
   }
 
   // 设备侧：只杀“能确认是本路”的进程——优先按 scid，学不到 scid 时按启动时学到的 PID。
   // 绝不按进程名、绝不按 app_process 差集：那会误杀本项目的 content 轮询与用户自己的 scrcpy。
-  const procs = await listScrcpyProcsOnDevice(session.serial, runner);
+  const procs = await listScrcpyProcsOnDevice(session.serial, runner, log);
   const mineIds = new Set(session.devicePids);
   const targets = procs.filter(
     (p) =>
@@ -587,7 +615,7 @@ export async function stopCapture(
   }
   // 本路不再存在：从“自己人”名单里摘掉，下次冲突探测才能把后来者当外人
   ownInstances.delete(session.pid);
-  return { graceful, killedDevicePids, untouchedDevicePids: untouched };
+  return { graceful, killedDevicePids, untouchedDevicePids: untouched, exitedEarly: exitedEarly || undefined };
 }
 
 /* ------------------------- 子进程登记表（仅本工具自己 spawn 的） ------------------------- */

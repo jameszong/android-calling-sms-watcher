@@ -302,6 +302,8 @@ const mirrorStateText = computed(() => {
   if (m.status === 'running') return `${m.deviceName || m.serial}（pid ${m.pid}）`;
   if (m.status === 'starting') return `正在打开 ${m.serial ?? ''}…`;
   if (m.status === 'error') return `失败：${m.error ?? '未知原因'}`;
+  // off 也分两种：用户自己收起，还是窗口/进程自己没了（看门狗到点、被关、崩）
+  if (m.endedReason) return m.endedReason;
   return '未开启';
 });
 const mirrorTip = computed(() => {

@@ -25,6 +25,7 @@ const MIRROR_OFF_STATE: MirrorState = {
   error: null,
   instances: 0,
   watchdogSec: 6 * 3600,
+  endedReason: null,
 };
 import type {
   CallRecordingRow,
@@ -237,6 +238,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     const it = parseIntegrity(row);
     if (row.truncated) out.push('录音被截断（进程异常退出或未优雅停止）');
     if (it?.ungracefulStop) out.push('非优雅停止：WAV 头由本工具回填');
+    if (it?.collectorDiedEarly) out.push('采集进程在挂断前就自己退出了：后半段可能没录上（已按截断处理，勿当完整证据）');
     if (it?.repaired) out.push('启动时修复过 WAV 头');
     if (it?.multiCall) out.push('期间存在呼叫等待/三方，可能多路混成一档');
     if (it?.lostSec && it.lostSec > 0.5) out.push(`头部声明比实际音频多 ${it.lostSec.toFixed(1)}s`);
