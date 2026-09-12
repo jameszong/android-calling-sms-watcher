@@ -164,16 +164,64 @@ export class MirrorManager {
       });
       this.session = session;
       this.lastError = null;
+      // scrcpy 在设备不在线/adb 报错时会“启动即退”，不查就会报一句错谎。
+      // 探一下子进程还在不在，不在就归为失败（同时顺手把设备侧残留收掉）。
+      if (!this.deps.isAlive(session.pid)) {
+        this.session = null;
+        await this.deps.stopMirror(session, { log: (m) => this.deps.log(m) }).catch(() => undefined);
+        this.lastError = '镜像窗口启动后立即退出：多为设备已拔线/adb 连接断开，或 scrcpy 不可用（看日志里 scrcpy 自己的报错）';
+        this.startingSerial = null;
+        // 搬家搬到一半发现新设备起不来 ⇒ 原窗口已被收掉，尽力搬回去
+        const restored = movedFrom ? await this.restore(movedFrom, res.exe!) : null;
+        if (restored) this.lastError += `（已重新打开原设备 ${this.deps.deviceInfo(restored).name || restored} 的投影）`;
+        const st = this.status();
+        this.deps.emit?.({ type: 'mirror', status: st.status, serial: st.serial, error: this.lastError });
+        return { ok: false, error: this.lastError, state: st, movedFrom: restored ? null : movedFrom };
+      }
       const state = this.status();
       this.deps.log(`投影模式已开启：${name || target}（pid ${session.pid}，${MIRROR_WATCHDOG_SEC / 3600}h 后自动收尾）`);
       this.deps.emit?.({ type: 'mirror', status: state.status, serial: state.serial, error: null });
       return { ok: true, error: null, state, movedFrom };
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : String(e);
-      this.deps.emit?.({ type: 'mirror', status: 'error', serial: target, error: this.lastError });
-      return { ok: false, error: this.lastError, state: this.status() };
+      this.startingSerial = null;
+      // 搬家搬到一半失败 ⇒ 原来的窗口已经被收了。尽力搬回去：
+      // 不能因为选错一台设备，就把用户本来能用的投影弄丢。
+      const restored = movedFrom ? await this.restore(movedFrom, res.exe!) : null;
+      if (restored) this.lastError += `（已重新打开原设备 ${this.deps.deviceInfo(restored).name || restored} 的投影）`;
+      const stAfterFail = this.status();
+      this.deps.emit?.({ type: 'mirror', status: stAfterFail.status, serial: stAfterFail.serial, error: this.lastError });
+      return { ok: false, error: this.lastError, state: stAfterFail, movedFrom: restored ? null : movedFrom };
     } finally {
       this.startingSerial = null;
+    }
+  }
+
+  /**
+   * 搬家失败后的回退：重新起原来那台。成功返回该 serial，失败返回 null（不抛）。
+   * 不走 start()：避开单实例/启动中标记的递归判断。
+   */
+  private async restore(serial: string, exe: string): Promise<string | null> {
+    try {
+      const name = this.deps.deviceInfo(serial).name;
+      const session = await this.deps.startMirror({
+        exe,
+        serial,
+        title: mirrorWindowTitle(serial, name),
+        maxSize: MIRROR_MAX_SIZE,
+        maxSeconds: MIRROR_WATCHDOG_SEC,
+        log: (m) => this.deps.log(`回退原设备：${m}`),
+      });
+      if (!this.deps.isAlive(session.pid)) {
+        await this.deps.stopMirror(session, { log: (m) => this.deps.log(m) }).catch(() => undefined);
+        return null;
+      }
+      this.session = session;
+      this.deps.log(`已回退到原设备投影：${name || serial}`);
+      return serial;
+    } catch (e) {
+      this.deps.log(`回退原设备投影失败：${e instanceof Error ? e.message : String(e)}`);
+      return null;
     }
   }
 

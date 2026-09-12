@@ -316,6 +316,41 @@ describe('MirrorManager · 单实例', () => {
     expect(m.status().status).toBe('running');
   });
 
+  it('搬家失败 ⇒ 把原设备的窗口搬回去（选错一台不得让用户丢掉本来能用的投影）', async () => {
+    const f = fake();
+    const m = new MirrorManager(f.deps);
+    await m.start('A');
+    const pidA = m.status().pid;
+    // 只有新目标起不起来：B 抛错，A 仍可起
+    const orig = f.deps.startMirror;
+    f.deps.startMirror = async (i) => {
+      if (i.serial === 'B') throw new Error('设备不在线');
+      return orig(i);
+    };
+    const r = await m.start('B');
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('设备不在线');
+    expect(r.error).toContain('已重新打开原设备 手机A'); // 用设备名，不用人看不懂的 serial
+    expect(r.movedFrom).toBeNull();           // 已经搬回去了，不再是“从 A 搬走”
+    expect(m.status()).toMatchObject({ status: 'running', serial: 'A' });
+    expect(m.status().pid).not.toBe(pidA);    // 是一个新进程（旧窗口已被收过）
+  });
+
+  it('搬回去也失败 ⇒ 诚实地说两手空空，不假称还在投影', async () => {
+    const f = fake();
+    const m = new MirrorManager(f.deps);
+    await m.start('A');
+    f.deps.startMirror = async (i) => {
+      throw new Error(`${i.serial} 起不来`);
+    };
+    const r = await m.start('B');
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('B 起不来');
+    expect(r.error).not.toContain('已重新打开');  // 回退没成功就不说这个话
+    expect(m.status().status).toBe('error');
+    expect(m.status().instances).toBe(0);
+  });
+
   it('stop ⇒ 只收自己那一路；重复 stop 不重复杀', async () => {
     const f = fake();
     const m = new MirrorManager(f.deps);
@@ -355,6 +390,18 @@ describe('MirrorManager · 单实例', () => {
     expect(r.error).toContain('拿不到子进程 PID');
     expect(m.status().status).toBe('error');
     expect(m.status().instances).toBe(0);
+  });
+
+  it('镜像进程启动即退（设备已拔线等）⇒ 不得谎称已打开，且要回收设备侧残留', async () => {
+    const f = fake();
+    f.setAlive(false); // scrcpy 子进程立刻就没了
+    const m = new MirrorManager(f.deps);
+    const r = await m.start('A');
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('立即退出');
+    expect(m.status().status).toBe('error');
+    expect(m.status().instances).toBe(0); // 不留下“在跑”的假状态
+    expect(f.stopped).toHaveLength(1);    // 顺手把本路设备侧残留收掉
   });
 
   it('空 serial ⇒ 直接拒，不碰 spawn', async () => {
