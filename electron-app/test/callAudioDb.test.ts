@@ -10,6 +10,7 @@ import Database from 'better-sqlite3-multiple-ciphers';
 import { CREATE_CASES_TABLE } from '../src/db/schema.js';
 import {
   applySettingsDefaults,
+  normalizeUplinkMode,
   assignCase,
   clearCallLink,
   callRecordingsForCase,
@@ -138,6 +139,15 @@ describe('建表与幂等', () => {
     const empty = applySettingsDefaults({});
     expect(empty.rawKeepDays).toBe(7);
     expect(empty.asrLanguage).toBe('zh');
+    // 旧值收敛：mix / separate-file 都只能落到 mic-fallback（混音路径已删），
+    // 脏值/空值一律 off。KV 表里什么年代的字串都可能存着，不收敛会直接进逻辑层。
+    expect(applySettingsDefaults({}).uplinkMode).toBe('off');
+    expect(normalizeUplinkMode('mix')).toBe('mic-fallback');
+    expect(normalizeUplinkMode('separate-file')).toBe('mic-fallback');
+    expect(normalizeUplinkMode('mic-fallback')).toBe('mic-fallback');
+    for (const dirty of [undefined, null, '', 'true', 'on', 'stereo', 1]) {
+      expect(normalizeUplinkMode(dirty)).toBe('off');
+    }
   });
 });
 

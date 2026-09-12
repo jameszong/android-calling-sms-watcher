@@ -632,6 +632,15 @@ const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: '
   font-size: 11px;
   color: #909399;
 }
+/* 「录到了谁」徽标现在是一句完整口径（例：仅对端通道，检测到疑似我方串音），
+   必须能换行：el-tag 默认 nowrap，长句会撑破列宽造成横向溢出。 */
+.cr-sub :deep(.el-tag) {
+  white-space: normal;
+  height: auto;
+  line-height: 1.4;
+  padding: 1px 6px;
+  margin-top: 2px;
+}
 /* 转写摘要：单行省略，全文在 title 提示与展开行/复核弹窗里 */
 .cr-text-brief {
   max-width: 250px;

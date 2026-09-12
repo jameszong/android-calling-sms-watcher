@@ -175,17 +175,25 @@
         description="自检在没有通话时通常只能验证「通路能打开、不报错」，因为通话下行在静音期不出包（实测墙钟 180 秒只产出 75.2 秒包时长）。要确认「真能录到对方声音」，请在自检期间拨一通自动语音（如 12368 / 10086）。"
       />
       <el-table v-if="testRows.length" :data="testRows" size="small" class="crs-table">
-        <el-table-column prop="source" label="采集源" width="200" />
+        <el-table-column prop="source" label="采集源" width="180" />
         <el-table-column label="结论" width="110">
           <template #default="{ row }">
             <el-tag size="small" :type="row.tagType" effect="plain">{{ row.tagText }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="字节 / 时长" width="150">
-          <template #default="{ row }">{{ row.bytes }} B / {{ row.durationSec.toFixed(1) }}s</template>
+        <el-table-column label="字节 / 有声时长" width="150">
+          <template #default="{ row }">{{ row.bytes }} B / {{ (row.voicedSec ?? 0).toFixed(1) }}s</template>
         </el-table-column>
-        <el-table-column label="peak / meanAbs" width="150">
-          <template #default="{ row }">{{ row.peak }} / {{ row.meanAbs }}</template>
+        <el-table-column label="peak / RMS" width="130">
+          <template #default="{ row }">{{ row.peak }} / {{ row.rms }}</template>
+        </el-table-column>
+        <el-table-column label="主档会是什么" min-width="220">
+          <template #default="{ row }">
+            <el-tooltip :content="row.covNote" placement="top">
+              <span>{{ row.covText }}</span>
+            </el-tooltip>
+            <div class="crs-sub">声道形态：{{ row.verdict }}{{ row.separation ? `（分离度 ${row.separation.toFixed(2)}，簇 ${row.clustersHz.join('/')}Hz）` : '' }}</div>
+          </template>
         </el-table-column>
         <el-table-column label="说明" min-width="240">
           <template #default="{ row }">{{ row.note }}</template>
@@ -221,6 +229,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCallRecordingsStore } from '../stores/callRecordings';
+import { coverageDisplay } from '../callAudio/coverageDisplay';
 import type { CallAudioSettingsView } from '../db/types';
 
 /**
@@ -238,6 +247,9 @@ interface TestRow extends BridgeTest {
   tagType: 'success' | 'warning' | 'danger' | 'info';
   tagText: string;
   note: string;
+  /** 同一套口径文案（来自 coverageDisplay，与列表/详情共用） */
+  covText: string;
+  covNote: string;
 }
 
 const form = reactive<CallAudioSettingsView>({
@@ -285,7 +297,7 @@ const KEYS = [
   'asrLanguage',
   'asrMaxSec',
   'warnOnConflict',
-'uplinkMode',
+  'uplinkMode',
   'pauseMirrorHint',
 ] as const;
 
@@ -363,16 +375,32 @@ async function save(): Promise<void> {
   }
 }
 
-function judge(row: BridgeTest): Pick<TestRow, 'tagType' | 'tagText' | 'note'> {
-  if (!row.ok) return { tagType: 'danger', tagText: '打开失败', note: row.error || '采集器无法启动，或设备未连接' };
+function judge(row: BridgeTest): Pick<TestRow, 'tagType' | 'tagText' | 'note' | 'covText' | 'covNote'> {
+  const cov = coverageDisplay({
+    coverage: row.coverage ?? null,
+    selfBleedSuspected: row.selfBleedSuspected ?? null,
+    channels: row.channels,
+    verdict: row.verdict,
+  });
+  if (!row.ok) {
+    return { tagType: 'danger', tagText: '打开失败', note: row.error || '采集器无法启动，或设备未连接', covText: '—', covNote: '未采到可分析的音频' };
+  }
   if (row.silent) {
     return {
       tagType: 'warning',
       tagText: '通路已开',
-      note: '没有采到人声。若这期间确实没有通话，属正常（下行静音期不出包）；若通话中仍如此，说明该源被固件静音，换一个源再测。',
+      note: '没有采到人声。若这期间确实没有通话，属正常（下行静音期不出包）；若通话中仍如此，说明该源被固件静音或通路被并发占用，换一个源再测。',
+      covText: cov.text,
+      covNote: cov.note,
     };
   }
-  return { tagType: 'success', tagText: '有声音', note: `采到 ${row.durationSec.toFixed(1)} 秒、peak=${row.peak}，通路可用` };
+  return {
+    tagType: cov.type === 'warning' ? 'warning' : 'success',
+    tagText: cov.type === 'warning' ? '有声音·需注意' : '有声音',
+    note: `采到 ${row.durationSec.toFixed(1)} 秒（其中有声 ${row.voicedSec.toFixed(1)} 秒）、peak=${row.peak}，通路可用；按此设置封存的主档会是「${cov.text}」。`,
+    covText: cov.text,
+    covNote: cov.note,
+  };
 }
 
 async function runSelfTest(): Promise<void> {
@@ -393,13 +421,22 @@ async function runSelfTest(): Promise<void> {
           bytes: 0,
           durationSec: 0,
           peak: 0,
-          meanAbs: 0,
+          rms: 0,
+          voicedSec: 0,
           silent: true,
           error: res?.error || '自检调用失败',
           source: src,
-          tagType: 'danger',
-          tagText: '打开失败',
-          note: res?.error || '自检调用失败',
+          channels: 0,
+          coverage: '',
+          verdict: '',
+          selfBleedSuspected: false,
+          clustersHz: [],
+          separation: 0,
+          ...judge({
+            ok: false, bytes: 0, durationSec: 0, peak: 0, rms: 0, voicedSec: 0, silent: true,
+            error: res?.error || '自检调用失败', source: src, channels: 0, coverage: '', verdict: '',
+            selfBleedSuspected: false, clustersHz: [], separation: 0,
+          } as BridgeTest),
         });
         continue;
       }

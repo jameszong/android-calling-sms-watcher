@@ -360,6 +360,11 @@ export interface MasterResult {
   channelGains: Array<{ min: number; max: number }>;
   /** 有声总时长（秒），来自 analysis */
   voicedSec: number;
+  /**
+   * 串音实测：对**单声道主档内容**跑 detectSpeakers；立体声主档为 null
+   * （两方已经分轨，不需要也不得再报“疑似串音”）。调用方不得自己另算一套。
+   */
+  bleed: SpeakerDetection | null;
 }
 
 /** 多条声道求均值（调用方已重采样到同一采样率，长度按最短路算） */
@@ -413,6 +418,7 @@ export function toMasterWav(raw: Buffer, opts: MasterOptions = {}): MasterResult
   };
   let body: Int16Array;
   let channels: number;
+  let bleed: SpeakerDetection | null = null;
   if (wantStereo && src.length >= 2) {
     body = interleaveStereo(shape(src[0]), shape(src[1]));
     channels = 2;
@@ -423,6 +429,9 @@ export function toMasterWav(raw: Buffer, opts: MasterOptions = {}): MasterResult
         : mixChannelsMono(src);
     body = shape(pick);
     channels = 1;
+    // 串音检测在**施加增益之前**的原始单声道内容上做：增益会改变帧能量、
+    // 把阈值以下的噪声帧抬进统计，测量结果就跟“听到什么”无关了。
+    bleed = detectSpeakers(pick, targetRate);
   }
   const frames = Math.floor(body.length / channels);
   return {
@@ -437,6 +446,7 @@ export function toMasterWav(raw: Buffer, opts: MasterOptions = {}): MasterResult
     layout: channels === 2 ? 'stereo' : 'mono',
     channelGains: gains,
     voicedSec: Math.max(...analysis.channels.map((c) => c.voicedSec)),
+    bleed,
   };
 }
 
@@ -502,12 +512,17 @@ export interface ChannelAnalysis {
   verdict: ChannelVerdict;
   /** verdict=one-sided 时有声的那一路下标 */
   activeChannel: number | null;
+  /**
+   * 每声道的基频序列（整流等步长取样，单位 Hz）。
+   * 只供串音检测与事后排障复用，**不得整块写进 integrity_json**（体积无界）。
+   */
+  f0Series: number[][];
 }
 
 /** 有声帧阈值：−55dBFS 与噪声地板经验值，写死为常量便于单测 */
 const VOICE_FLOOR_RMS = 290;
-/** F0 搜索最多看这么多个有声帧（长通话不至于把 CPU 花光） */
-const F0_MAX_FRAMES = 300;
+/** 基频探测在整个流上**均匀**最多取这么多帧（不是只看开头：串音可能发生在任何时段） */
+const F0_MAX_FRAMES = 400;
 
 /** 100ms 帧的每声道统计 + 真实重叠 */
 function frameStats(channels: Int16Array[], rate: number): { stats: ChannelStat[]; overlapSec: number; perVoiced: boolean[][] } {
@@ -572,17 +587,12 @@ function median(nums: number[]): number | null {
 export function analyzeChannels(channels: Int16Array[], sampleRate: number): ChannelAnalysis {
   const len = Math.min(...channels.map((c) => c.length));
   const { stats, overlapSec } = frameStats(channels, sampleRate);
-  // F0：取每声道最响的有限个有声帧（单帧 100ms）
-  const frame = Math.max(1, Math.round(sampleRate * 0.1));
+  // F0：在整个流上**均匀**取样（有界），同时为串音检测留好原始序列
+  const f0Series: number[][] = [];
   for (let c = 0; c < channels.length; c++) {
-    const x = channels[c];
-    // F0 只为判定与排障服务，开销必须有界：最多看 F0_MAX_FRAMES 帧（100ms/帧）
-    const found: number[] = [];
-    for (let s = 0; s + frame <= x.length && found.length < 120 && s / frame < F0_MAX_FRAMES; s += frame) {
-      const g = frameF0(x, s, frame, sampleRate);
-      if (g) found.push(g);
-    }
-    stats[c].f0MedianHz = median(found);
+    const series = pitchSeries(channels[c], sampleRate);
+    f0Series.push(series);
+    stats[c].f0MedianHz = median(series);
   }
   // 全流 lag-0 相关与相同样本比（只看至少一路有声的样本）
   let num = 0, dl = 0, dr = 0, same = 0, act = 0;
@@ -611,34 +621,188 @@ export function analyzeChannels(channels: Int16Array[], sampleRate: number): Cha
     const indepEnvelope = correlation < 0.3 || overlapSec < 0.6 * minV;
     verdict = f0Apart || indepEnvelope ? 'separable-speakers' : 'mixed-in-both';
   }
-  return { sampleRate, durationSec, channels: stats, voicedSec: Math.max(...voiced), overlapSec, identicalRatio: +identicalRatio.toFixed(3), correlation: +correlation.toFixed(3), verdict, activeChannel };
+  return { sampleRate, durationSec, channels: stats, voicedSec: Math.max(...voiced), overlapSec, identicalRatio: +identicalRatio.toFixed(3), correlation: +correlation.toFixed(3), verdict, activeChannel, f0Series };
 }
 
 /**
- * 声道形态 → 对外的覆盖范围标注。**这是 coverage 的唯一来源**，
- * 服务层与 UI 一律不得自行推定（历史上"以为只录到对方"就是推定出来的错判）。
- * @param source 采集源，用于 one-sided/duplicated 时判断有声那一路是谁
+ * 基频序列：在整个流上**等步长**取至多 F0_MAX_FRAMES 个 100ms 帧。
+ * 步长用 `ceil`（不是 floor）：否则 660 帧只降到 stride=1 ⇒ 长通话把 CPU 花光；
+ * 上限因此严格有界，而覆盖范围仍是全流。
  */
-export function coverageOfVerdict(
-  a: Pick<ChannelAnalysis, 'verdict' | 'activeChannel'>,
-  source: string,
-  layout: 'mono' | 'stereo',
-): 'stereo-self-peer' | 'peer-only' | 'self-only' | 'both-mixed' | 'duplicated-mono' | 'silent' {
-  const micIsSelf = source === 'mic';
-  switch (a.verdict) {
-    case 'separable-speakers':
-      return layout === 'stereo' ? 'stereo-self-peer' : 'both-mixed';
-    case 'one-sided':
-      // 约定：voice-call 家族里 L=上行(我方)、R=下行(对方)；mic 源则整条都是我方
-      if (micIsSelf) return 'self-only';
-      return a.activeChannel === 0 ? 'self-only' : 'peer-only';
-    case 'duplicated':
-      return micIsSelf ? 'self-only' : 'duplicated-mono';
-    case 'silent':
-      return 'silent';
-    default:
-      return micIsSelf ? 'self-only' : 'both-mixed';
+export function pitchSeries(x: Int16Array, sampleRate: number, frameMs = 100): number[] {
+  const frame = Math.max(16, Math.round((sampleRate * frameMs) / 1000));
+  const n = Math.floor(x.length / frame);
+  const stride = Math.max(1, Math.ceil(n / F0_MAX_FRAMES));
+  const out: number[] = [];
+  for (let f = 0; f < n; f += stride) {
+    const g = frameF0(x, f * frame, frame, sampleRate);
+    if (g !== null) out.push(g);
   }
+  return out;
+}
+
+/* ============================ 串音（第二说话人）检测 ============================ */
+
+export interface SpeakerCluster {
+  centerHz: number;
+  frames: number;
+  /** 占浊音帧的比例 */
+  share: number;
+}
+
+export interface SpeakerDetection {
+  /** 参与统计的浊音帧数 */
+  framesSampled: number;
+  /** 0–2 个簇（按中心频率升序） */
+  clusters: SpeakerCluster[];
+  /** 两簇中心的分离度（高/低），不足两簇时为 0 */
+  separation: number;
+  /**
+   * 实测到**两个基频可分开的说话人**。
+   * 阀值见 SPEAKER_SEP_MIN：只能抓住音高差足够大的两人（典型男女声），
+   * 同性别两人测不出来——所以它只配叫「疑似」，不得当作“确定录到双方”。
+   */
+  twoSpeakers: boolean;
+}
+
+/** 两簇中心至少要分开 1.6 倍（≈ 8 半音）才敢报“疑似串音”（真机标定值，见单测注释） */
+export const SPEAKER_SEP_MIN = 1.6;
+/** 每一簇的最小支持度：帧数与占比同时达标，防“零星噪声帧造出假第二人” */
+const SPEAKER_MIN_FRAMES = 12;
+const SPEAKER_MIN_SHARE = 0.15;
+const SPEAKER_MIN_TOTAL = 24;
+
+function logMedian(a: number[]): number {
+  const b = [...a].sort((p, q) => p - q);
+  return b[Math.floor(b.length / 2)] ?? Number.NaN;
+}
+
+/** 2 均值聚类的单簇退化输出（分不开就不硬分） */
+function singleCluster(v: number[], centerLog: number): SpeakerDetection {
+  return {
+    framesSampled: v.length,
+    clusters: [{ centerHz: Math.round(2 ** centerLog), frames: v.length, share: 1 }],
+    separation: 0,
+    twoSpeakers: false,
+  };
+}
+
+/**
+ * 串音检测：在**一段音频**里找“是否存在两个基频可分开的说话人”。
+ *
+ * 算法：100ms 帧自相关取基频 → **log2 音高域** 2-均值聚类
+ * （按下标切半初始化 ⇒ 两簇必非空；再按几何中点迭代 25 次）。
+ * 真机标定（X:\电话录音 三份 raw，16k 重采样后统计）：
+ *  - 只含对端 IVR（女声）的 66.3s 件：单声道 mix 分簇 195Hz×0.51 / 286Hz×0.49，**sep=1.46** → 不报
+ *    （用户主诉“只听到机器人”，所以这条必须是 false，否则就是假告警）
+ *  - 把同一通里确实存在的两路（L 我方男声 122Hz + R 对端 IVR 239Hz）求均值，
+ *    **sep=1.84**、占比 0.38/0.62 → 报
+ *  - 单人男声路 113/137Hz（sep=1.21）、单人女声路 205/271Hz（sep=1.32）→ 不报
+ * 已知边界：音高差小于 ≈8 半音（同性别、尤其两个成年男声）分不出来。
+ */
+export function detectSpeakersInSeries(series: number[]): SpeakerDetection {
+  const v = series.filter((x) => Number.isFinite(x) && x > 0);
+  if (v.length < SPEAKER_MIN_TOTAL) {
+    return { framesSampled: v.length, clusters: [], separation: 0, twoSpeakers: false };
+  }
+  const logs = v.map((f) => Math.log2(f)).sort((p, q) => p - q);
+  // 初始化用 5%/95% 分位（不是“按下标切半后取中位数”）：簇不平衡时（如 60 帧 vs 240 帧）
+  // 下标切出的“下半”仍被多数簇占满，两个中心会算成同一个值而退化为单簇。
+  const pct = (p: number): number => logs[Math.min(logs.length - 1, Math.max(0, Math.floor(logs.length * p)))];
+  let a = pct(0.05);
+  let b = pct(0.95);
+  if (!(b > a)) return singleCluster(v, pct(0.5));
+  for (let it = 0; it < 25; it++) {
+    const mid = (a + b) / 2;
+    const g1 = logs.filter((l) => l <= mid);
+    const g2 = logs.filter((l) => l > mid);
+    if (!g1.length || !g2.length) break;
+    const na = logMedian(g1);
+    const nb = logMedian(g2);
+    if (na === a && nb === b) break;
+    a = Math.min(na, nb);
+    b = Math.max(na, nb);
+  }
+  const mid = (a + b) / 2;
+  const nLow = logs.filter((l) => l <= mid).length;
+  const nHigh = logs.length - nLow;
+  if (!nLow || !nHigh) return singleCluster(v, a);
+  const clusters: SpeakerCluster[] = [
+    { centerHz: Math.round(2 ** a), frames: nLow, share: +(nLow / logs.length).toFixed(3) },
+    { centerHz: Math.round(2 ** b), frames: nHigh, share: +(nHigh / logs.length).toFixed(3) },
+  ];
+  const separation = +(2 ** (b - a)).toFixed(3);
+  const twoSpeakers =
+    separation >= SPEAKER_SEP_MIN &&
+    clusters.every((c) => c.frames >= SPEAKER_MIN_FRAMES && c.share >= SPEAKER_MIN_SHARE);
+  return { framesSampled: logs.length, clusters, separation, twoSpeakers };
+}
+
+/** 对一段 PCM 直接做串音检测（内部走与 analyzeChannels 同一基频算法） */
+export function detectSpeakers(samples: Int16Array, sampleRate: number): SpeakerDetection {
+  return detectSpeakersInSeries(pitchSeries(samples, sampleRate));
+}
+
+/**
+ * `coverage` = **管线口径**：这条主档是从哪条通路、以什么声道形态产出的。
+ * 它**不回答“里面有没有我方声音”**——那是 `selfBleedSuspected`（串音实测）的职责。
+ *
+ * 决策 C（用户 2026-09-12 拍板，docs/通话录音真机缺陷诊断-2026-09-11.md 末节）：
+ * 两个字段必须各说各事、界面上同时呈现。既不得只写 `peer-only`（把实测到的串音藏起来），
+ * 也不得只写 `duplicated-mono`/`both-mixed`（拿一个测量结果去冒充分支口径，
+ * 真机复算证明这会把“其实只有对端 IVR”的行说成“双方混在一轨”）。
+ *
+ * 历史值（仅存量行，新数据不再写）：`duplicated-mono`、`mixed-self-peer`、`peer + mic-file`。
+ */
+export type CoverageCaliber =
+  | 'peer-only'        // 单条对端侧通路降成的单声道主档
+  | 'self-only'        // 单条我方侧通路（mic / voice-call-uplink，或实测只有 L 那一路有声）
+  | 'stereo-self-peer' // 实测可分离且主档保留双声道：L=我方 / R=对方
+  | 'both-mixed'       // 实测可分离但被强制降成单声道 ⇒ 两方真混在一轨
+  | 'silent';          // 有字节、无声音
+
+/** 我方侧通路：口径直接由采集源定，不靠内容推定 */
+const SELF_SIDE_SOURCES = new Set(['mic', 'voice-call-uplink']);
+
+export interface CoverageVerdict {
+  coverage: CoverageCaliber;
+  /**
+   * 仅在 `coverage === 'peer-only'` 时有意义：实测该单声道内容里存在
+   * **两个基频可分开的说话人** ⇒ 对端通路里疑似串进了我方声音。
+   * 口径上它仍是“仅对端通道”，不得因为这一面旗标就改口说“双向录音”。
+   */
+  selfBleedSuspected: boolean;
+  /** 串音实测证据（未测时为 null） */
+  bleed: SpeakerDetection | null;
+}
+
+/**
+ * 拆双字段：管线口径 + 串音检测。**这是 coverage 的唯一出口**，
+ * 服务层与 UI 一律不得自行推定（“以为只录到对方”就是推定出来的错判）。
+ */
+export function describeCoverage(input: {
+  analysis: Pick<ChannelAnalysis, 'verdict' | 'activeChannel'>;
+  source: string;
+  layout: 'mono' | 'stereo';
+  bleed?: SpeakerDetection | null;
+}): CoverageVerdict {
+  const { analysis: a, source, layout } = input;
+  const bleed = input.bleed ?? null;
+  if (a.verdict === 'silent') return { coverage: 'silent', selfBleedSuspected: false, bleed };
+  if (layout === 'stereo') return { coverage: 'stereo-self-peer', selfBleedSuspected: false, bleed };
+  if (SELF_SIDE_SOURCES.has(source)) return { coverage: 'self-only', selfBleedSuspected: false, bleed };
+  // 约定：voice-call 家族里 L=上行（我方）、R=下行（对方）；整条只有一路有声时，
+  // 口径就是“HAL 只给到了那一侧”。
+  if (a.verdict === 'one-sided' && a.activeChannel === 0) {
+    return { coverage: 'self-only', selfBleedSuspected: false, bleed };
+  }
+  // auto 模式下可分离内容一定保留为立体声；走到单声道 + 可分离只可能是上层强制降轨
+  if (a.verdict === 'separable-speakers') return { coverage: 'both-mixed', selfBleedSuspected: false, bleed };
+  return {
+    coverage: 'peer-only',
+    selfBleedSuspected: !!bleed?.twoSpeakers,
+    bleed,
+  };
 }
 
 /** Buffer → 声道分析（解析失败返回 null，调用方如何处理由上层决定） */

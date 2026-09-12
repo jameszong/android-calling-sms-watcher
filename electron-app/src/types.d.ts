@@ -326,11 +326,25 @@ interface CallAudioTestResult {
   ok: boolean;
   bytes: number;
   durationSec: number;
+  /** 最响一声道峰值（主进程实测） */
   peak: number;
-  meanAbs: number;
+  /** 最响一声道 RMS */
+  rms: number;
+  /** 有声时长（秒） */
+  voicedSec: number;
   silent: boolean;
   error: string | null;
   source: string;
+  conflictSuspect?: boolean;
+  channels: number;
+  /** 管线口径（与记录列表同一套词：peer-only / self-only / stereo-self-peer / both-mixed / silent） */
+  coverage: string;
+  /** 声道形态实测判定 */
+  verdict: string;
+  /** 串音实测旗标 */
+  selfBleedSuspected: boolean;
+  clustersHz: number[];
+  separation: number;
 }
 
 type CallRecordingEvent =

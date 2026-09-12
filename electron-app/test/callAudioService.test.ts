@@ -30,8 +30,10 @@ import type { CaptureSession } from '../src/callAudio/scrcpyRunner.js';
 import type { CallAudioSettings, CallRecordingRow } from '../src/db/types.js';
 import crypto from 'node:crypto';
 
-/** scrcpy 产物的样子：48kHz 立体声 PCM16 */
-/** 48k 立体声、两声道为两个不同音高的“说话人”（复刻真机 HAL 的实测形态） */
+/**
+ * 48k 立体声、两声道为两个不同音高的“说话人”（复刻真机 HAL 的实测形态：
+ * L=120Hz 男声=我方、R=240Hz 女声=对端 IVR）。
+ */
 function deviceWavSeparable(seconds: number): Buffer {
   const n = Math.round(seconds * 48000);
   const s = new Int16Array(n * 2);
@@ -43,6 +45,26 @@ function deviceWavSeparable(seconds: number): Buffer {
   return encodeWav(s, 48000, 2);
 }
 
+/**
+ * 48k 立体声、两声道同源，但内容里先后出现了两个不同基频的人
+ * ⇒ 口径仍是“仅对端通路”，但串音实测会报第二人（决策 C 的双字段场景）。
+ */
+function deviceWavDuplicatedTwoSpeakers(): Buffer {
+  const rate = 48000;
+  const segs = [240, 120, 240, 120];
+  const n = 3 * segs.length * rate;
+  const s = new Int16Array(n * 2);
+  for (let i = 0; i < n; i++) {
+    const hz = segs[Math.min(segs.length - 1, Math.floor(i / rate / 3))];
+    const mod = 0.75 + 0.25 * Math.sin((2 * Math.PI * i) / (rate * 0.08));
+    const v = Math.round(Math.sin((2 * Math.PI * hz * i) / rate) * 6000 * mod);
+    s[i * 2] = v;
+    s[i * 2 + 1] = v;
+  }
+  return encodeWav(s, rate, 2);
+}
+
+/** scrcpy 产物的默认样子：48kHz 立体声、单一音高且两声道完全相同 */
 function deviceWav(seconds: number): Buffer {
   const n = Math.round(seconds * 48000);
   const s = new Int16Array(n * 2);
@@ -393,12 +415,15 @@ describe('CallAudioService 来电全流程', () => {
     expect(last.patch.sample_rate).toBe(16000);
     // R2 回归：默认不开第二路，主档回到单声道——不再产出“L=我方”那种实际是死轨的立体声
     expect(last.patch.channels).toBe(1);
-    const ig0 = last.patch.integrity as { streamMode?: string; coverage?: string; legSeconds?: unknown };
+    const ig0 = last.patch.integrity as {
+      streamMode?: string; coverage?: string; selfBleedSuspected?: boolean; verdict?: string; legSeconds?: unknown;
+    };
     expect(ig0.streamMode).toBe('mono-far');
-    // smart-mix：主档形态由实测决定。假 raw 两声道完全相同 ⇒ 判 duplicated ⇒ 降单声道，
-    // 并如实标 duplicated-mono（不写死“仅对端”，那是不靠测量的推定）。
-    // 注：本条口径在「决策 C」里会再拆成 coverage（管线口径）+ selfBleedSuspected（串音检测）。
-    expect(ig0.coverage).toBe('duplicated-mono');
+    // 决策 C：coverage 只说管线口径（假 raw 两声道完全相同 ⇒ 降单声道 ⇒ 单条通路 = peer-only），
+    // “里面是不是还有第二人”另记 selfBleedSuspected（单一音高 ⇒ 已测、未检出）。
+    expect(ig0.coverage).toBe('peer-only');
+    expect(ig0.selfBleedSuspected).toBe(false);
+    expect(ig0.verdict).toBe('duplicated');
     expect(ig0.legSeconds).toBeUndefined();   // 单路不得出现 left/right 不同步剖面
     expect((last.patch.integrity as { streamMode?: string }).streamMode).toBeDefined();
     expect(last.patch.truncated).toBeFalsy();
@@ -931,11 +956,15 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
     const last = f.patches.at(-1)!;
     expect(f.micSessions).toHaveLength(0);
     expect(last.patch.channels).toBe(1);
-    const ig = last.patch.integrity as { coverage?: string; legSeconds?: unknown; verdict?: string };
-    // 假 raw 两声道完全相同 ⇒ 实测判为 duplicated，降单声道并如实标 duplicated-mono。
-    // 不得再写死“仅对端”：那是不靠测量的推定，真机复算证明 HAL 会在单条流里分好左右声道。
-    expect(ig.coverage).toBe('duplicated-mono');
+    const ig = last.patch.integrity as {
+      coverage?: string; selfBleedSuspected?: boolean; uplinkMissing?: boolean; legSeconds?: unknown; verdict?: string;
+    };
+    // 假 raw 两声道完全相同 ⇒ 管线只产出一条通路 ⇒ coverage=peer-only（旧写法 duplicated-mono
+    // 把测量结果当成了口径，决策 C 已拆）；串音实测已跑且只检出一个音高 ⇒ false。
+    expect(ig.coverage).toBe('peer-only');
+    expect(ig.selfBleedSuspected).toBe(false);
     expect(ig.verdict).toBe('duplicated');
+    expect(ig.uplinkMissing).toBe(true);
     expect(ig.legSeconds).toBeUndefined();
     // 文件名不再声称覆盖范围；覆盖范围只存在于 DB 的 integrity.coverage 与 UI 徽标
     expect(String(last.patch.master_path)).not.toMatch(/仅对端|双方混音/);
@@ -957,6 +986,30 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
     expect(ig.streamMode).toBe('stereo-self-peer');
     // 覆盖范围不得再写进文件名（它只存在于 DB，改名时也不会丢）
     expect(String(last.patch.master_path)).not.toMatch(/仅对端|双方混音/);
+  });
+
+  it('决策 C 端到端：口径=仅对端 + 串音实测=检出第二人 ⇒ 两个字段同时落库', async () => {
+    // 物理场景：HAL 只给一条对端通路（两声道同源），但我方讲话被听筒/外放回采混了进去。
+    // 旧写法要么只写 peer-only（把实测藏了），要么写 duplicated-mono（把测量当口径）——都不行。
+    const f = makeFake({ raw: deviceWavDuplicatedTwoSpeakers() });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const last = f.patches.at(-1)!;
+    expect(last.patch.channels).toBe(1);
+    const ig = last.patch.integrity as {
+      coverage?: string; selfBleedSuspected?: boolean; verdict?: string;
+      selfBleedEvidence?: { separation: number; clustersHz: number[]; framesSampled: number };
+    };
+    expect(ig.coverage).toBe('peer-only');
+    expect(ig.selfBleedSuspected).toBe(true);
+    expect(ig.verdict).toBe('duplicated');
+    // 证据要能复核：两个簇中心与分离度都写进去，而不是只给一个布尔
+    expect(ig.selfBleedEvidence?.clustersHz).toEqual([120, 239]);
+    expect(ig.selfBleedEvidence?.separation).toBeGreaterThanOrEqual(1.6);
+    expect(ig.selfBleedEvidence?.framesSampled).toBeGreaterThan(24);
   });
 
   it('墙钟/包时长/有声时长三个量分开记账（拿包时长比话单会让每通正常电话都告警）', async () => {
@@ -1004,8 +1057,9 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
     await svc.onCallState('A', CALL_STATE.IDLE);
     const last = f.patches.at(-1)!;
     expect(last.patch.channels).toBe(1);
-    const ig = last.patch.integrity as { coverage?: string; micFilePath?: string; legSeconds?: unknown };
-    expect(ig.coverage).toBe('duplicated-mono');
+    const ig = last.patch.integrity as { coverage?: string; selfBleedSuspected?: boolean; micFilePath?: string; legSeconds?: unknown };
+    expect(ig.coverage).toBe('peer-only');
+    expect(ig.selfBleedSuspected).toBe(false);      // 开了兜底也不得把主档说成双向
     expect(String(ig.micFilePath)).toContain('我方MIC');
     expect(ig.legSeconds).toBeUndefined();            // 不混音就不会出现 L/R 秒数剖面
   });

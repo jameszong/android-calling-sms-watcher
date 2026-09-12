@@ -14,7 +14,11 @@ import { describe, it, expect } from 'vitest';
 import {
   analyzeChannels,
   analyzeWavBuffer,
-  coverageOfVerdict,
+  describeCoverage,
+  detectSpeakers,
+  detectSpeakersInSeries,
+  pitchSeries,
+  SPEAKER_SEP_MIN,
   applyAdaptiveGain,
   encodeWav,
   parseWav,
@@ -219,21 +223,119 @@ describe('applyAdaptiveGain · 分帧增益与限幅', () => {
   });
 });
 
-describe('coverageOfVerdict · 覆盖范围的唯一来源', () => {
+/* ==================== 决策 C：coverage（管线口径）+ selfBleedSuspected（串音实测）==================== */
+
+describe('describeCoverage · 只说管线口径，不拿测量冒充口径', () => {
   it('可分离 + 立体声 ⇒ stereo-self-peer（L=我方/R=对方）', () => {
-    expect(coverageOfVerdict({ verdict: 'separable-speakers', activeChannel: null }, 'voice-call', 'stereo')).toBe('stereo-self-peer');
+    const c = describeCoverage({ analysis: { verdict: 'separable-speakers', activeChannel: null }, source: 'voice-call', layout: 'stereo' });
+    expect(c.coverage).toBe('stereo-self-peer');
+    // 已分轨就不必、也不得再报“疑似串音”
+    expect(c.selfBleedSuspected).toBe(false);
   });
   it('可分离但被强制降为单路 ⇒ 只能算 both-mixed，不承诺分轨', () => {
-    expect(coverageOfVerdict({ verdict: 'separable-speakers', activeChannel: null }, 'voice-call', 'mono')).toBe('both-mixed');
+    expect(describeCoverage({ analysis: { verdict: 'separable-speakers', activeChannel: null }, source: 'voice-call', layout: 'mono' }).coverage).toBe('both-mixed');
   });
   it('one-sided 按有声的是哪一路区分我方/对端（约定 L=上行、R=下行）', () => {
-    expect(coverageOfVerdict({ verdict: 'one-sided', activeChannel: 1 }, 'voice-call', 'mono')).toBe('peer-only');
-    expect(coverageOfVerdict({ verdict: 'one-sided', activeChannel: 0 }, 'voice-call', 'mono')).toBe('self-only');
+    expect(describeCoverage({ analysis: { verdict: 'one-sided', activeChannel: 1 }, source: 'voice-call', layout: 'mono' }).coverage).toBe('peer-only');
+    expect(describeCoverage({ analysis: { verdict: 'one-sided', activeChannel: 0 }, source: 'voice-call', layout: 'mono' }).coverage).toBe('self-only');
   });
-  it('mic 源一律是我方，voice-call 复制轨标 duplicated-mono（不假称只录到对方）', () => {
-    expect(coverageOfVerdict({ verdict: 'one-sided', activeChannel: 1 }, 'mic', 'mono')).toBe('self-only');
-    expect(coverageOfVerdict({ verdict: 'duplicated', activeChannel: null }, 'voice-call', 'mono')).toBe('duplicated-mono');
-    expect(coverageOfVerdict({ verdict: 'silent', activeChannel: null }, 'voice-call', 'mono')).toBe('silent');
+  it('采集源决口径：mic / voice-call-uplink 一律算我方通路', () => {
+    expect(describeCoverage({ analysis: { verdict: 'one-sided', activeChannel: 1 }, source: 'mic', layout: 'mono' }).coverage).toBe('self-only');
+    expect(describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'voice-call-uplink', layout: 'mono' }).coverage).toBe('self-only');
+  });
+  it('**复制轨/内容不可分离一律写 peer-only，不再写 duplicated-mono/both-mixed**', () => {
+    // 决策 C 的直接理由：真机 170052 那件两声道部分相关（corr 0.58）、两路基频 242/254Hz 同一人，
+    // 旧写法会给出 both-mixed ⇒ 把“其实只有对端 IVR”的行说成“双方混在一轨”。
+    expect(describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'voice-call', layout: 'mono' }).coverage).toBe('peer-only');
+    expect(describeCoverage({ analysis: { verdict: 'mixed-in-both', activeChannel: null }, source: 'voice-call', layout: 'mono' }).coverage).toBe('peer-only');
+  });
+  it('全静音 ⇒ silent（有字节无声音必须告警，不得默默当成“录到了”）', () => {
+    expect(describeCoverage({ analysis: { verdict: 'silent', activeChannel: null }, source: 'voice-call', layout: 'mono' }).coverage).toBe('silent');
+  });
+  it('串音旗标只在 peer-only 下成立，其余口径一律 false', () => {
+    const two = { twoSpeakers: true } as ReturnType<typeof detectSpeakers>;
+    expect(describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'voice-call', layout: 'mono', bleed: two }).selfBleedSuspected).toBe(true);
+    expect(describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'mic', layout: 'mono', bleed: two }).selfBleedSuspected).toBe(false);
+    expect(describeCoverage({ analysis: { verdict: 'silent', activeChannel: null }, source: 'voice-call', layout: 'mono', bleed: two }).selfBleedSuspected).toBe(false);
+    // 未测（bleed 缺失）不得被当成“检出”
+    expect(describeCoverage({ analysis: { verdict: 'duplicated', activeChannel: null }, source: 'voice-call', layout: 'mono' }).selfBleedSuspected).toBe(false);
+  });
+});
+
+describe('detectSpeakers · 串音（第二说话人）实测', () => {
+  /** 轮替说活的一条单声道：每段一个音高（串音的典型形态：两个不同基频的人先后发声） */
+  function alternating(hzs: number[], segSec = 3): Int16Array {
+    const out = new Int16Array(hzs.length * segSec * RATE);
+    for (let i = 0; i < out.length; i++) {
+      const hz = hzs[Math.min(hzs.length - 1, Math.floor(i / RATE / segSec))];
+      const mod = 0.75 + 0.25 * Math.sin((2 * Math.PI * i) / (RATE * 0.08));
+      out[i] = Math.round(Math.sin((2 * Math.PI * hz * i) / RATE) * 6000 * mod);
+    }
+    return out;
+  }
+
+  it('单一音高（哪怕时长很长）⇒ 不得报串音', () => {
+    const r = detectSpeakers(alternating([240, 240, 240, 240]), RATE);
+    expect(r.twoSpeakers).toBe(false);
+    expect(r.framesSampled).toBeGreaterThan(20);
+  });
+  it('男女声先后出现在同一条轨 ⇒ 报“疑似第二人”', () => {
+    const r = detectSpeakers(alternating([120, 240, 120, 240]), RATE);
+    expect(r.twoSpeakers).toBe(true);
+    expect(r.separation).toBeGreaterThanOrEqual(SPEAKER_SEP_MIN);
+    expect(r.clusters.map((c) => c.centerHz)).toEqual([120, 239]);
+  });
+  it('零星几帧异音高不算（支持度不足：帧数与占比都要达标）', () => {
+    const s = Array.from({ length: 60 }, (_, i) => (i % 20 === 0 ? 239 : 120));
+    expect(detectSpeakersInSeries(s).twoSpeakers).toBe(false);
+  });
+  it('浊音帧太少（不足 24 帧）不结论：宁可不报', () => {
+    const r = detectSpeakersInSeries(Array.from({ length: 12 }, (_, i) => (i < 6 ? 120 : 250)));
+    expect(r.twoSpeakers).toBe(false);
+    expect(r.framesSampled).toBeLessThan(24);
+  });
+  it('空序列/全 0 不崩', () => {
+    expect(detectSpeakersInSeries([]).twoSpeakers).toBe(false);
+    expect(detectSpeakers(new Int16Array(RATE * 3), RATE).twoSpeakers).toBe(false);
+  });
+  it('全流等步长取样：长音频开销有界，但不只看开头', () => {
+    // 前 60s 单人、后 20s 另一人：只探开头的旧实现永远报不出来
+    const long = Int16Array.from([...alternating([240, 240, 240, 240, 240, 240, 240, 240]), ...alternating([110, 110])]);
+    const s = pitchSeries(long, RATE);
+    expect(s.length).toBeLessThanOrEqual(400);
+    expect(s.length).toBeGreaterThan(24);
+    expect(detectSpeakers(long, RATE).twoSpeakers).toBe(true);
+  });
+});
+
+describe('toMasterWav · 双字段一体输出（服务层不得自己再算）', () => {
+  /** 48k 立体声、两声道同源，内容 = 先女向后男声（对端 IVR + 串进来的我方） */
+  function dupTwoSpeakersRaw(): Buffer {
+    const segs = [240, 120, 240, 120];
+    const n = 3 * segs.length * 48000;
+    const s = new Int16Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      const hz = segs[Math.min(segs.length - 1, Math.floor(i / 48000 / 3))];
+      const mod = 0.75 + 0.25 * Math.sin((2 * Math.PI * i) / (48000 * 0.08));
+      const v = Math.round(Math.sin((2 * Math.PI * hz * i) / 48000) * 6000 * mod);
+      s[i * 2] = v;
+      s[i * 2 + 1] = v;
+    }
+    return encodeWav(s, 48000, 2);
+  }
+
+  it('主档单声道 + 实测到第二人 ⇒ coverage=peer-only 且 selfBleedSuspected=true', () => {
+    const m = toMasterWav(dupTwoSpeakersRaw());
+    expect(m.layout).toBe('mono');
+    expect(m.bleed?.twoSpeakers).toBe(true);
+    const c = describeCoverage({ analysis: m.analysis, source: 'voice-call', layout: m.layout, bleed: m.bleed });
+    expect(c.coverage).toBe('peer-only');
+    expect(c.selfBleedSuspected).toBe(true);
+  });
+  it('立体声主档不算串音（bleed=null）：两方已分轨', () => {
+    const m = toMasterWav(stereoRaw(tone(120, 6, 6000), tone(240, 6, 9000)));
+    expect(m.layout).toBe('stereo');
+    expect(m.bleed).toBeNull();
   });
 });
 

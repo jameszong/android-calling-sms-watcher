@@ -18,7 +18,7 @@ import {
   type ProcRunner,
   type StopResult,
 } from './scrcpyRunner';
-import { repairWav, toMasterWav, wavDurationSec, parseWav, coverageOfVerdict, type MasterResult } from './wavUtil';
+import { repairWav, toMasterWav, wavDurationSec, parseWav, describeCoverage, type MasterResult } from './wavUtil';
 import path from 'node:path';
 import { buildRecordingPaths, baseFileName, type RecordingPaths, type ScrcpyResolution } from './paths';
 import { AsrQueue, resolveGating, type AsrProgressEvent } from './asrQueue';
@@ -835,7 +835,13 @@ export class CallAudioService {
       // 无条件 downmix + 整条峰值归一化，既销毁分离又把响的一方压住 ⇒ "只有机器人"。
       const master: MasterResult = toMasterWav(rawBuf);
       const an = master.analysis;
-      const coverage = coverageOfVerdict(an, cfg.source, master.layout);
+      // 决策 C：coverage 只说管线口径，“里面是不是还有第二个人”另存 selfBleedSuspected。
+      const cov = describeCoverage({
+        analysis: an,
+        source: cfg.source,
+        layout: master.layout,
+        bleed: master.bleed,
+      });
       this.deps.fs.writeFile(a.paths.masterPath, master.buffer);
       // 只有用户显式选"MIC 兜底"时才把我方另存为**独立文件**（各自时间基准，
       // 绝不混音、绝不声称同轴双轨）。混音路径已删除：拿墙钟差补包序号轴是错的。
@@ -871,9 +877,19 @@ export class CallAudioService {
         repaired: rawWasRepaired,
         lostSec: loss.lostSec || undefined,
         streamMode: master.layout === 'stereo' ? 'stereo-self-peer' : (cfg.source === 'mic' ? 'mono-mic' : 'mono-far'),
-        coverage,
-        uplinkMissing: coverage === 'stereo-self-peer' || coverage === 'self-only' || coverage === 'both-mixed'
-          ? undefined : true,
+        coverage: cov.coverage,
+        // 串音实测：只在“仅对端通道”口径下才报，且只当旗标不当结论
+        selfBleedSuspected: cov.selfBleedSuspected,
+        selfBleedEvidence: cov.bleed
+          ? {
+            separation: cov.bleed.separation,
+            framesSampled: cov.bleed.framesSampled,
+            clustersHz: cov.bleed.clusters.map((c) => c.centerHz),
+          }
+          : undefined,
+        // 口径层缺哪一侧：由 coverage 直接得出，不再拿声道数推定
+        uplinkMissing: cov.coverage === 'peer-only' ? true : undefined,
+        downlinkMissing: cov.coverage === 'self-only' ? true : undefined,
         micFilePath,
         // 首包/末包到达墙钟：只有这两个量加包时长才能重建时间轴（旧字段
         // legStartOffsetMs 拿它去补包序号轴，是上一版立体声错位的根因，已删）
@@ -897,8 +913,6 @@ export class CallAudioService {
       this.deps.db.finalizeRecording(a.recordingId, {
         status: 'finalized',
         call_end_ms: endMs,
-        // 双路时取"两路都在"的秒数：MIC 路连续产包、下行路静音不产包，用 master 时长
-        // 会让 captured≈墙钟，"实收比话单少 N 秒"这条唯一可见提示就永远不出现了（评审 P1-4）
         // 墙钟覆盖时长：与话单同量纲，才能判断“是不是真漏录了一段”。包时长/有声时长
         // 另记 integrity.packetSec / voicedSec —— 静音期不产包是结构性的，拿包时长去比
         // 话单会让每一通正常电话都报“少了 N 秒”。
@@ -930,7 +944,10 @@ export class CallAudioService {
         capturedSec: Math.round(wallSec * 10) / 10,
         truncated,
       });
-      this.deps.log(`已封存 ${a.paths.masterPath}（墙钟 ${wallSec.toFixed(1)}s / 音频 ${master.durationSec.toFixed(1)}s / 有声 ${an.voicedSec.toFixed(1)}s · ${coverage} · ${reason}）`);
+      this.deps.log(
+        `已封存 ${a.paths.masterPath}（墙钟 ${wallSec.toFixed(1)}s / 音频 ${master.durationSec.toFixed(1)}s / 有声 ${an.voicedSec.toFixed(1)}s`
+          + ` · ${cov.coverage}${cov.selfBleedSuspected ? '+疑似我方串音' : ''} · ${reason}）`,
+      );
       return this.deps.db.getCallRecording(a.recordingId);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -1141,6 +1158,14 @@ export class CallAudioService {
       const master = toMasterWav(rawBuf);
       const masterPath = rawPath.replace(/\.raw\.wav$/, '.wav');
       this.deps.fs.writeFile(masterPath, master.buffer);
+      // 恢复行同样必须带双字段：不写 coverage 会让 UI 退到默认口径，等于默默说谎。
+      const src = row?.audio_source ?? 'voice-call';
+      const cov = describeCoverage({
+        analysis: master.analysis,
+        source: src,
+        layout: master.layout,
+        bleed: master.bleed,
+      });
       this.deps.db.finalizeRecording(id, {
         status: 'finalized',
         raw_path: rawPath,
@@ -1152,7 +1177,15 @@ export class CallAudioService {
         captured_sec: Math.round(master.durationSec * 10) / 10,
         sample_rate: master.sampleRate,
         channels: master.channels,
-        integrity: { repaired: true },
+        integrity: {
+          repaired: true,
+          coverage: cov.coverage,
+          selfBleedSuspected: cov.selfBleedSuspected,
+          verdict: master.analysis.verdict,
+          streamMode: master.layout === 'stereo' ? 'stereo-self-peer' : (src === 'mic' ? 'mono-mic' : 'mono-far'),
+          packetSec: Math.round(master.durationSec * 10) / 10,
+          voicedSec: Math.round(master.analysis.voicedSec * 10) / 10,
+        },
         asr_status: resolveGating(this.settings()).allowed ? 'queued' : 'skipped',
       });
       this.deps.log(`启动恢复：#${id}（${serial} @${startMs}）已修头升级为可播`);
@@ -1164,7 +1197,7 @@ export class CallAudioService {
     }
   }
 
-  /** 可用性自检：录 N 秒并回报字节/时长（通话源在无通话时注定静音，属预期） */
+  /** 可用性自检：录 N 秒并回报**实测**的声道形态与覆盖口径。 */
   async testCapture(args: { serial: string; seconds?: number; source?: string }): Promise<{
     ok: boolean;
     bytes: number;
@@ -1172,11 +1205,27 @@ export class CallAudioService {
     silent: boolean;
     error: string | null;
     conflictSuspect: boolean;
+    source: string;
+    channels: number;
+    peak: number;
+    rms: number;
+    voicedSec: number;
+    verdict: string;
+    coverage: string;
+    selfBleedSuspected: boolean;
+    clustersHz: number[];
+    separation: number;
   }> {
     const cfg = this.settings();
     const source = args.source || cfg.source;
+    const empty = {
+      bytes: 0, durationSec: 0, channels: 0, peak: 0, rms: 0, voicedSec: 0,
+      verdict: 'unknown', coverage: 'unknown', selfBleedSuspected: false, clustersHz: [], separation: 0,
+    };
     const res = this.deps.resolveExe(cfg);
-    if (!res.exe) return { ok: false, bytes: 0, durationSec: 0, silent: true, conflictSuspect: false, error: `未找到 scrcpy（${res.tried.join('；')}）` };
+    if (!res.exe) {
+      return { ok: false, ...empty, silent: true, conflictSuspect: false, error: `未找到 scrcpy（${res.tried.join('；')}）`, source };
+    }
     const secs = Math.max(1, Math.min(30, args.seconds ?? 5));
     const probePath = `${cfg.dir || '.'}${/[\\/]$/.test(cfg.dir || '') ? '' : '/'}` + `_selftest_${this.deps.now()}.wav`;
     this.deps.fs.mkdir(probePath.replace(/[\\/][^\\/]+$/, ''));
@@ -1188,13 +1237,28 @@ export class CallAudioService {
       const buf = this.deps.fs.readFile(probePath);
       const durationSec = wavDurationSec(buf);
       const bytes = this.deps.fs.size(probePath);
+      // 与封存路径走**同一个**测量入口（toMasterWav → analyzeChannels/detectSpeakers），
+      // 自检报的口径必须和真录音上看到的口径同源，否则自检结论毫无意义。
+      const m = toMasterWav(buf);
+      const cov = describeCoverage({ analysis: m.analysis, source, layout: m.layout, bleed: m.bleed });
+      const loud = m.analysis.channels.reduce((a, b) => (b.rms > a.rms ? b : a), m.analysis.channels[0]);
       return {
         ok: true,
         bytes,
         durationSec,
         // 电话通话源在没电话时静音是正常的，不算失败
-        silent: bytes < MIN_RECORDING_BYTES || durationSec <= 0.2,
+        silent: bytes < MIN_RECORDING_BYTES || m.analysis.voicedSec <= 0.2,
         conflictSuspect: !!session.conflictSuspect,
+        source,
+        channels: m.channels,
+        peak: loud?.peak ?? 0,
+        rms: loud?.rms ?? 0,
+        voicedSec: Math.round(m.analysis.voicedSec * 10) / 10,
+        verdict: m.analysis.verdict,
+        coverage: cov.coverage,
+        selfBleedSuspected: cov.selfBleedSuspected,
+        clustersHz: m.bleed?.clusters.map((c) => c.centerHz) ?? m.analysis.channels.map((c) => c.f0MedianHz ?? 0),
+        separation: m.bleed?.separation ?? 0,
         error: null,
       };
     } catch (e) {
@@ -1205,7 +1269,7 @@ export class CallAudioService {
           /* ignore */
         }
       }
-      return { ok: false, bytes: 0, durationSec: 0, silent: true, conflictSuspect: false, error: e instanceof Error ? e.message : String(e) };
+      return { ok: false, ...empty, silent: true, conflictSuspect: false, error: e instanceof Error ? e.message : String(e), source };
     } finally {
       // 自检产物不入库，purgeExpiredRaw 永远清不到；任何抛错路径（最常见是
       // scrcpy 起不来）都得在 finally 里删，否则永久留在录音根目录

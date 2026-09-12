@@ -5,6 +5,9 @@
  * 分类器（classifier/*）可 `import type` 引用，不得在此写业务逻辑。
  */
 
+// 口径词汇的唯一来源（零依赖纯模块，type-only import 不会把主进程代码带进渲染层）
+import type { CoverageCaliber } from '../callAudio/wavUtil';
+
 /* ============================ 案件 cases ============================ */
 
 export type CaseType =
@@ -232,14 +235,24 @@ export interface CallRecordingIntegrity {
   /** 启动采集时检测到其他 scrcpy 会话，并发捕获策略可能把音频静音 */
   conflictSuspect?: boolean;
   /**
-   * 本条录音到底收录了谁（数据层的唯一真值，UI 必须按它标注，不得自行推定）：
-   *  - `peer-only`         主档只有对端（默认。本机实测：VOICE_CALL 单路只听得到对方）
-   *  - `mixed-self-peer`   用户显式开混音：L=我方 MIC / R=对端。**实验性质**：实测两路时间
-   *                        基准不同（MIC 连续产包 106.1s vs 下行静音期不产包 51.9s，两路 peak
-   *                        均撞 32768 削顶），混在一起会时间错位，不得当同轴双轨使用。
-   *  - `peer + mic-file`   主档仅对端，我方声音另存独立文件（各自时间基准，绝不混音）
+   * **管线口径**：本条主档是从哪条通路、以什么声道形态产出的（决策 C）。
+   * 它**不回答“里面有没有我方声音”**——那是下面 `selfBleedSuspected` 的职责。
+   * 取值定义与计算入口唯一：`src/callAudio/wavUtil.ts` 的 `describeCoverage()`；
+   * 界面文案唯一出路：`src/callAudio/coverageDisplay.ts`。两者不得自行推定。
+   *
+   * 历史值（仅存量行、新数据不再写）：`duplicated-mono`（把测量结果当成口径的旧写法）、
+   * `mixed-self-peer`（已删除的混音路径）、`peer + mic-file`。
    */
-  coverage?: 'peer-only' | 'self-only' | 'stereo-self-peer' | 'both-mixed' | 'duplicated-mono' | 'silent' | 'mixed-self-peer' | 'peer + mic-file';
+  coverage?: CoverageCaliber | 'duplicated-mono' | 'mixed-self-peer' | 'peer + mic-file';
+  /**
+   * **串音实测**：单声道主档内容里存在两个基频可分开的说话人 ⇒ 对端通路里疑似串进了我方声音。
+   *  - `true`  界面写「仅对端通道，检测到疑似我方串音」（不得只写其中一半）
+   *  - `false` 测过了、没检出（同性别两人本方法分不出来，不是“保证没有”）
+   *  - 缺失   未测（历史行），UI 不得当成 false
+   */
+  selfBleedSuspected?: boolean;
+  /** 串音检测的测量证据（簇中心/分离度/参与统计的浊音帧数） */
+  selfBleedEvidence?: { separation: number; clustersHz: number[]; framesSampled: number };
   /** 第二份「我方」独立录音文件路径（coverage = peer + mic-file 时存在） */
   micFilePath?: string;
   /** 独立我方文件与主档的起点差（毫秒）；两者时间基准不同，不可直接对齐播放 */
@@ -249,8 +262,8 @@ export interface CallRecordingIntegrity {
   /** 判定 multiCall 时的各态计数（offhook/ringing 并存），便于事后复核 */
   callCounts?: { max: number; ringing: number; offhook: number };
   /**
-   * 双路各自的墙钟起点差（毫秒）。MIC 路要等主路出首帧才起，
-   * 组装立体声时按此值给后起一路补头部静音，否则 L/R 会随累计静音线性漂移。
+   * 旧双路混音遗留字段（仅存量行）：当时拿墙钟差去补**包序号时间轴**，
+   * 60 秒通话可漂 89.7 秒，补出来的“同轴双轨”是错的——该路径已在 dc1e815 删除。
    */
   legStartOffsetMs?: number;
   /** 两路都在的最短秒数（原名 overlapSec，易被误读为"可信双向时长"） */
@@ -368,10 +381,13 @@ export interface CallAudioSettings {
   warnOnConflict: boolean;
   pauseMirrorHint: boolean;
   /**
-   * 我方声音的采集方式。默认 `off`：只录对端，不产出任何“双向”承诺。
-   *  - `off`            单路，主档只有对端（默认）
-   *  - `mix`            双路混成 L=我方/R=对方（实验性质，本机已实测左轨被系统静音）
-   *  - `separate-file`  双路但各自成档，不混音、不做声道承诺
+   * 我方声音的采集方式。默认 `off`：不开第二路。
+   *  - `off`          只起一路。主档形态由**每通实测**决定（能分轨就留立体声，否则单声道），
+   *                   不靠推定。依据：本机 HAL 已在单条 voice-call 流里分好 L=我方/R=对方。
+   *  - `mic-fallback` 另起一路 MIC，封存成**独立文件**（`_我方MIC.wav`）。绝不混进主档：
+   *                   两路时间基准不同（MIC 连续产包、下行静音期不产包），混音会时间错位。
+   *
+   * 旧值 `mix` / `separate-file` 由 `normalizeUplinkMode()` 收敛成 `mic-fallback`（混音路径已删）。
    */
   uplinkMode: 'off' | 'mic-fallback';
 }

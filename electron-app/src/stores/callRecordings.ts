@@ -12,6 +12,7 @@
  */
 import { defineStore } from 'pinia';
 import { ref, reactive, computed } from 'vue';
+import { coverageDisplay, type CoverageDisplay, type CoverageTone } from '../callAudio/coverageDisplay';
 import type {
   CallRecordingRow,
   CallRecordingStats,
@@ -179,40 +180,35 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     }
   }
 
-  /** 需要黄警的完整性问题（不含"静音期不出包"这种预期内的差值细节） */
   /**
-   * R2：本条到底录到了谁。默认（coverage 缺失也当 peer-only）就是“仅对端”：
-   * 本机实测 VOICE_* 源只回吐下行，且 MIC 并发被系统静音，
-   * 所以绝不得把主档描述成“双方通话录音”。
+   * 决策 C：「本条到底录到了谁」拆两个字段各说各事——
+   *  - `integrity.coverage` 只说**管线口径**（哪条通路、以什么声道形态产出）；
+   *  - `integrity.selfBleedSuspected` 只说**串音实测**（那条轨里是不是还有第二人）。
+   * 规则本体在 src/callAudio/coverageDisplay.ts（零依赖纯函数，表驱动单测覆盖），
+   * 本处只转发：store 这一层没有单测基建，规则写在这里就测不到（评审反复提过）。
    */
-  function coverageLabel(row: CallRecordingRow): { text: string; type: 'info' | 'warning' | 'success' } {
+  function coverageDisplayOf(row: CallRecordingRow): CoverageDisplay {
     const it = parseIntegrity(row);
-    switch (it?.coverage) {
-      case 'mixed-self-peer':
-        return { text: '双方混音（未验证）', type: 'warning' };
-      case 'peer + mic-file':
-        return { text: '主档仅对端 + 我方另存', type: 'warning' };
-      default:
-        // 存量兼容：R2 之前封的双路行没有 coverage 字段，但它们是立体声。
-        // 按新默认把它们标成“仅对端”是错的，所以用声道数兼容判定。
-        if (Number(row.channels) === 2) return { text: '旧双路（时间轴未对齐）', type: 'warning' };
-        return { text: '仅对端', type: 'info' };
-    }
+    return coverageDisplay({
+      coverage: it?.coverage ?? null,
+      selfBleedSuspected: it?.selfBleedSuspected ?? null,
+      selfBleedEvidence: it?.selfBleedEvidence ?? null,
+      micFilePath: it?.micFilePath ?? null,
+      verdict: it?.verdict ?? null,
+      channels: row.channels,
+    });
+  }
+
+  function coverageLabel(row: CallRecordingRow): { text: string; type: CoverageTone } {
+    const d = coverageDisplayOf(row);
+    return { text: d.text, type: d.type };
   }
 
   function coverageNote(row: CallRecordingRow): string {
-    const it = parseIntegrity(row);
-    if (it?.coverage === 'mixed-self-peer') {
-      return '本条把 MIC 路混到了左声道。两路时间基准不同（MIC 连续产包、下行静音期不产包），左右声道会时间错位且两路均可能削顶，仅供本机试验，勿当同轴双轨使用。';
-    }
-    if (!it?.coverage && Number(row.channels) === 2) {
-      return '本条是“仅对端”默认之前的旧双路件：左右声道分属两路，两路时间基准不同，可能存在时间错位。新录音已默认只录对端。';
-    }
-    if (it?.coverage === 'peer + mic-file') {
-      return `主档只有对端。我方声音在独立文件（不同时间基准，不可当成同轴双轨）：${it.micFilePath ?? '未生成'}`;
-    }
-    return '主档只有对方声音。实测：本机 voice-call 单路只拿到对端；再开一路 MIC 虽也有声音，但两路时间基准不同（MIC 连续产包、下行静音期不产包），混音会时间错位，所以默认不混。';
+    return coverageDisplayOf(row).note;
   }
+
+  /** 需要黄警的完整性问题（不含"静音期不出包"这种预期内的差值细节） */
 
   function integrityHints(row: CallRecordingRow): string[] {
     const out: string[] = [];
