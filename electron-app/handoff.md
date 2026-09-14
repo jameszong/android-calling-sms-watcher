@@ -1,8 +1,27 @@
 # Handoff — Android Phone Monitor (Electron)
 
-> **最后更新**: 2026-06-23
+> **最后更新**: 2026-09-14
 > **当前分支**: `main`
-> **状态**: 打包验证通过；完成批量历史导入可行性分析
+> **状态**: 打包验证通过；**通话录音/投影模式/对话式转写已实现并多轮真机联调**（见下方 §0 的文档地图）
+>
+> ⚠ 本文写于 2026-06-23，只覆盖监控/推送/文书/打包。**通话录音那一大块（含坑清单、
+> 功能限制、评审遗留）已单独交接** → `docs/交接文档-通话录音.md`。本文里与它相关的
+> 待办与“未实现”条目已在原地标完，不要再照着做一遍。
+
+---
+
+## 0. 文档地图（先读哪份）
+
+| 文档 | 用途 | 什么时候读 |
+|---|---|---|
+| `README.md` | 面向使用者的功能与**已知限制** | 对外说明、写交付文字时 |
+| `CLAUDE.md` | 架构宪法与强制规范（不可违反项） | 动手前必读 |
+| `handoff.md`（本文） | 项目级交接：监控/推送/文书/打包/已知问题 | 接手全局时 |
+| `docs/交接文档-通话录音.md` | **通话录音专项交接**：模块地图、坑清单、功能限制、评审遗留、复测清单 | 动 callAudio/* 前必读 |
+| `docs/开发任务书-通话录音.md` | 原始契约（含 §7 Git 纪律与末尾的契约变更） | 查“当初为什么这样定” |
+| `docs/通话录音方案调研.md` | 可行性判定与**已排除方案**清单 | 别重复论证已被排除的路 |
+| `docs/通话录音实测记录-2026-09-11.md` | 真机原始证据与实现级坑 | 需要证据数字时 |
+| `docs/通话录音真机缺陷诊断-2026-09-11.md` | 逐轮修复记录 + 决策 C/投影/对话式转写的实施记录 | 回溯改动原因时 |
 
 ---
 
@@ -20,7 +39,7 @@
 
 ### 1.2 数据持久化
 
-- **SQLite (better-sqlite3)** — 6 张核心表：`calls`, `sms`, `mms`, `mms_attachments`, `sms_forward_rules`, `court_documents`，加辅助表 `settings`, `device_names`
+- **SQLite (better-sqlite3)** — 核心表：`calls`, `sms`, `mms`, `mms_attachments`, `sms_forward_rules`, `court_documents`，加辅助表 `settings`, `device_names`；后续新增 `ios_devices`、`cases`、`archive_rules`、`court_hearings`、`sms_pins`、`call_recordings`（均走 `initDb()` 幂等迁移）
 - **去重机制** — `addSms()` 按 `time+number+content+device_id` 去重；`addCall()` 按 `time+number+device_id` 去重；`addMms()` 按 `time+number+subject+device_id` 去重。均返回 `{ id, isNew }` 控制推送
 
 ### 1.3 五种推送通道
@@ -172,16 +191,19 @@ Android Device (ADB)
 | 4 | **ADB 断连无自动恢复** — healthCheck 连续 3 次失败后暂停但不重试 | 需手动重新监控 |
 | 5 | **推送失败无重试** — 网络临时不可用时推送丢失 | 偶尔漏通知 |
 | 6 | **exec 方式跨平台** — Linux/macOS 上未经充分测试 | 兼容性未知 |
-| 7 | **Scrcpy 未集成** — 设置页有输入框但无实际调用 | scrcpy 功能不可用 |
+| 7 | ~~**Scrcpy 未集成**~~ **已解决（2026-09-11→09-14）** | scrcpy 已随包并驱动录音与投影模式；详见 `docs/交接文档-通话录音.md` |
 
 ### 低风险
 
 | # | 问题 | 影响 |
 |---|------|------|
-| 8 | **WeCom API 依赖第三方代理** `lcm.npaicu.cn` | 代理不可用时转发失效 |
+| 8 | **WeCom API 依赖第三方代理** `lcm.npaicu.cn` | 代理不可用时转发失效；❗更严重：它把企微凭证与**短信正文** POST 到硬编码第三方，违反架构宪法①，**待决策**（新功能一律不得再接） |
 | 9 | **应用图标模糊** — 16x16 像素 | 视觉效果差 |
 | 10 | **dumpsys 解析兼容性** — 不同 Android 版本格式差异 | 部分设备状态解析失败 |
-| 11 | **CLAUDE.md 过时** — 仍写 "Vue3 + FastAPI" | 新开发者误导 |
+| 11 | ~~**CLAUDE.md 过时**~~ **已解决** | — |
+| 12 | **`package.ps1` 的杀进程通配符太宽** | `Get-Process \| Where ProcessName -like "*Android*"` 会连 Android Studio 等一起杀，且**正在录音时会把当场那通打断**。重打包前优先手工关闭应用窗口 |
+| 13 | **`mupdf` 为 AGPL-3.0-or-later** | 与本项目 MIT 声明 + 分发 exe 冲突，**尚待决策**；替代方案（pdfjs-dist + @napi-rs/canvas）已实测可行。见 `docs/评审与修复记录-文书卷宗.md` §3 |
+| 14 | **根目录 `PROJECT_STATUS.md` 已过期且未跟踪** | 6 月的文档，还在把 Python 后端当“当前重点”；**内容不可信**，建议由维护者确认后删除或归档 |
 
 ---
 
@@ -192,14 +214,15 @@ Android Device (ADB)
 - [ ] **启用 asar + unpackDir** — 压缩主应用代码，只解包 better-sqlite3，目标体积 ~100MB
 - [ ] **推送失败重试机制** — 指数退避重试（最多 3 次），失败后记录日志
 - [ ] **ADB 断连自动恢复** — 检测到设备重连后自动恢复监控
-- [ ] **更新 CLAUDE.md** — 反映当前纯 Electron 架构
+- [x] ~~**更新 CLAUDE.md** — 反映当前纯 Electron 架构~~（已完成，含通话录音/投影/对话式转写的模块清单）
+- [x] ~~**Scrcpy 集成** — 设备管理页一键启动投屏~~（已做，入口在首页与通话录音页，单实例）
+- [x] ~~**通话录音文件管理 UI** — 浏览、播放、删除录音文件~~（已做：列表/筛选/批量/复核弹窗/存储占用）
 
 ### 中优先级
 
 - [ ] **设备自动发现** — 启动时自动恢复监控已连设备；新设备接入自动提示
-- [ ] **通话录音文件管理 UI** — 浏览、播放、删除录音文件
 - [ ] **转发规则增强** — 正则匹配发件人、批量操作、启用/禁用开关
-- [ ] **日志持久化** — 写入文件 + 日志轮转
+- [ ] **日志持久化** — 写入文件 + 日志轮转（通话录音模块的 `log()` 现在只进控制台，排完真机问题常靠上翻）
 - [ ] **错误处理增强** — 统一错误收集和上报
 
 ### 低优先级
@@ -209,7 +232,6 @@ Android Device (ADB)
 - [ ] **数据导出** — CSV/Excel
 - [ ] **国际化** — i18n 框架，中/英文切换
 - [ ] **Python 数据迁移 CLI** — `logs.db` → `android_monitor.db`
-- [ ] **Scrcpy 集成** — 设备管理页一键启动投屏
 - [ ] **暗色模式** — 明/暗主题切换
 
 ---
@@ -227,9 +249,18 @@ npm run build
 # 打包（输出 out/ 目录）
 npm run make
 
-# 数据库位置
-# Windows: %APPDATA%/android_phone_monitor/android_monitor.db
-# 设置表 key: wecom_webhook, tg_bot_token, tg_chat_id, court_enabled, court_download_dir, local_notification_enabled
+# 数据库位置（两套！打包态与开发态不同目录，排查前先确认在哪个）
+# 打包态: %APPDATA%\Android Phone Monitor\android_monitor.db
+# 开发态: %APPDATA%\android-phone-monitor\android_monitor.db
+# 设置表 key: wecom_webhook, tg_bot_token, tg_chat_id, court_enabled, court_download_dir,
+#             local_notification_enabled, callAudio.*（录音与转写全部前缀在这里）
+
+# 通话录音产物（目录由 settings 的 callAudio.dir 决定，缺省 userData/通话录音/）
+# <设备名>/<日期>/HHmmss_<号码>_<in|out>.wav  主档（长期保留）；同目录 .raw.wav 为原始件
+#（原始件按 rawKeepDays 到期清理，SHA-256 永久留库）
+
+# 只读查库（不写数据）
+node -e "const D=require('better-sqlite3-multiple-ciphers');const db=new D(process.env.APPDATA+'/Android Phone Monitor/android_monitor.db',{readonly:true});console.table(db.prepare('SELECT id,call_start_ms,number,captured_sec,asr_status FROM call_recordings ORDER BY id DESC LIMIT 5').all())"
 ```
 
 ## 附录 B: 数据库表结构
