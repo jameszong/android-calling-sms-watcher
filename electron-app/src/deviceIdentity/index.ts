@@ -7,3 +7,4 @@ export * from './identity';
 export * from './deviceRepository';
 export * from './adbParsers';
 export * from './adbDiscovery';
+export * from './transportRegistry';

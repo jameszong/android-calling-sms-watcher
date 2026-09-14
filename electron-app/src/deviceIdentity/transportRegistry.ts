@@ -1,0 +1,1131 @@
+/**
+ * TransportRegistry（T3b，依据设计方案 §5.2/§6/§7 与任务书 T3）。
+ *
+ * 设备折叠 / 选路 / 故障切换的运行时核心。**纯逻辑 + 注入式 IO**：
+ *  - discovery（T3a adbDiscovery 接口）：listRawTransports/listMdnsServices/readFingerprint；
+ *  - repository（T2 deviceRepository 函数集合）：全部持久化经它，本类不写 SQL；
+ *  - health(serial)：可选 echo ping，不注入即“在线即健康”，永不判死；
+ *  - now()：可注入固定时钟（测试控制连接先后与失败计数时序）。
+ *
+ * 构造函数**禁止 IO**：tick() 是单次轮询，由外部定时器驱动
+ * （start(intervalMs)/stop() 只是 setInterval 薄封装）。
+ *
+ * 硬性边界：
+ *  - D5：本文件绝不调用 adb connect（不允许出现 connectDevice 之类调用），
+ *    mDNS 只“认”不“连”；
+ *  - D6：Registry 只识别并发事件，不启动 DeviceMonitor / 同步（同步是 T5）；
+ *  - pairing 服务（._adb-tls-pairing._tcp）过不了 T1 parseMdnsServiceName，
+ *    绝不产生别名、绝不据此预绑定身份（pairing 端口≠connect 端口）。
+ */
+import {
+  classifyTransportKind,
+  endpointFromSerial,
+  formatEndpoint,
+  parseMdnsServiceName,
+  resolveIdentity,
+  sameEndpoint,
+  sentinelToNull,
+  type DeviceFingerprint,
+  type Endpoint,
+  type IdentityConfidence,
+  type IdentitySource,
+  type TransportKind,
+} from './identity';
+import type { AdbDiscovery } from './adbDiscovery';
+import type { RawMdnsService, RawTransport, RawTransportState } from './adbParsers';
+import type {
+  DeviceRow,
+  RoutePreference,
+  TransportRow,
+  TransportState,
+  UpsertDeviceInput,
+} from './deviceRepository';
+
+// ---------------------------------------------------------------------------
+// 注入依赖
+// ---------------------------------------------------------------------------
+
+export interface HealthChecker {
+  /**
+   * 对指定 transport serial 做一次轻量探活（echo ping）。
+   * 无线 3s 超时由**调用方**在实现里配，Registry 只按布尔结果记账：
+   * 连续 3 次 false 才判死；抛异常视同 false（绝不让探活炸轮询）。
+   */
+  (serial: string): Promise<boolean>;
+}
+
+/** 计时器注入（测试可传假表；默认 globalThis） */
+export interface RegistryTimers {
+  setInterval: (handler: () => void, intervalMs: number) => ReturnType<typeof setInterval>;
+  clearInterval: (handle: ReturnType<typeof setInterval>) => void;
+}
+
+/**
+ * T2 仓储的最小函数面（结构类型，直接把 deviceRepository 模块传进来即可：
+ * 这些导出都不吃 this，可选尾参 dbPath 在函数类型里省略不影响赋值兼容性）。
+ */
+export interface RegistryRepository {
+  upsertDevice(canonicalId: string, input?: UpsertDeviceInput): DeviceRow;
+  getDevice(canonicalId: string): DeviceRow | null;
+  listDevices(): DeviceRow[];
+  updateFingerprint(
+    canonicalId: string,
+    sample: {
+      serialno?: string | null;
+      androidId?: string | null;
+      manufacturer?: string | null;
+      model?: string | null;
+    },
+  ): DeviceRow | null;
+  touchSeen(canonicalId: string): boolean;
+  upsertTransport(
+    serial: string,
+    canonicalId: string,
+    kind: TransportKind,
+    endpoint: string | null,
+    state: TransportState,
+  ): TransportRow;
+  markTransportsOfflineExcept(canonicalId: string, onlineSerials: readonly string[]): number;
+  listTransports(canonicalId?: string | null): TransportRow[];
+  getCanonicalByTransport(
+    serial: string,
+  ): { canonicalId: string; transport: TransportRow } | null;
+  setRoutePreference(canonicalId: string, preference: RoutePreference): DeviceRow;
+}
+
+export interface TransportRegistryDeps {
+  discovery: AdbDiscovery;
+  repository: RegistryRepository;
+  now?: () => number;
+  health?: HealthChecker | null;
+  timers?: Partial<RegistryTimers>;
+}
+
+// ---------------------------------------------------------------------------
+// 事件与对外视图
+// ---------------------------------------------------------------------------
+
+export type RegistryEventType =
+  | 'device-online'
+  | 'device-offline'
+  | 'device-pending'
+  | 'transport-changed';
+
+/** transport 摘要（事件载荷与折叠视图共用同一形状，T4 UI 可直接渲染） */
+export interface TransportSummary {
+  /** 规范 transport serial（持久化主键；同址合并后只有它落库） */
+  serial: string;
+  kind: TransportKind | 'unknown';
+  endpoint: string | null;
+  state: TransportState;
+  /**
+   * 同一条 transport 的其他可达名字（含 mDNS 服务名、同址合并掉的另一行
+   * raw serial）。命令通道任一名字都可达；展示偏好含序列号的 mDNS 名。
+   */
+  aliases: string[];
+}
+
+export interface DeviceEventPayload {
+  canonicalId: string;
+  displayName: string | null;
+  confidence: IdentityConfidence | null;
+  transports: TransportSummary[];
+  activeTransportSerial: string | null;
+}
+
+export type DevicePendingReason = 'unauthorized' | 'identity-conflict' | 'resolving';
+
+export interface DevicePendingPayload {
+  /** 未落定身份时为 null（unauthorized / conflict 一律不预绑） */
+  canonicalId: string | null;
+  transportSerial: string;
+  reason: DevicePendingReason;
+  transports: TransportSummary[];
+  activeTransportSerial: null;
+}
+
+export interface TransportChangedPayload {
+  canonicalId: string;
+  transports: TransportSummary[];
+  activeTransportSerial: string;
+  /** 切走的旧 active（首次选出 active 时为 null，不发本事件） */
+  previousTransportSerial: string | null;
+}
+
+export type RegistryEvent =
+  | { type: 'device-online' } & DeviceEventPayload
+  | { type: 'device-offline' } & DeviceEventPayload
+  | { type: 'device-pending' } & DevicePendingPayload
+  | { type: 'transport-changed' } & TransportChangedPayload;
+
+export type RegistryListener = (event: RegistryEvent) => void;
+
+/** listPhysicalDevices 的一台物理机视图（T4/IPC 直接用） */
+export interface PhysicalDeviceView {
+  canonicalId: string;
+  displayName: string | null;
+  confidence: IdentityConfidence | null;
+  online: boolean;
+  activeTransportSerial: string | null;
+  transports: TransportSummary[];
+}
+
+export interface PendingTransportView {
+  transportSerial: string;
+  reason: DevicePendingReason;
+  kind: TransportKind | 'unknown';
+  endpoint: string | null;
+  aliases: string[];
+}
+
+/** tick() 单次结果（部分失败时 ok:false 但不抛，返回已处理部分） */
+export interface TickResult {
+  ok: boolean;
+  devicesOk: boolean;
+  mdnsOk: boolean;
+  onlineCanonicalIds: string[];
+  /** 本次仍卡 pending 的 transport（reason 去重后） */
+  pending: Array<{ transportSerial: string; reason: DevicePendingReason }>;
+  /** 本次发生的 active 切换 */
+  changedActive: Array<{ canonicalId: string; from: string | null; to: string }>;
+  errors: string[];
+}
+
+// ---------------------------------------------------------------------------
+// 内部运行时结构（不持久化；每 tick 重建，可跨 tick 继承缓存）
+// ---------------------------------------------------------------------------
+
+interface RuntimeGroup {
+  /** 规范 transport serial（同址合并后选定的那一个） */
+  canonicalSerial: string;
+  kind: TransportKind;
+  /** 同址合并进来的全部 raw 行 serial（canonicalSerial 是其中之一） */
+  members: string[];
+  /** mDNS 服务名别名（在服务列表里出现、但没有对应 raw 行的名字） */
+  serviceAliases: string[];
+  endpoint: Endpoint | null;
+  /** 合并后的对外状态：任一成员 device 即 device；否则取最强状态 */
+  rawStates: RawTransportState[];
+  /** 从 mDNS 名解出的硬件序列号（android:<serial> 预绑定来源） */
+  mdnsSerialHint: string | null;
+  /** 该组首次在当前连续在线期间出现的时钟（同级选路“新者胜”用） */
+  connectedAt: number;
+  /** 成功取到的指纹缓存（transport 重连只在缺失/序列号变化时重取） */
+  fingerprint: DeviceFingerprint | null;
+  /** 本 tick 解析出的身份（null = 未落定） */
+  canonicalId: string | null;
+  confidence: IdentityConfidence | null;
+  identitySource: IdentitySource | null;
+  /** 未落定原因（state=device 但身份解析不出来时） */
+  pendingReason: DevicePendingReason | null;
+}
+
+const KIND_RANK: Record<TransportKind, number> = {
+  usb: 0,
+  'wifi-mdns': 1,
+  'wifi-ip': 2,
+  unknown: 3,
+};
+
+const WIRELESS_FINGERPRINT_TIMEOUT_MS = 8000;
+/** health 连续失败多少次判死（方案 §6.2：3 次） */
+const HEALTH_DEATH_THRESHOLD = 3;
+/** 默认轮询间隔（任务书 §5.2：5s） */
+export const DEFAULT_TICK_INTERVAL_MS = 5000;
+
+function displayNameOf(row: DeviceRow): string | null {
+  if (sentinelToNull(row.display_name)) return row.display_name;
+  // 没有用户命名时，T4 展示层另有 display.ts 口径；这里先给 fingerprint 里
+  // 的 manufacturer/model 兜底，保证折叠视图不出现裸 ip:port。
+  try {
+    if (row.fingerprint_json) {
+      const fp = JSON.parse(row.fingerprint_json) as { manufacturer?: string; model?: string };
+      const model = sentinelToNull(fp.model ?? null);
+      const maker = sentinelToNull(fp.manufacturer ?? null);
+      if (model) return maker ? `${maker} ${model}` : model;
+    }
+  } catch {
+    // 脏 fingerprint_json 不阻断展示
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+export class TransportRegistry {
+  private readonly discovery: AdbDiscovery;
+  private readonly repo: RegistryRepository;
+  private readonly now: () => number;
+  private readonly health: HealthChecker | null;
+  private readonly timers: RegistryTimers;
+
+  private readonly listeners = new Set<RegistryListener>();
+  private timerHandle: ReturnType<typeof setInterval> | null = null;
+
+  /** canonical → 当前 active transport serial（null = 已知但离线） */
+  private readonly activeByDevice = new Map<string, string | null>();
+  /** canonical → 最近一次对外状态（事件去重） */
+  private readonly statusByDevice = new Map<string, 'online' | 'offline'>();
+  /** transportSerial → 最近一次 pending reason（device-pending 去重） */
+  private readonly pendingByTransport = new Map<string, DevicePendingReason>();
+  /** serial → 连续 health 失败次数（成功即清零） */
+  private readonly healthFailures = new Map<string, number>();
+  /** canonical → 冻结状态与待切换 */
+  private readonly frozenByDevice = new Map<string, { frozen: boolean; pendingSerial: string | null }>();
+  /** 上一 tick 的在线组（指纹缓存/connectedAt 继承），key=canonicalSerial */
+  private readonly prevGroups = new Map<string, RuntimeGroup>();
+  /** 本 tick 的组（选路同级 last_seen/connectedAt 取这个，tick 结束后与 prevGroups 同值） */
+  private currentGroups: readonly RuntimeGroup[] = [];
+
+  constructor(deps: TransportRegistryDeps) {
+    // 构造函数不做任何 IO：不碰 discovery/repository/timer。
+    this.discovery = deps.discovery;
+    this.repo = deps.repository;
+    this.now = deps.now ?? (() => Date.now());
+    this.health = deps.health ?? null;
+    this.timers = {
+      setInterval: deps.timers?.setInterval ?? ((h, ms) => setInterval(h, ms)),
+      clearInterval: deps.timers?.clearInterval ?? ((h) => clearInterval(h)),
+    };
+  }
+
+  // -- 订阅 ----------------------------------------------------------------
+
+  /** 订阅事件，返回 unsubscribe（重复注册同一 fn 只算一次） */
+  on(fn: RegistryListener): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit(event: RegistryEvent): void {
+    for (const fn of this.listeners) {
+      try {
+        fn(event);
+      } catch {
+        // 监听器异常不影响轮询与其他订阅者
+      }
+    }
+  }
+
+  // -- 定时薄封装（tick 才是本体） -----------------------------------------
+
+  start(intervalMs: number = DEFAULT_TICK_INTERVAL_MS): void {
+    if (this.timerHandle !== null) return;
+    const ms = Number.isInteger(intervalMs) && intervalMs > 0 ? intervalMs : DEFAULT_TICK_INTERVAL_MS;
+    this.timerHandle = this.timers.setInterval(() => {
+      void this.tick().catch(() => {
+        /* tick 内部已兜底，这里只为不让 rejection 冒泡成 unhandledRejection */
+      });
+    }, ms);
+  }
+
+  stop(): void {
+    if (this.timerHandle === null) return;
+    this.timers.clearInterval(this.timerHandle);
+    this.timerHandle = null;
+  }
+
+  isRunning(): boolean {
+    return this.timerHandle !== null;
+  }
+
+  // -- 冻结（T7 通话中冻结切换接线点） --------------------------------------
+
+  /**
+   * 冻结/解冻 canonical 的选路切换。冻结期间 health 判死也不切 active，
+   * 但会记录“待切换”；解冻后下次 selectActive()/tick() 生效。
+   * @returns 调用时是否存在待切换（setFrozen(id,false) 后可据此决定是否立即重选）
+   */
+  setFrozen(canonicalId: string, frozen: boolean): boolean {
+    const entry = this.frozenByDevice.get(canonicalId) ?? { frozen: false, pendingSerial: null };
+    entry.frozen = frozen;
+    this.frozenByDevice.set(canonicalId, entry);
+    return entry.pendingSerial !== null;
+  }
+
+  isFrozen(canonicalId: string): boolean {
+    return this.frozenByDevice.get(canonicalId)?.frozen ?? false;
+  }
+
+  // -----------------------------------------------------------------------
+  // tick：方案 §5.2 五步
+  // -----------------------------------------------------------------------
+
+  async tick(): Promise<TickResult> {
+    const result: TickResult = {
+      ok: true,
+      devicesOk: true,
+      mdnsOk: true,
+      onlineCanonicalIds: [],
+      pending: [],
+      changedActive: [],
+      errors: [],
+    };
+
+    // 步骤 a：发现（两路独立容错；devices 失败时不得把缺失误判成全离线）
+    const [devicesResult, mdnsResult] = await Promise.allSettled([
+      this.discovery.listRawTransports(),
+      this.discovery.listMdnsServices(),
+    ]);
+
+    let rawTransports: RawTransport[] = [];
+    if (devicesResult.status === 'fulfilled') {
+      const r = devicesResult.value;
+      if (r.ok) {
+        rawTransports = r.transports;
+      } else {
+        result.devicesOk = false;
+        result.ok = false;
+        result.errors.push(`listRawTransports 失败：${r.reason ?? 'unknown'}`);
+      }
+    } else {
+      result.devicesOk = false;
+      result.ok = false;
+      result.errors.push(`listRawTransports reject：${errorMessage(devicesResult.reason)}`);
+    }
+
+    let mdnsServices: RawMdnsService[] = [];
+    if (mdnsResult.status === 'fulfilled') {
+      const r = mdnsResult.value;
+      // mdns unsupported / 失败：容忍，不影响 devices 路径
+      mdnsServices = r.ok ? r.services : [];
+      if (!r.ok) result.mdnsOk = false;
+    } else {
+      // mdns 抛错同样不致命（旧版 adb / 网络栈不可用）
+      result.mdnsOk = false;
+    }
+
+    // 步骤 b：raw 行 + mdns 服务 → endpoint 同址合并
+    const groups = this.buildGroups(rawTransports, mdnsServices);
+    this.currentGroups = groups;
+
+    // 步骤 c：身份解析（指纹缓存；unauthorized/offline 不取指纹）
+    for (const group of groups) {
+      await this.resolveGroup(group);
+    }
+
+    // 步骤 d+e：预绑定已在 resolveGroup 内完成（mdnsSerialHint）；持久化
+    const onlineByDevice = new Map<string, RuntimeGroup[]>();
+    for (const group of groups) {
+      if (group.canonicalId && group.rawStates.includes('device')) {
+        const list = onlineByDevice.get(group.canonicalId) ?? [];
+        list.push(group);
+        onlineByDevice.set(group.canonicalId, list);
+      }
+    }
+
+    for (const [canonicalId, onlineGroups] of onlineByDevice) {
+      this.persistOnlineGroups(canonicalId, onlineGroups, result.errors);
+    }
+
+    // 本 tick 没见到的 online/pending transport 标 offline。
+    // devices 发现失败（reject 或 ok:false）时缺失不可信，跳过：既不标
+    // offline 也不发 device-offline（否则 adb 抖一下全部离线，恢复后又
+    // 补发 online，事件流无意义抖动）。
+    if (result.devicesOk) {
+      const onlineSet = new Set<string>(onlineByDevice.keys());
+      for (const device of this.repo.listDevices()) {
+        if (onlineSet.has(device.canonical_id)) continue;
+        this.repo.markTransportsOfflineExcept(device.canonical_id, []);
+      }
+    }
+
+    // 步骤 f+g：选路 / health 判死 / 冻结（仅对本 tick 在线的 canonical）
+    for (const [canonicalId, onlineGroups] of onlineByDevice) {
+      await this.evaluateActive(canonicalId, onlineGroups, result);
+    }
+
+    // 步骤 h：发射事件（状态去重）。持久化后的库表是 transport 摘要唯一来源。
+    const allRows = this.repo.listTransports();
+    const rowsByDevice = new Map<string, TransportRow[]>();
+    for (const row of allRows) {
+      const list = rowsByDevice.get(row.canonical_id) ?? [];
+      list.push(row);
+      rowsByDevice.set(row.canonical_id, list);
+    }
+
+    const liveGroupBySerial = new Map<string, RuntimeGroup>();
+    for (const group of groups) {
+      for (const member of [...group.members, ...group.serviceAliases]) {
+        liveGroupBySerial.set(member, group);
+      }
+    }
+
+    const wasOnlineByDevice = new Set<string>();
+    for (const canonicalId of onlineByDevice.keys()) wasOnlineByDevice.add(canonicalId);
+
+    // 在线/离线转换 + active 变化
+    for (const device of this.repo.listDevices()) {
+      const canonicalId = device.canonical_id;
+      const rows = rowsByDevice.get(canonicalId) ?? [];
+      const isOnline = wasOnlineByDevice.has(canonicalId);
+      const wasOnline = this.statusByDevice.get(canonicalId) === 'online';
+
+      if (isOnline) {
+        // 事件载荷里的 active 以刚完成的选路结果为准（不能在 evaluateActive
+        // 之前读，否则首个 tick 会发 active:null 的 online 事件）。
+        const active = this.activeByDevice.get(canonicalId) ?? null;
+        if (!wasOnline) {
+          this.statusByDevice.set(canonicalId, 'online');
+          this.emit({
+            type: 'device-online',
+            canonicalId,
+            displayName: displayNameOf(device),
+            confidence: device.confidence,
+            transports: rows.map((r) => this.toSummary(r, liveGroupBySerial)),
+            activeTransportSerial: active,
+          });
+        }
+      } else if (wasOnline) {
+        // 只对本 tick 发现可信（devicesOk）且曾经在线的设备发离线；
+        // 启动即见到的历史库行不刷离线，发现失败时缺失同样不判离线。
+        if (result.devicesOk) {
+          this.statusByDevice.set(canonicalId, 'offline');
+          this.activeByDevice.set(canonicalId, null);
+          this.emit({
+            type: 'device-offline',
+            canonicalId,
+            displayName: displayNameOf(device),
+            confidence: device.confidence,
+            transports: rows.map((r) => this.toSummary(r, liveGroupBySerial)),
+            activeTransportSerial: null,
+          });
+        }
+      }
+    }
+
+    // transport-changed：只在设备**持续在线**期间 active 从一个旧值切到
+    // 另一个时发。首次选出 active（from=null）随 device-online 一起告知，
+    // 不额外发本事件；全离线后回连同理只发 device-online。
+    for (const change of result.changedActive) {
+      const canonicalId = change.canonicalId;
+      if (this.statusByDevice.get(canonicalId) !== 'online') continue;
+      if (change.from === null) continue;
+      const device = this.repo.getDevice(canonicalId);
+      if (!device) continue;
+      const rows = rowsByDevice.get(canonicalId) ?? [];
+      this.emit({
+        type: 'transport-changed',
+        canonicalId,
+        transports: rows.map((r) => this.toSummary(r, liveGroupBySerial)),
+        activeTransportSerial: change.to,
+        previousTransportSerial: change.from,
+      });
+    }
+
+    // pending：去重（同 serial+reason 状态未变不发）；身份已落定的清除待发记录。
+    // offline 行不发 pending（它只是暂不可达，不是“待授权/冲突”）。
+    for (const group of groups) {
+      if (group.canonicalId) {
+        if (this.pendingByTransport.has(group.canonicalSerial)) {
+          this.pendingByTransport.delete(group.canonicalSerial);
+        }
+        continue;
+      }
+      if (this.strongestState(group.rawStates) === 'offline') continue;
+      const reason = group.pendingReason ?? 'resolving';
+      if (this.pendingByTransport.get(group.canonicalSerial) === reason) continue;
+      this.pendingByTransport.set(group.canonicalSerial, reason);
+      result.pending.push({ transportSerial: group.canonicalSerial, reason });
+      this.emit({
+        type: 'device-pending',
+        canonicalId: null,
+        transportSerial: group.canonicalSerial,
+        reason,
+        transports: [this.unresolvedSummary(group, reason)],
+        activeTransportSerial: null,
+      });
+    }
+
+    result.onlineCanonicalIds = [...onlineByDevice.keys()].sort();
+    this.prevGroups.clear();
+    for (const group of groups) this.prevGroups.set(group.canonicalSerial, group);
+    return result;
+  }
+
+  // -----------------------------------------------------------------------
+  // 步骤 b：raw transports + mdns services → 同址合并的运行时组
+  // -----------------------------------------------------------------------
+
+  private buildGroups(rawTransports: readonly RawTransport[], mdnsServices: readonly RawMdnsService[]): RuntimeGroup[] {
+    const groups: RuntimeGroup[] = [];
+    const bySerial = new Map<string, RuntimeGroup>();
+    const tickNow = this.now();
+
+    for (const raw of rawTransports) {
+      const serial = raw.serial.trim();
+      if (!serial || bySerial.has(serial)) continue;
+      const kind = classifyTransportKind(serial);
+      const group: RuntimeGroup = {
+        canonicalSerial: serial,
+        kind,
+        members: [serial],
+        serviceAliases: [],
+        endpoint: endpointFromSerial(serial),
+        rawStates: [raw.state],
+        mdnsSerialHint: kind === 'wifi-mdns' ? parseMdnsServiceName(serial)?.serial ?? null : null,
+        connectedAt: tickNow,
+        fingerprint: null,
+        canonicalId: null,
+        confidence: null,
+        identitySource: null,
+        pendingReason: null,
+      };
+      this.inheritPrev(group);
+      groups.push(group);
+      bySerial.set(serial, group);
+    }
+
+    // mDNS connect 服务：pairing 服务过不了 parseMdnsServiceName（服务类型
+    // 必须是 _adb-tls-connect._tcp），在此被彻底忽略——不产生别名、不预绑身份。
+    for (const svc of mdnsServices) {
+      const parsed = parseMdnsServiceName(svc.name);
+      if (!parsed) continue;
+
+      // 先按服务名找 raw 行（mDNS 名直接出现在 adb devices 时，endpoint 靠这里补上）
+      let target = bySerial.get(svc.name) ?? null;
+      // 再按同址找（手动 connect 的 ip:port 行与 mdns 服务指向同一 endpoint）
+      if (!target && svc.endpoint) {
+        for (const g of groups) {
+          if (g.endpoint && sameEndpoint(g.endpoint, svc.endpoint)) {
+            target = g;
+            break;
+          }
+        }
+      }
+      if (!target) {
+        // 只在 mdns 列表里、adb devices 没有对应行 = 未连接服务。
+        // D5：不 connect、不建幽灵 transport、不据它预绑身份。
+        continue;
+      }
+      if (target.canonicalSerial !== svc.name && !target.serviceAliases.includes(svc.name)) {
+        target.serviceAliases.push(svc.name);
+      }
+      if (!target.mdnsSerialHint) target.mdnsSerialHint = parsed.serial;
+      if (!target.endpoint && svc.endpoint) {
+        target.endpoint = endpointFromSerial(svc.endpoint) ?? target.endpoint;
+      }
+    }
+
+    // 两条 raw 行（ip:port 与 mDNS 名）经 mdns endpoint 指向同址 → 合并成一条
+    this.mergeSameEndpointGroups(groups, bySerial);
+
+    // 合并后重新选规范 serial（见 chooseCanonicalSerial 的规则注释）
+    for (const g of groups) {
+      g.canonicalSerial = this.chooseCanonicalSerial(g);
+      g.kind = classifyTransportKind(g.canonicalSerial);
+    }
+    return groups;
+  }
+
+  /**
+   * 把 endpoint 相同的两个无线组合一（USB 无 endpoint，永不参与）。
+   * 合并保留全部 members/别名与最强 raw state；connectedAt 取最早
+   * （同一条路换个名字不应刷新“首次出现”，否则同级选路会抖动）。
+   */
+  private mergeSameEndpointGroups(groups: RuntimeGroup[], bySerial: Map<string, RuntimeGroup>): void {
+    const byEndpoint = new Map<string, RuntimeGroup>();
+    for (const g of [...groups]) {
+      if (!g.endpoint) continue;
+      const key = `${g.endpoint.host.toLowerCase()}:${g.endpoint.port}`;
+      const existing = byEndpoint.get(key);
+      if (!existing) {
+        byEndpoint.set(key, g);
+        continue;
+      }
+      for (const member of g.members) {
+        if (!existing.members.includes(member)) existing.members.push(member);
+      }
+      for (const alias of g.serviceAliases) {
+        if (!existing.serviceAliases.includes(alias)) existing.serviceAliases.push(alias);
+      }
+      for (const state of g.rawStates) {
+        if (!existing.rawStates.includes(state)) existing.rawStates.push(state);
+      }
+      if (!existing.mdnsSerialHint && g.mdnsSerialHint) existing.mdnsSerialHint = g.mdnsSerialHint;
+      existing.connectedAt = Math.min(existing.connectedAt, g.connectedAt);
+      existing.fingerprint ??= g.fingerprint;
+      for (const member of g.members) bySerial.set(member, existing);
+      const idx = groups.indexOf(g);
+      if (idx >= 0) groups.splice(idx, 1);
+    }
+  }
+
+  /**
+   * 同址合并后规范 transport_serial 的选择规则（持久化只落这一个）：
+   *  1. 已以某个可达名字（members 或 serviceAliases，命令通道两者都可达）
+   *     持久化到**本 canonical** 的 serial 优先（零 churn：mdns 随机后缀/
+   *     行形态在 tick 间变化时不换主键）；当前 tick 的 live members 优先于
+   *     只剩别名的旧主键；canonical 此刻可能还没解析出来，故按“已有库行且
+   *     其归属与本组 mdns hint 不冲突”放宽，最终身份冲突仍在持久化阶段拦截；
+   *  2. 否则按 wifi-mdns > wifi-ip > unknown 取代表（展示偏好含序列号的
+   *     mDNS 名，命令 serial 两者都可达——另一个名字在 aliases 里）；
+   *  3. 同级按 members 原序（adb 输出顺序）稳定取第一个。
+   */
+  private chooseCanonicalSerial(group: RuntimeGroup): string {
+    if (group.members.length === 1 && group.serviceAliases.length === 0) {
+      return group.members[0];
+    }
+    const hintedCanonical = group.mdnsSerialHint ? `android:${group.mdnsSerialHint}` : null;
+    const compatiblePersisted = (name: string): string | null => {
+      const existing = this.repo.getCanonicalByTransport(name);
+      if (!existing) return null;
+      if (hintedCanonical && existing.canonicalId !== hintedCanonical) return null;
+      return name;
+    };
+    // 当前 tick live 的 members 里找已持久化主键（最常见零 churn 路径）
+    for (const member of group.members) {
+      const pick = compatiblePersisted(member);
+      if (pick) return pick;
+    }
+    // 再退到只在服务别名里存活的旧主键（如本期曾以 mdns 名落库、adb devices
+    // 本期只列 ip:port），避免无谓换主键
+    for (const alias of group.serviceAliases) {
+      const pick = compatiblePersisted(alias);
+      if (pick) return pick;
+    }
+    let best = group.members[0];
+    for (const member of group.members) {
+      if (KIND_RANK[classifyTransportKind(member)] < KIND_RANK[classifyTransportKind(best)]) {
+        best = member;
+      }
+    }
+    return best;
+  }
+
+  /** 从上一 tick 继承指纹缓存与 connectedAt（按规范名/任一成员/endpoint 匹配） */
+  private inheritPrev(group: RuntimeGroup): void {
+    const candidates = [...this.prevGroups.values()];
+    let prev: RuntimeGroup | undefined;
+    prev = candidates.find((g) => g.canonicalSerial === group.canonicalSerial);
+    if (!prev) {
+      prev = candidates.find((g) => g.members.some((m) => group.members.includes(m)));
+    }
+    if (!prev && group.endpoint) {
+      prev = candidates.find((g) => g.endpoint && sameEndpoint(g.endpoint, group.endpoint!));
+    }
+    if (prev) {
+      group.connectedAt = prev.connectedAt;
+      group.fingerprint = prev.fingerprint;
+      group.canonicalId = prev.canonicalId;
+      group.confidence = prev.confidence;
+      group.identitySource = prev.identitySource;
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // 步骤 c：身份解析
+  // -----------------------------------------------------------------------
+
+  private async resolveGroup(group: RuntimeGroup): Promise<void> {
+    const serialHint = this.serialHint(group);
+
+    // 继承自上一 tick 的身份默认沿用（指纹缓存命中，端口/成员形态变化不重取）。
+    // 例外：缓存指纹的序列号与本组序列号提示冲突（同一 ip:port 换了一台机），
+    // 继承来的归属不可信，作废后重取指纹重新解析（任务书：序列号变必须重取）。
+    if (group.canonicalId) {
+      const cachedSerial = group.fingerprint ? sentinelToNull(group.fingerprint.serialno) : null;
+      if (serialHint !== null && cachedSerial !== null && cachedSerial !== serialHint) {
+        group.canonicalId = null;
+        group.confidence = null;
+        group.identitySource = null;
+        group.pendingReason = null;
+        group.fingerprint = null;
+      } else {
+        return;
+      }
+    }
+
+    const state = this.strongestState(group.rawStates);
+    if (state === 'unauthorized') {
+      // 方案 §3.2 规则 4：未授权不取指纹、不落定（即使有 mdns 名也不预绑）
+      group.pendingReason = 'unauthorized';
+      return;
+    }
+    if (state === 'offline') {
+      group.pendingReason = null;
+      return;
+    }
+    if (state !== 'device') {
+      // recovery/sideload/unknown 等：不取指纹，卡 resolving
+      group.pendingReason = 'resolving';
+      return;
+    }
+
+    // state=device：缺失指纹，或指纹序列号与 mDNS/USB 序列号提示不一致时重取
+    let fp = group.fingerprint;
+    const needFetch =
+      !fp || (serialHint !== null && fp.serialno !== null && fp.serialno !== serialHint);
+    if (needFetch) {
+      const timeoutMs =
+        group.kind === 'usb'
+          ? undefined // 发现层默认 5000ms
+          : WIRELESS_FINGERPRINT_TIMEOUT_MS;
+      // 注入的假 discovery 可能 reject；真实发现层永不抛，这里双重兜底，
+      // 绝不让一次指纹失败炸掉整个 tick（失败按“指纹缺失”走预绑定/pending）。
+      try {
+        const r = await this.discovery.readFingerprint(group.canonicalSerial, 'device', timeoutMs);
+        if (r.ok && r.fingerprint) {
+          fp = r.fingerprint;
+          group.fingerprint = fp;
+        }
+      } catch {
+        fp = group.fingerprint;
+      }
+    }
+
+    // 指纹在场：先走 T1 规则
+    if (fp) {
+      const resolved = resolveIdentity(fp);
+      // 硬性冲突（ro.serialno 与 ro.boot.serialno 不一致）：卡 pending，
+      // 不污染任何 canonical（方案 §7）。
+      if (resolved.confidence === 'conflict' && fp.serialno !== null) {
+        group.pendingReason = 'identity-conflict';
+        return;
+      }
+      if (resolved.canonicalId) {
+        group.canonicalId = resolved.canonicalId;
+        group.confidence = resolved.confidence;
+        group.identitySource = resolved.source;
+        return;
+      }
+    }
+
+    // 指纹缺失（ROM 读不到/超时/失败）：mDNS 名可预绑定 canonical
+    // （parseMdnsServiceName 已保证只可能是 connect 服务）。
+    if (serialHint) {
+      group.canonicalId = `android:${serialHint}`;
+      group.confidence = 'high';
+      group.identitySource = 'serialno';
+      return;
+    }
+    group.pendingReason = fp ? 'identity-conflict' : 'resolving';
+  }
+
+  /** 硬件序列号提示：mDNS 名内嵌段优先；USB 裸序列号本身 */
+  private serialHint(group: RuntimeGroup): string | null {
+    if (group.mdnsSerialHint) return group.mdnsSerialHint;
+    if (group.kind === 'usb') return sentinelToNull(group.canonicalSerial);
+    // 合并组里若有 USB 成员（理论上不会与无线同址，保守支持）
+    const usbMember = group.members.find((m) => classifyTransportKind(m) === 'usb');
+    return usbMember ? sentinelToNull(usbMember) : null;
+  }
+
+  private strongestState(states: readonly RawTransportState[]): RawTransportState {
+    if (states.includes('device')) return 'device';
+    if (states.includes('unauthorized')) return 'unauthorized';
+    if (states.includes('offline')) return 'offline';
+    return states[0] ?? 'unknown';
+  }
+
+  // -----------------------------------------------------------------------
+  // 步骤 e：持久化
+  // -----------------------------------------------------------------------
+
+  private persistOnlineGroups(
+    canonicalId: string,
+    onlineGroups: readonly RuntimeGroup[],
+    errors: string[],
+  ): void {
+    try {
+      // 多组同 canonical（USB+无线）只建设备一次；取最高置信身份来源
+      const head = onlineGroups.slice().sort((a, b) => {
+        const rank = (c: IdentityConfidence | null) => (c === 'high' ? 0 : c === 'medium' ? 1 : 2);
+        return rank(a.confidence) - rank(b.confidence);
+      })[0];
+
+      const existing = this.repo.getDevice(canonicalId);
+      if (!existing) {
+        const input: UpsertDeviceInput = head.confidence
+          ? { confidence: head.confidence, identitySource: head.identitySource }
+          : {};
+        this.repo.upsertDevice(canonicalId, input);
+      }
+
+      // 安全闸先于一切写入：规范 serial 已持久化到**别的** canonical
+      // （异常换主板/错绑）时 upsertTransport 不会改指，这里转
+      // identity-conflict，指纹也不许写进错的设备，绝不制造分裂归属。
+      const accepted: RuntimeGroup[] = [];
+      for (const group of onlineGroups) {
+        const owner = this.repo.getCanonicalByTransport(group.canonicalSerial);
+        if (owner && owner.canonicalId !== canonicalId) {
+          group.canonicalId = null;
+          group.pendingReason = 'identity-conflict';
+          continue;
+        }
+        accepted.push(group);
+      }
+      if (accepted.length === 0) return;
+
+      for (const group of accepted) {
+        if (group.fingerprint) {
+          this.repo.updateFingerprint(canonicalId, {
+            serialno: group.fingerprint.serialno,
+            androidId: group.fingerprint.androidId,
+            manufacturer: group.fingerprint.manufacturer,
+            model: group.fingerprint.model,
+          });
+        }
+        this.repo.upsertTransport(
+          group.canonicalSerial,
+          canonicalId,
+          group.kind,
+          group.endpoint ? formatEndpoint(group.endpoint) : null,
+          'online',
+        );
+        this.repo.touchSeen(canonicalId);
+      }
+
+      // 同址合并掉的其他 raw 行（含 mDNS 服务别名）也算“本 tick 在线”，
+      // 防止被误标 offline（它们不各自落库，但命令名仍可达，作为主行别名存在）。
+      const onlineSerials = accepted.flatMap((g) => [
+        ...g.members,
+        ...g.serviceAliases,
+      ]);
+      this.repo.markTransportsOfflineExcept(canonicalId, onlineSerials);
+    } catch (err) {
+      errors.push(`persist ${canonicalId} 失败：${errorMessage(err)}`);
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // 步骤 f+g：选路 + health 判死 + 冻结
+  // -----------------------------------------------------------------------
+
+  /**
+   * 计算指定 canonical 的 active（公开供 T4/T5 在需要时显式重选）。
+   * 冻结期间不切换：记录待切换，返回当前 active；解冻后下次调用生效。
+   */
+  async selectActive(canonicalId: string): Promise<string | null> {
+    const rows = this.repo
+      .listTransports(canonicalId)
+      .filter((r) => r.state === 'online');
+    if (rows.length === 0) {
+      this.activeByDevice.set(canonicalId, null);
+      return null;
+    }
+    const ranked = this.rankTransports(rows, canonicalId);
+    const current = this.activeByDevice.get(canonicalId) ?? null;
+    const preferred = ranked[0]?.transport_serial ?? null;
+
+    // 偏好过滤后没有可选通道（如 usb-only 但只剩无线）：active 置空，
+    // 不许违反 route_preference 留在旧路上。
+    if (!preferred) {
+      this.activeByDevice.set(canonicalId, null);
+      return null;
+    }
+
+    const currentEligible = current !== null && ranked.some((r) => r.transport_serial === current);
+    let desired = preferred;
+
+    const checkHealth = async (serial: string): Promise<boolean> => {
+      if (!this.health) return true; // 不注入 health：在线即健康
+      try {
+        return await this.health(serial);
+      } catch {
+        return false;
+      }
+    };
+
+    if (currentEligible && current === preferred) {
+      // 当前路仍是最优：health 成功则不动；连续 3 次 false 判死后换热备。
+      if (await checkHealth(current)) {
+        this.healthFailures.set(current, 0);
+      } else {
+        const fails = (this.healthFailures.get(current) ?? 0) + 1;
+        this.healthFailures.set(current, fails);
+        if (fails >= HEALTH_DEATH_THRESHOLD) {
+          const standby = ranked.find((r) => r.transport_serial !== current);
+          if (standby) {
+            desired = standby.transport_serial;
+            this.healthFailures.set(current, 0);
+            this.healthFailures.set(desired, 0);
+          }
+          // 无热备：不切，active 保留（设备仍可能靠这条路恢复，
+          // 全部离线由 tick 的离线路径另发 device-offline）。
+        }
+      }
+    } else if (currentEligible && current !== preferred) {
+      // 更优通道出现（USB 插上 / 同级更新者）。D1 抢占，但有两条护栏：
+      //  1. 当前 active 是被 health 判死过的路（failures≥3）：它已被本类
+      //     判不可用，不因为排名更高就抢占回去，直到下轮探测恢复才清零；
+      //  2. 高优路是第一次见到的新 active：注入了 health 就探一次，
+      //     当场 false 不抢（连续 3 次判死仍只对在任 active 计数）。
+      const currentDead = (this.healthFailures.get(current) ?? 0) >= HEALTH_DEATH_THRESHOLD;
+      const preferredHealthy = await checkHealth(preferred);
+      if (!preferredHealthy) {
+        this.healthFailures.set(preferred, (this.healthFailures.get(preferred) ?? 0) + 1);
+      }
+      if (currentDead || !preferredHealthy) {
+        desired = current;
+      }
+    }
+
+    const freeze = this.frozenByDevice.get(canonicalId);
+    if (freeze?.frozen) {
+      // 冻结期（T7 通话中）：不切换，只记待切换，返回当前 active。
+      if (desired && desired !== current) freeze.pendingSerial = desired;
+      return current;
+    }
+    if (!freeze?.frozen && freeze?.pendingSerial) {
+      // 解冻瞬间：若冻结期记过待切换且目标仍在线可用，立即补切。
+      if (ranked.some((r) => r.transport_serial === freeze.pendingSerial)) {
+        desired = freeze.pendingSerial;
+      }
+      freeze.pendingSerial = null;
+    }
+    if (desired && desired !== current) {
+      this.activeByDevice.set(canonicalId, desired);
+    }
+    // 判死后无热备、或冻结期留在原路上：health 失败计数继续随 tick 累积，
+    // 一旦热备出现/探测恢复，上面的分支会自然把它清掉或选回。
+    return desired;
+  }
+
+  /**
+   * D1 选路排序：usb > wifi-mdns > wifi-ip；同级 connectedAt（连续在线起始
+   * 时钟，即“最近出现”语义）新者胜；再同级按 serial 字典序稳定。
+   * route_preference：usb-only 只留 USB；wireless-only 只留无线（mDNS>IP）。
+   */
+  private rankTransports(rows: readonly TransportRow[], canonicalId: string): TransportRow[] {
+    const preference: RoutePreference =
+      this.repo.getDevice(canonicalId)?.route_preference ?? 'usb-first';
+    // serial（含同址合并的成员名/服务别名）→ 本组连续在线起始时钟
+    const liveConnectedAt = new Map<string, number>();
+    for (const group of this.currentGroups) {
+      for (const name of [group.canonicalSerial, ...group.members, ...group.serviceAliases]) {
+        liveConnectedAt.set(name, group.connectedAt);
+      }
+    }
+    return rows
+      .filter((r) => {
+        const kind = r.kind ?? 'unknown';
+        if (preference === 'usb-only') return kind === 'usb';
+        if (preference === 'wireless-only') return kind === 'wifi-mdns' || kind === 'wifi-ip';
+        return true;
+      })
+      .slice()
+      .sort((a, b) => {
+        const ka = KIND_RANK[a.kind ?? 'unknown'] ?? KIND_RANK.unknown;
+        const kb = KIND_RANK[b.kind ?? 'unknown'] ?? KIND_RANK.unknown;
+        if (ka !== kb) return ka - kb;
+        const ta = liveConnectedAt.get(a.transport_serial) ?? 0;
+        const tb = liveConnectedAt.get(b.transport_serial) ?? 0;
+        if (ta !== tb) return tb - ta; // 新者胜
+        return a.transport_serial < b.transport_serial ? -1 : 1;
+      });
+  }
+
+  private async evaluateActive(
+    canonicalId: string,
+    onlineGroups: readonly RuntimeGroup[],
+    result: TickResult,
+  ): Promise<void> {
+    const from = this.activeByDevice.get(canonicalId) ?? null;
+    this.currentGroups = onlineGroups;
+    const to = await this.selectActive(canonicalId);
+    if (to && to !== from) {
+      result.changedActive.push({ canonicalId, from, to });
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // 折叠视图（T4 UI/IPC 直接消费）
+  // -----------------------------------------------------------------------
+
+  /** 每台物理机一项；transports 为该 canonical 全部库行（含 offline，明细展开用） */
+  listPhysicalDevices(): PhysicalDeviceView[] {
+    const rowsByDevice = new Map<string, TransportRow[]>();
+    for (const row of this.repo.listTransports()) {
+      const list = rowsByDevice.get(row.canonical_id) ?? [];
+      list.push(row);
+      rowsByDevice.set(row.canonical_id, list);
+    }
+    const liveBySerial = new Map<string, RuntimeGroup>();
+    for (const group of this.prevGroups.values()) {
+      for (const member of [...group.members, ...group.serviceAliases]) {
+        liveBySerial.set(member, group);
+      }
+    }
+
+    return this.repo.listDevices().map((device) => {
+      const rows = rowsByDevice.get(device.canonical_id) ?? [];
+      const status = this.statusByDevice.get(device.canonical_id);
+      const online = status === 'online';
+      return {
+        canonicalId: device.canonical_id,
+        displayName: displayNameOf(device),
+        confidence: device.confidence,
+        online,
+        activeTransportSerial: online ? this.activeByDevice.get(device.canonical_id) ?? null : null,
+        transports: rows.map((r) => this.toSummary(r, liveBySerial)),
+      };
+    });
+  }
+
+  /** 本 tick 仍卡 pending（未授权/冲突/解析中）的 transport，T4 灰显行用 */
+  listPendingTransports(): PendingTransportView[] {
+    const out: PendingTransportView[] = [];
+    for (const group of this.prevGroups.values()) {
+      if (group.canonicalId) continue;
+      const reason = group.pendingReason ?? 'resolving';
+      out.push({
+        transportSerial: group.canonicalSerial,
+        reason,
+        kind: group.kind,
+        endpoint: group.endpoint ? formatEndpoint(group.endpoint) : null,
+        aliases: this.allAliases(group),
+      });
+    }
+    return out;
+  }
+
+  private allAliases(group: RuntimeGroup): string[] {
+    const aliases: string[] = [];
+    for (const name of [...group.serviceAliases, ...group.members]) {
+      if (name !== group.canonicalSerial && !aliases.includes(name)) aliases.push(name);
+    }
+    return aliases;
+  }
+
+  private toSummary(
+    row: TransportRow,
+    liveBySerial: Map<string, RuntimeGroup>,
+  ): TransportSummary {
+    const live = liveBySerial.get(row.transport_serial);
+    // 同址合并时主行（如 mDNS 名）会以自己的名字持久化，aliases 不得
+    // 再把自己的 serial 列一遍（否则 UI 上 serial 与别名重复）。
+    const aliases = live
+      ? this.allAliases(live).filter((name) => name !== row.transport_serial)
+      : [];
+    return {
+      serial: row.transport_serial,
+      kind: row.kind ?? 'unknown',
+      endpoint: row.endpoint,
+      state: row.state ?? 'offline',
+      aliases,
+    };
+  }
+
+  private unresolvedSummary(group: RuntimeGroup, _reason: DevicePendingReason): TransportSummary {
+    return {
+      serial: group.canonicalSerial,
+      kind: group.kind,
+      endpoint: group.endpoint ? formatEndpoint(group.endpoint) : null,
+      // 未授权/冲突/解析中的行在 adb 里是“见得到但不可用”，对 UI 统一呈现 pending
+      state: 'pending',
+      aliases: this.allAliases(group),
+    };
+  }
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
