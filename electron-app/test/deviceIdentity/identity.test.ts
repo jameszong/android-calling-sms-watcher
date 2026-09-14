@@ -38,7 +38,9 @@ const REAL_WIFI_IP = '192.168.100.175:43013';
 const REAL_USB = 'R5CN90784DH';
 
 function expectedAnon(androidId: string, model: string, manufacturer: string): string {
-  return `anon:${createHash('sha1').update([androidId, model, manufacturer].join('|'), 'utf8').digest('hex').slice(0, 16)}`;
+  // 与实现同口径的「长度前缀」单射编码（独立用 node:crypto 计算，不与实现共享代码）
+  const material = [androidId, model, manufacturer].map((v) => `${v.length}:${v}`).join('');
+  return `anon:${createHash('sha1').update(material, 'utf8').digest('hex').slice(0, 16)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +123,7 @@ describe('parseEndpoint / endpointFromSerial / endpointOfMdns', () => {
     ['IPv6 环回', '[::1]:5555', { host: '::1', port: 5555 }],
     ['全零地址', '[::]:5555', { host: '::', port: 5555 }],
     ['v4-mapped dotted 写法解包为 v4', '[::ffff:192.168.100.175]:43013', { host: '192.168.100.175', port: 43013 }],
+    ['v4-mapped dotted 含合法单 0 段解包为 v4', '[::ffff:192.168.0.175]:43013', { host: '192.168.0.175', port: 43013 }],
     ['v4-mapped hex 写法解包为 v4', '[::ffff:c0a8:64af]:43013', { host: '192.168.100.175', port: 43013 }],
     ['域名小写', 'Phone.LAN:43013', { host: 'phone.lan', port: 43013 }],
     ['带空白', `  ${REAL_WIFI_IP}\r`, { host: '192.168.100.175', port: 43013 }],
@@ -142,6 +145,7 @@ describe('parseEndpoint / endpointFromSerial / endpointOfMdns', () => {
     ['非法 IPv4 octet', '256.1.1.1:5555'],
     // 前导零有八进制/十进制歧义（010 可能被解释成 8），拿不准一律拒绝
     ['IPv4 前导零（八进制歧义，拒绝）', '192.168.000.001:43013'],
+    ['v4-mapped IPv6 内嵌 v4 前导零（不得绕过同口径拒绝）', '[::ffff:192.168.000.175]:43013'],
   ] as const)('解析失败：%s', (_label, text) => {
     expect(parseEndpoint(text as string | null)).toBeNull();
   });
@@ -182,7 +186,8 @@ describe('sameEndpoint · 归一化后比较，拿不准一律 false', () => {
     ['大小写域名', 'Phone.LAN:43013', 'phone.lan:43013', true],
     // 前导零有八进制歧义（POSIX 按 8 进制、Windows 按 10 进制），拿不准一律 false
     ['IPv4 前导零（八进制歧义，不判同址）', '192.168.000.175:43013', v4, false],
-    ['v4-mapped v6 内嵌 v4 带前导零（同口径拒绝）', v4, '[::ffff:192.168.000.175]:43013', false],
+    // 双侧都用 v4-mapped 写法：左内嵌前导零不可解析、右合法解包，false 必须因「左侧拒绝」而非别的
+    ['v4-mapped v6 双侧 mapped：一侧内嵌 v4 带前导零（同口径拒绝）', '[::ffff:192.168.000.175]:43013', '[::ffff:192.168.0.175]:43013', false],
     ['IPv6 完整写法 vs 压缩写法', '[2001:0db8:0000:0000:0000:0000:0000:0001]:43013', '[2001:db8::1]:43013', true],
     ['IPv6 大小写 hex', '[2001:DB8::1]:43013', '[2001:db8::1]:43013', true],
     ['IPv4 vs v4-mapped v6（dotted）', v4, '[::ffff:192.168.100.175]:43013', true],
@@ -196,6 +201,13 @@ describe('sameEndpoint · 归一化后比较，拿不准一律 false', () => {
     ['两边都空字符串', '', '', false],
   ] as const)('%s', (_label, a, b, want) => {
     expect(sameEndpoint(a as string | Endpoint | null, b as string | Endpoint | null)).toBe(want);
+  });
+
+  it('v4-mapped 前导零：非法侧独立断言为 null，合法侧独立断言可解包', () => {
+    // 先分别断言两侧，保证上面 false 的理由是「前导零侧被拒绝」而非两侧碰巧都不可解析
+    expect(parseEndpoint('[::ffff:192.168.000.175]:43013')).toBeNull();
+    expect(parseEndpoint('[::ffff:192.168.0.175]:43013')).toEqual({ host: '192.168.0.175', port: 43013 });
+    expect(sameEndpoint('[::ffff:192.168.000.175]:43013', '[::ffff:192.168.0.175]:43013')).toBe(false);
   });
 });
 
@@ -227,8 +239,8 @@ describe('parseFingerprintShellOutput · 五行按行序，空/\\r/unknown 归 n
       { ...base, serialno: null },
     ],
     [
-      'unknown 与 null 字面量都归 null',
-      'unknown\n(null)\nunknown\nSM-G9880\nnull',
+      'unknown / null / (null) / none 哨兵都归 null（与 resolveIdentity 入口同一出处）',
+      'unknown\n(null)\nunknown\nSM-G9880\nnone',
       { serialno: null, bootSerialno: null, manufacturer: null, model: 'SM-G9880', androidId: null },
     ],
     [
@@ -304,8 +316,8 @@ describe('resolveIdentity · canonical id 与置信度', () => {
     const r = resolveIdentity(fp);
     expect(r.source).toBe('fingerprint');
     expect(r.confidence).toBe('medium');
-    // 期望值硬编码（独立用 node:crypto 算），不用实现本身自证
-    expect(r.canonicalId).toBe('anon:d0c4fa6152f40024');
+    // 期望值硬编码（独立用 node:crypto 按长度前缀编码算），不用实现本身自证
+    expect(r.canonicalId).toBe('anon:b0fa02c4df29e948');
     expect(r.canonicalId).toBe(expectedAnon('c2b1b4a5f3407f29', 'SM-G9880', 'samsung'));
   });
 
@@ -324,6 +336,23 @@ describe('resolveIdentity · canonical id 与置信度', () => {
     const changed = resolveIdentity({ ...fp, ...patch });
     expect(changed.canonicalId).not.toBe(resolveIdentity(fp).canonicalId);
     expect(changed.canonicalId).toBe(other);
+  });
+
+  it('anon 编码单射：成分内含 | 的两组不同切分不得撞 id（长度前缀防注入）', () => {
+    // join('|') 下两组拼出同一串 "a|b|c"；长度前缀编码后材料不同
+    const a = resolveIdentity({ serialno: null, bootSerialno: null, androidId: 'a|b', model: 'c', manufacturer: '' });
+    const b = resolveIdentity({ serialno: null, bootSerialno: null, androidId: 'a', model: 'b|c', manufacturer: '' });
+    expect(a.canonicalId).toBe('anon:991d08e93b2f9531'); // 3:a|b1:c0:
+    expect(b.canonicalId).toBe('anon:06f00a2e4773fd76'); // 1:a3:b|c0:
+    expect(a.canonicalId).not.toBe(b.canonicalId);
+  });
+
+  it('入口哨兵归一：serialno/bootSerialno 为 unknown 字面量时不得产出 android:unknown，落 anon medium', () => {
+    const r = resolveIdentity({ serialno: 'unknown', bootSerialno: 'unknown', androidId: 'x', model: 'm', manufacturer: 'mf' });
+    expect(r.confidence).toBe('medium');
+    expect(r.source).toBe('fingerprint');
+    expect(r.canonicalId).toBe('anon:087e71785ead4d5e');
+    expect(r.canonicalId).not.toBe('android:unknown');
   });
 
   it('model/manufacturer 不同也会区分（同 androidId 极小概率碰撞不在此层处理）', () => {
@@ -362,7 +391,7 @@ describe('resolveIdentity · canonical id 与置信度', () => {
 describe('canonical id 形态与 isCanonicalId', () => {
   it.each([
     ['android:R5CN90784DH', true],
-    ['anon:d0c4fa6152f40024', true],
+    ['anon:b0fa02c4df29e948', true],
     ['anon:' + '0'.repeat(16), true],
     ['R5CN90784DH', false],
     ['192.168.100.175:43013', false],

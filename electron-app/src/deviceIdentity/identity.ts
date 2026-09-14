@@ -8,7 +8,7 @@
  *
  * canonical id 两种形态：
  *   android:<RO_SERIALNO>            高置信（序列号交叉验证通过）
- *   anon:<sha1(androidId|model|manufacturer) 前 16 位 hex>  中置信（序列号缺失）
+ *   anon:<sha1(len前缀(androidId,model,manufacturer)) 前 16 位 hex>  中置信（序列号缺失）
  * 带前缀是为了与旧值（裸 serial、ip:port、mDNS 名）一眼区分，T9 迁移时不可能撞键。
  */
 import { createHash } from 'node:crypto';
@@ -169,11 +169,19 @@ function normalizeIPv6(input: string): string | null {
   return `${left}::${right}`;
 }
 
-/** 解析四段点分十进制：逐段越界即拒绝；**前导零一律拒绝**（见 normalizeIPv4） */
+/**
+ * 解析四段点分十进制：逐段越界即拒绝；**前导零一律拒绝**。
+ * 前导零检查下沉到这里是唯一出处——裸 IPv4（normalizeIPv4）与
+ * v4-mapped IPv6 内嵌点分段（normalizeIPv6）都走本函数，保证同一口径，
+ * 避免 [::ffff:192.168.000.175] 这类地址绕过拒绝被错误解包。
+ */
 function parseIPv4Octets(input: string): number[] | null {
   const m = IPV4_OCTET_RE.exec(input);
   if (!m) return null;
   const tokens = [m[1], m[2], m[3], m[4]];
+  // 前导零有八进制歧义（POSIX inet_aton 把 010 当 8，Windows/WSA 又按十进制），
+  // 拿不准一律视为不可解析（single "0" 合法）——宁可漏并，不可错并。
+  if (tokens.some((t) => t.length > 1 && t.startsWith('0'))) return null;
   const octets = tokens.map((s) => parseInt(s, 10));
   if (octets.some((o) => o > 255)) return null;
   return octets;
@@ -182,10 +190,6 @@ function parseIPv4Octets(input: string): number[] | null {
 function normalizeIPv4(input: string): string | null {
   const octets = parseIPv4Octets(input);
   if (!octets) return null;
-  // 前导零有八进制歧义（POSIX inet_aton 把 010 当 8，Windows/WSA 又按十进制），
-  // 拿不准一律视为不可解析（single "0" 合法）——宁可漏并，不可错并。
-  const tokens = input.split('.');
-  if (tokens.some((t) => t.length > 1 && t.startsWith('0'))) return null;
   return octets.join('.');
 }
 
@@ -331,11 +335,20 @@ export interface DeviceFingerprint {
   androidId: string | null;
 }
 
+/**
+ * adb/ROM 哨兵值归一（唯一出处）：trim 后的空串 / 'unknown' / 'null' /
+ * '(null)' / 'none' 都表示"读不到"，一律归 null。shell 行解析
+ * （normalizeFingerprintValue）与 resolveIdentity 入口共用同一口径。
+ */
+function sentinelToNull(value: string | null | undefined): string | null {
+  const v = typeof value === 'string' ? value.trim() : '';
+  if (!v || v === 'unknown' || v === 'null' || v === '(null)' || v === 'none') return null;
+  return v;
+}
+
 /** adb getprop 对未设置属性返回空串；部分 ROM 返回 "unknown"，settings 未授权时可能返回 null */
 function normalizeFingerprintValue(line: string): string | null {
-  const v = line.replace(/\r$/, '').trim();
-  if (!v || v === 'unknown' || v === 'null' || v === '(null)') return null;
-  return v;
+  return sentinelToNull(line.replace(/\r$/, ''));
 }
 
 export function parseFingerprintShellOutput(stdout: string | null | undefined): DeviceFingerprint {
@@ -394,9 +407,12 @@ export function isCanonicalId(value: string | null | undefined): value is string
 }
 
 function anonFingerprint(fp: DeviceFingerprint): string {
-  // 成分与顺序固定：androidId|model|manufacturer（方案 §2）；
-  // null 成分用空串占位，保证相同输入永远得到相同 id。
-  const material = [fp.androidId ?? '', fp.model ?? '', fp.manufacturer ?? ''].join('|');
+  // 成分与顺序固定：androidId / model / manufacturer（方案 §2）；null 成分用空串占位。
+  // 用「长度前缀」单射编码（len:value 直接相接），而不是 join('|')：
+  // 值本身可能含 '|'，分隔符拼接可被注入造成不同成分组撞料（['a|b','c'] vs ['a','b|c']）。
+  const material = [fp.androidId ?? '', fp.model ?? '', fp.manufacturer ?? '']
+    .map((v) => `${v.length}:${v}`)
+    .join('');
   return createHash('sha1').update(material, 'utf8').digest('hex').slice(0, 16);
 }
 
@@ -412,6 +428,17 @@ function anonFingerprint(fp: DeviceFingerprint): string {
  * 输出），本函数对全空输出同样给出 conflict，语义一致。
  */
 export function resolveIdentity(fp: DeviceFingerprint, opts?: ResolveIdentityOptions): ResolvedIdentity {
+  // 入口哨兵归一（与 parseFingerprintShellOutput 同一出处 sentinelToNull）：
+  // 上层也可能手工/缓存喂入未归一的指纹（如 'unknown'），不能让 'unknown'
+  // 被当成真实序列号产出 android:unknown。只归一参与身份判定的三字段。
+  const fpNorm: DeviceFingerprint = {
+    serialno: sentinelToNull(fp.serialno),
+    bootSerialno: sentinelToNull(fp.bootSerialno),
+    androidId: sentinelToNull(fp.androidId),
+    manufacturer: fp.manufacturer,
+    model: fp.model,
+  };
+  fp = fpNorm;
   const manual = opts?.manualCanonicalId;
   if (manual != null && manual !== '') {
     if (!isCanonicalId(manual)) {
@@ -462,7 +489,7 @@ export function resolveIdentity(fp: DeviceFingerprint, opts?: ResolveIdentityOpt
       source: 'fingerprint',
       confidence: 'medium',
       reasons: [
-        'ro.serialno 缺失，用 sha1(androidId|model|manufacturer) 生成匿名 id',
+        'ro.serialno 缺失，用 sha1(长度前缀编码(androidId,model,manufacturer)) 生成匿名 id',
         '后续读到真实序列号可升级合并到 android: 身份',
       ],
     };
