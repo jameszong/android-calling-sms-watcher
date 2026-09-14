@@ -330,14 +330,28 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     await load();
   }
 
-  async function openDetail(id: number): Promise<void> {
+  async function openDetail(id: number): Promise<{ ok: boolean; error?: string }> {
     detailLoading.value = true;
     dialogVisible.value = true;
     try {
       const res = await api().callAudioGet(id);
+      if (res?.ok === false) {
+        notice.value = { level: 'error', text: `读取录音 #${id} 失败：${res.error ?? '未知原因'}` };
+        current.value = null;
+        currentPlayable.value = false;
+        currentPath.value = null;
+        return { ok: false, error: String(res.error ?? '未知原因') };
+      }
       current.value = res?.row ?? null;
       currentPlayable.value = res?.playable === true;
       currentPath.value = res?.path ?? null;
+      if (!res?.row) return { ok: false, error: '库里找不到这条记录（可能已被清理）' };
+      return { ok: true };
+    } catch (e) {
+      // IPC 抛错不能只变成“空弹窗 + 转圈”：得把原因贴到脸上
+      const msg = e instanceof Error ? e.message : String(e);
+      notice.value = { level: 'error', text: `读取录音 #${id} 失败：${msg}` };
+      return { ok: false, error: msg };
     } finally {
       detailLoading.value = false;
     }

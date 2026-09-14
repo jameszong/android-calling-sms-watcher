@@ -118,13 +118,26 @@
               </el-button>
             </div>
           </div>
-          <el-input
-            v-model="text"
-            type="textarea"
-            :rows="12"
-            resize="vertical"
-            :placeholder="asrPlaceholder"
+          <!-- 对话视图：分左右声道、按发言时序，点气泡跳到那句话（无对话结构时会说清原因） -->
+          <CallTranscriptDialogue
+            class="crd-dialogue"
+            :dialogue-json="row.asr_dialogue_json"
+            :text="row.asr_text"
+            :asr-status="row.asr_status"
+            empty-text="转写完成后，这里会出现按左右声道分开的对话文本"
+            @seek="onSeek"
           />
+
+          <details class="crd-edit">
+            <summary>校对 / 编辑整片文本</summary>
+            <el-input
+              v-model="text"
+              type="textarea"
+              :rows="12"
+              resize="vertical"
+              :placeholder="asrPlaceholder"
+            />
+          </details>
           <div class="crd-sub crd-asrmeta">
             <span v-if="textDirty" class="crd-dirty">已编辑 · 保存后记为「人工校订转写」</span>
             <span v-if="row.asr_chunks">分片 {{ row.asr_chunks }}</span>
@@ -186,6 +199,7 @@
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import type { CallRecordingRow } from '../db/types';
 
 /** 案件下拉用的最小形状（CaseRow 的局部投影，避免依赖模块局部的全局类型） */
@@ -213,33 +227,69 @@ const busy = ref(false);
 
 const row = computed<CallRecordingRow | null>(() => store.current);
 
-/* ---------- 打开时把行数据同步进编辑区（同一行重复打开不丢用户未保存的修改） ---------- */
+/* ---------- 打开时取数，并把行数据同步进编辑区 ---------- */
+/**
+ * 真机缺陷修复（用户报“点复核只看到一个转圈”）：原来这个 watch 的源是
+ * `() => [props.modelValue, props.id, store.current?.id]` —— **getter 返回新数组时
+ * Vue 只能按引用比不同**，所以只要 `store.current` 一变就重跑回调；而回调里的
+ * `openDetail()` 又会写 `store.current` ⇒ 取数完成立刻再次触发取数，
+ * **无限自我循环**，detailLoading 几乎常真 ⇒ 看起来就是“只有 loading”。
+ * 改法：源只放“打开哪一行”这个原始值（openKey），取数结果不再参与触发。
+ */
+const openKey = computed(() => (props.modelValue && props.id != null ? String(props.id) : ''));
 const draftFor = ref<number | null>(null);
+
+watch(openKey, async (key, prev) => {
+  if (!key) {
+    audioEl.value?.pause?.();
+    // 关闭即释放快照：否则 current 滞留上一条，重开同一行会拿到过期快照
+    // 覆盖刚完成的转写。
+    store.closeDetail();
+    draftFor.value = null;
+    return;
+  }
+  // 同一行重开（先关后开）也要重取：key 经空串过渡过，prev 不相等就会走这里
+  if (prev && prev === key && store.current) return;
+  await loadDetail(Number(key));
+}, { immediate: true });
+
+/** 取数 + 把快照装进编辑区。失败要说得清，不能留一个空弹窗让人以为在转圈 */
+async function loadDetail(id: number): Promise<void> {
+  const res = await store.openDetail(id);
+  if (res && res.ok === false) {
+    ElMessage.error(`读取该条录音失败：${res.error || '未知原因'}`);
+    return;
+  }
+  const r = store.current;
+  if (r && r.id !== draftFor.value) {
+    draftFor.value = r.id;
+    text.value = r.asr_text ?? '';
+    originalText.value = r.asr_text ?? '';
+    note.value = r.note ?? '';
+    caseId.value = r.case_id ?? null;
+  }
+}
+
+// 弹窗开着的时候后端回推了新的转写（asr 完成/人工改过），重新装一次草稿；
+// 关键：这个 watch 不反回去取数，所以不会和上面形成长辈套子循环。
 watch(
-  () => [props.modelValue, props.id, store.current?.id] as const,
-  ([visible, id]) => {
-    if (!visible) {
-      audioEl.value?.pause?.();
-      // 关闭即释放快照：否则 current 滞留上一条，重开同一行会命中下面
-      // “current.id === id” 分支而跳过重取，拿到过期快照覆盖刚完成的转写。
-      store.closeDetail();
+  () => [store.current?.id, store.current?.asr_text, store.current?.note, store.current?.case_id] as const,
+  ([id, asr, nt, cs]) => {
+    if (id == null) return;
+    if (id !== draftFor.value) {
+      draftFor.value = id;
+      text.value = asr ?? '';
+      originalText.value = asr ?? '';
+      note.value = nt ?? '';
+      caseId.value = cs ?? null;
       return;
     }
-    // 每次打开都重新取数（不沿用上次的 current 快照）
-    if (id != null) {
-      void store.openDetail(id);
-      return;
-    }
-    const r = store.current;
-    if (r && r.id !== draftFor.value) {
-      draftFor.value = r.id;
-      text.value = r.asr_text ?? '';
-      originalText.value = r.asr_text ?? '';
-      note.value = r.note ?? '';
-      caseId.value = r.case_id ?? null;
+    // 已经在编辑这一条：只在不冲掉用户未保存修改的前提下跟新服务端值
+    if (!textDirty.value && asr != null && asr !== text.value) {
+      text.value = asr;
+      originalText.value = asr;
     }
   },
-  { immediate: true },
 );
 
 /* ---------- 左栏 ---------- */
@@ -480,6 +530,21 @@ watch(
 function close(): void {
   emit('update:modelValue', false);
 }
+/** 点气泡跳到那句话：主档与气泡用同一个时间基准（切片位置） */
+function onSeek(sec: number): void {
+  const el = audioEl.value as HTMLAudioElement | null;
+  if (!el) {
+    ElMessage.info("本条没有可播的主档（未封存或已丢弃），无法定位试听");
+    return;
+  }
+  try {
+    el.currentTime = Math.max(0, sec);
+    void el.play?.();
+  } catch {
+    /* 播放器还没就绪：忽略，用户再点一次即可 */
+  }
+}
+
 function onVisibleChange(v: boolean): void {
   if (!v) audioEl.value?.pause?.();
   emit('update:modelValue', v);
@@ -660,5 +725,23 @@ void searchCases('');
   justify-content: space-between;
   align-items: center;
   gap: 16px;
+}
+.crd-dialogue {
+  margin-bottom: 10px;
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 10px;
+  background: #fcfcfd;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+}
+.crd-edit {
+  margin-bottom: 8px;
+}
+.crd-edit > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #909399;
+  margin-bottom: 6px;
 }
 </style>

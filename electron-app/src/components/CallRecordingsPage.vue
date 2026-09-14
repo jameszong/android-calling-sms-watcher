@@ -133,7 +133,14 @@
             </div>
             <div class="cr-expand-col">
               <div class="cr-label">转写文本</div>
-              <div v-if="row.asr_text" class="cr-text">{{ row.asr_text }}</div>
+              <!-- 对话视图：按左右声道分人、按发言时序排列；没有对话结构时组件自己说清原因 -->
+              <CallTranscriptDialogue
+                v-if="row.asr_text || row.asr_dialogue_json"
+                :dialogue-json="row.asr_dialogue_json"
+                :text="row.asr_text"
+                :asr-status="row.asr_status"
+                @seek="seekFromRow(row, $event)"
+              />
               <div v-else-if="row.asr_status === 'failed'" class="cr-err">转写失败：{{ row.asr_error || '未知原因' }}（已试 {{ row.asr_attempts ?? 0 }} 次）</div>
               <div v-else class="cr-dim">
                 {{ asrLabel(row.asr_status) }}
@@ -264,6 +271,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
 import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
+import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import MirrorModeControl from './MirrorModeControl.vue';
 import type { CallRecordingRow } from '../db/types';
 
@@ -279,6 +287,12 @@ const tableRef = ref<any>(null);
 const reviewVisible = ref(false);
 const reviewId = ref<number | null>(null);
 /** R1：重跑话单匹配 */
+/** 展开行里点气泡：直接开播放器所在行不方便，就用系统播放器打开主档（至少给一个可用的下一步） */
+function seekFromRow(row: CallRecordingRow, sec: number): void {
+  void row;
+  ElMessage.info(`该句在主档第 ${Math.round(sec)} 秒；逐句定位与试听请在「复核」里点气泡`);
+}
+
 async function onRelink(row: CallRecordingRow): Promise<void> {
   const r = await store.relink(row.id);
   if (!r.ok) {

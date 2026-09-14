@@ -113,6 +113,17 @@
           <span class="crs-tip">关闭时录音仍然完整保存，只是不出文字。</span>
         </el-form-item>
 
+        <el-form-item label="对话式转写">
+          <el-switch v-model="form.asrDialogue" />
+          <div class="crs-sub">
+            开：当主档实测为「L=我方 / R=对方」时，<b>按声道、按发言片段分开逐句送转写</b>，
+            界面上就能像聊天记灵那样按时序左右分开，并可直接点气泡定位到那句话。
+            代价：ASR 接口不返时间戳，时序只能靠切片得到，所以<b>云端请求次数从每通 1 次变成发言次数</b>
+            （上限 60 次，超了自动退回整片转写），会多耗额度与时间。
+            关（或本条不是可分离双声道）：仍是现在的整片文本，列表摘要与关键词检索两种模式下都可用。
+          </div>
+        </el-form-item>
+
         <el-form-item label="API Key">
           <el-input
             v-model="apiKeyInput"
@@ -266,6 +277,7 @@ const form = reactive<CallAudioSettingsView>({
   asrModel: 'mimo-v2.5-asr',
   asrLanguage: 'zh',
   asrMaxSec: 180,
+  asrDialogue: true,
   asrConsentAt: '',
   warnOnConflict: true,
   pauseMirrorHint: true,
@@ -299,6 +311,7 @@ const KEYS = [
   'asrModel',
   'asrLanguage',
   'asrMaxSec',
+  'asrDialogue',
   'warnOnConflict',
   'uplinkMode',
   'pauseMirrorHint',

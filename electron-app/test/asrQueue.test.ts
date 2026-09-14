@@ -456,3 +456,93 @@ describe('AsrQueue', () => {
     expect(q.pending).toEqual([]);
   });
 });
+
+/* ==================== 对话式转写（分轨分句：谁在何时说了什么） ==================== */
+
+/** 4 秒立体声主档：左 120Hz 只在 0–2s 有声，右 240Hz 只在 2–4s 有声 ⇒ 两个片段 */
+function stereoMaster(): Buffer {
+  const rate = 16000;
+  const n = 4 * rate;
+  const s = new Int16Array(n * 2);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const l = t < 2 ? Math.sin((2 * Math.PI * 120 * i) / rate) * 7000 : 0;
+    const r = t >= 2 ? Math.sin((2 * Math.PI * 240 * i) / rate) * 7000 : 0;
+    s[i * 2] = Math.round(l);
+    s[i * 2 + 1] = Math.round(r);
+  }
+  return encodeWav(s, rate, 2);
+}
+
+describe('transcribeOne 对话式转写路径', () => {
+  it('coverage=stereo-self-peer + 开关开 ⇒ 按声道分片段逐句送，写 asr_dialogue_json', async () => {
+    const h = makePorts({
+      wav: stereoMaster(),
+      results: [okParsed('我方第一句', 1), okParsed('对方第一句', 1), okParsed('我方第二句', 1), okParsed('对方第二句', 1)],
+    });
+    const out = await transcribeOne(
+      row({ channels: 2, coverage: 'stereo-self-peer' }),
+      h.ports,
+    );
+    const done = h.updates.find((u) => u.patch.asr_status === 'done');
+    expect(done).toBeTruthy();
+    const dlg = JSON.parse(String(done!.patch.asr_dialogue_json));
+    expect(dlg.mode).toBe('dialogue');
+    // 每个片段都带声道归属与时间坐标（气泡视图与「点气泡定位」全靠它）
+    expect(dlg.segments.length).toBeGreaterThan(0);
+    for (const s of dlg.segments) {
+      expect([0, 1]).toContain(s.ch);
+      expect(typeof s.startSec).toBe('number');
+      expect(s.endSec).toBeGreaterThan(s.startSec);
+      expect(s.text.trim().length).toBeGreaterThan(0);
+    }
+    expect(dlg.speakers).toEqual({ left: '我方', right: '对方（对端）' });
+    // 请求次数 = 片段数（成本必须可核对）
+    expect(dlg.requests).toBe(h.specs.length);
+    expect(out.chunks).toBe(h.specs.length);
+    // asr_text 仍是可读纯文本且带抬头：列表摘要与关键词 LIKE 不受影响
+    expect(String(done!.patch.asr_text)).toMatch(/我方：|对方（对端）：/);
+  });
+
+  it('非可分离双声道 ⇒ 退回整片路径，并把原因写进 json（UI 要能回答「为什么不是气泡」）', async () => {
+    const h = makePorts({ wav: stereoMaster() });
+    await transcribeOne(row({ channels: 2, coverage: 'peer-only' }), h.ports);
+    const done = h.updates.find((u) => u.patch.asr_status === 'done')!;
+    const dlg = JSON.parse(String(done.patch.asr_dialogue_json));
+    expect(dlg.mode).toBe('mono');
+    expect(dlg.reason).toBe('not-stereo');
+    expect(h.specs.length).toBe(1); // 整片只送一次
+  });
+
+  it('设置里关掉对话式转写 ⇒ 一次都不多送，reason=disabled', async () => {
+    const h = makePorts({ wav: stereoMaster(), settings: { asrDialogue: false } });
+    await transcribeOne(row({ channels: 2, coverage: 'stereo-self-peer' }), h.ports);
+    const done = h.updates.find((u) => u.patch.asr_status === 'done')!;
+    expect(JSON.parse(String(done.patch.asr_dialogue_json)).reason).toBe('disabled');
+    expect(h.specs.length).toBe(1);
+  });
+
+  it('片段中途失败 ⇒ 整条按失败处理，绝不留下半截对话结构', async () => {
+    const h = makePorts({
+      wav: stereoMaster(),
+      results: [
+        okParsed('第一句'),
+        { ok: false, error: 'bad request', retryable: false } as AsrParsed,
+      ],
+    });
+    const out = await transcribeOne(row({ channels: 2, coverage: 'stereo-self-peer' }), h.ports);
+    expect(out.ok).toBe(false);
+    const failed = h.updates.find((u) => u.patch.asr_status === 'failed')!;
+    expect(String(failed.patch.asr_error)).toContain('片段');
+    // 失败时 json 只记降级标记，不含任何片段：宁缺勿半
+    expect(JSON.parse(String(failed.patch.asr_dialogue_json))).toEqual({ mode: 'mono', reason: 'asr-failed' });
+    expect(h.updates.some((u) => Array.isArray(u.patch.asr_dialogue_json))).toBe(false);
+  });
+
+  it('门禁未过仍然一次都不发（对话路径不得绕过三重门禁）', async () => {
+    const h = makePorts({ wav: stereoMaster(), settings: { asrApiKey: '' } });
+    const out = await transcribeOne(row({ channels: 2, coverage: 'stereo-self-peer' }), h.ports);
+    expect(out.ok).toBe(false);
+    expect(h.specs).toHaveLength(0);
+  });
+});

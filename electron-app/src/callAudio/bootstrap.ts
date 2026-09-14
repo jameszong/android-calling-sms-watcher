@@ -174,7 +174,22 @@ function buildAsrQueue(): AsrQueue {
     loadJob: (id) => {
       const r = getCallRecording(id);
       if (!r) return null;
-      return { id: r.id, master_path: r.master_path, asr_attempts: r.asr_attempts, status: r.status };
+      // 对话式转写的准入判断需要 coverage（不能只看声道数：旧双路件也是 2 声道，
+      // 但两轨时间轴没对齐，拿它做气泡就是造“谁在何时说了什么”的假话）
+      let coverage: string | null = null;
+      try {
+        coverage = r.integrity_json ? (JSON.parse(r.integrity_json).coverage ?? null) : null;
+      } catch {
+        coverage = null;
+      }
+      return {
+        id: r.id,
+        master_path: r.master_path,
+        asr_attempts: r.asr_attempts,
+        status: r.status,
+        channels: r.channels,
+        coverage,
+      };
     },
     requeueStale: (maxAgeMs) => requeueStaleAsr(maxAgeMs),
     hasDeferred: () => hasDeferredAsr(),

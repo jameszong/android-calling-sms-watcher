@@ -975,6 +975,84 @@ export function base64Length(byteLength: number): number {
   return Math.ceil(byteLength / 3) * 4;
 }
 
+/* ==================== 发声片段切分（对话式转写的切片依据） ==================== */
+
+export interface VoicedRunOpts {
+  /** 帧长 ms，默认 100 */
+  frameMs?: number;
+  /** 判定有声的帧 RMS 阈值（与声道分析同一个噪声地板常量） */
+  floorRms?: number;
+  /** 短于这么长的片段丢弃（秒）：低于 0.3s 基本只有“喂/吹”声，ASR 也不稳 */
+  minSec?: number;
+  /** 间隔小于此值的相邻片段合并（秒）：一句话里的微停不应拆成两句 */
+  mergeGapSec?: number;
+  /** 片段两头各延长的缓冲（秒）：句首句尾弱音容易被帧阈值切掉 */
+  padSec?: number;
+}
+
+export interface VoicedRun { startSec: number; endSec: number }
+
+/**
+ * 按帧能量把一条单声道数据切成“有人在说话”的片段。
+ *
+ * 为什么需要：MiMo ASR **不返时间戳**（只有 content 文本），“谁先说、说了多久”
+ * 只能由切片位置定：一片 = 一个时间坐标。所以切分必须在送 ASR 前做，
+ * 而不能指望从结果里反推。本函数零 IO、纯计算，可直接单测。
+ */
+export function splitVoicedRuns(samples: Int16Array, sampleRate: number, opts: VoicedRunOpts = {}): VoicedRun[] {
+  const frameMs = opts.frameMs ?? 100;
+  const floor = opts.floorRms ?? VOICE_FLOOR_RMS;
+  const minSec = opts.minSec ?? 0.3;
+  const mergeGap = opts.mergeGapSec ?? 0.45;
+  const pad = opts.padSec ?? 0.12;
+  const frame = Math.max(16, Math.round((sampleRate * frameMs) / 1000));
+  const nFrames = Math.floor(samples.length / frame);
+  const totalSec = samples.length / sampleRate;
+  /**
+   * 一个帧 = `frameMs` 毫秒 ⇒ 帧下标转秒要乘 `frameMs/1000`。
+   * 写成 `sampleRate / frameMs`（=160）会把时间轴压短 16 倍：314 帧的 31.4 秒
+   * 会变成“2 秒里两段”，气泴时间全错。用真机主档算出来的（X:\电话录音 08:29 那通）。
+   */
+  const secPerFrame = frameMs / 1000;
+  const runs: VoicedRun[] = [];
+  let start = -1;
+  for (let f = 0; f < nFrames; f++) {
+    let e = 0;
+    for (let i = 0; i < frame; i++) {
+      const v = samples[f * frame + i];
+      e += v * v;
+    }
+    const on = Math.sqrt(e / frame) > floor;
+    if (on && start < 0) start = f;
+    if ((!on || f === nFrames - 1) && start >= 0) {
+      const end = f;
+      const s0 = Math.max(0, start * secPerFrame - pad);
+      const s1 = Math.min(totalSec, (end + 1) * secPerFrame + pad);
+      const last = runs[runs.length - 1];
+      if (last && s0 - last.endSec <= mergeGap) {
+        last.endSec = s1;
+      } else {
+        runs.push({ startSec: s0, endSec: s1 });
+      }
+      start = -1;
+    }
+  }
+  return runs.filter((r) => r.endSec - r.startSec >= minSec);
+}
+
+/**
+ * 从（可能是立体声的）WAV 里取**单声道**的某一段时间，产出独立可送的 16bit WAV。
+ * 对话式转写就靠它逐句送：不用先拆文件再切时间，也不得把另一声道的内容送进去
+ * （混音后两个声道的语音会互相干扰，ASR 会把两边的字捣成一团）。
+ */
+export function channelSliceWav(buf: Buffer, ch: 0 | 1, startSec: number, endSec: number, targetRate?: number): Buffer {
+  const { channels, sampleRate } = rawToChannelsAtRate(buf, targetRate ?? 16000);
+  const src = channels[ch] ?? channels[0];
+  const from = Math.max(0, Math.floor(startSec * sampleRate));
+  const to = Math.min(src.length, Math.max(from + 1, Math.floor(endSec * sampleRate)));
+  return encodeWav(src.subarray(from, to), sampleRate, 1);
+}
+
 export interface ChunkPlan {
   startSec: number;
   endSec: number;

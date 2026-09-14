@@ -11,7 +11,11 @@
  */
 import fs from 'node:fs';
 import { openDb, type DB } from './connection';
-import { CREATE_CALL_RECORDINGS_INDEXES, CREATE_CALL_RECORDINGS_TABLE } from './schema';
+import {
+  CALL_RECORDINGS_ADD_COLUMNS,
+  CREATE_CALL_RECORDINGS_INDEXES,
+  CREATE_CALL_RECORDINGS_TABLE,
+} from './schema';
 import type {
   AsrStatus,
   CallAudioSettings,
@@ -29,9 +33,22 @@ export function callRecordingDdl(): string[] {
   return [CREATE_CALL_RECORDINGS_TABLE, ...CREATE_CALL_RECORDINGS_INDEXES];
 }
 
-/** 幂等建表（测试里直接对临时库调用） */
+/**
+ * 幂等建表 + 存库补列（测试里直接对临时库调用）。
+ * 老库上 CREATE TABLE IF NOT EXISTS 不会加新列，所以新列必须另走 ALTER；
+ * 与 database.js 对 court_documents 的做法一致：只吞 duplicate column，
+ * 其余错误（SQLITE_BUSY/磁盘满）必须冒出来，否则就静默进入半迁移状态。
+ */
 export function ensureCallRecordingSchema(db: DB): void {
   for (const sql of callRecordingDdl()) db.exec(sql);
+  for (const colDef of CALL_RECORDINGS_ADD_COLUMNS) {
+    try {
+      db.exec(`ALTER TABLE call_recordings ADD COLUMN ${colDef}`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!/duplicate column name|already exists/i.test(msg)) throw e;
+    }
+  }
 }
 
 /** 与 database.js 的 getDb() 行为一致：每次操作独立连接 */
@@ -372,6 +389,8 @@ export interface AsrPatch {
   asr_next_retry_ms?: number | null;
   asr_requested_at?: number | null;
   asr_completed_at?: number | null;
+  /** 对话式转写结果（JSON 串）；null = 清空（重新转写时先清，避免旧的对话结构挂着新文本） */
+  asr_dialogue_json?: string | null;
   integrity?: CallRecordingIntegrity | null;
 }
 
@@ -389,6 +408,7 @@ const ASR_COLUMNS = [
   'asr_next_retry_ms',
   'asr_requested_at',
   'asr_completed_at',
+  'asr_dialogue_json',
 ] as const;
 
 /** 局部更新 ASR 字段；只写传入的列，未传的保持原值 */
@@ -950,6 +970,9 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
      */
     asrMaxSec: Number.isFinite(s.asrMaxSec) ? Math.min(200, Math.max(10, Number(s.asrMaxSec))) : 180,
     asrConsentAt: s.asrConsentAt || '',
+    // 对话式转写默认开：只有“实测可分离双声道”的行才会真走分轨（见 planDialogue），
+    // 所以默认开不会给普通件增加请求；关掉它只影响文字形态，不影响录音本身。
+    asrDialogue: s.asrDialogue ?? true,
     warnOnConflict: s.warnOnConflict ?? true,
     pauseMirrorHint: s.pauseMirrorHint ?? true,
     // 默认不采我方：本机实测 MIC 并发被系统静音，双路混音只会多出一条死轨
@@ -983,7 +1006,7 @@ export function normalizeUplinkMode(v: unknown): 'off' | 'mic-fallback' {
  */
 export const SETTINGS_PREFIX = 'callAudio.';
 
-const SETTINGS_BOOL_KEYS = ['enabled', 'asrEnabled', 'warnOnConflict', 'pauseMirrorHint'] as const;
+const SETTINGS_BOOL_KEYS = ['enabled', 'asrEnabled', 'warnOnConflict', 'pauseMirrorHint', 'asrDialogue'] as const;
 const SETTINGS_NUM_KEYS = ['rawKeepDays', 'asrMaxSec'] as const;
 const SETTINGS_STR_KEYS = [
   'source',
@@ -1053,6 +1076,7 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
     asrLanguage: cfg.asrLanguage,
     asrMaxSec: cfg.asrMaxSec,
     asrConsentAt: cfg.asrConsentAt,
+    asrDialogue: cfg.asrDialogue,
     warnOnConflict: cfg.warnOnConflict,
     pauseMirrorHint: cfg.pauseMirrorHint,
     uplinkMode: cfg.uplinkMode,

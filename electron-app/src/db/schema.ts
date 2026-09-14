@@ -123,6 +123,13 @@ export const CREATE_CALL_RECORDINGS_TABLE = `
       asr_next_retry_ms INTEGER,
       asr_requested_at INTEGER,
       asr_completed_at INTEGER,
+      /*
+       * 对话式转写（分轨分句）结果 JSON：{mode,speakers,segments[{ch,startSec,endSec,text}],
+       * requests,droppedEmpty} 或降级时的 {mode:'mono',reason}。
+       * 为什么单独一列而不是塑进 asr_text：asr_text 要保持可读纯文本（列表摘要与 LIKE 检索依旧可用），
+       * 而气泡需要的“谁在何时说的”无法从纯文本反推（ASR 接口不返时间戳）。
+       */
+      asr_dialogue_json TEXT,
       keep_decision INTEGER,
       case_id INTEGER REFERENCES cases(id),
       note TEXT,
@@ -137,6 +144,14 @@ export const CREATE_CALL_RECORDINGS_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_cr_asr ON call_recordings(asr_status, asr_next_retry_ms)`,
   `CREATE INDEX IF NOT EXISTS idx_cr_case ON call_recordings(case_id)`,
   `CREATE INDEX IF NOT EXISTS idx_cr_call ON call_recordings(call_id)`,
+];
+
+/**
+ * 存库补列（幂等 ALTER）：老库上 `CREATE TABLE IF NOT EXISTS` 不会加新列，
+ * 所以新列必须另走 ALTER + 吐 duplicate。与 database.js 里 court_documents 的做法一致。
+ */
+export const CALL_RECORDINGS_ADD_COLUMNS: string[] = [
+  'asr_dialogue_json TEXT',
 ];
 
 /** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */

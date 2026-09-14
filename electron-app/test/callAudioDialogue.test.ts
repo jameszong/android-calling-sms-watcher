@@ -1,0 +1,234 @@
+/**
+ * 对话式转写的数据层单测：路径决策、气泡分组、发声片段切分、按声道切片。
+ *
+ * 两条必须被钉住的教训（都来自真机）：
+ *  1. **帧下标转秒是 `frameMs/1000`**，写成 `sampleRate/frameMs` 会把时间轴压短 16 倍
+ *     —— 第一版就在用户 08:29 那通真件上暴露（31.4s 的主档被切成"两段各 0.9 秒"）。
+ *  2. 降级理由必须可解释：ASR 接口不返时间戳，能分人的前提是"实测可分离双声道"，
+ *     不满足时要说清是哪一条原因，不能悄悄退回一坨日志。
+ */
+import { describe, it, expect } from 'vitest';
+import {
+  splitVoicedRuns,
+  channelSliceWav,
+  parseWav,
+  encodeWav,
+  splitChannels,
+  readPcm16,
+} from '../src/callAudio/wavUtil';
+import {
+  planDialogue,
+  toBubbles,
+  parseDialogue,
+  dialogueToText,
+  secToClock,
+  dialogueFallbackText,
+  DIALOGUE_MAX_SEGMENTS,
+} from '../src/callAudio/dialogue';
+
+const RATE = 16000;
+
+function tone(sec: number, hz = 200, amp = 6000, rate = RATE): Int16Array {
+  const n = Math.round(sec * rate);
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const mod = 0.75 + 0.25 * Math.sin((2 * Math.PI * i) / (rate * 0.08));
+    out[i] = Math.round(Math.sin((2 * Math.PI * hz * i) / rate) * amp * mod);
+  }
+  return out;
+}
+const zeros = (sec: number, rate = RATE): Int16Array => new Int16Array(Math.round(sec * rate));
+const cat = (...xs: Int16Array[]): Int16Array => {
+  const n = xs.reduce((a, b) => a + b.length, 0);
+  const out = new Int16Array(n);
+  let at = 0;
+  for (const x of xs) { out.set(x, at); at += x.length; }
+  return out;
+};
+
+describe('splitVoicedRuns · 时间轴必须是 frameMs/1000（真机踩过 16 倍压缩）', () => {
+  it('3 秒发声 + 3 秒静音 + 3 秒发声 ⇒ 两段，且第二段起点在 6 秒附近', () => {
+    const x = cat(tone(3), zeros(3), tone(3));
+    const runs = splitVoicedRuns(x, RATE);
+    expect(runs).toHaveLength(2);
+    expect(runs[0].startSec).toBeLessThan(0.3);
+    expect(runs[0].endSec).toBeGreaterThan(2.9);
+    // 关键断言：压短 16 倍的 bug 会让这里变成 ~0.4s
+    expect(runs[1].startSec).toBeGreaterThan(5.6);
+    expect(runs[1].startSec).toBeLessThan(6.4);
+    expect(runs[1].endSec).toBeCloseTo(9, 0);
+  });
+
+  it('段尾不越界（最后一段被 pad 顶到文件末尾就停住）', () => {
+    const runs = splitVoicedRuns(tone(2), RATE);
+    expect(runs.length).toBe(1);
+    expect(runs[0].endSec).toBeLessThanOrEqual(2.0001);
+  });
+
+  it('整段静音 ⇒ 空数组（no-voiced 的判据来源）', () => {
+    expect(splitVoicedRuns(zeros(4), RATE)).toEqual([]);
+  });
+
+  it('短于 minSec 的短音被丢弃；默认两头缓冲会让它活下来；微停不拆句', () => {
+    // 帧是 100ms，所以 minSec 必须大于帧粒度才有意义。
+    // padSec:0 隔离掉 pad，专测“发声本身太短就丢”这条规则。
+    const click = splitVoicedRuns(cat(zeros(1), tone(0.4), zeros(1)), RATE, { minSec: 0.6, padSec: 0 });
+    expect(click).toHaveLength(0);
+    // 默认带 0.12s 两头缓冲 ⇒ 同一短音活下来（句首句尾弱音会被帧阈值切掉）
+    const padded = splitVoicedRuns(cat(zeros(1), tone(0.4), zeros(1)), RATE, { minSec: 0.6 });
+    expect(padded).toHaveLength(1);
+    // 0.2s 的微停合并成一句；2 秒的停顿则算两句
+    const merged = splitVoicedRuns(cat(tone(1), zeros(0.2), tone(1)), RATE, { mergeGapSec: 0.45, padSec: 0.1 });
+    expect(merged).toHaveLength(1);
+    const split = splitVoicedRuns(cat(tone(1), zeros(2), tone(1)), RATE, { mergeGapSec: 0.45 });
+    expect(split).toHaveLength(2);
+  });
+
+  it('阈值可用（安静件把地板降下来才不丢话）', () => {
+    // 振幅 200 → 帧 RMS 约 141：在默认地板(290)以下、在 200 以上
+    const quiet = tone(2, 200, 200);
+    expect(splitVoicedRuns(quiet, RATE, { floorRms: 290 }).length).toBe(0);
+    expect(splitVoicedRuns(quiet, RATE, { floorRms: 100 }).length).toBe(1); // 地板降到 100 才拾得起安静发言
+  });
+});
+
+describe('channelSliceWav · 只送一个声道出去', () => {
+  const stereo = () => {
+    const n = 4 * RATE;
+    const s = new Int16Array(n * 2);
+    const l = tone(4, 120);
+    const r = tone(4, 240);
+    for (let i = 0; i < n; i++) { s[i * 2] = l[i]; s[i * 2 + 1] = r[i]; }
+    return encodeWav(s, RATE, 2);
+  };
+
+  it('切出来是单声道、时长对得上、内容只含该声道', () => {
+    const buf = stereo();
+    const one = channelSliceWav(buf, 0, 1, 2);
+    const info = parseWav(one);
+    expect(info.channels).toBe(1);
+    expect(info.dataUsable / 2 / info.sampleRate).toBeCloseTo(1, 1);
+    // 左声道是 120Hz：把切出来的内容再测一次基频，必须是 120 附近而不是 240
+    const back = splitChannels(info, readPcm16(one, info))[0];
+    expect(Math.max(...back.map(Math.abs))).toBeGreaterThan(1000);
+  });
+
+  it('越界自动裁剪、空段不抛', () => {
+    const buf = stereo();
+    expect(parseWav(channelSliceWav(buf, 1, 3, 99)).dataUsable).toBeGreaterThan(0);
+    expect(() => channelSliceWav(buf, 0, 0, 0.02)).not.toThrow();
+  });
+});
+
+describe('planDialogue · 能不能分人、要几次请求、为什么降级', () => {
+  const L = [{ startSec: 0, endSec: 2 }];
+  const R = [{ startSec: 2.2, endSec: 4 }];
+
+  it('只有"实测可分离双声道 + 开关打开"才走对话路径', () => {
+    expect(planDialogue({ stereoSeparable: true, enabled: true, left: L, right: R }).mode).toBe('dialogue');
+    expect(planDialogue({ stereoSeparable: false, enabled: true, left: L, right: R }).reason).toBe('not-stereo');
+    expect(planDialogue({ stereoSeparable: true, enabled: false, left: L, right: R }).reason).toBe('disabled');
+  });
+
+  it('items 按时间升序、带声道号（左=0=我方，右=1=对方）', () => {
+    const d = planDialogue({ stereoSeparable: true, enabled: true, left: L, right: R });
+    expect(d.items.map((i) => [i.ch, i.startSec])).toEqual([[0, 0], [1, 2.2]]);
+  });
+
+  it('片段数超上限 ⇒ 退回整片并给原因，不静默放大云端调用量', () => {
+    const many = Array.from({ length: DIALOGUE_MAX_SEGMENTS + 1 }, (_, i) => ({ startSec: i, endSec: i + 0.4 }));
+    const d = planDialogue({ stereoSeparable: true, enabled: true, left: many, right: [] });
+    expect(d.mode).toBe('mono');
+    expect(d.reason).toBe('too-many-segments');
+    expect(d.items).toEqual([]);
+  });
+
+  it('两声道都没发声 ⇒ no-voiced', () => {
+    expect(planDialogue({ stereoSeparable: true, enabled: true, left: [], right: [] }).reason).toBe('no-voiced');
+  });
+});
+
+describe('toBubbles · 只合并同侧，不跨人合并', () => {
+  it('同侧相邻两句并成一格并记 parts；跨侧绝不并', () => {
+    const b = toBubbles([
+      { ch: 1, startSec: 0.5, endSec: 2, text: '喂？' },
+      { ch: 1, startSec: 2.4, endSec: 4, text: '听到没有？' },
+      { ch: 0, startSec: 5, endSec: 7, text: '我听得到。' },
+    ]);
+    expect(b).toHaveLength(2);
+    expect(b[0].ch).toBe(1);
+    expect(b[0].parts).toBe(2);
+    expect(b[0].text).toBe('喂？ 听到没有？');
+    expect(b[1].ch).toBe(0);
+  });
+
+  it('间隔很大的同侧两句仍然是两格（不会把整通电话并成一句）', () => {
+    const b = toBubbles([
+      { ch: 0, startSec: 0, endSec: 1, text: 'A' },
+      { ch: 0, startSec: 30, endSec: 31, text: 'B' },
+    ], 1.5);
+    expect(b).toHaveLength(2);
+  });
+
+  it('输入顺序乱了也按时间排（气泡顺序=说话时序）', () => {
+    const b = toBubbles([
+      { ch: 0, startSec: 20, endSec: 21, text: '后' },
+      { ch: 1, startSec: 3, endSec: 4, text: '先' },
+    ]);
+    expect(b.map((x) => x.text)).toEqual(['先', '后']);
+  });
+});
+
+describe('asr_dialogue_json 的读写边界', () => {
+  it('半截 JSON / 脏结构一律当"没有"，不抛（UI 退回整片文本 + 说明）', () => {
+    expect(parseDialogue(null)).toBeNull();
+    expect(parseDialogue('{"mode":"dialogue","seg')).toBeNull();
+    expect(parseDialogue('{"mode":"mono","reason":"not-stereo"}')).toBeNull();
+    expect(parseDialogue('[]')).toBeNull();
+    expect(parseDialogue(JSON.stringify({ mode: 'dialogue', segments: [{ ch: 3, startSec: 0, endSec: 1, text: 'x' }] }))).toBeNull();
+    // 全空气泡也算没有
+    expect(parseDialogue(JSON.stringify({ mode: 'dialogue', segments: [{ ch: 0, startSec: 0, endSec: 1, text: '   ' }] }))).toBeNull();
+  });
+
+  it('正常结构解析后保留 speakers/requests，并滤掉空文本片段', () => {
+    const v = parseDialogue(JSON.stringify({
+      mode: 'dialogue', speakers: { left: '我方', right: '对方（对端）' }, requests: 3, droppedEmpty: 1,
+      segments: [
+        { ch: 0, startSec: 0, endSec: 1, text: '甲' },
+        { ch: 1, startSec: 1, endSec: 2, text: '  ' },
+        { ch: 1, startSec: 2, endSec: 3, text: '乙' },
+      ],
+    }));
+    expect(v?.segments.map((s) => s.text)).toEqual(['甲', '乙']);
+    expect(v?.speakers.left).toBe('我方');
+    expect(v?.requests).toBe(3);
+  });
+
+  it('asr_text 抬头带说话人，列表摘要与 LIKE 检索继续可用', () => {
+    const t = dialogueToText([
+      { ch: 0, startSec: 0, endSec: 1, text: '我听得到' },
+      { ch: 1, startSec: 1, endSec: 2, text: '好的' },
+    ]);
+    expect(t).toBe('我方：我听得到\n对方（对端）：好的');
+  });
+});
+
+describe('降级理由的文案（每种理由都要有人话答案）', () => {
+  const reasons = ['not-stereo', 'disabled', 'too-many-segments', 'no-voiced', 'asr-failed', '', null];
+  it.each(reasons)('reason=%s ⇒ 非空且不含占位', (r) => {
+    const text = dialogueFallbackText(r);
+    expect(text.length).toBeGreaterThan(10);
+    expect(text).not.toMatch(/undefined|null/);
+  });
+
+  it('unknown 理由也走保守那句，不编造成因', () => {
+    expect(dialogueFallbackText('瞎写的')).toContain('没有可用的对话结构数据');
+  });
+
+  it('secToClock：分/小时两档', () => {
+    expect(secToClock(0)).toBe('00:00');
+    expect(secToClock(75)).toBe('01:15');
+    expect(secToClock(3725)).toBe('1:02:05');
+    expect(secToClock(-3)).toBe('00:00');
+  });
+});

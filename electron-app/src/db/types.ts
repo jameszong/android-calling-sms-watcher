@@ -210,6 +210,11 @@ export interface CallRecordingRow {
   integrity_json: string | null;
   asr_status: AsrStatus;
   asr_text: string | null;
+  /**
+   * 对话式转写 JSON（见 src/callAudio/dialogue.ts 的 DialogueTranscript）。
+   * null = 没走过分轨路径；ASR 接口不返时间戳，所以气泡结构只能单独存。
+   */
+  asr_dialogue_json: string | null;
   asr_error: string | null;
   asr_provider: string | null;
   asr_model: string | null;
@@ -232,6 +237,12 @@ export interface CallRecordingRow {
 
 /** integrity_json 的结构（写入时序列化为 JSON 字符串） */
 export interface CallRecordingIntegrity {
+  /** 对话式转写：成功的发言片段数（分轨分句路径才写） */
+  dialogueSegments?: number;
+  /** 对话式转写：ASR 返回空而丢弃的片段数（静音/噪声段） */
+  dialogueDroppedEmpty?: number;
+  /** 对话式转写在第几个片段上失败（失败时整条按失败/重试处理，不写半截对话） */
+  dialogueFailedAt?: number;
   /** 启动采集时检测到其他 scrcpy 会话，并发捕获策略可能把音频静音 */
   conflictSuspect?: boolean;
   /**
@@ -383,6 +394,13 @@ export interface CallAudioSettings {
   asrLanguage: 'auto' | 'zh' | 'en';
   asrMaxSec: number;
   asrConsentAt: string;
+  /**
+   * 对话式转写（默认开）：主档实测为「L=我方/R=对方」时，按声道 + 按发声片段分别送 ASR，
+   * 界面才能做「谁在何时说了什么」的气泡视图（ASR 接口不返时间戳，坐标只能靠切片）。
+   * 代价是**云端请求数从 1 次变成本通发言次数**（上限 60，超了自动退回整片），会多花额度与时间。
+   * 关掉它只影响文字形态，不影响录音本身。
+   */
+  asrDialogue: boolean;
   warnOnConflict: boolean;
   pauseMirrorHint: boolean;
   /**
