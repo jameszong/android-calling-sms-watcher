@@ -1,0 +1,151 @@
+/**
+ * 设备折叠 UI 的文案/徽标口径（T4）。
+ *
+ * 唯一事实源（CLAUDE.md 第 4 节）：DeviceListPanel / store 只转发，
+ * 任何“类型 → 中文文案/标签类型”的判定都必须放这里，配表驱动测试。
+ * 零依赖：不 import electron / vue / adb，可在纯 Node 单测中运行。
+ */
+import type { DevicePendingReason, TransportSummary } from './transportRegistry';
+import type { IdentityConfidence, TransportKind } from './identity';
+import type { RoutePreference } from './deviceRepository';
+
+/** 通道类型 → 中文短标签（徽标文字） */
+export function transportKindLabel(kind: TransportKind | 'unknown'): string {
+  switch (kind) {
+    case 'usb':
+      return 'USB';
+    case 'wifi-mdns':
+      return '无线 mDNS';
+    case 'wifi-ip':
+      return '无线 IP';
+    default:
+      return '未知通道';
+  }
+}
+
+/**
+ * 通道状态 → Element Plus tag type（active 高亮由组件按 serial 比较，
+ * 这里只管通道自身的 state 底色）。
+ */
+export function transportStateTagType(
+  state: TransportSummary['state'],
+): 'success' | 'info' | 'warning' | 'danger' {
+  switch (state) {
+    case 'online':
+      return 'success';
+    case 'pending':
+      return 'warning';
+    default:
+      return 'info';
+  }
+}
+
+export function transportStateLabel(state: TransportSummary['state']): string {
+  switch (state) {
+    case 'online':
+      return '在线';
+    case 'pending':
+      return '待授权';
+    default:
+      return '离线';
+  }
+}
+
+/** 身份置信度 → 中文徽标文案；null（指纹尚未落定的已知设备）返回 null，UI 不显示徽标 */
+export function confidenceLabel(confidence: IdentityConfidence | null): string | null {
+  switch (confidence) {
+    case 'high':
+      return '身份明确';
+    case 'medium':
+      return '身份推定';
+    case 'conflict':
+      return '身份冲突';
+    default:
+      return null;
+  }
+}
+
+export function confidenceTagType(
+  confidence: IdentityConfidence | null,
+): 'success' | 'warning' | 'danger' | 'info' {
+  switch (confidence) {
+    case 'high':
+      return 'success';
+    case 'medium':
+      return 'warning';
+    case 'conflict':
+      return 'danger';
+    default:
+      return 'info';
+  }
+}
+
+/** pending 原因 → 灰显区提示文案 */
+export function pendingReasonLabel(reason: DevicePendingReason): string {
+  switch (reason) {
+    case 'unauthorized':
+      return '请在手机上允许 USB/无线调试';
+    case 'identity-conflict':
+      return '设备指纹自相冲突（序列号不一致），暂不归属，请核对';
+    case 'resolving':
+      return '正在识别设备…';
+    default:
+      return '设备待处理';
+  }
+}
+
+/** 选路偏好 → 中文标签 + 提交值（route_preference 列） */
+export interface RoutePreferenceOption {
+  value: RoutePreference;
+  label: string;
+}
+
+export const ROUTE_PREFERENCE_OPTIONS: readonly RoutePreferenceOption[] = [
+  { value: 'usb-first', label: 'USB 优先' },
+  { value: 'usb-only', label: '仅 USB' },
+  { value: 'wireless-only', label: '仅无线' },
+];
+
+export function routePreferenceLabel(preference: RoutePreference): string {
+  return ROUTE_PREFERENCE_OPTIONS.find((o) => o.value === preference)?.label ?? preference;
+}
+
+/**
+ * 没有 display_name 时的 canonical 短显（任务书 T4）：
+ *  - android:<serial> → serial（硬件序列号本身已可读，不再带前缀噪声）；
+ *  - anon:<hash>     → 未识别设备 <hash 前 8 位>；
+ *  - 其余原样返回。
+ * 空串/异常输入兜底为“未命名设备”。
+ */
+export function shortCanonicalLabel(canonicalId: string | null | undefined): string {
+  const id = (canonicalId || '').trim();
+  if (!id) return '未命名设备';
+  if (id.startsWith('android:')) return id.slice('android:'.length) || '未命名设备';
+  if (id.startsWith('anon:')) {
+    const hash = id.slice('anon:'.length);
+    return hash ? `未识别设备 ${hash.slice(0, 8)}` : '未识别设备';
+  }
+  return id;
+}
+
+/**
+ * ISO 时间串 → 中文相对时间（last_seen 展示用，纯函数、可注入 now 测试）。
+ * 无法解析/空值返回 ''（组件显示 “-”）。
+ */
+export function formatRelativeSeenAt(iso: string | null, nowMs: number = Date.now()): string {
+  if (!iso) return '';
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return '';
+  const diffMs = nowMs - t;
+  if (diffMs < 0) return '刚刚';
+  const sec = Math.floor(diffMs / 1000);
+  if (sec < 60) return '刚刚';
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} 分钟前`;
+  const hour = Math.floor(min / 60);
+  if (hour < 24) return `${hour} 小时前`;
+  const day = Math.floor(hour / 24);
+  if (day < 30) return `${day} 天前`;
+  // 超出相对口径，退回日期，避免“300 天前”这类不直观输出
+  return iso.slice(0, 10);
+}

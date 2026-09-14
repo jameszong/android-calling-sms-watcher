@@ -10,6 +10,18 @@ import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings
 import { decorateDocRow } from './db/documentService';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
+// 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
+import {
+  initRegistryHost,
+  bindRendererEmitter,
+  shutdownRegistryHost,
+  getPhysicalDevices,
+  refreshDevices,
+  setRoutePreference as setDeviceRoutePreference,
+  resolveActiveTransport,
+  isKnownCanonicalId,
+} from './deviceIdentity/registryHost';
+
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
   callAudioState, callAudioList, callAudioGet, callAudioConfirm, callAudioAssignCase,
@@ -96,6 +108,13 @@ const createWindow = () => {
     mainWindow = null;
   });
 
+  // T4：registry 事件经 webContents 转发渲染层（窗口重建后重新绑定）
+  bindRendererEmitter((channel, payload) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(channel, payload);
+    }
+  });
+
   // The window can be hidden in the tray for a long time. Notify the renderer
   // every time it is shown so dashboard data is refreshed from the database.
   mainWindow.on('show', () => {
@@ -173,6 +192,8 @@ async function getNtpTime() {
 
 app.whenReady().then(() => {
   initDb();
+  // T4（D6）：app ready 后启动身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring
+  initRegistryHost();
   createWindow();
   createTray();
 
@@ -259,6 +280,7 @@ app.on('before-quit', async (e) => {
   e.preventDefault();
   quitCleanupDone = true;
   monitorManager.stopAll();
+  shutdownRegistryHost();
   // 通话录音：未 finalize 的 WAV 会让播放器「不报错也不发声」，退出前必须收尾
   //（见 docs/通话录音实测记录-2026-09-11.md §6）。最多等 8s，不拖慢退出。
   try {
@@ -308,8 +330,40 @@ ipcMain.handle('getDevicePhoneNumber', async (_event, serial) => {
   return await getDevicePhoneNumber(serial);
 });
 
+// T4 设备身份归一 IPC（与旧 getDevices/监控 IPC 共存，D4 旧 IPC 保留）。
+// 一律返回结构化结果，读库异常由 registryHost 兜底为 { ok:false,error }，不向渲染层抛。
+ipcMain.handle('device:list', async () => {
+  return getPhysicalDevices();
+});
+
+ipcMain.handle('device:refresh', async () => {
+  return await refreshDevices();
+});
+
+const ROUTE_PREFERENCES = new Set(['usb-first', 'usb-only', 'wireless-only']);
+ipcMain.handle('device:setRoutePreference', async (_event, canonicalId, preference) => {
+  if (!canonicalId || typeof canonicalId !== 'string') {
+    return { ok: false, error: 'canonicalId 不能为空' };
+  }
+  if (!ROUTE_PREFERENCES.has(preference)) {
+    return { ok: false, error: `非法选路偏好: ${String(preference)}` };
+  }
+  return setDeviceRoutePreference(canonicalId, preference);
+});
+
 // IPC Handlers for device monitoring
-ipcMain.handle('startMonitoring', async (_event, serial) => {
+ipcMain.handle('startMonitoring', async (_event, target) => {
+  // T4（M1 适配）：新 UI 传 canonical id → 只允许对该在线设备的 active transport
+  // 启动旧 DeviceMonitor（其内部仍吃裸 serial，T5 再改造）；旧 UI 传裸 serial
+  // 维持旧行为，保证现有页面不受损。
+  let serial = target;
+  if (isKnownCanonicalId(target)) {
+    const active = resolveActiveTransport(target);
+    if (!active) {
+      return { success: false, error: '设备当前不在线或无可用通道，无法启动监控' };
+    }
+    serial = active;
+  }
   monitorManager.startDevice(serial);
   // 通话录音：接入即纳入轮询；本机号码拿不到不影响录音
   try {

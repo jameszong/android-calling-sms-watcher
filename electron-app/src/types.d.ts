@@ -2,6 +2,13 @@
 // 2026-09 评审发现手抄副本已漂移（bridge 侧曾声明运行时不存在的 storage.bytes/files、
 // asr_attempts 可空性不一致）。要改这些形状请改 src/db/types.ts，不要在这里加第二份。
 import type {
+  PhysicalDeviceView as DiPhysicalDeviceView,
+  PendingTransportView as DiPendingTransportView,
+  TickResult as DiTickResult,
+  RegistryEvent as DiRegistryEvent,
+} from './deviceIdentity/transportRegistry';
+import type { RoutePreference as DiRoutePreference } from './deviceIdentity/deviceRepository';
+import type {
   CallRecordingRow as DbCallRecordingRow,
   CallRecordingStats as DbCallRecordingStats,
   StorageStats as DbStorageStats,
@@ -15,7 +22,8 @@ interface ElectronAPI {
   pairDevice: (ip: string, port: number, code: string) => Promise<{ success: boolean; output: string }>;
   disconnectDevice: (target: string) => Promise<{ success: boolean; output: string }>;
   getDevicePhoneNumber: (serial: string) => Promise<string>;
-  startMonitoring: (serial: string) => Promise<{ success: boolean }>;
+  /** T4：可传 canonical id（主进程适配为 active transport）或旧裸 serial；离线拒绝时 success:false */
+  startMonitoring: (serial: string) => Promise<{ success: boolean; error?: string }>;
   stopMonitoring: (serial: string) => Promise<{ success: boolean }>;
   getMonitoredDevices: () => Promise<string[]>;
   isMonitoring: (serial: string) => Promise<boolean>;
@@ -288,6 +296,22 @@ interface ElectronAPI {
   /** 投影模式：收掉本工具自己开的镜像窗口 */
   callAudioMirrorStop: () => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState }>;
   onCallRecordingEvent: (callback: (ev: CallRecordingEvent) => void) => () => void;
+
+  // ===== T4 设备身份归一（物理设备折叠视图；旧 getDevices 保留共存，D4）=====
+  /** 物理设备 + pending transport 合成视图；读库失败回 ok:false，不抛 */
+  deviceList: () => Promise<{
+    ok: boolean;
+    error?: string;
+    devices: DiPhysicalDeviceView[];
+    pending: DiPendingTransportView[];
+  }>;
+  deviceRefresh: () => Promise<{ ok: boolean; error?: string; tick: DiTickResult | null }>;
+  deviceSetRoutePreference: (
+    canonicalId: string,
+    preference: DiRoutePreference,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  /** registry 全事件（载荷自带 type 自分发）；返回反订阅函数 */
+  onDeviceEvent: (callback: (event: DiRegistryEvent) => void) => () => void;
 }
 
 

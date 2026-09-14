@@ -118,6 +118,8 @@ export interface TransportSummary {
   kind: TransportKind | 'unknown';
   endpoint: string | null;
   state: TransportState;
+  /** 最近一次见到的时间（device_transports.last_seen_at，T4 明细展示） */
+  lastSeenAt: string | null;
   /**
    * 同一条 transport 的其他可达名字（含 mDNS 服务名、同址合并掉的另一行
    * raw serial）。命令通道任一名字都可达；mDNS 名仅作别名与展示提示
@@ -168,6 +170,8 @@ export interface PhysicalDeviceView {
   confidence: IdentityConfidence | null;
   online: boolean;
   activeTransportSerial: string | null;
+  /** 当前选路偏好（devices.route_preference，T4 下拉双向绑定） */
+  routePreference: RoutePreference;
   transports: TransportSummary[];
 }
 
@@ -1261,6 +1265,7 @@ export class TransportRegistry {
         confidence: device.confidence,
         online,
         activeTransportSerial: online ? this.activeByDevice.get(device.canonical_id) ?? null : null,
+        routePreference: device.route_preference,
         transports: rows.map((r) => this.toSummary(r, liveBySerial)),
       };
     });
@@ -1311,6 +1316,7 @@ export class TransportRegistry {
       kind: row.kind ?? 'unknown',
       endpoint: row.endpoint,
       state: row.state ?? 'offline',
+      lastSeenAt: row.last_seen_at ?? null,
       aliases,
     };
   }
@@ -1322,6 +1328,9 @@ export class TransportRegistry {
       endpoint: group.endpoint ? formatEndpoint(group.endpoint) : null,
       // 未授权/冲突/解析中的行在 adb 里是“见得到但不可用”，对 UI 统一呈现 pending
       state: 'pending',
+      // pending 组尚未落库（无 device_transports 行），没有 last_seen_at；
+      // 给当前时钟兜底会让视图误以为有持久化时间戳，故置 null。
+      lastSeenAt: null,
       aliases: this.allAliases(group),
     };
   }

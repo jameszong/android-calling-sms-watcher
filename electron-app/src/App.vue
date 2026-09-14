@@ -189,11 +189,15 @@
         <div class="page-header">
           <h2>设备管理</h2>
           <div>
-            <el-button type="primary" size="small" @click="getDevices">刷新设备</el-button>
+            <el-button size="small" @click="getDevices">刷新原始列表</el-button>
             <el-button size="small" @click="showConnectDialog = true">添加设备</el-button>
           </div>
         </div>
 
+        <!-- T4：物理设备折叠视图（主视图，自动识别；监控仍手动，D6） -->
+        <DeviceListPanel />
+
+        <!-- 旧裸 transport 列表保留（D4：旧 IPC 数据共存一版，调试/过渡期用） -->
         <el-table :data="deviceList" stripe size="small" style="width: 100%">
           <el-table-column prop="serial" label="设备序列号" min-width="200"></el-table-column>
           <el-table-column prop="state" label="连接状态" width="100">
@@ -1359,6 +1363,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import DeviceListPanel from './components/DeviceListPanel.vue'
 import CasesPage from './components/CasesPage.vue'
 import CallRecordingsPage from './components/CallRecordingsPage.vue'
 import CallRecordingHomeCard from './components/CallRecordingHomeCard.vue'
