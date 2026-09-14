@@ -1100,6 +1100,46 @@ describe('T3b TransportRegistry', () => {
     expect(h.fake.fingerprintCalls).toEqual([IP_A1]);
   });
 
+  // -----------------------------------------------------------------------
+  // T4 r1. tick 在途重入合流闩：5s 定时器与手动 refresh 在慢 tick 交叠时，
+  // 后来的 tick() 必须复用同一个在途 Promise，不重复打发现/指纹 shell。
+  // -----------------------------------------------------------------------
+
+  it('T4r1. tick 在途时连续两次 tick() 合流：发现只跑一轮、await 到同一 TickResult，落定后再 tick 开新一轮', async () => {
+    const h = makeHarness();
+    h.fake.setTransports([raw(USB_A)]);
+    h.fake.setFingerprints({ [USB_A]: FP_A });
+
+    // 第一次 listRawTransports 用手动 deferred 卡住，模拟慢 tick
+    // （无线指纹 8s 超时未到，发现本身就被卡住的极端情形）。
+    let resolveFirst!: (r: ListTransportsResult) => void;
+    const firstList = new Promise<ListTransportsResult>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const listRaw = h.fake.discovery.listRawTransports as unknown as ReturnType<typeof vi.fn>;
+    listRaw.mockImplementationOnce(() => firstList);
+
+    // 连续两次 tick，不 await 第一次：第二次必须直接返回同一个在途 Promise，
+    // 而不是重跑一轮 tick 或返回上一次结果快照。
+    const p1 = h.registry.tick();
+    const p2 = h.registry.tick();
+    expect(p2).toBe(p1);
+    expect(listRaw).toHaveBeenCalledTimes(1);
+
+    // 放行在途 tick：两个调用方 await 到同一次 TickResult（引用相等）
+    resolveFirst({ ...OK_LIST, transports: [raw(USB_A)] });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r2).toBe(r1);
+    expect(r1.ok).toBe(true);
+    // 合流期间没有多打任何发现 shell
+    expect(listRaw).toHaveBeenCalledTimes(1);
+
+    // 在途落定（finally 清位）后再 tick：必须发起新一轮发现
+    const r3 = await h.registry.tick();
+    expect(listRaw).toHaveBeenCalledTimes(2);
+    expect(r3).not.toBe(r1);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });

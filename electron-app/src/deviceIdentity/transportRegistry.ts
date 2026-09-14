@@ -276,6 +276,13 @@ export class TransportRegistry {
 
   private readonly listeners = new Set<RegistryListener>();
   private timerHandle: ReturnType<typeof setInterval> | null = null;
+  /**
+   * 在途 tick 闩（T4 r1）：非 null 时表示已有一轮 tick 在执行。
+   * 5s 定时器回调与手动 device:refresh 在慢 tick（无线指纹 8s 超时等）时
+   * 可能交叠：后来的 tick() 必须直接 await 同一个在途 Promise（合流），
+   * 不得再打一轮发现/指纹 shell。tick 落定（含抛错）后 finally 清位。
+   */
+  private tickInFlight: Promise<TickResult> | null = null;
 
   /** canonical → 当前 active transport serial（null = 已知但离线） */
   private readonly activeByDevice = new Map<string, string | null>();
@@ -366,7 +373,23 @@ export class TransportRegistry {
   // tick：方案 §5.2 五步
   // -----------------------------------------------------------------------
 
-  async tick(): Promise<TickResult> {
+  /**
+   * 单次轮询（在途合流）：已有 tick 在途时直接返回**同一个 Promise**，
+   * 调用方 await 到同一次 TickResult，不重复执行发现/指纹 shell；
+   * 否则置位启动一轮，落定后 finally 清位（runTick 设计上不抛，
+   * 但抛错也必须清位，否则闩会永久锁死）。
+   */
+  tick(): Promise<TickResult> {
+    if (this.tickInFlight !== null) return this.tickInFlight;
+    const inFlight = this.runTick().finally(() => {
+      // 只清自己这轮的登记（正常情况下登记不会指向别的 Promise）。
+      if (this.tickInFlight === inFlight) this.tickInFlight = null;
+    });
+    this.tickInFlight = inFlight;
+    return inFlight;
+  }
+
+  private async runTick(): Promise<TickResult> {
     const result: TickResult = {
       ok: true,
       devicesOk: true,
