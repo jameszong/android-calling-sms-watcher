@@ -35,6 +35,7 @@ import type {
 import type {
   HealthChecker,
   RegistryEvent,
+  RegistryRepository,
   TickResult,
 } from '../../src/deviceIdentity/transportRegistry.js';
 
@@ -152,13 +153,15 @@ interface Harness {
   tick(): Promise<TickResult>;
 }
 
-function makeHarness(opts: { health?: HealthChecker | null } = {}): Harness {
+function makeHarness(
+  opts: { health?: HealthChecker | null; repository?: RegistryRepository } = {},
+): Harness {
   const fake = makeDiscovery();
   const clock = { t: 1_000_000 };
   const events: RegistryEvent[] = [];
   const registry = new TransportRegistry({
     discovery: fake.discovery,
-    repository,
+    repository: opts.repository ?? repository,
     now: () => clock.t,
     health: opts.health ?? null,
   });
@@ -635,6 +638,318 @@ describe('T3b TransportRegistry', () => {
     expect(handles).toHaveLength(1);
     registry2.stop();
     expect(registry2.isRunning()).toBe(false);
+  });
+
+  // -----------------------------------------------------------------------
+  // n1. P1-1 仓储抛错不炸 tick（事件阶段读库失败 / 离线扫描写库失败）
+  // -----------------------------------------------------------------------
+
+  it('n1a. 事件阶段 listTransports 抛 BUSY：tick 不抛、不发离线、恢复后正常', async () => {
+    // 包装真实仓储：只让“全量 listTransports()”（事件阶段那一路）在故障窗口抛错；
+    // 带 canonicalId 的选路读取与其余函数全部透传真实临时库。
+    let failEventList = false;
+    const wrappedRepo: RegistryRepository = {
+      ...repository,
+      listTransports: vi.fn((canonicalId?: string | null) => {
+        if (failEventList && canonicalId == null) throw new Error('BUSY');
+        return repository.listTransports(canonicalId ?? undefined);
+      }),
+    };
+    const h = makeHarness({ repository: wrappedRepo });
+    h.fake.setTransports([raw(USB_A)]);
+    h.fake.setFingerprints({ [USB_A]: FP_A });
+
+    await h.tick();
+    expect(h.registry.listPhysicalDevices()[0].online).toBe(true);
+
+    // tick2：事件阶段读库抛错（selectActive 带参读库不受影响）
+    h.events.length = 0;
+    failEventList = true;
+    const r2 = await h.tick(); // 不 throw 即通过第一层
+    expect(r2.ok).toBe(false);
+    expect(r2.errors.join('\n')).toContain('事件阶段 listTransports 失败');
+    expect(r2.errors.join('\n')).toContain('BUSY');
+    // 故障 tick：事件整段跳过，既不发离线也不补发上线
+    expect(typesOf(h.events)).not.toContain('device-offline');
+    expect(typesOf(h.events)).not.toContain('device-online');
+    // 库里 transport 没被翻成 offline（持久化在事件阶段之前，仍是 online）
+    const rowDuring = repository
+      .listTransports('android:R5CN90784DH')
+      .find((t) => t.transport_serial === USB_A);
+    expect(rowDuring?.state).toBe('online');
+
+    // 第 3 tick 恢复：功能正常，状态仍是 online，不补发任何抖动事件
+    failEventList = false;
+    h.events.length = 0;
+    const r3 = await h.tick();
+    expect(r3.ok).toBe(true);
+    expect(r3.errors).toHaveLength(0);
+    expect(typesOf(h.events)).toEqual([]);
+    expect(h.registry.listPhysicalDevices()[0].online).toBe(true);
+  });
+
+  it('n1b. 离线扫描 markTransportsOfflineExcept 抛错：tick resolve、不误发离线事件', async () => {
+    let failOfflineScan = false;
+    const wrappedRepo: RegistryRepository = {
+      ...repository,
+      markTransportsOfflineExcept: vi.fn((canonicalId: string, onlineSerials: readonly string[]) => {
+        if (failOfflineScan) throw new Error('LOCKED');
+        return repository.markTransportsOfflineExcept(canonicalId, onlineSerials);
+      }),
+    };
+    const h = makeHarness({ repository: wrappedRepo });
+    h.fake.setTransports([raw(USB_A)]);
+    h.fake.setFingerprints({ [USB_A]: FP_A });
+    await h.tick();
+    expect(typesOf(h.events)).toEqual(['device-online']);
+
+    // tick2：发现成功但设备从列表消失，离线扫描写库抛错
+    h.events.length = 0;
+    h.fake.setTransports([]);
+    failOfflineScan = true;
+    const r2 = await h.tick();
+    expect(r2.ok).toBe(false);
+    expect(r2.errors.join('\n')).toContain('离线扫描失败');
+    expect(r2.errors.join('\n')).toContain('LOCKED');
+    // 扫描失败不可信：绝不发 device-offline
+    expect(typesOf(h.events)).not.toContain('device-offline');
+    // 写库在抛错前未生效，transport 仍 online
+    const row = repository
+      .listTransports('android:R5CN90784DH')
+      .find((t) => t.transport_serial === USB_A);
+    expect(row?.state).toBe('online');
+
+    // tick3 恢复出现：无离线/上线抖动，设备持续 online
+    failOfflineScan = false;
+    h.fake.setTransports([raw(USB_A)]);
+    h.events.length = 0;
+    const r3 = await h.tick();
+    expect(r3.ok).toBe(true);
+    expect(r3.errors).toHaveLength(0);
+    expect(typesOf(h.events)).toEqual([]);
+    expect(h.registry.listPhysicalDevices()[0].online).toBe(true);
+  });
+
+  // -----------------------------------------------------------------------
+  // n2. P1-2 owner 冲突安全闸：先于 upsertDevice，不造空壳 canonical
+  // -----------------------------------------------------------------------
+
+  it('n2. 指纹指向 B 但 transport 已归属 A：identity-conflict，不建 B 空壳、归属不翻转', async () => {
+    const A = 'android:AAAA1111';
+    const B = 'android:BBBB2222';
+    repository.upsertDevice(A, { confidence: 'high', identitySource: 'serialno' });
+    repository.upsertTransport(IP_A1, A, 'wifi-ip', IP_A1, 'online');
+
+    const h = makeHarness();
+    // 无 mDNS 服务（无 serialHint 干扰）；同址读回的指纹属于另一台机 B
+    h.fake.setTransports([raw(IP_A1)]);
+    const fpB: DeviceFingerprint = {
+      serialno: 'BBBB2222',
+      bootSerialno: 'BBBB2222',
+      manufacturer: 'google',
+      model: 'Pixel-X',
+      androidId: 'bbbbbbbbbbbbbbbb',
+    };
+    h.fake.setFingerprints({ [IP_A1]: fpB });
+
+    const r = await h.tick();
+
+    // 只发 identity-conflict 的 device-pending
+    expect(typesOf(h.events)).toEqual(['device-pending']);
+    const pendingEvt = h.events[0];
+    expect(pendingEvt.type).toBe('device-pending');
+    if (pendingEvt.type === 'device-pending') {
+      expect(pendingEvt.reason).toBe('identity-conflict');
+      expect(pendingEvt.transportSerial).toBe(IP_A1);
+      expect(pendingEvt.canonicalId).toBeNull();
+    }
+    expect(r.pending.map((p) => p.reason)).toContain('identity-conflict');
+    // 安全闸先于 upsertDevice：B 没有空壳行
+    expect(repository.getDevice(B)).toBeNull();
+    // 绝不为 B 发 device-online
+    expect(typesOf(h.events)).not.toContain('device-online');
+    // IP_A1 归属仍是 A（主键不被指纹翻转）
+    expect(repository.getCanonicalByTransport(IP_A1)?.canonicalId).toBe(A);
+    // B 不在本 tick 在线集
+    expect(r.onlineCanonicalIds).not.toContain(B);
+  });
+
+  // -----------------------------------------------------------------------
+  // n3. P2-1 pending offline 口径：离线清去重键，再 unauthorized 重新发
+  // -----------------------------------------------------------------------
+
+  it('n3. unauthorized→offline→unauthorized：离线不出现在 pending，回未授权重新发 pending', async () => {
+    const IP_C = '192.168.77.7:40111';
+    const h = makeHarness();
+
+    h.fake.setTransports([raw(IP_C, 'unauthorized')]);
+    await h.tick();
+    expect(typesOf(h.events)).toEqual(['device-pending']);
+    expect(h.registry.listPendingTransports()).toHaveLength(1);
+    expect(h.registry.listPendingTransports()[0]).toMatchObject({
+      transportSerial: IP_C,
+      reason: 'unauthorized',
+    });
+    // 未授权期间不入库
+    expect(repository.listTransports()).toHaveLength(0);
+
+    // tick2 变 offline：pending 视图清空、不发事件
+    h.events.length = 0;
+    h.fake.setTransports([raw(IP_C, 'offline')]);
+    await h.tick();
+    expect(typesOf(h.events)).toEqual([]);
+    expect(h.registry.listPendingTransports()).toHaveLength(0);
+
+    // tick3 再 unauthorized：pendingByTransport 已清，必须重新发
+    h.events.length = 0;
+    h.fake.setTransports([raw(IP_C, 'unauthorized')]);
+    await h.tick();
+    expect(typesOf(h.events)).toEqual(['device-pending']);
+    const pending = h.registry.listPendingTransports();
+    expect(pending).toHaveLength(1);
+    expect(pending[0].reason).toBe('unauthorized');
+  });
+
+  // -----------------------------------------------------------------------
+  // n4. P2-4 endpoint-only 同址换机：必须重取指纹，不沿用旧 canonical
+  // -----------------------------------------------------------------------
+
+  it('n4. endpoint-only 同址换机：下一 tick 重取指纹，owner 闸拦成 identity-conflict', async () => {
+    const EP = '192.168.50.99:37123';
+    const S1 = 'SERIALX001';
+    const S2 = 'SERIALY002';
+    const fp1: DeviceFingerprint = {
+      serialno: S1,
+      bootSerialno: S1,
+      manufacturer: 'oneplus',
+      model: 'OP1',
+      androidId: '1111111111111111',
+    };
+    const fp2: DeviceFingerprint = {
+      serialno: S2,
+      bootSerialno: S2,
+      manufacturer: 'oneplus',
+      model: 'OP1',
+      androidId: '2222222222222222',
+    };
+
+    const h = makeHarness();
+    h.fake.setTransports([raw(EP)]); // 全程无 mDNS 服务：纯 endpoint-only
+
+    // tick1：落定 S1
+    h.fake.setFingerprints({ [EP]: fp1 });
+    await h.tick();
+    expect(h.registry.listPhysicalDevices()[0].canonicalId).toBe(`android:${S1}`);
+    expect(repository.getCanonicalByTransport(EP)?.canonicalId).toBe(`android:${S1}`);
+    expect(h.fake.fingerprintCalls).toEqual([EP]);
+
+    // tick2：同一 ip:port、同一实体形态，但指纹换成 S2
+    h.events.length = 0;
+    h.fake.setFingerprints({ [EP]: fp2 });
+    await h.tick();
+
+    // 关键断言：指纹被重新取了一次，没有沿用 tick1 缓存
+    expect(h.fake.fingerprintCalls).toEqual([EP, EP]);
+    // 新指纹指向 S2，但 EP 主键已属 S1 → owner 闸拦为 identity-conflict pending
+    const pending = h.registry.listPendingTransports();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ transportSerial: EP, reason: 'identity-conflict' });
+    expect(typesOf(h.events)).toContain('device-pending');
+    expect(typesOf(h.events)).not.toContain('device-online');
+    // 绝不默默把归属翻成 S2，也不造 S2 空壳
+    expect(repository.getDevice(`android:${S2}`)).toBeNull();
+    expect(repository.getCanonicalByTransport(EP)?.canonicalId).toBe(`android:${S1}`);
+  });
+
+  // -----------------------------------------------------------------------
+  // n5. P2-7① 多 tick 零 churn：mDNS 随机组变化不换主键、不发无谓事件
+  // -----------------------------------------------------------------------
+
+  it('n5. USB→仅无线且 mDNS 随机组逐 tick 变化：持久主键零 churn、事件无抖动', async () => {
+    const MDNS_A2 = 'adb-R5CN90784DH-aaaaaa._adb-tls-connect._tcp';
+    const MDNS_A3 = 'adb-R5CN90784DH-bbbbbb._adb-tls-connect._tcp';
+    const id = 'android:R5CN90784DH';
+    const h = makeHarness();
+    h.fake.setFingerprints({ [USB_A]: FP_A, [IP_A1]: FP_A });
+
+    // tick1：USB + 无线（mDNS 组 9vHkWu）
+    h.fake.setTransports([raw(USB_A), raw(IP_A1)]);
+    h.fake.setServices([mdns(MDNS_A, IP_A1)]);
+    await h.tick();
+    expect(h.registry.listPhysicalDevices()[0].activeTransportSerial).toBe(USB_A);
+
+    // tick2：只剩无线，mDNS 换随机组 aaaaaa（同 serial 同 endpoint）
+    h.events.length = 0;
+    h.fake.setTransports([raw(IP_A1)]);
+    h.fake.setServices([mdns(MDNS_A2, IP_A1)]);
+    await h.tick();
+
+    // 允许且仅允许一次 USB→无线的合理 active 切换
+    const changed1 = h.events.filter((e) => e.type === 'transport-changed');
+    expect(changed1).toHaveLength(1);
+    expect(changed1[0]).toMatchObject({
+      type: 'transport-changed',
+      activeTransportSerial: IP_A1,
+      previousTransportSerial: USB_A,
+    });
+    expect(typesOf(h.events)).not.toContain('device-offline');
+    expect(typesOf(h.events)).not.toContain('device-online');
+
+    // tick3：随机组再变 bbbbbb——不得产生任何额外事件
+    h.events.length = 0;
+    h.fake.setServices([mdns(MDNS_A3, IP_A1)]);
+    await h.tick();
+    expect(typesOf(h.events)).toEqual([]);
+
+    // 零 churn 汇总核验：主键集合恒定，只有 USB 与 ip:port 两行，随机组名从不入库
+    const rows = repository.listTransports(id);
+    expect(rows.map((r) => r.transport_serial).sort()).toEqual([IP_A1, USB_A]);
+    expect(rows.find((r) => r.transport_serial === IP_A1)?.state).toBe('online');
+    expect(rows.find((r) => r.transport_serial === USB_A)?.state).toBe('offline');
+    expect(repository.getCanonicalByTransport(IP_A1)?.canonicalId).toBe(id);
+    expect(repository.getCanonicalByTransport(MDNS_A2)).toBeNull();
+    expect(repository.getCanonicalByTransport(MDNS_A3)).toBeNull();
+
+    const view = h.registry.listPhysicalDevices();
+    expect(view).toHaveLength(1);
+    expect(view[0].online).toBe(true);
+    expect(view[0].activeTransportSerial).toBe(IP_A1);
+    // 带硬件锚点的形态变化不重取指纹（tick1 取过两次后不再取）
+    expect(h.fake.fingerprintCalls).toEqual([USB_A, IP_A1]);
+  });
+
+  // -----------------------------------------------------------------------
+  // n6. P2-7④ mDNS 暂时消失但 wifi-ip raw 仍在：不误判离线
+  // -----------------------------------------------------------------------
+
+  it('n6. mdns 列表暂时清空而 wifi-ip raw 行仍 device：设备保持 online、归属不变', async () => {
+    const id = 'android:R5CN90784DH';
+    const h = makeHarness();
+    h.fake.setTransports([raw(IP_A1)]);
+    h.fake.setServices([mdns(MDNS_A, IP_A1)]);
+    h.fake.setFingerprints({ [IP_A1]: FP_A });
+
+    await h.tick();
+    expect(h.registry.listPhysicalDevices()[0].canonicalId).toBe(id);
+    expect(h.registry.listPhysicalDevices()[0].online).toBe(true);
+
+    // tick2：mDNS 服务消失，wifi-ip raw 行仍 state=device、指纹不变
+    h.events.length = 0;
+    h.fake.setServices([]);
+    const r2 = await h.tick();
+
+    expect(r2.ok).toBe(true);
+    expect(typesOf(h.events)).toEqual([]); // 无离线、无重发上线
+    expect(typesOf(h.events)).not.toContain('device-offline');
+    const view = h.registry.listPhysicalDevices();
+    expect(view).toHaveLength(1);
+    expect(view[0].online).toBe(true);
+    expect(view[0].canonicalId).toBe(id);
+    expect(repository.getCanonicalByTransport(IP_A1)?.canonicalId).toBe(id);
+    const row = repository.listTransports(id).find((t) => t.transport_serial === IP_A1);
+    expect(row?.state).toBe('online');
+    // endpoint-only 形态（本 tick 无 mDNS 锚点）会重取一次指纹，但结果同一台机
+    expect(h.fake.fingerprintCalls).toEqual([IP_A1, IP_A1]);
   });
 
   afterEach(() => {
