@@ -78,6 +78,12 @@ export function parseAdbDevicesOutput(stdout: string | null | undefined): RawTra
     if (tokens.length < 2) continue;
 
     const serial = tokens[0];
+    // 版本失配噪声（T3a 评审 P2-1）：新版 adbd 对旧 platform-tools 时会在
+    // 设备行前打整段诊断，首词就是 `adb:` / `error:`，如
+    // `adb: error: failed to get feature set: protocol fault (couldn't read status)`。
+    // 这不是 serial（真正的 serial 不会以冒号结尾），整行跳过，否则会被
+    // 当成 unknown 状态的幽灵 transport。
+    if (/^(adb|error):$/i.test(serial)) continue;
     const stateToken = tokens[1];
     const state: RawTransportState = KNOWN_DEVICE_STATES.has(stateToken as RawTransportState)
       ? (stateToken as RawTransportState)

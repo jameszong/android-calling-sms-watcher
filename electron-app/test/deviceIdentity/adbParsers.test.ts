@@ -142,6 +142,13 @@ describe('parseAdbDevicesOutput · adb devices -l', () => {
         'R5CN90784DH device model: product:p transport_id:1\n',
       [{ serial: 'R5CN90784DH', state: 'device', transportId: 1 }],
     ],
+    [
+      '版本失配诊断行（T3a 评审 P2-1）：adb:/error: 首词噪声跳过，不产生幽灵 transport',
+      'List of devices attached\n' +
+        "adb: error: failed to get feature set: protocol fault (couldn't read status): Connection reset by peer\n" +
+        'R5CN90784DH device model:SM_G9880 transport_id:1\n',
+      [{ serial: 'R5CN90784DH', state: 'device', model: 'SM_G9880', transportId: 1 }],
+    ],
   ] as const)('%s', (_label, stdout, want) => {
     const got = parseAdbDevicesOutput(stdout as string | null | undefined);
     expect(got).toEqual(want);
@@ -238,6 +245,23 @@ describe('parseAdbMdnsOutput · adb mdns services', () => {
         },
       ],
     ],
+    [
+      '裸 \\r 分隔多服务（无 \\n，T3a 评审 P2-1）也能按行拆开',
+      'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp     192.168.100.175:43013\r' +
+        'adb-R5CN90784DH-aB3xZ9._adb-tls-pairing._tcp     192.168.100.175:39075\r',
+      [
+        {
+          name: 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp',
+          endpoint: '192.168.100.175:43013',
+          state: 'resolved',
+        },
+        {
+          name: 'adb-R5CN90784DH-aB3xZ9._adb-tls-pairing._tcp',
+          endpoint: '192.168.100.175:39075',
+          state: 'resolved',
+        },
+      ],
+    ],
   ] as const)('%s', (_label, stdout, want) => {
     expect(parseAdbMdnsOutput(stdout as string | null)).toEqual(want);
   });
@@ -315,6 +339,17 @@ describe('createAdbDiscovery.readFingerprint', () => {
     await discovery.readFingerprint('192.168.100.175:43013', 'device', 8000);
 
     expect(calls[0].options?.timeout).toBe(8);
+  });
+
+  it('超时毫秒→秒一律向上取整（T3a 评审 P2-1）：5500ms→6s，绝不截成 5s', async () => {
+    const { exec, calls } = makeFakeExec([
+      { match: /^shell /, result: { success: true, output: FINGERPRINT_STDOUT } },
+    ]);
+    const discovery = createAdbDiscovery({ exec });
+
+    await discovery.readFingerprint('192.168.100.175:43013', 'device', 5500);
+
+    expect(calls[0].options?.timeout).toBe(6);
   });
 
   it.each([

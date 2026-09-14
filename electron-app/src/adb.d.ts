@@ -1,11 +1,15 @@
 /**
- * src/adb.js 的最小类型声明（T3a）。
+ * src/adb.js 已核对的导出子集类型声明（T3a；T3b 评审 P2 修订）。
  *
- * adb.js 是历史 .js 模块（不在 tsconfig.include 内，不被 tsc 直接检查），
- * deviceIdentity/adbDiscovery.ts 需要复用它的 runAdbCommand 执行封装
- * （spawn + 超时 kill，adb 走系统 PATH 解析，禁止再硬编码 adb 路径/新写 spawn）。
- * 这里只声明 deviceIdentity 实际用到的函数形状；其余导出自 adb.js
- * 维持无类型的 JS 使用面，等未来该模块收编为 TS 时删除本文件。
+ * adb.js 是历史 .js 模块（不在 tsconfig.include 内，不被 tsc 直接检查）。
+ * 本文件声明以下**已核对存在的导出**形状（见 adb.js 模块导出对象）：
+ *  - runAdbCommand：deviceIdentity/adbDiscovery.ts 复用（spawn + 超时 kill，
+ *    adb 走系统 PATH 解析，禁止再硬编码 adb 路径/新写 spawn）；
+ *  - runAdbExecOut：deviceMonitor.js / syncManager.js 两个历史 .js 调用方
+ *    仍在使用（返回 Buffer 的 exec 通道）。TS 侧当前无调用方，但声明保留，
+ *    避免收编这两个 .js 模块时再回头补形状。
+ *
+ * adb.js 其余导出维持无类型的 JS 使用面；等该模块整体收编为 TS 时删除本文件。
  */
 
 export interface RunAdbCommandOptions {
