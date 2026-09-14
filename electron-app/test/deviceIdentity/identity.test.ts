@@ -422,6 +422,20 @@ describe('isFingerprintDiscontinuous / nextEpoch · 恢复出厂判据', () => {
     ['旧指纹 androidId 缺失', { ...before, androidId: null }, { ...before, androidId: '1111111111111111' }, false],
     ['序列号变化（换主板/另一台机）不自动判 +1，走人工合并', before, { ...before, serialno: 'NEWBOARD01', androidId: '2222222222222222' }, false],
     ['一侧 serial 缺失', before, { ...before, serialno: null }, false],
+    // T1 评审遗留：两侧 serialno 同为哨兵 'unknown' 时没有有效序列号锚定，
+    // 即便 androidId 变化也不得按恢复出厂 +1（按无有效序列号处理）
+    ["两侧 serialno 都是 'unknown'、androidId 变化不判不连续",
+      { ...before, serialno: 'unknown', androidId: 'aaaaaaaaaaaaaaaa' },
+      { ...before, serialno: 'unknown', androidId: 'bbbbbbbbbbbbbbbb' },
+      false],
+    ["一侧 serialno 为 'null' 哨兵（与真实序列号不等价）",
+      { ...before, serialno: 'R5CN90784DH' },
+      { ...before, serialno: 'null' },
+      false],
+    ["androidId 一侧为 'none' 哨兵：读不到 ≠ 恢复出厂",
+      before,
+      { ...before, androidId: 'none' },
+      false],
     ['prev 为 null（首次出现）', null, before, false],
     ['next 为 null', before, null, false],
   ] as const)('%s', (_label, prev, next, want) => {

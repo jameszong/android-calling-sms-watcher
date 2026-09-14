@@ -338,9 +338,10 @@ export interface DeviceFingerprint {
 /**
  * adb/ROM 哨兵值归一（唯一出处）：trim 后的空串 / 'unknown' / 'null' /
  * '(null)' / 'none' 都表示"读不到"，一律归 null。shell 行解析
- * （normalizeFingerprintValue）与 resolveIdentity 入口共用同一口径。
+ * （normalizeFingerprintValue）、resolveIdentity 入口、纪元不连续判定
+ * （isFingerprintDiscontinuous）与 deviceRepository 共用同一口径。
  */
-function sentinelToNull(value: string | null | undefined): string | null {
+export function sentinelToNull(value: string | null | undefined): string | null {
   const v = typeof value === 'string' ? value.trim() : '';
   if (!v || v === 'unknown' || v === 'null' || v === '(null)' || v === 'none') return null;
   return v;
@@ -529,11 +530,15 @@ export interface EpochFingerprint {
  */
 export function isFingerprintDiscontinuous(prev: EpochFingerprint | null, next: EpochFingerprint | null): boolean {
   if (!prev || !next) return false;
-  const prevSerial = prev.serialno?.trim();
-  const nextSerial = next.serialno?.trim();
+  // 必须走 sentinelToNull 口径而不是裸 trim：两侧 serialno 同为 'unknown'
+  // 时并没有有效序列号可锚定"同一台机"，androidId 变化只能按无有效序列号
+  // 处理（返回 false），不得误判恢复出厂把 epoch +1。
+  const prevSerial = sentinelToNull(prev.serialno);
+  const nextSerial = sentinelToNull(next.serialno);
   if (!prevSerial || !nextSerial || prevSerial !== nextSerial) return false;
-  const prevAid = prev.androidId?.trim();
-  const nextAid = next.androidId?.trim();
+  // androidId 同理：'unknown'/'null' 哨兵一律视作读不到
+  const prevAid = sentinelToNull(prev.androidId);
+  const nextAid = sentinelToNull(next.androidId);
   if (!prevAid || !nextAid) return false;
   return prevAid !== nextAid;
 }
