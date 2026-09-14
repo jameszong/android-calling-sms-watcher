@@ -345,6 +345,54 @@ function initDb() {
   //    也不让录音功能静默半失效（表不存在时所有查询都会报错）。
   ensureCallRecordingSchema(db);
 
+  // ==========================================================================
+  // 2026-09-14 物理设备身份归一（T2，依据设计方案 §4.1/§4.2/§9）：
+  // devices 物理设备 / device_transports 通道 / device_sync_state 同步水位。
+  // 只追加新表，不删改任何旧表旧列旧索引（device_names、sync_completed_*
+  // 旧 KV 保留一个发布周期只读）。数据访问全部走
+  // src/deviceIdentity/deviceRepository.ts，本文件只放 DDL。
+  // ==========================================================================
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS devices (
+      canonical_id      TEXT PRIMARY KEY,
+      display_name      TEXT,
+      own_number        TEXT,
+      identity_source   TEXT,
+      confidence        TEXT,
+      fingerprint_json  TEXT,
+      identity_epoch    INTEGER NOT NULL DEFAULT 0,
+      route_preference  TEXT NOT NULL DEFAULT 'usb-first',
+      created_at        TEXT,
+      updated_at        TEXT,
+      last_seen_at      TEXT
+    )
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_transports (
+      transport_serial  TEXT PRIMARY KEY,
+      canonical_id      TEXT NOT NULL,
+      kind              TEXT,
+      endpoint          TEXT,
+      state             TEXT,
+      first_seen_at     TEXT,
+      last_seen_at      TEXT
+    )
+  `);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_device_transports_canonical
+      ON device_transports(canonical_id)
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_sync_state (
+      canonical_id      TEXT NOT NULL,
+      data_type         TEXT NOT NULL,
+      last_android_id   INTEGER,
+      last_tick_at      TEXT,
+      completed_at      TEXT,
+      PRIMARY KEY (canonical_id, data_type)
+    )
+  `);
+
   // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
   // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。
   db.close();

@@ -1,0 +1,703 @@
+/**
+ * 物理设备仓储（T2，依据设计方案 §4.1/§4.2/§9）。
+ *
+ * 只管 devices / device_transports / device_sync_state 三张新表的持久化，
+ * 是本仓唯一直接写这三张表的模块（“一件事一个出处”）：
+ *  - DDL 在 src/database.js 的 initDb() 内幂等追加；
+ *  - 发现/识别（adb 指纹、canonical 解析）在 identity.ts / adbDiscovery.ts；
+ *  - 业务表（calls/sms/…）的 canonical 化在 T5，本文件不碰。
+ *
+ * 连接约定与 src/db/caseService.ts 一致：默认走 src/db/connection.ts 的
+ * userData 生产库（setTestDbPath 注入临时库用于测试），每次操作新开连接、
+ * 用完即关；调用方也可显式传 dbPath。merge/split 在 db.transaction 内执行。
+ *
+ * 时间戳沿用 caseService 新代码的 ISO 串惯例（new Date().toISOString()）。
+ */
+import { openDb, type DB } from '../db/connection';
+// IdentitySource / IdentityConfidence / TransportKind 复用 identity.ts 的定义，
+// 不在此重复声明，避免 barrel（index.ts 双 export *）出口名称冲突。
+import {
+  sentinelToNull,
+  type IdentitySource,
+  type IdentityConfidence,
+  type TransportKind,
+} from './identity';
+
+// ---------------------------------------------------------------------------
+// 行类型与对外接口
+// ---------------------------------------------------------------------------
+
+/** 选路偏好（D1：默认 USB > WiFi-mDNS > WiFi-IP；可强制） */
+export type RoutePreference = 'usb-first' | 'usb-only' | 'wireless-only';
+
+/** devices 表行 */
+export interface DeviceRow {
+  canonical_id: string;
+  display_name: string | null;
+  own_number: string | null;
+  identity_source: IdentitySource | null;
+  confidence: IdentityConfidence | null;
+  fingerprint_json: string | null;
+  identity_epoch: number;
+  route_preference: RoutePreference;
+  created_at: string | null;
+  updated_at: string | null;
+  last_seen_at: string | null;
+}
+
+/**
+ * fingerprint_json 的结构：历次见过的序列号 / android_id 集合（幂等并集）
+ * 与最近一次的展示字段。updateFingerprint 合并历史，绝不整体覆盖。
+ */
+export interface FingerprintHistory {
+  serialnos: string[];
+  androidIds: string[];
+  manufacturer: string | null;
+  model: string | null;
+}
+
+export type TransportState = 'online' | 'offline' | 'pending';
+
+/** device_transports 表行 */
+export interface TransportRow {
+  transport_serial: string;
+  canonical_id: string;
+  kind: TransportKind | null;
+  endpoint: string | null;
+  state: TransportState | null;
+  first_seen_at: string | null;
+  last_seen_at: string | null;
+}
+
+/** device_sync_state 表行 */
+export interface SyncStateRow {
+  canonical_id: string;
+  data_type: string;
+  last_android_id: number | null;
+  last_tick_at: string | null;
+  completed_at: string | null;
+}
+
+export interface UpsertDeviceInput {
+  displayName?: string | null;
+  ownNumber?: string | null;
+  identitySource?: IdentitySource | null;
+  confidence?: IdentityConfidence | null;
+  /** 新建时的选路偏好；已存在的设备不会被 upsert 改掉（用 setRoutePreference） */
+  routePreference?: RoutePreference | null;
+}
+
+export interface UpsertSyncStateInput {
+  /** 给号则与存量取 max（游标只进不退）；undefined/null 保持原值 */
+  lastAndroidId?: number | null;
+  /** 给值则刷新本次轮询时间；不传保持原值 */
+  tick?: boolean;
+  /** true 记完成时间；false 清空完成时间（重新全量场景，当前阶段不会用到） */
+  completed?: boolean;
+}
+
+export interface MergeDevicesResult {
+  /** 从 source 改指到 target 的 transport 行数（重复执行、source 已不存在时为 0） */
+  repointedTransports: number;
+  /** 是否实际执行了合并（source 行存在）；false 表示幂等空转 */
+  merged: boolean;
+}
+
+export interface SplitDeviceResult {
+  canonicalId: string;
+  created: boolean;
+  repointedTransport: string;
+}
+
+const ROUTE_PREFERENCES: readonly RoutePreference[] = ['usb-first', 'usb-only', 'wireless-only'];
+const TRANSPORT_STATES: readonly TransportState[] = ['online', 'offline', 'pending'];
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+/** 与 identity.sentinelToNull 同一口径，仓储层写入前兜底一次 */
+function cleanText(value: string | null | undefined): string | null {
+  return sentinelToNull(value ?? null);
+}
+
+// ---------------------------------------------------------------------------
+// fingerprint_json 合并（序列号/android_id 见过的集合，幂等并集）
+// ---------------------------------------------------------------------------
+
+function parseFingerprintHistory(raw: string | null | undefined): FingerprintHistory {
+  if (raw) {
+    try {
+      const obj = JSON.parse(raw) as Partial<FingerprintHistory>;
+      return {
+        serialnos: Array.isArray(obj.serialnos) ? obj.serialnos.filter((s) => typeof s === 'string') : [],
+        androidIds: Array.isArray(obj.androidIds) ? obj.androidIds.filter((s) => typeof s === 'string') : [],
+        manufacturer: typeof obj.manufacturer === 'string' ? obj.manufacturer : null,
+        model: typeof obj.model === 'string' ? obj.model : null,
+      };
+    } catch {
+      // 旧/脏 JSON：当作空历史重新累积，绝不因解析失败阻断识别写入
+    }
+  }
+  return { serialnos: [], androidIds: [], manufacturer: null, model: null };
+}
+
+export interface FingerprintSample {
+  serialno?: string | null;
+  androidId?: string | null;
+  manufacturer?: string | null;
+  model?: string | null;
+}
+
+function mergeFingerprintHistory(prev: FingerprintHistory, sample: FingerprintSample): FingerprintHistory {
+  const serialnos = new Set(prev.serialnos);
+  const androidIds = new Set(prev.androidIds);
+  const serial = cleanText(sample.serialno);
+  const androidId = cleanText(sample.androidId);
+  if (serial) serialnos.add(serial);
+  if (androidId) androidIds.add(androidId);
+  // 集合稳定排序，保证同指纹连写两次 JSON 字节级一致（幂等、好测、好 diff）
+  return {
+    serialnos: [...serialnos].sort(),
+    androidIds: [...androidIds].sort(),
+    manufacturer: cleanText(sample.manufacturer) ?? prev.manufacturer,
+    model: cleanText(sample.model) ?? prev.model,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// devices
+// ---------------------------------------------------------------------------
+
+/**
+ * 插入或更新物理设备行（幂等）。
+ * 更新语义（与案件服务 upsert 同风格）：
+ *  - display_name / own_number / identity_source / confidence 仅当入参非 null
+ *    时覆盖（传 undefined 表示“本次没这信息”，不清空存量）；
+ *  - identity_epoch 不在这里改（纪元推进只走 bumpEpoch，避免识别抖动回退）；
+ *  - route_preference 只在新建时落默认/入参，存量改偏好走 setRoutePreference；
+ *  - last_seen_at 仅新建时初始化，在线心跳走 touchSeen。
+ */
+export function upsertDevice(canonicalId: string, input: UpsertDeviceInput = {}, dbPath?: string): DeviceRow {
+  const id = cleanText(canonicalId);
+  if (!id) throw new Error('upsertDevice: canonicalId 不能为空');
+  const displayName = cleanText(input.displayName ?? null);
+  const ownNumber = cleanText(input.ownNumber ?? null);
+  const source = input.identitySource === undefined ? undefined : cleanText(input.identitySource);
+  const confidence = input.confidence === undefined ? undefined : cleanText(input.confidence);
+  const route = input.routePreference ?? 'usb-first';
+  if (!ROUTE_PREFERENCES.includes(route)) {
+    throw new Error(`upsertDevice: 非法 route_preference：${String(route)}`);
+  }
+
+  const db = openDb(dbPath);
+  try {
+    const now = nowIso();
+    db.prepare(
+      `INSERT INTO devices
+         (canonical_id, display_name, own_number, identity_source, confidence,
+          identity_epoch, route_preference, created_at, updated_at, last_seen_at)
+       VALUES (@canonical_id, @display_name, @own_number, @identity_source, @confidence,
+               0, @route_preference, @now, @now, @now)
+       ON CONFLICT(canonical_id) DO UPDATE SET
+         display_name    = COALESCE(excluded.display_name, devices.display_name),
+         own_number      = COALESCE(excluded.own_number, devices.own_number),
+         identity_source = COALESCE(excluded.identity_source, devices.identity_source),
+         confidence      = COALESCE(excluded.confidence, devices.confidence),
+         updated_at      = @now`,
+    ).run({
+      canonical_id: id,
+      // undefined 不绑定参数 → 走 COALESCE 保留存量；null 是合法“显式清空”（当前调用方不用）
+      display_name: displayName ?? undefined,
+      own_number: ownNumber ?? undefined,
+      identity_source: source ?? undefined,
+      confidence: confidence ?? undefined,
+      route_preference: route,
+      now,
+    });
+    return getDeviceOrThrow(db, id);
+  } finally {
+    db.close();
+  }
+}
+
+function getDeviceOrThrow(db: DB, canonicalId: string): DeviceRow {
+  const row = db.prepare('SELECT * FROM devices WHERE canonical_id = ?').get(canonicalId) as DeviceRow | undefined;
+  if (!row) throw new Error(`设备行不存在：${canonicalId}`);
+  return row;
+}
+
+export function getDevice(canonicalId: string, dbPath?: string): DeviceRow | null {
+  const id = cleanText(canonicalId);
+  if (!id) return null;
+  const db = openDb(dbPath);
+  try {
+    return (db.prepare('SELECT * FROM devices WHERE canonical_id = ?').get(id) as DeviceRow | undefined) ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+/** 列表按最近见到的设备在前（last_seen_at 为空的垫底），同序按 canonical_id 稳定 */
+export function listDevices(dbPath?: string): DeviceRow[] {
+  const db = openDb(dbPath);
+  try {
+    return db
+      .prepare(
+        `SELECT * FROM devices
+         ORDER BY (last_seen_at IS NULL), last_seen_at DESC, canonical_id ASC`,
+      )
+      .all() as DeviceRow[];
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 把本次指纹并入 fingerprint_json 的历史集合（serialnos / androidIds 幂等并集，
+ * 同指纹连写两次集合不膨胀、JSON 不变），并刷新最近 manufacturer/model。
+ * 设备行必须已由 upsertDevice 建立；不存在返回 null（不隐式建设备，
+ * 避免 conflict 指纹先落了半截身份）。
+ */
+export function updateFingerprint(
+  canonicalId: string,
+  sample: FingerprintSample,
+  dbPath?: string,
+): DeviceRow | null {
+  const id = cleanText(canonicalId);
+  if (!id) return null;
+  const db = openDb(dbPath);
+  try {
+    const existing = (db.prepare('SELECT fingerprint_json FROM devices WHERE canonical_id = ?').get(id) as
+      | { fingerprint_json: string | null }
+      | undefined) ?? null;
+    if (!existing) return null;
+    const merged = mergeFingerprintHistory(parseFingerprintHistory(existing.fingerprint_json), sample);
+    db.prepare('UPDATE devices SET fingerprint_json = ?, updated_at = ? WHERE canonical_id = ?').run(
+      JSON.stringify(merged),
+      nowIso(),
+      id,
+    );
+    return getDeviceOrThrow(db, id);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 推进身份纪元（D3：恢复出厂后 android_id/_id 体系重置）。
+ * 单调递增：nextEpoch 小于当前值时不回退，返回最终生效值。
+ */
+export function bumpEpoch(canonicalId: string, nextEpoch: number, dbPath?: string): number {
+  const id = cleanText(canonicalId);
+  if (!id) throw new Error('bumpEpoch: canonicalId 不能为空');
+  const target = Number.isInteger(nextEpoch) && nextEpoch >= 0 ? nextEpoch : 0;
+  const db = openDb(dbPath);
+  try {
+    const res = db
+      .prepare(
+        `UPDATE devices SET identity_epoch = MAX(identity_epoch, ?), updated_at = ?
+         WHERE canonical_id = ?`,
+      )
+      .run(target, nowIso(), id);
+    if (res.changes === 0) throw new Error(`bumpEpoch: 设备行不存在：${id}`);
+    return (getDeviceOrThrow(db, id)).identity_epoch;
+  } finally {
+    db.close();
+  }
+}
+
+export function setRoutePreference(
+  canonicalId: string,
+  preference: RoutePreference,
+  dbPath?: string,
+): DeviceRow {
+  const id = cleanText(canonicalId);
+  if (!id) throw new Error('setRoutePreference: canonicalId 不能为空');
+  if (!ROUTE_PREFERENCES.includes(preference)) {
+    throw new Error(`setRoutePreference: 非法 route_preference：${String(preference)}`);
+  }
+  const db = openDb(dbPath);
+  try {
+    const res = db
+      .prepare('UPDATE devices SET route_preference = ?, updated_at = ? WHERE canonical_id = ?')
+      .run(preference, nowIso(), id);
+    if (res.changes === 0) throw new Error(`setRoutePreference: 设备行不存在：${id}`);
+    return getDeviceOrThrow(db, id);
+  } finally {
+    db.close();
+  }
+}
+
+/** 在线心跳：刷新 last_seen_at（设备行不存在返回 false，不隐式建设备） */
+export function touchSeen(canonicalId: string, dbPath?: string): boolean {
+  const id = cleanText(canonicalId);
+  if (!id) return false;
+  const db = openDb(dbPath);
+  try {
+    return db
+      .prepare('UPDATE devices SET last_seen_at = ? WHERE canonical_id = ?')
+      .run(nowIso(), id).changes > 0;
+  } finally {
+    db.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// device_transports
+// ---------------------------------------------------------------------------
+
+/**
+ * 登记一条通道（幂等）。同 transport_serial 重复不新增行：
+ * 只刷新 state / endpoint / last_seen_at；first_seen_at 与 canonical_id 不动
+ * （canonical 改指只允许走 mergeDevices/splitDevice 这类显式原语）。
+ */
+export function upsertTransport(
+  serial: string,
+  canonicalId: string,
+  kind: TransportKind,
+  endpoint: string | null,
+  state: TransportState,
+  dbPath?: string,
+): TransportRow {
+  const transportSerial = cleanText(serial);
+  const canonical = cleanText(canonicalId);
+  if (!transportSerial) throw new Error('upsertTransport: serial 不能为空');
+  if (!canonical) throw new Error('upsertTransport: canonicalId 不能为空');
+  if (!TRANSPORT_STATES.includes(state)) {
+    throw new Error(`upsertTransport: 非法 state：${String(state)}`);
+  }
+  const db = openDb(dbPath);
+  try {
+    const now = nowIso();
+    db.prepare(
+      `INSERT INTO device_transports
+         (transport_serial, canonical_id, kind, endpoint, state, first_seen_at, last_seen_at)
+       VALUES (@serial, @canonical, @kind, @endpoint, @state, @now, @now)
+       ON CONFLICT(transport_serial) DO UPDATE SET
+         state        = excluded.state,
+         endpoint     = excluded.endpoint,
+         last_seen_at = excluded.last_seen_at`,
+    ).run({ serial: transportSerial, canonical, kind, endpoint: endpoint ?? null, state, now });
+    const row = db
+      .prepare('SELECT * FROM device_transports WHERE transport_serial = ?')
+      .get(transportSerial) as TransportRow;
+    return row;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 把 canonicalId 名下**不在** onlineSerials 里的在线/挂起通道标 offline。
+ * 只影响该 canonical，绝不误伤别的设备；已经 offline 的行不刷新时间
+ * （last_seen_at 表示“最后一次见到在线”，离线扫描不应把它往后推）。
+ * 返回改标行数。
+ */
+export function markTransportsOfflineExcept(
+  canonicalId: string,
+  onlineSerials: readonly string[],
+  dbPath?: string,
+): number {
+  const canonical = cleanText(canonicalId);
+  if (!canonical) return 0;
+  const online = new Set(onlineSerials.map((s) => s?.trim()).filter(Boolean) as string[]);
+  const db = openDb(dbPath);
+  try {
+    const rows = db
+      .prepare(
+        `SELECT transport_serial FROM device_transports
+         WHERE canonical_id = ? AND state IN ('online','pending')`,
+      )
+      .all(canonical) as Array<{ transport_serial: string }>;
+    const stmt = db.prepare(
+      'UPDATE device_transports SET state = ? WHERE transport_serial = ?',
+    );
+    let changed = 0;
+    const tx = db.transaction((targets: Array<{ transport_serial: string }>) => {
+      for (const r of targets) {
+        if (!online.has(r.transport_serial)) {
+          changed += stmt.run('offline', r.transport_serial).changes;
+        }
+      }
+    });
+    tx(rows);
+    return changed;
+  } finally {
+    db.close();
+  }
+}
+
+/** 列通道；不传 canonicalId 列全部。排序：设备 id → 在线在前 → first_seen 新者在前 */
+export function listTransports(canonicalId?: string | null, dbPath?: string): TransportRow[] {
+  const db = openDb(dbPath);
+  try {
+    if (canonicalId == null || cleanText(canonicalId) === null) {
+      return db
+        .prepare(
+          `SELECT * FROM device_transports
+           ORDER BY canonical_id ASC,
+                    CASE state WHEN 'online' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                    first_seen_at DESC`,
+        )
+        .all() as TransportRow[];
+    }
+    return db
+      .prepare(
+        `SELECT * FROM device_transports WHERE canonical_id = ?
+         ORDER BY CASE state WHEN 'online' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                  first_seen_at DESC`,
+      )
+      .all(cleanText(canonicalId)) as TransportRow[];
+  } finally {
+    db.close();
+  }
+}
+
+/** transport serial → canonical id（含行）；通道未登记返回 null */
+export function getCanonicalByTransport(
+  serial: string,
+  dbPath?: string,
+): { canonicalId: string; transport: TransportRow } | null {
+  const transportSerial = cleanText(serial);
+  if (!transportSerial) return null;
+  const db = openDb(dbPath);
+  try {
+    const row = db
+      .prepare('SELECT * FROM device_transports WHERE transport_serial = ?')
+      .get(transportSerial) as TransportRow | undefined;
+    return row ? { canonicalId: row.canonical_id, transport: row } : null;
+  } finally {
+    db.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// device_sync_state（同步水位，按 canonical 记账；设计方案 §9 第 5 条）
+// ---------------------------------------------------------------------------
+
+export function getSyncState(
+  canonicalId: string,
+  dataType: string,
+  dbPath?: string,
+): SyncStateRow | null {
+  const canonical = cleanText(canonicalId);
+  const type = cleanText(dataType);
+  if (!canonical || !type) return null;
+  const db = openDb(dbPath);
+  try {
+    return (
+      (db
+        .prepare('SELECT * FROM device_sync_state WHERE canonical_id = ? AND data_type = ?')
+        .get(canonical, type) as SyncStateRow | undefined) ?? null
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * upsert 同步水位（幂等）：
+ *  - last_android_id 与存量取 MAX（游标只进不退；恢复出厂由 epoch 隔离，
+ *    不在此处做回退）；
+ *  - tick=true 刷新 last_tick_at；completed=true 落 completed_at、
+ *    completed=false 清空；不传则保持原值。
+ */
+export function upsertSyncState(
+  canonicalId: string,
+  dataType: string,
+  input: UpsertSyncStateInput = {},
+  dbPath?: string,
+): SyncStateRow {
+  const canonical = cleanText(canonicalId);
+  const type = cleanText(dataType);
+  if (!canonical || !type) throw new Error('upsertSyncState: canonicalId / dataType 不能为空');
+  const incomingId =
+    input.lastAndroidId === undefined || input.lastAndroidId === null
+      ? null
+      : Number.isInteger(input.lastAndroidId) && input.lastAndroidId >= 0
+        ? input.lastAndroidId
+        : null;
+  const tickAt = input.tick ? nowIso() : null;
+  let completedAt: string | null;
+  if (input.completed === true) completedAt = nowIso();
+  else if (input.completed === false) completedAt = ''; // '' 经 COALESCE/NULLIF 清空
+  else completedAt = null;
+
+  const db = openDb(dbPath);
+  try {
+    db.prepare(
+      `INSERT INTO device_sync_state
+         (canonical_id, data_type, last_android_id, last_tick_at, completed_at)
+       VALUES (@canonical, @type, @last_id, @tick_at, @completed_at)
+       ON CONFLICT(canonical_id, data_type) DO UPDATE SET
+         last_android_id = MAX(device_sync_state.last_android_id, excluded.last_android_id),
+         last_tick_at    = COALESCE(excluded.last_tick_at, device_sync_state.last_tick_at),
+         completed_at    = CASE excluded.completed_at
+                             WHEN '' THEN NULL
+                             ELSE COALESCE(excluded.completed_at, device_sync_state.completed_at)
+                           END`,
+    ).run({
+      canonical,
+      type,
+      last_id: incomingId,
+      tick_at: tickAt,
+      completed_at: completedAt,
+    });
+    return getSyncStateOrThrow(db, canonical, type);
+  } finally {
+    db.close();
+  }
+}
+
+function getSyncStateOrThrow(db: DB, canonicalId: string, dataType: string): SyncStateRow {
+  const row = db
+    .prepare('SELECT * FROM device_sync_state WHERE canonical_id = ? AND data_type = ?')
+    .get(canonicalId, dataType) as SyncStateRow | undefined;
+  if (!row) throw new Error(`sync state 不存在：${canonicalId}/${dataType}`);
+  return row;
+}
+
+// ---------------------------------------------------------------------------
+// mergeDevices / splitDevice（持久化原语；业务行重写在 T9）
+// ---------------------------------------------------------------------------
+
+/**
+ * 把 source 物理设备合并进 target（人工合并/anon 升级到 android 身份共用）。
+ * 单事务内：
+ *  1. device_transports.canonical_id 全部改指 target（同 serial 不可能撞主键）；
+ *  2. fingerprint_json 取并集（集合排序后再并，幂等）；
+ *  3. display_name / own_number / identity_source / confidence 目标优先，
+ *     目标为空才取 source；identity_epoch 取 max（纪元只进不退）；
+ *     route_preference 一律保留目标；
+ *  4. 删除 source 行。
+ * 幂等：source 不存在（含重复执行）时空转返回 { repointedTransports: 0, merged: false }，
+ * 不报错。target 必须已存在（upsertDevice 先建好），否则抛错。
+ *
+ * 注意：device_sync_state 与业务表（calls/sms/…）的改指不在本原语范围，
+ * 由 T9 迁移器/业务层在同机更高层事务里处理。
+ */
+export function mergeDevices(sourceId: string, targetId: string, dbPath?: string): MergeDevicesResult {
+  const source = cleanText(sourceId);
+  const target = cleanText(targetId);
+  if (!source || !target) throw new Error('mergeDevices: sourceId/targetId 不能为空');
+  if (source === target) throw new Error('mergeDevices: source 与 target 不能相同');
+
+  const db = openDb(dbPath);
+  try {
+    const result: MergeDevicesResult = { repointedTransports: 0, merged: false };
+    const tx = db.transaction(() => {
+      const src = (db.prepare('SELECT * FROM devices WHERE canonical_id = ?').get(source) as DeviceRow | undefined) ?? null;
+      const tgt = (db.prepare('SELECT * FROM devices WHERE canonical_id = ?').get(target) as DeviceRow | undefined) ?? null;
+      if (!src) return; // 幂等：源已被合并/不存在
+      if (!tgt) throw new Error(`mergeDevices: 目标设备不存在：${target}`);
+
+      result.repointedTransports = db
+        .prepare('UPDATE device_transports SET canonical_id = ? WHERE canonical_id = ?')
+        .run(target, source).changes;
+
+      // fingerprint 历史整体双集合并（不能只取“最近一次 sample”，否则丢掉
+      // source 侧已沉淀的序列号/android_id 集合）；集合排序保证重复执行收敛。
+      const tgtFp = parseFingerprintHistory(tgt.fingerprint_json);
+      const srcFp = parseFingerprintHistory(src.fingerprint_json);
+      const unionFp: FingerprintHistory = {
+        serialnos: [...new Set([...tgtFp.serialnos, ...srcFp.serialnos])].sort(),
+        androidIds: [...new Set([...tgtFp.androidIds, ...srcFp.androidIds])].sort(),
+        manufacturer: tgtFp.manufacturer ?? srcFp.manufacturer,
+        model: tgtFp.model ?? srcFp.model,
+      };
+
+      db.prepare(
+        `UPDATE devices SET
+           display_name    = COALESCE(display_name, ?),
+           own_number      = COALESCE(own_number, ?),
+           identity_source = COALESCE(identity_source, ?),
+           confidence      = COALESCE(confidence, ?),
+           fingerprint_json = ?,
+           identity_epoch  = MAX(identity_epoch, ?),
+           updated_at      = ?
+         WHERE canonical_id = ?`,
+      ).run(
+        src.display_name,
+        src.own_number,
+        src.identity_source,
+        src.confidence,
+        JSON.stringify(unionFp),
+        src.identity_epoch,
+        nowIso(),
+        target,
+      );
+      db.prepare('DELETE FROM devices WHERE canonical_id = ?').run(source);
+      result.merged = true;
+    });
+    tx();
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 把一条已登记的 transport 从原设备拆到 newCanonicalId（人工拆分，方案 §3.4）。
+ *  - 目标设备已存在 → 只重指 transport；
+ *  - 不存在 → 先建新 devices 行（可带 source/confidence 等初始字段）；
+ *  - transport 未登记 → 抛错（不凭空造通道）；
+ *  - transport 已在目标名下 → 幂等空转（created 视目标是否新建而定）。
+ * 单事务执行。
+ */
+export function splitDevice(
+  transportSerial: string,
+  newCanonicalId: string,
+  newDeviceInput: UpsertDeviceInput = {},
+  dbPath?: string,
+): SplitDeviceResult {
+  const serial = cleanText(transportSerial);
+  const canonical = cleanText(newCanonicalId);
+  if (!serial || !canonical) throw new Error('splitDevice: serial/newCanonicalId 不能为空');
+
+  const db = openDb(dbPath);
+  try {
+    const result: SplitDeviceResult = { canonicalId: canonical, created: false, repointedTransport: serial };
+    const tx = db.transaction(() => {
+      const transport = db
+        .prepare('SELECT * FROM device_transports WHERE transport_serial = ?')
+        .get(serial) as TransportRow | undefined;
+      if (!transport) throw new Error(`splitDevice: 通道未登记：${serial}`);
+      const target = (db.prepare('SELECT * FROM devices WHERE canonical_id = ?').get(canonical) as DeviceRow | undefined) ?? null;
+      if (!target) {
+        const now = nowIso();
+        const route = newDeviceInput.routePreference ?? 'usb-first';
+        if (!ROUTE_PREFERENCES.includes(route)) {
+          throw new Error(`splitDevice: 非法 route_preference：${String(route)}`);
+        }
+        db.prepare(
+          `INSERT INTO devices
+             (canonical_id, display_name, own_number, identity_source, confidence,
+              identity_epoch, route_preference, created_at, updated_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+        ).run(
+          canonical,
+          cleanText(newDeviceInput.displayName ?? null),
+          cleanText(newDeviceInput.ownNumber ?? null),
+          cleanText(newDeviceInput.identitySource ?? null),
+          cleanText(newDeviceInput.confidence ?? null),
+          route,
+          now,
+          now,
+          now,
+        );
+        result.created = true;
+      }
+      if (transport.canonical_id !== canonical) {
+        db.prepare('UPDATE device_transports SET canonical_id = ? WHERE transport_serial = ?').run(
+          canonical,
+          serial,
+        );
+      }
+    });
+    tx();
+    return result;
+  } finally {
+    db.close();
+  }
+}
