@@ -231,7 +231,7 @@ const row = computed<CallRecordingRow | null>(() => store.current);
 /**
  * 真机缺陷修复（用户报“点复核只看到一个转圈”）：原来这个 watch 的源是
  * `() => [props.modelValue, props.id, store.current?.id]` —— **getter 返回新数组时
- * Vue 只能按引用比不同**，所以只要 `store.current` 一变就重跑回调；而回调里的
+ * Vue 只能按引用比较**，所以只要 `store.current` 一变就重跑回调；而回调里的
  * `openDetail()` 又会写 `store.current` ⇒ 取数完成立刻再次触发取数，
  * **无限自我循环**，detailLoading 几乎常真 ⇒ 看起来就是“只有 loading”。
  * 改法：源只放“打开哪一行”这个原始值（openKey），取数结果不再参与触发。
