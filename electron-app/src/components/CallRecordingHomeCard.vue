@@ -18,6 +18,10 @@
         <el-button type="primary" size="small" :loading="enabling" @click="enableNow">一键开启</el-button>
         <el-button size="small" link type="primary" @click="emit('settings')">前往录音设置 →</el-button>
       </div>
+      <!-- 投影开关不属于录音开关：即使未开录音也可以镜像看机，所以两个分支都挂 -->
+      <div class="cr-home-mirror">
+        <MirrorModeControl compact />
+      </div>
     </div>
 
     <!-- ============ 已开启：待处理 + 录制状态 + 最近三条 ============ -->
@@ -34,6 +38,11 @@
         <span v-else-if="!hasDevices" class="cr-home-muted">没有受监控的设备</span>
         <span v-else class="cr-home-muted">待机中</span>
         <el-button size="small" link type="primary" @click="goList()">进入通话录音 →</el-button>
+      </div>
+
+      <!-- 投影模式（单实例镜像）：开关本体在 MirrorModeControl，与录音页共用同一份 -->
+      <div class="cr-home-mirror">
+        <MirrorModeControl compact :align-default="recordingSerial" />
       </div>
 
       <el-alert
@@ -111,6 +120,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCallRecordingsStore } from '../stores/callRecordings';
+import MirrorModeControl from './MirrorModeControl.vue';
 
 /**
  * 行型**从 bridge 签名推导**，而不是 import `../db/types` 里那份：
@@ -234,6 +244,8 @@ function ensureTick(): void {
 }
 
 watch(() => store.isRecording, ensureTick);
+/** 投影默认跟当前正在录音那台设备走（律师场景：看的是正在打电话的手机） */
+const recordingSerial = computed<string | null>(() => store.activeList[0]?.serial ?? null);
 watch(
   () => props.visible,
   (v) => {
@@ -260,6 +272,15 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   margin-bottom: 10px;
+}
+.cr-home-mirror {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0 10px;
+  margin-bottom: 8px;
+  border-top: 1px dashed #ebeef5;
+  border-bottom: 1px dashed #ebeef5;
 }
 .cr-home-title {
   font-weight: 600;

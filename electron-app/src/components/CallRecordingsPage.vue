@@ -40,24 +40,8 @@
           @clear="onFilterChange"
         />
         <el-button size="small" :loading="store.loading" @click="store.refresh()">刷新</el-button>
-        <!-- 投影模式：单实例镜像，与录音并存（镜像不带音频，不抢采集通路） -->
-        <el-select v-model="mirrorSerial" size="small" style="width: 190px" placeholder="投影目标设备">
-          <el-option v-for="d in store.deviceOptions" :key="d.serial" :label="d.label" :value="d.serial" />
-        </el-select>
-        <el-tooltip :content="mirrorTip" placement="bottom">
-          <el-button
-            size="small"
-            :type="mirrorRunning ? 'warning' : 'default'"
-            :loading="store.mirrorBusy"
-            :disabled="!mirrorTarget"
-            @click="onMirrorClick"
-          >
-            {{ mirrorRunning ? '■ 收起投影' : '▶ 投影模式' }}
-          </el-button>
-        </el-tooltip>
-        <el-tag v-if="mirrorState !== 'off'" size="small" :type="mirrorState === 'running' ? 'success' : (mirrorState === 'error' ? 'danger' : 'info')" effect="plain">
-          投影：{{ mirrorStateText }}
-        </el-tag>
+        <!-- 投影模式：开关本体在 MirrorModeControl.vue（首页卡用同一份，避免两处文案各说一套） -->
+        <MirrorModeControl :align-default="filters.deviceSerial" />
       </div>
     </div>
 
@@ -280,6 +264,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
 import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
+import MirrorModeControl from './MirrorModeControl.vue';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -289,57 +274,6 @@ const toggling = ref(false);
 const batching = ref(false);
 const batchCaseId = ref<number | null>(null);
 const tableRef = ref<any>(null);
-
-/* ===================== 投影模式（单实例镜像 + 录音并存）===================== */
-
-/** 人选的目标设备；没选时默认跟设备筛选器/列表里的第一台 */
-const mirrorSerial = ref('');
-const mirrorTarget = computed<string>(() => mirrorSerial.value || filters.deviceSerial || store.deviceOptions[0]?.serial || '');
-const mirrorState = computed(() => store.mirror.status);
-const mirrorRunning = computed(() => store.mirror.status === 'running');
-const mirrorStateText = computed(() => {
-  const m = store.mirror;
-  if (m.status === 'running') return `${m.deviceName || m.serial}（pid ${m.pid}）`;
-  if (m.status === 'starting') return `正在打开 ${m.serial ?? ''}…`;
-  if (m.status === 'error') return `失败：${m.error ?? '未知原因'}`;
-  // off 也分两种：用户自己收起，还是窗口/进程自己没了（看门狗到点、被关、崩）
-  if (m.endedReason) return m.endedReason;
-  return '未开启';
-});
-const mirrorTip = computed(() => {
-  if (mirrorRunning.value) {
-    return '收起的只可能是本工具自己开的窗口；你自己另外开的 scrcpy 不会被碰。';
-  }
-  return (
-    '全应用最多一个投影窗口（单实例）：换设备会先收旧窗口再开新的。' +
-    '镜像不带音频（--no-audio），所以不会和录音抢采集通路，通话录音照旧自动进行。' +
-    `窗口最迟 ${Math.round(store.mirror.watchdogSec / 3600)} 小时后自动收尾（防孤儿进程）。`
-  );
-});
-
-async function onMirrorClick(): Promise<void> {
-  if (mirrorRunning.value) {
-    const r = await store.mirrorStop();
-    if (!r.ok) ElMessage.error(r.error || '收起投影失败');
-    else ElMessage.success('投影窗口已收起');
-    return;
-  }
-  if (!mirrorTarget.value) {
-    ElMessage.warning('没有可选设备：先接上手机并开始监控');
-    return;
-  }
-  const r = await store.mirrorStart(mirrorTarget.value);
-  if (!r.ok) {
-    ElMessage.error(r.error || '投影启动失败');
-    return;
-  }
-  ElMessage.success(r.alreadyRunning ? '该设备已在投影中（没开第二个窗口）' : '投影窗口已打开，录音不受影响');
-}
-
-// 目标设备变化时不把已收的状态牌留在旧设备上
-watch(mirrorTarget, (v) => {
-  if (v && !mirrorSerial.value) mirrorSerial.value = v;
-});
 
 /** 人工复核弹窗：弹窗内部用 store.openDetail 拉单条详情，这里只管开关与目标 id */
 const reviewVisible = ref(false);
