@@ -214,9 +214,11 @@ interface RuntimeGroup {
   /** 成功取到的指纹缓存（transport 重连只在缺失/序列号变化时重取） */
   fingerprint: DeviceFingerprint | null;
   /**
-   * endpoint-only（纯 wifi-ip、无 mDNS/USB 序列号锚点）重连且成员集合不连续
-   * 时置 true：ip:port 不证明实体连续，本 tick 必须作废继承身份并重取一次
-   * 指纹（P2-4 防同址冒名）。
+   * endpoint-only（纯 wifi-ip、无 mDNS/USB 序列号锚点）且与上一 tick **成员不
+   * 连续**（无共同成员名，仅 endpoint 同址兜底命中）时置 true：同址不证明实体
+   * 连续，本 tick 必须作废继承身份并重取一次指纹（P2-4 防同址冒名）。同一
+   * ip:port 成员连续出现时不置位（纯手动 connect IP 长期无 mDNS 的真实场景
+   * 吃缓存，不每 tick 打 shell）。
    */
   needsRefetchOnReconnect: boolean;
   /** 本 tick 解析出的身份（null = 未落定） */
@@ -646,8 +648,8 @@ export class TransportRegistry {
         pendingReason: null,
       };
       // inheritPrev 在 mDNS 合并与 canonicalSerial 重选**之后**统一做：
-      // 纯 ip:port 行要靠 mDNS 阶段补 mdnsSerialHint，否则会被误判成
-      // endpoint-only 触发不必要的重取（P2-7④）。
+      // 纯 ip:port 行要靠 mDNS 阶段补 mdnsSerialHint（硬件锚点路径在形态
+      // 变化时也直接继承缓存）；无锚点的同成员连续路径由 inheritPrev r2 覆盖。
       groups.push(group);
       bySerial.set(serial, group);
     }
@@ -785,20 +787,34 @@ export class TransportRegistry {
   /**
    * 从上一 tick 继承指纹缓存与 connectedAt（按规范名 → 任一成员 → endpoint 匹配）。
    *
-   * P2-4 防同址冒名：纯 wifi-ip 组（无 mDNS 内嵌 serial、无 USB 成员）的
-   * 成员名本身就是 ip:port，**不是硬件身份**——无论按规范名/成员名还是仅按
-   * endpoint 同址匹配，都无法证明两端是同一台实体（旧机消失、新机拿到同一
-   * ip:port 重连时成员串完全相同）。因此 endpoint-only 组一律不沿用继承的
-   * canonical/指纹，置 needsRefetchOnReconnect 由 resolveGroup 本 tick 重取
-   * 一次；owner 安全闸再拦住“新机指纹指向别的 canonical”的冒名。
-   * 带硬件锚点（mDNS serial hint / USB 成员）的路径不受影响。
+   * P2-4 防同址冒名（r2 修正：只在“实体不连续”时重取）：纯 wifi-ip 组（无
+   * mDNS 内嵌 serial、无 USB 成员）的成员名本身就是 ip:port，不是硬件身份，
+   * 但“同一 ip:port 连续出现”是真实用户场景（纯手动 `adb connect IP`、长期无
+   * mDNS），不能每 tick 都重取指纹——否则 5s 一次 shell，且单次指纹读取超时
+   * 会让已确认身份的设备掉出在线集、误发 device-offline。
+   *
+   * 因此 endpoint-only 组按命中方式区分连续性：
+   *  - 成员连续（按 canonicalSerial 或成员名直接命中上一 tick 的组）：同一
+   *    ip:port 形态连续出现，像带锚点一样继承 fingerprint/canonical 缓存，
+   *    不置 needsRefetchOnReconnect（成员集合相同 ⇒ 没有“同址换实体”的证据）；
+   *  - 成员不连续（本组与上一 tick 无任何共同成员名，仅靠 endpoint 同址兜底
+   *    命中，如同一 ip:port 从上一组换成 v4/v4-mapped-v6 两种写法）：ip:port
+   *    不证明实体连续，置 needsRefetchOnReconnect 由 resolveGroup 本 tick 重取
+   *    一次；owner 安全闸再拦住“新机指纹指向别的 canonical”的冒名。
+   * 带硬件锚点（mDNS serial hint / USB 成员）的路径始终直接继承。
    */
   private inheritPrev(group: RuntimeGroup): void {
     const candidates = [...this.prevGroups.values()];
+    // 记录命中层级：canonicalSerial/成员名命中 = 成员连续；仅 endpoint 兜底
+    // 命中 = 成员不连续（仅同址）。
     let prev: RuntimeGroup | undefined;
+    let memberMatched = false;
     prev = candidates.find((g) => g.canonicalSerial === group.canonicalSerial);
-    if (!prev) {
+    if (prev) {
+      memberMatched = true;
+    } else {
       prev = candidates.find((g) => g.members.some((m) => group.members.includes(m)));
+      if (prev) memberMatched = true;
     }
     if (!prev && group.endpoint) {
       prev = candidates.find((g) => g.endpoint && sameEndpoint(g.endpoint, group.endpoint!));
@@ -809,8 +825,9 @@ export class TransportRegistry {
     const hasHardwareAnchor = group.mdnsSerialHint !== null
       || group.kind === 'usb'
       || group.members.some((m) => classifyTransportKind(m) === 'usb');
-    if (!hasHardwareAnchor) {
-      // endpoint-only：仅凭 ip:port 不能沿用 canonical，重取指纹重新解析。
+    if (!hasHardwareAnchor && !memberMatched) {
+      // endpoint-only 且成员不连续（仅 endpoint 同址兜底命中）：ip:port 不能
+      // 证明是同一实体，作废继承身份，重取指纹重新解析（P2-4 防同址冒名）。
       group.needsRefetchOnReconnect = true;
       return;
     }

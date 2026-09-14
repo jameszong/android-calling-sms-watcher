@@ -811,11 +811,14 @@ describe('T3b TransportRegistry', () => {
   });
 
   // -----------------------------------------------------------------------
-  // n4. P2-4 endpoint-only 同址换机：必须重取指纹，不沿用旧 canonical
+  // n4. P2-4 endpoint-only 同址换机（成员不连续）：必须重取指纹，不沿用旧 canonical
   // -----------------------------------------------------------------------
 
-  it('n4. endpoint-only 同址换机：下一 tick 重取指纹，owner 闸拦成 identity-conflict', async () => {
-    const EP = '192.168.50.99:37123';
+  it('n4. endpoint-only 同址换机（成员不连续）：下一 tick 重取指纹，owner 闸拦成 identity-conflict', async () => {
+    // 同一 endpoint 的两种合法 serial 形态：裸 IPv4 与方括号 IPv4-mapped IPv6
+    // （sameEndpoint 归一后判同址，但两者无任何共同成员名 → 成员不连续）。
+    const EP_V4 = '192.168.50.99:37123';
+    const EP_V6 = '[::ffff:192.168.50.99]:37123';
     const S1 = 'SERIALX001';
     const S2 = 'SERIALY002';
     const fp1: DeviceFingerprint = {
@@ -834,31 +837,175 @@ describe('T3b TransportRegistry', () => {
     };
 
     const h = makeHarness();
-    h.fake.setTransports([raw(EP)]); // 全程无 mDNS 服务：纯 endpoint-only
 
-    // tick1：落定 S1
-    h.fake.setFingerprints({ [EP]: fp1 });
+    // tick1：v4 形态落定 S1
+    h.fake.setTransports([raw(EP_V4)]); // 全程无 mDNS 服务：纯 endpoint-only
+    h.fake.setFingerprints({ [EP_V4]: fp1 });
     await h.tick();
     expect(h.registry.listPhysicalDevices()[0].canonicalId).toBe(`android:${S1}`);
-    expect(repository.getCanonicalByTransport(EP)?.canonicalId).toBe(`android:${S1}`);
-    expect(h.fake.fingerprintCalls).toEqual([EP]);
+    expect(repository.getCanonicalByTransport(EP_V4)?.canonicalId).toBe(`android:${S1}`);
+    expect(h.fake.fingerprintCalls).toEqual([EP_V4]);
 
-    // tick2：同一 ip:port、同一实体形态，但指纹换成 S2
+    // 同址的 v4-mapped-v6 形态此前已作为 S1 的另一条 transport 落过库（同一实体
+    // 曾以两种地址形态出现）：owner 闸对 V6 的归属是 android:S1。
+    repository.upsertTransport(EP_V6, `android:${S1}`, 'wifi-ip', EP_V6, 'offline');
+
+    // tick2：同址换成 v4-mapped-v6 形态（实体换机），指纹 S2
     h.events.length = 0;
-    h.fake.setFingerprints({ [EP]: fp2 });
+    h.fake.setTransports([raw(EP_V6)]);
+    h.fake.setFingerprints({ [EP_V6]: fp2 });
     await h.tick();
 
-    // 关键断言：指纹被重新取了一次，没有沿用 tick1 缓存
-    expect(h.fake.fingerprintCalls).toEqual([EP, EP]);
-    // 新指纹指向 S2，但 EP 主键已属 S1 → owner 闸拦为 identity-conflict pending
+    // 关键断言：成员不连续（仅同址）→ 指纹被重新取了一次，没有沿用 tick1 缓存
+    expect(h.fake.fingerprintCalls).toEqual([EP_V4, EP_V6]);
+    // 新指纹指向 S2，但同址主键已属 S1 → owner 闸拦为 identity-conflict pending
     const pending = h.registry.listPendingTransports();
     expect(pending).toHaveLength(1);
-    expect(pending[0]).toMatchObject({ transportSerial: EP, reason: 'identity-conflict' });
+    expect(pending[0]).toMatchObject({ transportSerial: EP_V6, reason: 'identity-conflict' });
     expect(typesOf(h.events)).toContain('device-pending');
-    expect(typesOf(h.events)).not.toContain('device-online');
     // 绝不默默把归属翻成 S2，也不造 S2 空壳
     expect(repository.getDevice(`android:${S2}`)).toBeNull();
-    expect(repository.getCanonicalByTransport(EP)?.canonicalId).toBe(`android:${S1}`);
+    expect(repository.getCanonicalByTransport(EP_V4)?.canonicalId).toBe(`android:${S1}`);
+  });
+
+  // -----------------------------------------------------------------------
+  // n7. P2 r2 endpoint-only 成员连续：同一 ip:port 连续多 tick 只取一次指纹，
+  //     不走每 tick 重取，online 不抖动
+  // -----------------------------------------------------------------------
+
+  it('n7. endpoint-only 成员连续：连续 3 tick 只取 1 次指纹，始终 online 无抖动', async () => {
+    const EP = '192.168.50.77:37123';
+    const S1 = 'SERIALX001';
+    const fp1: DeviceFingerprint = {
+      serialno: S1,
+      bootSerialno: S1,
+      manufacturer: 'oneplus',
+      model: 'OP1',
+      androidId: '1111111111111111',
+    };
+
+    const h = makeHarness();
+    h.fake.setTransports([raw(EP)]); // 全程无 mDNS：纯手动 connect IP 的真实场景
+    h.fake.setFingerprints({ [EP]: fp1 });
+
+    await h.tick();
+    expect(h.fake.fingerprintCalls).toEqual([EP]);
+    expect(h.registry.listPhysicalDevices()[0].canonicalId).toBe(`android:${S1}`);
+
+    h.events.length = 0;
+    await h.tick(); // tick2：同一 ip:port 成员连续
+    await h.tick(); // tick3：仍连续
+
+    // 指纹只在首个 tick 取过 1 次（r2 前是每 tick 一次）
+    expect(h.fake.fingerprintCalls).toEqual([EP]);
+    // 设备始终 online：无 offline/online 抖动
+    expect(typesOf(h.events)).toEqual([]);
+    const view = h.registry.listPhysicalDevices();
+    expect(view).toHaveLength(1);
+    expect(view[0].online).toBe(true);
+    expect(view[0].canonicalId).toBe(`android:${S1}`);
+    expect(view[0].activeTransportSerial).toBe(EP);
+  });
+
+  // -----------------------------------------------------------------------
+  // n8. P2 r2 成员连续时指纹读取瞬时失败：已确认身份的设备不掉线
+  //     （连续路径不再重取；另验证首次无缓存失败 → pending 而非误判离线）
+  // -----------------------------------------------------------------------
+
+  it('n8. endpoint-only 连续设备指纹读取瞬时失败不掉线；首次无缓存失败走 pending', async () => {
+    const EP = '192.168.50.88:37123';
+    const S1 = 'SERIALX001';
+    const fp1: DeviceFingerprint = {
+      serialno: S1,
+      bootSerialno: S1,
+      manufacturer: 'oneplus',
+      model: 'OP1',
+      androidId: '1111111111111111',
+    };
+
+    // 场景 1：成员连续 → 根本不重取，readFingerprint 之后“坏”了也不影响
+    const h = makeHarness();
+    h.fake.setTransports([raw(EP)]);
+    h.fake.setFingerprints({ [EP]: fp1 });
+    await h.tick();
+    expect(h.fake.fingerprintCalls).toEqual([EP]);
+
+    h.events.length = 0;
+    h.fake.setFingerprints({}); // 后续任何读取都会返回 !ok（模拟 shell 超时）
+    const r2 = await h.tick();
+    const r3 = await h.tick();
+    // 成员连续：连续 tick 不再发起指纹读取，调用次数不增长
+    expect(h.fake.fingerprintCalls).toEqual([EP]);
+    expect(r2.ok).toBe(true);
+    expect(r3.ok).toBe(true);
+    // 已确认身份的设备保持 online，绝不发 device-offline
+    expect(typesOf(h.events)).toEqual([]);
+    const view = h.registry.listPhysicalDevices();
+    expect(view).toHaveLength(1);
+    expect(view[0].online).toBe(true);
+    expect(view[0].canonicalId).toBe(`android:${S1}`);
+    expect(repository.listTransports(`android:${S1}`)[0]?.state).toBe('online');
+
+    // 场景 2：首次（无任何历史缓存）读取就失败 → pending/resolving，同样不发离线。
+    // 用独立 endpoint，避免与场景 1 同 it 内已落库的设备行互相干扰。
+    const EP_FIRST = '192.168.50.89:37123';
+    const h2 = makeHarness();
+    h2.fake.setTransports([raw(EP_FIRST)]);
+    h2.fake.setFingerprints({}); // 始终 !ok
+    const r4 = await h2.tick();
+    // 场景 1 的设备仍在库里（本 it 不 reset）；新 endpoint 首次失败不应落任何身份
+    expect(
+      h2.registry
+        .listPhysicalDevices()
+        .some((d) => d.transports.some((t) => t.serial === EP_FIRST)),
+    ).toBe(false);
+    const pending = h2.registry.listPendingTransports();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ transportSerial: EP_FIRST, reason: 'resolving' });
+    expect(r4.pending.map((p) => p.reason)).toContain('resolving');
+    expect(typesOf(h2.events)).not.toContain('device-offline');
+  });
+
+  // -----------------------------------------------------------------------
+  // n9. P2 r2 成员不连续重取失败：不沿用上一同址实体的身份，安全保守 pending
+  // -----------------------------------------------------------------------
+
+  it('n9. endpoint-only 同址成员不连续且重取失败：不沿用旧身份，维持 pending 并离线旧实体', async () => {
+    const EP_V4 = '192.168.50.101:37123';
+    const EP_V6 = '[::ffff:192.168.50.101]:37123';
+    const S1 = 'SERIALX001';
+    const fp1: DeviceFingerprint = {
+      serialno: S1,
+      bootSerialno: S1,
+      manufacturer: 'oneplus',
+      model: 'OP1',
+      androidId: '1111111111111111',
+    };
+
+    const h = makeHarness();
+    h.fake.setTransports([raw(EP_V4)]);
+    h.fake.setFingerprints({ [EP_V4]: fp1 });
+    await h.tick();
+    expect(h.registry.listPhysicalDevices()[0].online).toBe(true);
+
+    // tick2：同址成员不连续（换形态=疑似换实体），重取指纹返回 !ok（超时），
+    // raw state 仍是 device。
+    h.events.length = 0;
+    h.fake.setTransports([raw(EP_V6)]);
+    h.fake.setFingerprints({});
+    const r2 = await h.tick();
+
+    // 确实发起了重取
+    expect(h.fake.fingerprintCalls).toEqual([EP_V4, EP_V6]);
+    // 新形态没有可沿用身份（inheritPrev 对成员不连续不给缓存）→ pending
+    const pending = h.registry.listPendingTransports();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ transportSerial: EP_V6, reason: 'resolving' });
+    expect(r2.pending.map((p) => p.reason)).toContain('resolving');
+    // 绝不沿用旧实体 S1 的身份（新指纹未证实前不能把 V6 归给 S1）
+    expect(typesOf(h.events)).not.toContain('device-online');
+    const v6Owner = repository.getCanonicalByTransport(EP_V6);
+    expect(v6Owner?.canonicalId ?? null).not.toBe(`android:${S1}`);
   });
 
   // -----------------------------------------------------------------------
@@ -948,8 +1095,9 @@ describe('T3b TransportRegistry', () => {
     expect(repository.getCanonicalByTransport(IP_A1)?.canonicalId).toBe(id);
     const row = repository.listTransports(id).find((t) => t.transport_serial === IP_A1);
     expect(row?.state).toBe('online');
-    // endpoint-only 形态（本 tick 无 mDNS 锚点）会重取一次指纹，但结果同一台机
-    expect(h.fake.fingerprintCalls).toEqual([IP_A1, IP_A1]);
+    // r2：mDNS 消失后本 tick 虽无 mDNS 锚点，但 IP_A1 成员连续出现 → 吃缓存，
+    // 不再每 tick 重取指纹（旧实现会多取一次）。
+    expect(h.fake.fingerprintCalls).toEqual([IP_A1]);
   });
 
   afterEach(() => {
