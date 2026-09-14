@@ -343,7 +343,7 @@ describe('detectSpeakers · 串音（第二说话人）实测', () => {
     // 前 60s 单人、后 20s 另一人：只探开头的旧实现永远报不出来
     const long = Int16Array.from([...alternating([240, 240, 240, 240, 240, 240, 240, 240]), ...alternating([110, 110])]);
     const s = pitchSeries(long, RATE);
-    expect(s.length).toBeLessThanOrEqual(400);
+    expect(s.length).toBeLessThanOrEqual(200);   // 封存是在主进程同步跑的，开销上限必须钉住
     expect(s.length).toBeGreaterThan(24);
     expect(detectSpeakers(long, RATE).twoSpeakers).toBe(true);
   });

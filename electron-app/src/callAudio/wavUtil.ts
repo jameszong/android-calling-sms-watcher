@@ -522,7 +522,7 @@ export interface ChannelAnalysis {
 /** 有声帧阈值：−55dBFS 与噪声地板经验值，写死为常量便于单测 */
 const VOICE_FLOOR_RMS = 290;
 /** 基频探测在整个流上**均匀**最多取这么多帧（不是只看开头：串音可能发生在任何时段） */
-const F0_MAX_FRAMES = 400;
+const F0_MAX_FRAMES = 200;
 
 /** 100ms 帧的每声道统计 + 真实重叠 */
 function frameStats(channels: Int16Array[], rate: number): { stats: ChannelStat[]; overlapSec: number; perVoiced: boolean[][] } {
