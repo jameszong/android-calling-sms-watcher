@@ -20,7 +20,10 @@ import {
   setRoutePreference as setDeviceRoutePreference,
   resolveActiveTransport,
   isKnownCanonicalId,
+  onRegistryEvent,
 } from './deviceIdentity/registryHost';
+// T4 r2：僵尸监控回收判定（零依赖纯函数，.js 接线只转发）
+import { staleMonitoredSerials, monitoredSerialsForCanonical } from './deviceIdentity/monitorBinding';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
@@ -194,6 +197,13 @@ app.whenReady().then(() => {
   initDb();
   // T4（D6）：app ready 后启动身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring
   initRegistryHost();
+  // T4 r2：设备离线 / 上线 / 故障切换后回收旧 serial 上的僵尸监控（不做热迁移）。
+  // device-pending（未授权/冲突中）不触发：设备可能本来就在线，误停监控。
+  onRegistryEvent((event) => {
+    if (event && (event.type === 'device-offline' || event.type === 'device-online' || event.type === 'transport-changed')) {
+      void reconcileStaleMonitors(event.type);
+    }
+  });
   createWindow();
   createTray();
 
@@ -375,16 +385,65 @@ ipcMain.handle('startMonitoring', async (_event, target) => {
   return { success: true };
 });
 
-ipcMain.handle('stopMonitoring', async (_event, serial) => {
-  monitorManager.stopDevice(serial);
-  try {
-    // 设备不再监控：先收挂在它上面的投影窗口，再停录音跟踪（包装在 bootstrap，主进程不堆逻辑）
-    await callAudioUntrackDevice(serial, callAudioHost);
-  } catch (e) {
-    console.error('[CallAudio] untrackDevice failed:', e && e.message);
+ipcMain.handle('stopMonitoring', async (_event, target) => {
+  // T4 r2：新 UI 传 canonical id（startMonitoring 已适配，stop 此前漏适配：
+  // monitorManager 的实例键是裸 serial，直接 stop 永远找不到）。这里把
+  // canonical 展开为该名下当前被监控的所有 serial（异常态可能有两个）；
+  // 旧 UI 传裸 serial 维持旧行为。
+  let serials = [target];
+  if (isKnownCanonicalId(target)) {
+    const viewsResult = getPhysicalDevices();
+    if (viewsResult.ok) {
+      serials = monitoredSerialsForCanonical(
+        monitorManager.getMonitoredDevices(),
+        viewsResult.devices,
+        target,
+      );
+    } else {
+      console.error('[Monitor] stopMonitoring: 读取设备视图失败，无法适配 canonical:', viewsResult.error);
+      serials = [];
+    }
+  }
+  for (const serial of serials) {
+    monitorManager.stopDevice(serial);
+    try {
+      // 设备不再监控：先收挂在它上面的投影窗口，再停录音跟踪（包装在 bootstrap，主进程不堆逻辑）
+      await callAudioUntrackDevice(serial, callAudioHost);
+    } catch (e) {
+      console.error('[CallAudio] untrackDevice failed:', e && e.message);
+    }
   }
   return { success: true };
 });
+
+// T4 r2（M1 止血）：拔线/故障切换后回收绑在旧 serial 上的僵尸监控。
+// 旧 DeviceMonitor 不会随通道迁移（热迁移是 T5），离线后只会对死通道反复
+// healthCheck 失败、每 9s 刷一条 deviceError。只回收、不在新 active 上自动
+// 重启监控（D6 手动原则）。整体 try/catch：视图读取失败绝不影响其他逻辑。
+async function reconcileStaleMonitors(reason) {
+  try {
+    const viewsResult = getPhysicalDevices();
+    if (!viewsResult.ok) {
+      console.error('[Monitor] reconcile: 读取设备视图失败，跳过:', viewsResult.error);
+      return;
+    }
+    const stale = staleMonitoredSerials(
+      monitorManager.getMonitoredDevices(),
+      viewsResult.devices,
+    );
+    for (const serial of stale) {
+      monitorManager.stopDevice(serial);
+      try {
+        await callAudioUntrackDevice(serial, callAudioHost);
+      } catch (e) {
+        console.error('[CallAudio] untrackDevice failed during reconcile:', e && e.message);
+      }
+      console.log(`[Monitor] 回收僵尸监控: serial=${serial}（触发: ${reason}）`);
+    }
+  } catch (e) {
+    console.error('[Monitor] reconcileStaleMonitors failed:', e && e.message);
+  }
+}
 
 ipcMain.handle('getMonitoredDevices', async () => {
   return monitorManager.getMonitoredDevices();

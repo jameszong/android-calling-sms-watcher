@@ -100,6 +100,28 @@ export function bindRendererEmitter(emitToRenderer: EmitToRenderer): void {
 }
 
 /**
+ * 主进程订阅 registry 事件（T4 r2 僵尸监控回收用）。与渲染层转发相互独立：
+ * 直接挂到 TransportRegistry 同一份事件上，不经过 emit（窗口重建不影响它）。
+ * registry 未初始化时返回 no-op unsubscribe。
+ */
+export function onRegistryEvent(fn: (event: RegistryEvent) => void): () => void {
+  if (!registry) return () => undefined;
+  return registry.on(fn);
+}
+
+/**
+ * transport serial → canonical id（包 repository.getCanonicalByTransport，
+ * tick 外读库；读不到/异常一律返回 null，绝不抛出）。
+ */
+export function canonicalOfTransport(serial: string): string | null {
+  try {
+    return deviceRepository.getCanonicalByTransport(serial)?.canonicalId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 物理设备 + pending transport 合成视图（IPC device:list 用）。
  * tick 外读库：撞 SQLITE_BUSY 等异常时返回 ok:false，不抛给渲染层。
  */
