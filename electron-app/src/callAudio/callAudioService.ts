@@ -150,6 +150,26 @@ export function isPlayable(row: Pick<CallRecordingRow, 'status' | 'keep_decision
   return PLAYABLE_STATUS.has(row.status) && row.keep_decision !== 0 && !!row.master_path;
 }
 
+/**
+ * 自动路径要不要把这条送云端转写（Q6=A）。返回状态与原因；**手动点「转写」不受此限制**。
+ * 分工是刻意的：自动化必须保守（未接通/彩铃/留言音不值得花额度，也不该在列表里
+ * 留下一条看起来像“转写成功”的幻觉文本），而人明确表达的意图一律照办。
+ */
+export function autoAsrDecision(input: {
+  allowed: boolean;                 // 三重门禁（enabled + 合规确认 + key）
+  billDurationSec?: number | null;  // 话单时长，0 = 未接通
+  noConnect?: boolean;              // 整程从未 promote 到 OFFHOOK
+}): { status: 'queued' | 'skipped'; reason: string } {
+  if (!input.allowed) return { status: 'skipped', reason: '' };
+  if (input.noConnect) {
+    return { status: 'skipped', reason: '未接通（整程未进入通话）：不自动送云端转写，需要文本可在列表点「转写」' };
+  }
+  if (input.billDurationSec === 0) {
+    return { status: 'skipped', reason: '话单时长 0 秒（未接通/秒挂）：不自动送云端转写，需要文本可在列表点「转写」' };
+  }
+  return { status: 'queued', reason: '' };
+}
+
 /* ============================ 依赖注入面 ============================ */
 
 export interface ActiveInfo {
@@ -871,6 +891,11 @@ export class CallAudioService {
       // 墙钟覆盖 vs 包时长必须分开记账：voice-call 源在拨号/未接通/双方沉默时
       // **根本不产包**，所以"文件比通话短"是结构性正常，只有墙钟缺口才是真丢。
       const wallSec = Math.max(0, (endMs - a.startedAt) / 1000);
+
+      // 整程没 promote 到 OFFHOOK = 从未接通（秒挂/拒接/忙音）：文件里可能只有回铃音、
+      // 没有对话内容，不配花一次云端额度。必须在 integrity 构建之前写，
+      // 否则下面 {...a.integrity} 已经把旧值拷走了（第一版就踩了这个顺序坑）。
+      if (a.preArmed) a.integrity.noConnect = true;
       const integrity: CallRecordingIntegrity = {
         ...a.integrity,
         ungracefulStop: !stop?.graceful || (micFilePath && a.sessionMic ? !stopMic?.graceful : undefined),
@@ -913,6 +938,17 @@ export class CallAudioService {
         channelGains: master.channelGains,
       };
       const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall || !!stop?.exitedEarly;
+      // Q6=A：自动路径保守——未接通不送云端；但人工在列表上点「转写」必须照办：
+      // 自动化不出意外，人的意图不被代劳。
+      const gating = resolveGating(cfg);
+      const auto = autoAsrDecision({
+        allowed: gating.allowed,
+        // 只用**我们确实知道的**事实：整程没进 OFFHOOK = 未接通。
+        // 话单 bill=0 不在这里判：封存时话单往往还没到，
+        // 等它到了再回头改判会把人已批准的文本删掉，那是更坏的行为。
+        noConnect: !!a.integrity.noConnect,
+      });
+      if (auto.status === 'skipped' && auto.reason) this.deps.log(`#${a.recordingId} 不自动转写：${auto.reason}`);
       this.deps.db.finalizeRecording(a.recordingId, {
         status: 'finalized',
         call_end_ms: endMs,
@@ -931,12 +967,14 @@ export class CallAudioService {
         channels: master.channels,
         truncated,
         integrity,
-        asr_status: resolveGating(cfg).allowed ? 'queued' : 'skipped',
+        asr_status: auto.status,
+        asr_error: auto.reason || null,
         // 挂断时才拿到的号码补写在此；文件名里的号码需给 fs 端口加 rename，本轮未做
         number: a.numberHint ?? null,
       });
       this.lastFinalized.set(serial, a.recordingId);
-      this.deps.asr.enqueue(a.recordingId);
+      // 未接通的行不排队（省额度），但记录与音频照旧保留
+      if (auto.status === 'queued') this.deps.asr.enqueue(a.recordingId);
       // 封存完成是第二个会合时刻：话单可能比本行更早到（那时本行还不存在），只能在这补挂。
       await this.linkPending(serial);
       this.deps.emit({

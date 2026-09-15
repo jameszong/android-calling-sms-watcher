@@ -395,12 +395,16 @@ export interface CallAudioSettings {
   asrMaxSec: number;
   asrConsentAt: string;
   /**
-   * 对话式转写（默认开）：主档实测为「L=我方/R=对方」时，按声道 + 按发声片段分别送 ASR，
+   * 对话式转写（默认开）：主档实测为可分离双声道时，按声道 + 按发声片段分别送 ASR，
    * 界面才能做「谁在何时说了什么」的气泡视图（ASR 接口不返时间戳，坐标只能靠切片）。
-   * 代价是**云端请求数从 1 次变成本通发言次数**（上限 60，超了自动退回整片），会多花额度与时间。
-   * 关掉它只影响文字形态，不影响录音本身。
+   * 代价：**云端请求数从每通 1 次变成发言次数**（预算按内容长度算，见 dialogue.segmentBudget；
+   * 额度由本机 RPM/TPM 滑窗控制）。关掉只影响文字形态，不影响录音本身。
    */
   asrDialogue: boolean;
+  /** 本机滑窗限流：每分钟请求数上限（上游 MiMo 公布 RPM 100，默认留到 80） */
+  asrRpm: number;
+  /** 本机滑窗限流：每分钟 token 上限（上游 TPM 10K，默认留到 9000） */
+  asrTpm: number;
   warnOnConflict: boolean;
   pauseMirrorHint: boolean;
   /**

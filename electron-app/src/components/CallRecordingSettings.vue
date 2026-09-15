@@ -116,11 +116,26 @@
         <el-form-item label="对话式转写">
           <el-switch v-model="form.asrDialogue" />
           <div class="crs-sub">
-            开：当主档实测为「L=我方 / R=对方」时，<b>按声道、按发言片段分开逐句送转写</b>，
-            界面上就能像聊天记灵那样按时序左右分开，并可直接点气泡定位到那句话。
-            代价：ASR 接口不返时间戳，时序只能靠切片得到，所以<b>云端请求次数从每通 1 次变成发言次数</b>
-            （上限 60 次，超了自动退回整片转写），会多耗额度与时间。
+            开：当主档实测为「可分离双声道」时，<b>按声道、按发言片段分开逐句送转写</b>，
+            界面上就能像聊天记录那样按时序左右分开（惯例：对端在左、本端在右），
+            并可点气泡定位到那句话。
+            代价：ASR 接口不返时间戳，时序只能靠切片得到，所以<b>云端请求次数从每通 1 次变成发言次数</b>；
+            预算按通话内容长度算（≈有声秒数/2，保险闸 200 段），额度由下面的本机限流器控住。
             关（或本条不是可分离双声道）：仍是现在的整片文本，列表摘要与关键词检索两种模式下都可用。
+          </div>
+        </el-form-item>
+
+        <el-form-item label="本机限流（滑窗）">
+          <div class="crs-inline">
+            <span>每分钟请求数 ≤</span>
+            <el-input-number v-model="form.asrRpm" :min="1" :max="600" :disabled="!form.asrDialogue" />
+            <span>每分钟 token ≤</span>
+            <el-input-number v-model="form.asrTpm" :min="500" :max="200000" :step="500" :disabled="!form.asrDialogue" />
+          </div>
+          <div class="crs-sub">
+            默认 80 / 9000，按上游公布值（<b>RPM 100、TPM 10K</b>）留余量。超限就在本机排队等待，
+            不把请求发出去撞 429；token 按上游回的 <code>usage</code> 实测累计，不靠估算。
+            实际量级：一通 4 分半、约 246 秒人声的通话≈ 40–62 段请求，按 80/分排队约 1–2 分钟跑完。
           </div>
         </el-form-item>
 
@@ -278,6 +293,8 @@ const form = reactive<CallAudioSettingsView>({
   asrLanguage: 'zh',
   asrMaxSec: 180,
   asrDialogue: true,
+  asrRpm: 80,
+  asrTpm: 9000,
   asrConsentAt: '',
   warnOnConflict: true,
   pauseMirrorHint: true,
@@ -312,6 +329,8 @@ const KEYS = [
   'asrLanguage',
   'asrMaxSec',
   'asrDialogue',
+  'asrRpm',
+  'asrTpm',
   'warnOnConflict',
   'uplinkMode',
   'pauseMirrorHint',
@@ -481,6 +500,12 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.crs-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .crs-card {
   margin-bottom: 14px;
 }

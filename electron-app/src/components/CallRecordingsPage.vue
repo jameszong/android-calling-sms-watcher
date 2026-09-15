@@ -207,12 +207,14 @@
 
       <el-table-column label="转写" width="260">
         <template #default="{ row }">
-          <el-tag size="small" :type="asrTag(row.asr_status)">{{ asrLabel(row.asr_status) }}</el-tag>
+          <el-tag size="small" :type="asrTag(row.asr_status)">{{ store.asrStateText(row) }}</el-tag>
           <!-- 转写文本此前只在展开行里，列表上看不到（真机反馈“转录成功但找不到文本”） -->
           <div v-if="row.asr_text" class="cr-sub cr-text-brief" :title="row.asr_text">
             {{ row.asr_text.slice(0, 60) }}{{ row.asr_text.length > 60 ? '…' : '' }}
           </div>
           <div v-else-if="row.asr_status === 'failed'" class="cr-sub cr-err">{{ row.asr_error || '转写失败' }}</div>
+          <!-- skipped 有两种原因（未开启 / 没采到语音），后端把原因写在 asr_error 里，这里原样说 -->
+          <div v-else-if="row.asr_status === 'skipped'" class="cr-sub cr-dim">{{ row.asr_error || '转写未开启或未配 key，请到「设置 → 通话录音」处理' }}</div>
         </template>
       </el-table-column>
 

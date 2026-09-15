@@ -231,6 +231,19 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     return coverageDisplayOf(row).note;
   }
 
+  /**
+   * 转写状态的人话。`skipped` 有两种完全不同的原因（用户 09-15 Q6 之后），
+   * 混成一个标签会让人以为「功能坏了」或「我忘了开」：
+   *  - 门禁未过（没开/没配 key/没勾合规）→ 未开启
+   *  - 本条没采到有效语音（静音/未接通）→ 无语音，不该送云端
+   */
+  function asrStateText(row: CallRecordingRow): string {
+    if (row.asr_status !== 'skipped') {
+      return ({ none: '未转写', queued: '排队中', running: '转写中', done: '已完成', failed: '失败' } as Record<string, string>)[row.asr_status] || row.asr_status;
+    }
+    return /有效语音|人声|静音|coverage=silent/.test(row.asr_error || '') ? '无语音（未送转写）' : '未开启';
+  }
+
   /** 需要黄警的完整性问题（不含"静音期不出包"这种预期内的差值细节） */
 
   function integrityHints(row: CallRecordingRow): string[] {
@@ -610,7 +623,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     current, currentPlayable, currentPath, detailLoading, dialogVisible, busyIds,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
-    deviceOptions, mismatchSec, integrityHints, parseIntegrity, coverageLabel, coverageNote,
+    deviceOptions, mismatchSec, integrityHints, parseIntegrity, coverageLabel, coverageNote, asrStateText,
     mirror, mirrorBusy,
     // actions
     load, loadState, loadStats, refresh, resetFilters, showPending, goPage,

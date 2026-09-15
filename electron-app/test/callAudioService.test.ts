@@ -25,6 +25,7 @@ import {
   type Transition,
 } from '../src/callAudio/callAudioService.js';
 import { encodeWav, parseWav } from '../src/callAudio/wavUtil.js';
+import { autoAsrDecision } from '../src/callAudio/callAudioService.js';
 import type { CallState } from '../src/callAudio/callAudioService.js';
 import type { CaptureSession } from '../src/callAudio/scrcpyRunner.js';
 import type { CallAudioSettings, CallRecordingRow } from '../src/db/types.js';
@@ -990,6 +991,31 @@ describe('双路（L=我方/R=对方）降级与重试', () => {
   });
 
   // 评审 P2-9：采集器半路死了，墙钟与修好的 WAV 头都会把它伪装成“完整录音”
+  // Q6=A：未接通（整程没进 OFFHOOK）不自动送云端，但记录与音频照旧保留
+  it('振铃后未接通 ⇒ asr_status=skipped、不排队，原因里告诉人还能手动转写', async () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.RINGING);   // 预启动
+    f.advanceClock(6000);
+    await svc.onCallState('A', CALL_STATE.IDLE);      // 一直没接通就挂了
+    const last = f.patches.at(-1)!;
+    expect(last.patch.status).toBe('finalized');
+    expect(last.patch.asr_status).toBe('skipped');
+    expect(String(last.patch.asr_error)).toContain('未接通');
+    expect(String(last.patch.asr_error)).toContain('转写');
+    const ig = last.patch.integrity as { noConnect?: boolean };
+    expect(ig.noConnect).toBe(true);
+    expect(f.enqueued).toHaveLength(0);               // 一次都不排进 ASR 队列
+  });
+
+  it('autoAsrDecision 纯函数：门禁未过 / 未接通 / 正常 三种结果', () => {
+    expect(autoAsrDecision({ allowed: false })).toEqual({ status: 'skipped', reason: '' });
+    expect(autoAsrDecision({ allowed: true, noConnect: true }).status).toBe('skipped');
+    expect(autoAsrDecision({ allowed: true, noConnect: true }).reason).toContain('可在列表点「转写」');
+    expect(autoAsrDecision({ allowed: true })).toEqual({ status: 'queued', reason: '' });
+  });
   it('采集进程在挂断前就自己退出 ⇒ 必须标 truncated + collectorDiedEarly', async () => {
     const f = makeFake();
     f.deps.stopCapture = async () => ({

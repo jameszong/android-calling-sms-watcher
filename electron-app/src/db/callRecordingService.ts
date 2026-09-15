@@ -16,6 +16,7 @@ import {
   CREATE_CALL_RECORDINGS_INDEXES,
   CREATE_CALL_RECORDINGS_TABLE,
 } from './schema';
+import { DEFAULT_RATE_LIMITS } from '../callAudio/asrRateLimit';
 import type {
   AsrStatus,
   CallAudioSettings,
@@ -973,6 +974,9 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
     // 对话式转写默认开：只有“实测可分离双声道”的行才会真走分轨（见 planDialogue），
     // 所以默认开不会给普通件增加请求；关掉它只影响文字形态，不影响录音本身。
     asrDialogue: s.asrDialogue ?? true,
+    // 限流参数：越界一律夹回安全区间（0/负数/NaN 会让等待时间算成 NaN 而永久挂住）
+    asrRpm: Number.isFinite(s.asrRpm) ? Math.min(600, Math.max(1, Math.trunc(Number(s.asrRpm)))) : DEFAULT_RATE_LIMITS.rpm,
+    asrTpm: Number.isFinite(s.asrTpm) ? Math.min(200_000, Math.max(500, Math.trunc(Number(s.asrTpm)))) : DEFAULT_RATE_LIMITS.tpm,
     warnOnConflict: s.warnOnConflict ?? true,
     pauseMirrorHint: s.pauseMirrorHint ?? true,
     // 默认不采我方：本机实测 MIC 并发被系统静音，双路混音只会多出一条死轨
@@ -1007,7 +1011,7 @@ export function normalizeUplinkMode(v: unknown): 'off' | 'mic-fallback' {
 export const SETTINGS_PREFIX = 'callAudio.';
 
 const SETTINGS_BOOL_KEYS = ['enabled', 'asrEnabled', 'warnOnConflict', 'pauseMirrorHint', 'asrDialogue'] as const;
-const SETTINGS_NUM_KEYS = ['rawKeepDays', 'asrMaxSec'] as const;
+const SETTINGS_NUM_KEYS = ['rawKeepDays', 'asrMaxSec', 'asrRpm', 'asrTpm'] as const;
 const SETTINGS_STR_KEYS = [
   'source',
   'uplinkMode',
@@ -1077,6 +1081,8 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
     asrMaxSec: cfg.asrMaxSec,
     asrConsentAt: cfg.asrConsentAt,
     asrDialogue: cfg.asrDialogue,
+    asrRpm: cfg.asrRpm,
+    asrTpm: cfg.asrTpm,
     warnOnConflict: cfg.warnOnConflict,
     pauseMirrorHint: cfg.pauseMirrorHint,
     uplinkMode: cfg.uplinkMode,

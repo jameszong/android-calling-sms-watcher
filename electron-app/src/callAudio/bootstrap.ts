@@ -177,10 +177,25 @@ function buildAsrQueue(): AsrQueue {
       // 对话式转写的准入判断需要 coverage（不能只看声道数：旧双路件也是 2 声道，
       // 但两轨时间轴没对齐，拿它做气泡就是造“谁在何时说了什么”的假话）
       let coverage: string | null = null;
+      let ig: Record<string, unknown> = {};
       try {
-        coverage = r.integrity_json ? (JSON.parse(r.integrity_json).coverage ?? null) : null;
+        ig = JSON.parse(r.integrity_json ?? '{}') as Record<string, unknown>;
+        coverage = typeof ig.coverage === 'string' ? ig.coverage : null;
       } catch {
         coverage = null;
+      }
+      // 有声秒数与峰值来自封存时写入的 channelStats：缺字段就是“没测过”，
+      // 必须保持 undefined 让限流/跳过判定知道“不知道”，不要拿 0 冒充 0
+      let voicedTotalSec: number | undefined;
+      let channelPeaks: number[] | undefined;
+      try {
+        const cs = ig.channelStats;
+        if (Array.isArray(cs) && cs.length) {
+          voicedTotalSec = cs.reduce((s: number, c: { voicedSec?: number }) => s + (c?.voicedSec ?? 0), 0);
+          channelPeaks = cs.map((c: { peak?: number }) => c?.peak ?? 0);
+        }
+      } catch {
+        /* 没有 channelStats 就走保守分支 */
       }
       return {
         id: r.id,
@@ -189,6 +204,9 @@ function buildAsrQueue(): AsrQueue {
         status: r.status,
         channels: r.channels,
         coverage,
+        voicedTotalSec,
+        channelPeaks,
+        asr_dialogue_json: r.asr_dialogue_json ?? null,
       };
     },
     requeueStale: (maxAgeMs) => requeueStaleAsr(maxAgeMs),

@@ -146,7 +146,9 @@
             <span v-if="row.asr_status === 'failed' && row.asr_error" class="crd-err">
               {{ row.asr_error }}
             </span>
-            <span v-if="row.asr_status === 'skipped'">转写未开启或未配 key，请到「设置 → 通话录音」处理</span>
+            <span v-if="row.asr_status === 'skipped'">
+              {{ row.asr_error || '转写未开启或未配 key，请到「设置 → 通话录音」处理' }}
+            </span>
           </div>
 
           <h4 class="crd-h4">归入案件</h4>

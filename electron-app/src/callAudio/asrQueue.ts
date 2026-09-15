@@ -26,10 +26,27 @@ import {
 import {
   DIALOGUE_SPEAKERS,
   dialogueToText,
-  planDialogue,
+  parseDialogue,
+  planDialogueLadder,
+  segmentBudget,
+  segmentKey,
+  sumSec,
   type DialogueSegment,
   type DialogueFallbackReason,
+  type DialogueTranscript,
+  type MergeAttempt,
 } from './dialogue';
+import {
+  DEFAULT_RATE_LIMITS,
+  emptyRateWindow,
+  estimateTokensPerRequest,
+  penaltyForRateLimit,
+  rateWindowSummary,
+  recordRequest,
+  settleTokens,
+  tryAcquire,
+  type RateWindow,
+} from './asrRateLimit';
 import {
   buildAsrRequest,
   transcribeChunk,
@@ -44,6 +61,10 @@ import { applySettingsDefaults, type AsrPatch } from '../db/callRecordingService
 
 /** 最多 3 次尝试（首发 + 2 次重试），退避 2s / 8s / 20s */
 export const MAX_ASR_ATTEMPTS = 3;
+/** 对话式转写里**单个片段**的尝试次数（Q5=A：失败只重试这一段，不重跑全通） */
+export const SEGMENT_MAX_ATTEMPTS = 2;
+/** 片段级重试的固定间隔（毫秒）——上游抖动通常是瞬时的 */
+export const SEGMENT_RETRY_MS = 1500;
 export const BACKOFF_BASE_MS = [2_000, 8_000, 20_000] as const;
 
 export type GatingReason = '' | 'asrDisabled' | 'noConsent' | 'noApiKey';
@@ -113,10 +134,18 @@ export interface AsrJobRow {
    * 拿声道数当依据是不够的——旧双路件也是 2 声道，但两轨时间轴没对齐。
    */
   coverage?: string | null;
+  /** 两声道各自测到的人声秒数之和（决定段数预算；来自封存时写入的 channelStats） */
+  voicedTotalSec?: number;
+  /** 每声道实测峰值（全 0 = 数字静音） */
+  channelPeaks?: number[];
+  /** 上一次的对话结构（断点续传用） */
+  asr_dialogue_json?: string | null;
 }
 
 export type AsrPhase =
   | 'start'
+  /** 限流窗口在等（RPM/TPM），error 带原因；前端可显示“限流等待中” */
+  | 'rate-limited'
   | 'gating-skipped'
   | 'chunk-start'
   | 'chunk-done'
@@ -134,8 +163,13 @@ export interface AsrProgressEvent {
 }
 
 /** 副作用端口：单测里全部替换成假实现 */
+/** 注入的等待：单测用假时钟，不真 sleep */
+export type SleepFn = (ms: number) => Promise<void>;
+
 export interface AsrPorts {
   loadSettings(): Partial<CallAudioSettings>;
+  /** 等待（限流窗口与片段重试用）。未提供 = 不等待（单测里通常不需要限流） */
+  sleep?(ms: number): Promise<void>;
   readMasterWav(path: string): Buffer;
   request(spec: ReturnType<typeof buildAsrRequest>): Promise<AsrParsed>;
   updateAsr(id: number, patch: AsrPatch): void;
@@ -160,9 +194,15 @@ export interface TranscribeOutcome {
  * 转写一条录音（可能多片，片内串行）。
  * 不抛异常：一切失败都归一成 outcome + 已落库的 asr_* 状态。
  */
+/**
+ * 转写一条录音。`rate` 由调用方（AsrQueue）持有并复用：滑窗必须是**跨任务**的，
+ * 每条录音新建一个窗口等于没有限流（一批排队的行会把 RPM 同时打满）。
+ * 不传则退化为不等待（单测与旧调用点）。
+ */
 export async function transcribeOne(
   row: AsrJobRow,
   ports: AsrPorts,
+  rate?: RateGate,
 ): Promise<TranscribeOutcome> {
   const cfg = applySettingsDefaults(ports.loadSettings());
   /** 上游/文件系统错误文本入库前统一脱敏 */
@@ -187,6 +227,19 @@ export async function transcribeOne(
     ...base,
     ...extra,
   });
+
+  // Q6=A：全段在噪声地板以下（数字静音）不送云端——那只会花一次额度换回上游
+  // 在静音上编出来的几个字（真机见过：peak=0 的 65 秒件被标成「转写完成」）。
+  const noVoice = shouldSkipAsrForNoVoice(row);
+  if (noVoice) {
+    ports.updateAsr(row.id, {
+      asr_status: 'skipped',
+      asr_error: noVoice,
+      asr_dialogue_json: JSON.stringify(monoMarker({ reason: 'no-voice-skip' })),
+    });
+    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'gating-skipped', error: noVoice });
+    return finish(false, '', noVoice, 0);
+  }
 
   const gating = resolveGating(cfg);
   if (!gating.allowed) {
@@ -238,14 +291,28 @@ export async function transcribeOne(
   } catch {
     chData = null;
   }
-  const decision = planDialogue({
-    stereoSeparable: row.coverage === 'stereo-self-peer' && !!chData,
-    enabled: cfg.asrDialogue,
-    left: chData ? splitVoicedRuns(chData.left, chData.rate) : [],
-    right: chData ? splitVoicedRuns(chData.right, chData.rate) : [],
-  });
-  if (decision.mode === 'dialogue' && chData) {
-    return await transcribeDialogue(ports, row, cfg, buf, chData, decision.items, safe, base, finish);
+  const decision = chData
+    ? planDialogueLadder({
+        stereoSeparable: row.coverage === 'stereo-self-peer',
+        enabled: cfg.asrDialogue,
+        voicedTotalSec: row.voicedTotalSec ?? 0,
+        cut: (attempt: MergeAttempt) => ({
+          left: splitVoicedRuns(chData.left, chData.rate, { mergeGapSec: attempt.mergeGapSec, minSec: attempt.minSec }),
+          right: splitVoicedRuns(chData.right, chData.rate, { mergeGapSec: attempt.mergeGapSec, minSec: attempt.minSec }),
+        }),
+      })
+    : planDialogueLadder({ stereoSeparable: false, enabled: cfg.asrDialogue, voicedTotalSec: 0, cut: () => ({ left: [], right: [] }) });
+  if (decision.mode === 'dialogue' && chData && decision.attempt) {
+    return await transcribeDialogue(
+      ports, row, cfg, buf, decision.items,
+      {
+        mergeLabel: decision.attempt.label,
+        budget: decision.budget ?? segmentBudget(row.voicedTotalSec ?? 0),
+        audioSec: decision.audioSec ?? 0,
+        voicedTotalSec: row.voicedTotalSec ?? 0,
+      },
+      safe, base, finish, rate ?? makeRateGate(ports, { rpm: cfg.asrRpm, tpm: cfg.asrTpm }),
+    );
   }
 
   const plans = planAsrChunks(duration, cfg.asrMaxSec);
@@ -258,7 +325,7 @@ export async function transcribeOne(
     asr_language: cfg.asrLanguage,
     asr_chunks: plans.length,
     // 重新转写先清掉旧的对话结构：否则界面上会拿着上一版的分段配新一版文本
-    asr_dialogue_json: JSON.stringify({ mode: 'mono', reason: decision.reason || '' } as DialogueMono),
+    asr_dialogue_json: JSON.stringify(monoMarker(decision)),
   });
   ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'start', chunkCount: plans.length });
 
@@ -325,9 +392,9 @@ export async function transcribeOne(
     asr_text: text,
     asr_error: null,
     asr_chunks: plans.length,
-    // 整片路径完成时也要留下“为什么不是对话”的标记：UI 与事后读库都得能回答，
-    // 而不是拿着一个 null 去猜（只在 running 那一次写的话，中途改设置就会丢原因）。
-    asr_dialogue_json: JSON.stringify({ mode: 'mono', reason: decision.reason || '' } as DialogueMono),
+    // 整片路径完成时也要留下“为什么不是对话”的标记（含阶梯试过哪些阈值），
+    // UI 与事后读库都得能回答“为什么这条不是气泡”。
+    asr_dialogue_json: JSON.stringify(monoMarker(decision)),
     asr_attempts: base.attemptsUsed + 1,
     asr_next_retry_ms: null,
     asr_completed_at: ports.now(),
@@ -339,10 +406,22 @@ export async function transcribeOne(
   return finish(true, text, null, plans.length, { seconds, tokens, attemptsUsed: base.attemptsUsed + 1 });
 }
 
-/** 整片路径时写进 asr_dialogue_json 的降级标记（UI 靠 reason 说清为什么不是气泡） */
-interface DialogueMono {
-  mode: 'mono';
+/**
+ * 整片路径写进 asr_dialogue_json 的降级标记：除原因外还带阶梯每一档切出多少段，
+ * 否则一句「退回整片」在用户眼里就是又一次没有依据的结论。
+ */
+function monoMarker(d: {
   reason: DialogueFallbackReason | '';
+  tried?: Array<{ label: string; segments: number; budget: number }>;
+  budget?: number;
+}): DialogueTranscript {
+  return {
+    mode: 'mono',
+    reason: d.reason || '',
+    segments: [],
+    mergeLabel: d.tried?.length ? d.tried.map((x) => `${x.label}→${x.segments}段`).join(' | ') : undefined,
+    budget: d.budget,
+  };
 }
 
 /**
@@ -357,8 +436,8 @@ async function transcribeDialogue(
   row: AsrJobRow,
   cfg: ReturnType<typeof applySettingsDefaults>,
   buf: Buffer,
-  chData: { left: Int16Array; right: Int16Array; rate: number },
   items: Array<{ ch: 0 | 1; startSec: number; endSec: number }>,
+  meta: { mergeLabel: string; budget: number; audioSec: number; voicedTotalSec: number },
   safe: (s: string | null | undefined) => string,
   base: { seconds: number; tokens: number; attemptsUsed: number; nextRetryMs: number | null },
   finish: (
@@ -368,7 +447,19 @@ async function transcribeDialogue(
     chunks: number,
     extra?: Partial<TranscribeOutcome>,
   ) => TranscribeOutcome,
+  rate: RateGate,
 ): Promise<TranscribeOutcome> {
+  /**
+   * 断点续传（用户 09-15 拍板 Q5=A）：已成功的片段先落库，重跑时**只补没成功的**，
+   * 不重送全通 —— 已花出去的额度不能白费。键是 `ch@起-止`（阈值变了键就变，
+   * 那正是我们要的：换了切法就等于换了一份工作，不该复用旧文本）。
+   */
+  const done = new Map<string, DialogueSegment>();
+  for (const s of parseDialogue(row.asr_dialogue_json)?.segments ?? []) {
+    done.set(segmentKey(s.ch, s.startSec, s.endSec), s);
+  }
+  const pending = items.filter((it) => !done.has(segmentKey(it.ch, it.startSec, it.endSec)));
+
   ports.updateAsr(row.id, {
     asr_status: 'running',
     asr_requested_at: ports.now(),
@@ -380,91 +471,134 @@ async function transcribeDialogue(
   });
   ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'start', chunkCount: items.length });
 
-  const segments: DialogueSegment[] = [];
   let seconds = 0;
   let tokens = 0;
   let droppedEmpty = 0;
+  let failedAt: number | null = null;
+  let failedErr = '';
+
+  const snapshot = (partial: boolean): DialogueTranscript => {
+    const segs = items
+      .map((it) => done.get(segmentKey(it.ch, it.startSec, it.endSec)))
+      .filter((s): s is DialogueSegment => !!s);
+    const t: DialogueTranscript = {
+      mode: 'dialogue',
+      speakers: { self: DIALOGUE_SPEAKERS.self, peer: DIALOGUE_SPEAKERS.peer },
+      segments: segs,
+      mergeLabel: meta.mergeLabel,
+      budget: meta.budget,
+      audioSec: Math.round(meta.audioSec * 10) / 10,
+      requests: items.length,
+      droppedEmpty,
+      plan: items,
+      partial,
+    };
+    if (!partial) delete t.reason;
+    return t;
+  };
+  /** 每段成功就落一次库：中途崩溃/退出也不丢已花钱拿到的文本 */
+  const persist = (partial: boolean) => {
+    const t = snapshot(partial);
+    ports.updateAsr(row.id, {
+      asr_text: dialogueToText(t.segments),
+      asr_dialogue_json: JSON.stringify(t),
+      integrity: { dialogueSegments: t.segments.length, dialogueDroppedEmpty: droppedEmpty || undefined },
+    });
+  };
 
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
+    const key = segmentKey(it.ch, it.startSec, it.endSec);
+    if (done.has(key)) continue;                 // 已成功过：不重复花钱
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'chunk-start', chunkIndex: i, chunkCount: items.length });
-    let parsed: AsrParsed;
+
+    let piece: Buffer;
     try {
-      // 从主档按“声道 + 时间”取一段单声道 WAV：绝不把两声道一起送（两个人会互相干扰，
-      // ASR 会把两边的字捣成一团，而且那就丢掉了“是谁说的”这个唯一价值）
-      const piece = channelSliceWav(buf, it.ch, it.startSec, it.endSec);
-      if (base64Length(piece.length) > MIMO_BASE64_LIMIT) {
-        throw new Error(`片段 ${i + 1} 超出 base64 上限`);
-      }
-      const spec = buildAsrRequest({
-        base: cfg.asrBase,
-        apiKey: cfg.asrApiKey,
-        model: cfg.asrModel,
-        wavBase64: piece.toString('base64'),
-        format: 'wav',
-        language: cfg.asrLanguage,
-      });
-      parsed = await ports.request(spec);
+      // 只取"这一个声道的这一段时间"：绝不把两声道一起送（两个人会互相干扰，
+      // 而且那正好丢掉"是谁说的"这个唯一价值）
+      piece = channelSliceWav(buf, it.ch, it.startSec, it.endSec);
+      if (base64Length(piece.length) > MIMO_BASE64_LIMIT) throw new Error('片段超出 base64 上限');
     } catch (e) {
-      parsed = { ok: false, error: (e instanceof Error ? e.message : String(e)).slice(0, 200), retryable: false };
+      failedAt = i;
+      failedErr = safe(e instanceof Error ? e.message : String(e));
+      break;
     }
 
-    if (!parsed.ok) {
-      const attemptsUsed = base.attemptsUsed + 1;
-      const errText = safe(parsed.error || '未知错误');
-      const retry = shouldRetry(parsed, attemptsUsed);
-      const nextRetryMs = retry ? ports.now() + backoffMs(attemptsUsed, { rateLimited: isRateLimited(errText) }) : null;
-      ports.updateAsr(row.id, {
-        asr_status: retry ? 'queued' : ('failed' as AsrStatus),
-        asr_error: `第 ${i + 1}/${items.length} 个片段失败：${errText}`,
-        asr_attempts: attemptsUsed,
-        asr_next_retry_ms: nextRetryMs,
-        // 不写半截对话：清掉旧的，UI 回到“未完成”而不是把上一版当本可的结论
-        asr_dialogue_json: JSON.stringify({ mode: 'mono', reason: 'asr-failed' } as DialogueMono),
-        integrity: { dialogueFailedAt: i },
-      });
-      ports.onEvent(
-        retry
-          ? { type: 'asr-progress', id: row.id, phase: 'retry-scheduled', chunkIndex: i, error: errText }
-          : { type: 'asr-progress', id: row.id, phase: 'failed', chunkIndex: i, error: errText },
-      );
-      return finish(false, '', errText, i + 1, { attemptsUsed, nextRetryMs, seconds, tokens });
+    // 每段独立重试（Q5=A）：失败只重试这一段，不整条从头再来
+    let parsed: AsrParsed | null = null;
+    for (let attempt = 0; attempt < SEGMENT_MAX_ATTEMPTS; attempt++) {
+      const gate = await rate.acquire();          // 限流等待（RPM/TPM 滑窗）
+      const sentAt = ports.now();
+      try {
+        const spec = buildAsrRequest({
+          base: cfg.asrBase,
+          apiKey: cfg.asrApiKey,
+          model: cfg.asrModel,
+          wavBase64: piece.toString('base64'),
+          format: 'wav',
+          language: cfg.asrLanguage,
+        });
+        parsed = await ports.request(spec);
+        rate.settle(sentAt, typeof parsed.tokens === 'number' ? parsed.tokens : 0);
+      } catch (e) {
+        parsed = { ok: false, error: (e instanceof Error ? e.message : String(e)).slice(0, 200), retryable: true };
+      }
+      if (parsed.ok) break;
+      if (!parsed.retryable) break;               // 401/403/结构异常：重试也不会好
+      if (isRateLimited(parsed.error)) {
+        rate.penalty();                           // 429：把这次也算进窗口，下一段自然多等
+        ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'rate-limited', chunkIndex: i, error: '上游 429，已按滑窗退避' });
+      }
+      if (attempt + 1 < SEGMENT_MAX_ATTEMPTS) await rate.sleep(SEGMENT_RETRY_MS);
     }
 
-    const t = (parsed.text || '').trim();
-    if (!t) {
-      droppedEmpty += 1; // 静音/噪声片段 ASR 常给空：丢掉而不是造一个空气泡
-    } else {
-      segments.push({ ch: it.ch, startSec: it.startSec, endSec: it.endSec, text: t });
+    if (!parsed || !parsed.ok) {
+      failedAt = i;
+      failedErr = safe(parsed?.error || '未知错误');
+      break;
     }
+    const text = (parsed.text || '').trim();
+    if (!text) droppedEmpty += 1;                 // 静音/噪声段常回空：丢掉，不造一个空气泡
+    else done.set(key, { ch: it.ch, startSec: it.startSec, endSec: it.endSec, text });
     if (typeof parsed.seconds === 'number') seconds += parsed.seconds;
     if (typeof parsed.tokens === 'number') tokens += parsed.tokens;
+    persist(true);                                // 逐段落库（可被中断，不丢已花的钱）
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'chunk-done', chunkIndex: i, chunkCount: items.length });
   }
 
-  // 两声道都没回文本 ⇒ 当整片路径处理，不产一个空对话结构
-  if (!segments.length) {
+  const t = snapshot(failedAt !== null);
+  const got = t.segments.length;
+
+  if (failedAt !== null) {
+    const attemptsUsed = base.attemptsUsed + 1;
+    // 有进展就值得再来一次（断点续传只会补失败段）；整段都没成功且上游不可重试才终态
+    const resume = got > 0;
+    const nextRetryMs = resume ? ports.now() + backoffMs(attemptsUsed, { rateLimited: isRateLimited(failedErr) }) : null;
+    const terminal = !resume && !isRetryableMessage(failedErr);
     ports.updateAsr(row.id, {
-      asr_status: 'done',
-      asr_text: '',
-      asr_error: null,
+      asr_status: terminal || !resume ? ('failed' as AsrStatus) : ('queued' as AsrStatus),
+      asr_error: `第 ${failedAt + 1}/${items.length} 段失败：${failedErr}${resume ? `（已完成 ${got} 段，重试只补剩余 ${items.length - got} 段）` : ''}`,
+      // 这一次 UPDATE 自带已完成片段与 asr_text：不依赖「前面那次写过」，
+      // 免得中途崩溃/并发写就把已花钱拿到的文本丢掉（Q5=A 的断点续传前提）
+      asr_text: dialogueToText(t.segments),
+      asr_attempts: attemptsUsed,
+      asr_next_retry_ms: nextRetryMs,
       asr_chunks: items.length,
-      asr_attempts: base.attemptsUsed + 1,
-      asr_next_retry_ms: null,
-      asr_completed_at: ports.now(),
       asr_seconds: Math.round(seconds * 10) / 10,
       asr_tokens: tokens,
-      asr_dialogue_json: JSON.stringify({ mode: 'mono', reason: 'no-voiced' } as DialogueMono),
+      asr_dialogue_json: JSON.stringify({ ...t, reason: 'asr-failed' } as DialogueTranscript),
     });
-    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'done', chunkCount: items.length });
-    return finish(true, '', null, items.length, { seconds, tokens, attemptsUsed: base.attemptsUsed + 1 });
+    ports.onEvent({
+      type: 'asr-progress', id: row.id,
+      phase: resume && nextRetryMs ? 'retry-scheduled' : 'failed',
+      chunkIndex: failedAt, error: failedErr,
+    });
+    return finish(false, dialogueToText(t.segments), failedErr, items.length, { seconds, tokens, attemptsUsed });
   }
 
-  const text = dialogueToText(segments);
   ports.updateAsr(row.id, {
     asr_status: 'done',
-    // asr_text 仍是可读纯文本（带“我方/对方”抬头）：列表摘要与关键词 LIKE 继续可用
-    asr_text: text,
+    asr_text: dialogueToText(t.segments),
     asr_error: null,
     asr_chunks: items.length,
     asr_attempts: base.attemptsUsed + 1,
@@ -472,17 +606,82 @@ async function transcribeDialogue(
     asr_completed_at: ports.now(),
     asr_seconds: Math.round(seconds * 10) / 10,
     asr_tokens: tokens,
-    asr_dialogue_json: JSON.stringify({
-      mode: 'dialogue',
-      speakers: DIALOGUE_SPEAKERS,
-      segments,
-      requests: items.length,
-      droppedEmpty,
-    }),
-    integrity: { dialogueSegments: segments.length, dialogueDroppedEmpty: droppedEmpty || undefined },
+    asr_dialogue_json: JSON.stringify(t),
   });
   ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'done', chunkCount: items.length });
-  return finish(true, text, null, items.length, { seconds, tokens, attemptsUsed: base.attemptsUsed + 1 });
+  return finish(true, dialogueToText(t.segments), null, items.length, { seconds, tokens, attemptsUsed: base.attemptsUsed + 1 });
+}
+
+/** 上游"值得重试"的粗判：401/403/鉴权类不重试，其它（网络/5xx/超时）值得续跑 */
+function isRetryableMessage(err: string): boolean {
+  return !/401|403|unauthorized|forbidden|api.?key|密钥/i.test(err || '');
+}
+
+
+/**
+ * 这条录音值不值得送云端（Q6=A，纯函数）。返回非空 = 跳过并把原因写进 asr_error。
+ * 判据只用**实测**字段：coverage=silent、两声道 peak 全 0、或没测到任何人声秒数。
+ * 话单 0 秒（未接通）**不**在此判：那也可能有留言声，内容层面的取舍留给用户。
+ */
+export function shouldSkipAsrForNoVoice(row: AsrJobRow): string {
+  if (row.coverage === 'silent') return '未采到有效语音（coverage=silent）：不送云端转写';
+  const peaks = row.channelPeaks ?? [];
+  if (peaks.length && peaks.every((v) => !Number.isFinite(v) || v <= 0)) {
+    return '未采到有效语音（两声道 peak 均为 0）：不送云端转写';
+  }
+  // 只有**确实测过**（channelStats 在）且为 0 才算无语音；字段缺失是'不知道'，
+  // 不知道就不能当成判定依据——否则老行/异常行会被静默跳过转写。
+  if (typeof row.voicedTotalSec === 'number' && row.voicedTotalSec <= 0) {
+    return '未测到任何人声秒数：不送云端转写';
+  }
+  return '';
+}
+
+/** 一个 ASR 请求配额闸门（RPM/TPM 滑窗）。窗口状态挂在实例上，跨多条录音连续生效。 */
+export interface RateGate {
+  /** 取得发送许可（必要时等待）；返回等待毫秒数（0=没等） */
+  acquire(): Promise<number>;
+  /** 回包后用上游实测 tokens 结算那次预占 */
+  settle(sentAt: number, actualTokens: number): void;
+  /** 上游 429：把这次计入窗口（下一段自然多等） */
+  penalty(): void;
+  sleep(ms: number): Promise<void>;
+  summary(): string;
+}
+
+export function makeRateGate(
+  ports: Pick<AsrPorts, 'now'> & { sleep?: (ms: number) => Promise<void> },
+  limits: { rpm: number; tpm: number },
+  window?: RateWindow,
+): RateGate {
+  let w: RateWindow = window ?? emptyRateWindow();
+  const nap = async (ms: number) => {
+    if (ms <= 0) return;
+    const nap0 = (ports as { sleep?: (m: number) => Promise<void> }).sleep;
+    if (nap0) { await nap0(ms); return; }
+    await new Promise((r) => setTimeout(r, ms));
+  };
+  return {
+    async acquire() {
+      let waited = 0;
+      for (let guard = 0; guard < 50; guard++) {
+        const r = tryAcquire(w, ports.now(), limits, estimateTokensPerRequest(w));
+        if (r.ok) {
+          const at = ports.now();
+          w = recordRequest(w, at, estimateTokensPerRequest(w));
+          (this as { _sentAt?: number })._sentAt = at;
+          return waited;
+        }
+        await nap(r.waitMs);
+        waited += r.waitMs;
+      }
+      return waited;
+    },
+    settle(sentAt, actualTokens) { w = settleTokens(w, sentAt, actualTokens); },
+    penalty() { w = penaltyForRateLimit(w, ports.now()); },
+    async sleep(ms) { await nap(ms); },
+    summary() { return rateWindowSummary(w, ports.now(), limits); },
+  };
 }
 
 /* ============================ 队列 ============================ */
@@ -516,6 +715,21 @@ export class AsrQueue {
   private readonly limit: number;
   private readonly staleRunningMs: number;
   private queue: number[] = [];
+  /** 全队列共用一只限流闸门（窗口跨任务累积）；设置改了就要重建 */
+  private rateGate: RateGate | null = null;
+
+  private rateGateKey = '';
+
+  /** 取（并按需重建）闸门：rpm/tpm 变了就重置窗口，不拿旧额度卡新策略 */
+  private rateOf(): RateGate {
+    const cfg = applySettingsDefaults(this.deps.loadSettings());
+    const key = `${cfg.asrRpm}/${cfg.asrTpm}`;
+    if (!this.rateGate || this.rateGateKey !== key) {
+      this.rateGate = makeRateGate(this.deps, { rpm: cfg.asrRpm, tpm: cfg.asrTpm });
+      this.rateGateKey = key;
+    }
+    return this.rateGate;
+  }
   private running = false;
   private currentId: number | null = null;
   private cancelTimer: (() => void) | null = null;
@@ -613,7 +827,7 @@ export class AsrQueue {
         if (!row) continue;
         this.currentId = id;
         try {
-          await transcribeOne(row, this.deps);
+          await transcribeOne(row, this.deps, this.rateOf());
         } finally {
           this.currentId = null;
         }

@@ -459,6 +459,20 @@ describe('AsrQueue', () => {
 
 /* ==================== 对话式转写（分轨分句：谁在何时说了什么） ==================== */
 
+/** 12 秒立体声主档：左右各有 3 段、彼此间隔 2 秒 ⇒ 阶梯第一档仍切出 6 段（测断点续传用） */
+function stereoMasterSixSegments(): Buffer {
+  const rate = 16000;
+  const n = 12 * rate;
+  const s = new Int16Array(n * 2);
+  const voiced = (t: number) => (t % 4) < 2;            // 每 4 秒里前 2 秒有声
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    s[i * 2] = voiced(t) ? Math.round(Math.sin((2 * Math.PI * 120 * i) / rate) * 7000) : 0;
+    s[i * 2 + 1] = !voiced(t) ? Math.round(Math.sin((2 * Math.PI * 240 * i) / rate) * 7000) : 0;
+  }
+  return encodeWav(s, rate, 2);
+}
+
 /** 4 秒立体声主档：左 120Hz 只在 0–2s 有声，右 240Hz 只在 2–4s 有声 ⇒ 两个片段 */
 function stereoMaster(): Buffer {
   const rate = 16000;
@@ -481,7 +495,7 @@ describe('transcribeOne 对话式转写路径', () => {
       results: [okParsed('我方第一句', 1), okParsed('对方第一句', 1), okParsed('我方第二句', 1), okParsed('对方第二句', 1)],
     });
     const out = await transcribeOne(
-      row({ channels: 2, coverage: 'stereo-self-peer' }),
+      row({ channels: 2, coverage: 'stereo-self-peer', voicedTotalSec: 40 }),
       h.ports,
     );
     const done = h.updates.find((u) => u.patch.asr_status === 'done');
@@ -496,7 +510,8 @@ describe('transcribeOne 对话式转写路径', () => {
       expect(s.endSec).toBeGreaterThan(s.startSec);
       expect(s.text.trim().length).toBeGreaterThan(0);
     }
-    expect(dlg.speakers).toEqual({ left: '我方', right: '对方（对端）' });
+    expect(dlg.speakers).toEqual({ self: '我方', peer: '对方（对端）' });
+    expect(dlg.mergeLabel).toContain('1.2');   // Q3=A：默认第一档
     // 请求次数 = 片段数（成本必须可核对）
     expect(dlg.requests).toBe(h.specs.length);
     expect(out.chunks).toBe(h.specs.length);
@@ -516,13 +531,13 @@ describe('transcribeOne 对话式转写路径', () => {
 
   it('设置里关掉对话式转写 ⇒ 一次都不多送，reason=disabled', async () => {
     const h = makePorts({ wav: stereoMaster(), settings: { asrDialogue: false } });
-    await transcribeOne(row({ channels: 2, coverage: 'stereo-self-peer' }), h.ports);
+    await transcribeOne(row({ channels: 2, coverage: 'stereo-self-peer', voicedTotalSec: 40 }), h.ports);
     const done = h.updates.find((u) => u.patch.asr_status === 'done')!;
     expect(JSON.parse(String(done.patch.asr_dialogue_json)).reason).toBe('disabled');
     expect(h.specs.length).toBe(1);
   });
 
-  it('片段中途失败 ⇒ 整条按失败处理，绝不留下半截对话结构', async () => {
+  it('片段失败 ⇒ 保留已得片段并标 partial，排重试只补剩余段（Q5=A）', async () => {
     const h = makePorts({
       wav: stereoMaster(),
       results: [
@@ -530,15 +545,78 @@ describe('transcribeOne 对话式转写路径', () => {
         { ok: false, error: 'bad request', retryable: false } as AsrParsed,
       ],
     });
-    const out = await transcribeOne(row({ channels: 2, coverage: 'stereo-self-peer' }), h.ports);
+    const out = await transcribeOne(row({ channels: 2, coverage: 'stereo-self-peer', voicedTotalSec: 40 }), h.ports);
     expect(out.ok).toBe(false);
-    const failed = h.updates.find((u) => u.patch.asr_status === 'failed')!;
-    expect(String(failed.patch.asr_error)).toContain('片段');
-    // 失败时 json 只记降级标记，不含任何片段：宁缺勿半
-    expect(JSON.parse(String(failed.patch.asr_dialogue_json))).toEqual({ mode: 'mono', reason: 'asr-failed' });
-    expect(h.updates.some((u) => Array.isArray(u.patch.asr_dialogue_json))).toBe(false);
+    const last = h.updates.filter((u) => u.patch.asr_status === 'failed' || u.patch.asr_status === 'queued').pop()!;
+    expect(String(last.patch.asr_error)).toContain('段失败');
+    // Q5=A：已成功的片段必须留下（钱已经花了），并标 partial —— 重试只补剩余片段
+    const t = JSON.parse(String(last.patch.asr_dialogue_json));
+    expect(t.mode).toBe('dialogue');
+    expect(t.partial).toBe(true);
+    expect(t.reason).toBe('asr-failed');
+    expect(t.segments.length).toBeGreaterThan(0);
+    expect(String(last.patch.asr_text)).toContain('我方');
+    // 有进展 ⇒ 排 retry（不是终态 failed），并给出续跑提示
+    expect(last.patch.asr_status).toBe('queued');
+    expect(String(last.patch.asr_error)).toContain('重试只补剩余');
   });
 
+  // Q5=A 的核心价值：第二次跑**只补没成功的段**，不重送已花钱拿到的内容
+  it('失败后重试 ⇒ 已成功片段直接跳过，只请求剩余片段', async () => {
+    const jobRow = {
+      id: 7, master_path: 'D:/x/master.wav', asr_attempts: 0, status: 'finalized',
+      channels: 2, coverage: 'stereo-self-peer', voicedTotalSec: 24,
+    } as AsrJobRow;
+    const fail = { ok: false, error: '临时网络错误', retryable: true } as AsrParsed;
+    // 第一次：第 2 段两次尝试都失败 ⇒ 整条停在半途
+    const first = makePorts({
+      wav: stereoMasterSixSegments(),
+      results: [okParsed('第一句'), fail, fail],
+    });
+    const r1 = await transcribeOne(jobRow, first.ports);
+    expect(r1.ok).toBe(false);
+    const saved = first.updates.filter((u) => u.patch.asr_dialogue_json).pop()!;
+    const json = String(saved.patch.asr_dialogue_json);
+    const plan = JSON.parse(json);
+    const total: number = plan.plan.length;
+    expect(total).toBeGreaterThanOrEqual(4);
+    expect(plan.segments).toHaveLength(1);
+    expect(plan.partial).toBe(true);
+
+    // 第二次：把已得的 json 当作行上现状传入（真实链路里它就在 DB 里）⇒ 只补剩下的
+    const again = makePorts({
+      wav: stereoMasterSixSegments(),
+      results: Array.from({ length: total }, () => okParsed('补上的一句')),
+    });
+    const r2 = await transcribeOne({ ...jobRow, asr_dialogue_json: json, asr_attempts: 1 }, again.ports);
+    expect(r2.ok).toBe(true);
+    // 关键断言：只请求剩下的 total-1 段，那 1 段已花钱的不重送
+    expect(again.specs.length).toBe(total - 1);
+    const done = JSON.parse(String(again.updates.filter((u) => u.patch.asr_dialogue_json).pop()!.patch.asr_dialogue_json));
+    expect(done.segments).toHaveLength(total);
+    expect(done.partial).toBe(false);
+  });
+
+  // Q6=A：数字静音不送云端（真机见过 peak=0 的 65 秒件被转成 2 个字的幻觉文本）
+  it.each([
+    ['coverage=silent', { coverage: 'silent' }],
+    ['两声道 peak 全 0', { channelPeaks: [0, 0] }],
+    ['测得人声 0 秒', { voicedTotalSec: 0 }],
+  ])('%s ⇒ skipped 且一次请求都不发', async (_name, over) => {
+    const h = makePorts({ wav: stereoMaster() });
+    const out = await transcribeOne({ id: 7, master_path: 'D:/x/master.wav', asr_attempts: 0, status: 'finalized', ...over } as AsrJobRow, h.ports);
+    expect(out.ok).toBe(false);
+    expect(h.specs).toHaveLength(0);
+    const skip = h.updates.find((u) => u.patch.asr_status === 'skipped')!;
+    expect(String(skip.patch.asr_error)).toContain('有效语音|人声|'.slice(0, 0) || '不送云端转写');
+    expect(JSON.parse(String(skip.patch.asr_dialogue_json)).reason).toBe('no-voice-skip');
+  });
+
+  it('channelStats 缺失（老数据）⇒ 不能当作「没语音」而静默跳过', async () => {
+    const h = makePorts({ wav: stereoMaster() });
+    await transcribeOne({ id: 7, master_path: 'D:/x/master.wav', asr_attempts: 0, status: 'finalized', channels: 1 } as AsrJobRow, h.ports);
+    expect(h.specs.length).toBeGreaterThan(0);   // 整片路径照跑
+  });
   it('门禁未过仍然一次都不发（对话路径不得绕过三重门禁）', async () => {
     const h = makePorts({ wav: stereoMaster(), settings: { asrApiKey: '' } });
     const out = await transcribeOne(row({ channels: 2, coverage: 'stereo-self-peer' }), h.ports);

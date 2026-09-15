@@ -17,13 +17,19 @@ import {
   readPcm16,
 } from '../src/callAudio/wavUtil';
 import {
-  planDialogue,
+  planDialogueLadder,
   toBubbles,
   parseDialogue,
   dialogueToText,
   secToClock,
   dialogueFallbackText,
-  DIALOGUE_MAX_SEGMENTS,
+  MERGE_LADDER,
+  SEGMENT_BUDGET_HARD_CAP,
+  segmentBudget,
+  bubbleSide,
+  speakerOf,
+  segmentKey,
+  type VoicedRun,
 } from '../src/callAudio/dialogue';
 
 const RATE = 16000;
@@ -120,31 +126,86 @@ describe('channelSliceWav · 只送一个声道出去', () => {
   });
 });
 
-describe('planDialogue · 能不能分人、要几次请求、为什么降级', () => {
+describe('planDialogueLadder · 预算按内容长度给，超预算先放宽合并阈值', () => {
   const L = [{ startSec: 0, endSec: 2 }];
   const R = [{ startSec: 2.2, endSec: 4 }];
+  const cutOf = (left: VoicedRun[], right: VoicedRun[]) => () => ({ left, right });
 
-  it('只有"实测可分离双声道 + 开关打开"才走对话路径', () => {
-    expect(planDialogue({ stereoSeparable: true, enabled: true, left: L, right: R }).mode).toBe('dialogue');
-    expect(planDialogue({ stereoSeparable: false, enabled: true, left: L, right: R }).reason).toBe('not-stereo');
-    expect(planDialogue({ stereoSeparable: true, enabled: false, left: L, right: R }).reason).toBe('disabled');
+  it('只有「实测可分离双声道 + 开关打开」才走对话路径', () => {
+    expect(planDialogueLadder({ stereoSeparable: true, enabled: true, voicedTotalSec: 4, cut: cutOf(L, R) }).mode).toBe('dialogue');
+    expect(planDialogueLadder({ stereoSeparable: false, enabled: true, voicedTotalSec: 4, cut: cutOf(L, R) }).reason).toBe('not-stereo');
+    expect(planDialogueLadder({ stereoSeparable: true, enabled: false, voicedTotalSec: 4, cut: cutOf(L, R) }).reason).toBe('disabled');
   });
 
-  it('items 按时间升序、带声道号（左=0=我方，右=1=对方）', () => {
-    const d = planDialogue({ stereoSeparable: true, enabled: true, left: L, right: R });
+  it('items 按时间升序、带声道号（物理 0=L=本端、1=R=对端）', () => {
+    const d = planDialogueLadder({ stereoSeparable: true, enabled: true, voicedTotalSec: 4, cut: cutOf(L, R) });
     expect(d.items.map((i) => [i.ch, i.startSec])).toEqual([[0, 0], [1, 2.2]]);
+    expect(d.attempt?.mergeGapSec).toBe(1.2);   // Q3=A：默认第一档 1.2s
   });
 
-  it('片段数超上限 ⇒ 退回整片并给原因，不静默放大云端调用量', () => {
-    const many = Array.from({ length: DIALOGUE_MAX_SEGMENTS + 1 }, (_, i) => ({ startSec: i, endSec: i + 0.4 }));
-    const d = planDialogue({ stereoSeparable: true, enabled: true, left: many, right: [] });
-    expect(d.mode).toBe('mono');
-    expect(d.reason).toBe('too-many-segments');
-    expect(d.items).toEqual([]);
+  it('预算 = ceil(有声总秒数 / 2)（Q2=A），不再是自造的固定 60', () => {
+    expect(segmentBudget(0)).toBe(1);
+    expect(segmentBudget(4)).toBe(2);
+    expect(segmentBudget(245.9)).toBe(123);
+    expect(segmentBudget(9999)).toBe(SEGMENT_BUDGET_HARD_CAP);   // 保险闸
+  });
+
+  it('用户 09-15 那通的真实形状：62 段/旧上限=被降级，新规则=按 1.2s 档就走通', () => {
+    // 4 分半通话：有声合计约 246s ⇒ 预算 123 段；阶梯第一档切出 62 段 ≤ 123 ⇒ 走对话路径
+    const many = Array.from({ length: 62 }, (_, i) => ({ startSec: i * 4, endSec: i * 4 + 2 }));
+    const d = planDialogueLadder({ stereoSeparable: true, enabled: true, voicedTotalSec: 246, cut: cutOf(many, []) });
+    expect(d.mode).toBe('dialogue');
+    expect(d.items).toHaveLength(62);
+    expect(d.budget).toBe(123);
+  });
+
+  it('超预算先自动放宽到第二档（2.0s+弃碎片），仍超才退回整片并交代试过什么', () => {
+    // 第一档切出 300 段（>预算），第二档切出 90 段 ⇒ 命中第二档
+    const wide = (n: number) => Array.from({ length: n }, (_, i) => ({ startSec: i * 10, endSec: i * 10 + 3 }));
+    let calls = 0;
+    const d = planDialogueLadder({
+      stereoSeparable: true, enabled: true, voicedTotalSec: 400,
+      cut: () => { calls++; return calls === 1 ? { left: wide(300), right: [] } : { left: wide(90), right: [] }; },
+    });
+    expect(d.mode).toBe('dialogue');
+    expect(d.attempt?.label).toBe(MERGE_LADDER[1].label);
+    expect(d.tried?.map((x) => x.segments)).toEqual([300, 90]);
+    // 两档都超：退回整片，tried 完整保留，UI 能说清依据
+    const d2 = planDialogueLadder({
+      stereoSeparable: true, enabled: true, voicedTotalSec: 400,
+      cut: () => ({ left: wide(300), right: wide(300) }),
+    });
+    expect(d2.mode).toBe('mono');
+    expect(d2.reason).toBe('too-many-segments');
+    expect(d2.tried).toHaveLength(MERGE_LADDER.length);
+    expect(d2.items).toEqual([]);
   });
 
   it('两声道都没发声 ⇒ no-voiced', () => {
-    expect(planDialogue({ stereoSeparable: true, enabled: true, left: [], right: [] }).reason).toBe('no-voiced');
+    expect(planDialogueLadder({ stereoSeparable: true, enabled: true, voicedTotalSec: 0, cut: cutOf([], []) }).reason).toBe('no-voiced');
+  });
+});
+
+describe('bubbleSide / speakerOf · 对端在左、本端在右（用户 09-15 指出的 UI 惯例）', () => {
+  it('物理 L 声道(0)=本端 ⇒ 气泡在右侧；物理 R 声道(1)=对端 ⇒ 气泡在左侧', () => {
+    expect(bubbleSide(0)).toBe('right');
+    expect(bubbleSide(1)).toBe('left');
+    expect(speakerOf(0)).toBe('我方');
+    expect(speakerOf(1)).toContain('对方');
+  });
+  it('映射只有一处：文字抬头与气泡左右必须对同一 ch 给出同一说话人', () => {
+    for (const ch of [0, 1] as const) {
+      const txt = dialogueToText([{ ch, startSec: 0, endSec: 1, text: '喂' }]);
+      expect(txt.startsWith(speakerOf(ch))).toBe(true);
+    }
+  });
+});
+
+describe('segmentKey · 断点续传的身份键', () => {
+  it('同一(ch,起,止)稳定；阈值变了键就变（换切法就是换工作，不复用旧文本）', () => {
+    expect(segmentKey(0, 1.5, 3)).toBe(segmentKey(0, 1.5, 3));
+    expect(segmentKey(0, 1.5, 3)).not.toBe(segmentKey(1, 1.5, 3));
+    expect(segmentKey(0, 1.5, 3)).not.toBe(segmentKey(0, 1.5, 3.2));
   });
 });
 
@@ -192,7 +253,7 @@ describe('asr_dialogue_json 的读写边界', () => {
 
   it('正常结构解析后保留 speakers/requests，并滤掉空文本片段', () => {
     const v = parseDialogue(JSON.stringify({
-      mode: 'dialogue', speakers: { left: '我方', right: '对方（对端）' }, requests: 3, droppedEmpty: 1,
+      mode: 'dialogue', speakers: { self: '我方', peer: '对方（对端）' }, requests: 3, droppedEmpty: 1,
       segments: [
         { ch: 0, startSec: 0, endSec: 1, text: '甲' },
         { ch: 1, startSec: 1, endSec: 2, text: '  ' },
@@ -200,7 +261,7 @@ describe('asr_dialogue_json 的读写边界', () => {
       ],
     }));
     expect(v?.segments.map((s) => s.text)).toEqual(['甲', '乙']);
-    expect(v?.speakers.left).toBe('我方');
+    expect(v?.speakers?.self).toBe('我方');
     expect(v?.requests).toBe(3);
   });
 
