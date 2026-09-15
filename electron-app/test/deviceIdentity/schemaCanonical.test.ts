@@ -184,16 +184,28 @@ describe('部分唯一索引结构', () => {
       }
     });
 
-    it(`旧索引 ${OLD_INDEX[t]} 仍在且仍是 unique（D4：不删不改）`, () => {
+    it(`旧索引 ${OLD_INDEX[t]} 仍在、unique，且已收窄为只管 legacy 行的部分索引（T5b1 决策 E）`, () => {
       const db = openDb();
       try {
         const list = db.prepare(`PRAGMA index_list(${t})`).all() as Array<{
           name: string;
           unique: number;
+          partial: number;
         }>;
         const meta = list.find((x) => x.name === OLD_INDEX[t]);
         expect(meta).toBeDefined();
         expect(meta!.unique).toBe(1);
+        expect(meta!.partial).toBe(1);
+
+        // 列序仍是 (android_id, device_id)，保护面只收窄不改键
+        const info = db.prepare(`PRAGMA index_info(${OLD_INDEX[t]})`).all() as Array<{ name: string }>;
+        expect(info.map((c) => c.name)).toEqual(['android_id', 'device_id']);
+
+        const sqlRow = db
+          .prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name = ?")
+          .get(OLD_INDEX[t]) as { sql: string };
+        expect(sqlRow.sql).toMatch(/WHERE android_id IS NOT NULL/i);
+        expect(sqlRow.sql).toMatch(/physical_device_id IS NULL/i);
       } finally {
         db.close();
       }
@@ -241,15 +253,26 @@ describe('部分唯一索引行为', () => {
     });
   }
 
-  it('旧行为不变：同 android_id 不同 device_id 仍允许（旧索引是 (android_id, device_id)）', () => {
+  it('旧索引只管 legacy 行：physical NULL 时同 android_id 不同 device_id 仍允许', () => {
     expect(() => insertRow('calls', { physical: null, androidId: '500', deviceId: 'R5CN90784DH' })).not.toThrow();
     expect(() => insertRow('calls', { physical: null, androidId: '500', deviceId: '192.168.100.175:43013' })).not.toThrow();
   });
 
-  it('旧索引仍约束：同 (android_id, device_id) 裸写两次仍冲突（不被新部分索引放掉）', () => {
+  it('旧索引仍约束 legacy 行：physical NULL 时同 (android_id, device_id) 裸写两次仍冲突', () => {
     insertRow('sms', { physical: null, androidId: '501', deviceId: 'same-dev' });
     expect(() => insertRow('sms', { physical: null, androidId: '501', deviceId: 'same-dev' })).toThrow(
       /UNIQUE/i,
     );
+  });
+
+  it('旧索引不拦截 canonical 行：physical 非 NULL 时同 (android_id, device_id) 也允许（epoch 隔离由 phys_dedup 管）', () => {
+    const CANON_A = 'android:R5CN90784DH';
+    expect(() => insertRow('mms', { physical: CANON_A, epoch: 0, androidId: '502', deviceId: 'same-dev' })).not.toThrow();
+    expect(() => insertRow('mms', { physical: CANON_A, epoch: 1, androidId: '502', deviceId: 'same-dev' })).not.toThrow();
+  });
+
+  it('旧索引不约束 physical NULL 但 android_id NULL 的行（部分索引两者皆不收）', () => {
+    expect(() => insertRow('calls', { physical: null, androidId: null, deviceId: 'd1' })).not.toThrow();
+    expect(() => insertRow('calls', { physical: null, androidId: null, deviceId: 'd1' })).not.toThrow();
   });
 });
