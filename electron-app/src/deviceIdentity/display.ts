@@ -5,7 +5,11 @@
  * 任何“类型 → 中文文案/标签类型”的判定都必须放这里，配表驱动测试。
  * 零依赖：不 import electron / vue / adb，可在纯 Node 单测中运行。
  */
-import type { DevicePendingReason, TransportSummary } from './transportRegistry';
+import type {
+  DevicePendingReason,
+  PhysicalDeviceView,
+  TransportSummary,
+} from './transportRegistry';
 import type { IdentityConfidence, TransportKind } from './identity';
 import type { RoutePreference } from './deviceRepository';
 
@@ -92,6 +96,44 @@ export function pendingReasonLabel(reason: DevicePendingReason): string {
     default:
       return '设备待处理';
   }
+}
+
+/** pending 原因 → 仪表盘紧凑灰态行短文案（不展开提示细节） */
+export function pendingReasonShortLabel(reason: DevicePendingReason): string {
+  switch (reason) {
+    case 'identity-conflict':
+      return '身份冲突';
+    case 'resolving':
+      return '识别中';
+    case 'unauthorized':
+    default:
+      return '待授权';
+  }
+}
+
+/**
+ * 物理设备当前可达通道类型 → 去重保序的中文短标签（仪表盘副行用）。
+ * 只看 online/pending 的 transport；无可达通道返回 []，由调用方显示“未连接”。
+ */
+export function onlineChannelLabels(row: PhysicalDeviceView): string[] {
+  const labels: string[] = [];
+  for (const t of row.transports) {
+    if (t.state !== 'online' && t.state !== 'pending') continue;
+    const label = transportKindLabel(t.kind);
+    if (!labels.includes(label)) labels.push(label);
+  }
+  return labels;
+}
+
+/** 仪表盘副行：通道摘要（“USB / 无线 mDNS”，无可达通道为“未连接”） */
+export function physicalChannelSummary(row: PhysicalDeviceView): string {
+  const labels = onlineChannelLabels(row);
+  return labels.length ? labels.join(' / ') : '未连接';
+}
+
+/** 监控记账态 → 中文短文案（active serial 在 monitoredSerials 中由调用方判定） */
+export function monitoredLabel(monitored: boolean): string {
+  return monitored ? '监控中' : '未监控';
 }
 
 /** 选路偏好 → 中文标签 + 提交值（route_preference 列） */

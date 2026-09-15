@@ -133,6 +133,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount } from 'vue';
+// 生命周期：首拉 + onDeviceEvent 订阅已提升到 store（引用计数，App.vue 仪表盘与本组件共享一份订阅）
 import { ElMessage } from 'element-plus';
 import { useDevicesStore } from '../stores/devices';
 import {
@@ -203,23 +204,12 @@ async function toggleMonitor(row: PhysicalDeviceView, enabled: string | number |
   }
 }
 
-let unsubscribe: (() => void) | null = null;
-
-onMounted(async () => {
-  await store.syncMonitored();
-  await store.refreshList();
-  // registry 事件（上线/离线/通道切换/pending）→ 回读折叠视图；
-  // 不在组件拼状态，单一数据口径仍是 device:list。
-  unsubscribe = window.electronAPI.onDeviceEvent(() => {
-    // active serial 可能因故障切换变化，监控状态按 serial 记账（M1），一并回读
-    void store.syncMonitored();
-    void store.refreshList();
-  });
+onMounted(() => {
+  store.init();
 });
 
 onBeforeUnmount(() => {
-  unsubscribe?.();
-  unsubscribe = null;
+  store.release();
 });
 </script>
 

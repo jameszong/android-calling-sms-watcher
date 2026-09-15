@@ -5,12 +5,17 @@ import {
   transportStateLabel,
   confidenceLabel,
   confidenceTagType,
+  monitoredLabel,
+  onlineChannelLabels,
   pendingReasonLabel,
+  pendingReasonShortLabel,
+  physicalChannelSummary,
   ROUTE_PREFERENCE_OPTIONS,
   routePreferenceLabel,
   shortCanonicalLabel,
   formatRelativeSeenAt,
 } from '../../src/deviceIdentity/display';
+import type { PhysicalDeviceView } from '../../src/deviceIdentity/transportRegistry';
 
 describe('transportKindLabel 表驱动', () => {
   const cases: Array<[Parameters<typeof transportKindLabel>[0], string]> = [
@@ -58,6 +63,76 @@ describe('pendingReasonLabel', () => {
     ['resolving', expect.stringContaining('识别')],
   ] as const)('%s', (reason, expected) => {
     expect(pendingReasonLabel(reason)).toEqual(expected);
+  });
+});
+
+describe('pendingReasonShortLabel 仪表盘紧凑行', () => {
+  it.each([
+    ['unauthorized', '待授权'],
+    ['identity-conflict', '身份冲突'],
+    ['resolving', '识别中'],
+  ] as const)('%s → %s', (reason, expected) => {
+    expect(pendingReasonShortLabel(reason)).toBe(expected);
+  });
+});
+
+function physicalRow(
+  transports: PhysicalDeviceView['transports'],
+): PhysicalDeviceView {
+  return {
+    canonicalId: 'android:SERIAL',
+    displayName: null,
+    confidence: null,
+    online: transports.some((t) => t.state === 'online' || t.state === 'pending'),
+    activeTransportSerial: transports.find((t) => t.state === 'online')?.serial ?? null,
+    routePreference: 'usb-first',
+    transports,
+  };
+}
+
+function t(partial: Partial<PhysicalDeviceView['transports'][number]>): PhysicalDeviceView['transports'][number] {
+  return {
+    serial: partial.serial ?? 's',
+    kind: partial.kind ?? 'usb',
+    endpoint: partial.endpoint ?? null,
+    state: partial.state ?? 'online',
+    lastSeenAt: partial.lastSeenAt ?? null,
+    aliases: partial.aliases ?? [],
+  };
+}
+
+describe('onlineChannelLabels / physicalChannelSummary', () => {
+  it('三个 transport 折叠为去重保序的通道类型标签', () => {
+    const row = physicalRow([
+      t({ serial: 'usb-s', kind: 'usb', state: 'online' }),
+      t({ serial: 'mdns-s', kind: 'wifi-mdns', state: 'online' }),
+      t({ serial: 'ip-s', kind: 'wifi-ip', state: 'pending' }),
+    ]);
+    expect(onlineChannelLabels(row)).toEqual(['USB', '无线 mDNS', '无线 IP']);
+    expect(physicalChannelSummary(row)).toBe('USB / 无线 mDNS / 无线 IP');
+  });
+
+  it('同类型多 transport 只出现一次（USB + 两个无线 → USB / 无线）', () => {
+    const row = physicalRow([
+      t({ serial: 'usb-s', kind: 'usb', state: 'online' }),
+      t({ serial: 'mdns-s', kind: 'wifi-mdns', state: 'online' }),
+      t({ serial: 'ip-s', kind: 'wifi-ip', state: 'online' }),
+    ]);
+    expect(onlineChannelLabels(row)).toEqual(['USB', '无线 mDNS', '无线 IP']);
+  });
+
+  it('全部离线时为空数组 / “未连接”', () => {
+    const row = physicalRow([
+      t({ serial: 'usb-s', kind: 'usb', state: 'offline' }),
+    ]);
+    expect(onlineChannelLabels(row)).toEqual([]);
+    expect(physicalChannelSummary(row)).toBe('未连接');
+  });
+});
+
+describe('monitoredLabel', () => {
+  it.each([[true, '监控中'], [false, '未监控']] as const)('%s → %s', (monitored, expected) => {
+    expect(monitoredLabel(monitored)).toBe(expected);
   });
 });
 

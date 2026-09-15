@@ -152,21 +152,42 @@
           <div style="flex:1;min-width:0;">
             <el-card shadow="never">
               <template #header><span>设备状态</span></template>
-              <div v-if="deviceList.length === 0" style="color:#909399;text-align:center;padding:24px 0;">
+              <!-- T4：仪表盘按物理设备折叠（一台一行），与设置页 DeviceListPanel 同一 store/口径 -->
+              <div v-if="physicalDevices.devices.length === 0 && physicalDevices.pending.length === 0" style="color:#909399;text-align:center;padding:24px 0;">
                 未连接任何设备
               </div>
-              <div v-for="d in deviceList" :key="d.serial" class="dash-device-item">
-                <el-tag size="small" :type="d.state === 'device' ? 'success' : 'danger'">{{ d.state === 'device' ? '已连接' : '离线' }}</el-tag>
+              <div v-for="row in physicalDevices.devices" :key="row.canonicalId" class="dash-device-item">
+                <el-tag size="small" :type="row.online ? 'success' : 'danger'">{{ row.online ? '已连接' : '离线' }}</el-tag>
                 <div class="dash-device-main">
-                  <div class="dash-device-name">{{ deviceNames[d.serial] || d.serial }}</div>
-                  <div class="dash-device-sub">{{ monitoredDevices.has(d.serial) ? '监控中' : '未监控' }}</div>
+                  <div class="dash-device-name">
+                    {{ row.displayName || shortCanonicalLabel(row.canonicalId) }}
+                    <el-tag
+                      v-if="confidenceLabel(row.confidence)"
+                      size="small"
+                      class="dash-device-confidence"
+                      :type="confidenceTagType(row.confidence)"
+                    >{{ confidenceLabel(row.confidence) }}</el-tag>
+                  </div>
+                  <div class="dash-device-sub">{{ physicalChannelSummary(row) }} · {{ monitoredLabel(isPhysicalMonitored(row)) }}</div>
                 </div>
                 <el-switch
-                  :model-value="monitoredDevices.has(d.serial)"
-                  @change="toggleMonitoring(d.serial)"
+                  :model-value="isPhysicalMonitored(row)"
+                  @change="(v) => togglePhysicalMonitoring(row, v)"
                   size="small"
-                  :disabled="d.state !== 'device'"
+                  :disabled="!row.online"
                 />
+                <el-button size="small" link type="primary" @click="activeTab = 'devices'">管理</el-button>
+              </div>
+              <!-- 待授权/识别中/身份冲突：仪表盘只显示一行灰态，细节到设备管理页看 -->
+              <div
+                v-if="physicalDevices.pending.length > 0"
+                class="dash-device-item dash-device-pending"
+              >
+                <el-tag size="small" type="warning">{{ pendingReasonShortLabel(physicalDevices.pending[0].reason) }}</el-tag>
+                <div class="dash-device-main">
+                  <div class="dash-device-name">待处理设备（{{ physicalDevices.pending.length }}）</div>
+                  <div class="dash-device-sub">{{ transportKindLabel(physicalDevices.pending[0].kind) }}</div>
+                </div>
                 <el-button size="small" link type="primary" @click="activeTab = 'devices'">管理</el-button>
               </div>
             </el-card>
@@ -1369,10 +1390,22 @@ import CallRecordingsPage from './components/CallRecordingsPage.vue'
 import CallRecordingHomeCard from './components/CallRecordingHomeCard.vue'
 import CallRecordingSettings from './components/CallRecordingSettings.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
+import { useDevicesStore } from './stores/devices'
+import {
+  confidenceLabel,
+  confidenceTagType,
+  monitoredLabel,
+  pendingReasonShortLabel,
+  physicalChannelSummary,
+  shortCanonicalLabel,
+  transportKindLabel,
+} from './deviceIdentity/display'
 
 // --- State ---
 const activeTab = ref('dashboard')
 const callRecordings = useCallRecordingsStore()
+// T4 物理设备折叠视图（仪表盘 + DeviceListPanel 共享 store 与同一份事件订阅）
+const physicalDevices = useDevicesStore()
 const devices = ref({})
 const deviceNames = ref({})
 const phoneNumber = ref('')
@@ -1857,6 +1890,22 @@ const getPhoneNumber = async (serial) => {
   try {
     phoneNumber.value = await window.electronAPI.getDevicePhoneNumber(serial)
   } catch (e) { console.error(e) }
+}
+
+// --- T4 物理设备视图辅助（口径函数全在 deviceIdentity/display.ts，这里不写文案判定）---
+const isPhysicalMonitored = (row) => {
+  const active = row.activeTransportSerial
+  return active !== null && physicalDevices.monitoredSerials.has(active)
+}
+
+// 监控开关：与 DeviceListPanel.toggleMonitor 同一语义（canonical id 启停，监控态由 store 回读）
+const togglePhysicalMonitoring = async (row, enabled) => {
+  if (enabled) {
+    const r = await physicalDevices.startMonitoring(row.canonicalId)
+    if (!r.ok) { ElMessage.error(r.error || '启动监控失败'); return }
+  } else if (row.activeTransportSerial) {
+    await physicalDevices.stopMonitoring(row.canonicalId, row.activeTransportSerial)
+  }
 }
 
 const toggleMonitoring = async (serial) => {
@@ -3138,6 +3187,9 @@ onMounted(() => {
     loadDashboard()
   })
 
+  // T4：首拉物理设备折叠视图 + registry 事件订阅（引用计数，DeviceListPanel 共享同一份）
+  physicalDevices.init()
+
   // Initial load
   getDevices()
   loadCalls()
@@ -3153,6 +3205,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   callRecordings.detach()
+  physicalDevices.release()
   if (clockTimer) clearInterval(clockTimer)
   if (ntpRefreshTimer) clearInterval(ntpRefreshTimer)
 })
@@ -3375,6 +3428,13 @@ html, body {
 }
 .dash-device-item:last-child {
   border-bottom: none;
+}
+.dash-device-pending {
+  opacity: 0.85;
+}
+.dash-device-confidence {
+  margin-left: 6px;
+  font-weight: 400;
 }
 .dash-device-main {
   flex: 1;

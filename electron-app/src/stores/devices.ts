@@ -21,6 +21,39 @@ export const useDevicesStore = defineStore('devices', () => {
   /** 当前已监控的 serial（旧 DeviceMonitor 按裸 serial 记账，M1 维持） */
   const monitoredSerials = ref<Set<string>>(new Set());
 
+  // 事件订阅引用计数：App.vue 仪表盘卡片常驻 + DeviceListPanel 两个消费者，
+  // 只允许一份 onDeviceEvent 订阅、只首拉一次；最后一个消费者 release 才退订。
+  let initCount = 0;
+  let started = false;
+  let unsubscribe: (() => void) | null = null;
+
+  /** 首拉（列表+监控态）+ registry 事件订阅；幂等，多消费者各自 acquire/release */
+  function init(): void {
+    initCount += 1;
+    if (started) return;
+    started = true;
+    void syncMonitored();
+    void refreshList();
+    const api = window.electronAPI;
+    if (api && typeof api.onDeviceEvent === 'function') {
+      unsubscribe = api.onDeviceEvent(() => {
+        // active serial 可能因故障切换变化，监控状态按 serial 记账（M1），一并回读
+        void syncMonitored();
+        void refreshList();
+      });
+    }
+  }
+
+  /** 配对 init()；最后一个消费者退出时退订（App.vue 生命周期内一般不会触发） */
+  function release(): void {
+    if (initCount === 0) return;
+    initCount -= 1;
+    if (initCount > 0) return;
+    unsubscribe?.();
+    unsubscribe = null;
+    started = false;
+  }
+
   async function refreshList(): Promise<void> {
     loading.value = true;
     try {
@@ -88,5 +121,7 @@ export const useDevicesStore = defineStore('devices', () => {
     startMonitoring,
     stopMonitoring,
     syncMonitored,
+    init,
+    release,
   };
 });
