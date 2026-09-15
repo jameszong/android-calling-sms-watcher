@@ -528,7 +528,12 @@ ipcMain.handle('startSync', async (_event, serial) => {
   const monitor = monitorManager.getMonitor(serial);
   if (!monitor) return { success: false, message: '设备未处于监控状态，请先开启监控' };
   try {
-    monitor.syncAllHistory();
+    // T5c-0b P2-6：fire-and-forget（IPC 不等完成就返 success:true，行为不变），
+    // 但必须兜住 rejection：syncAllHistory 内部已自己 catch，意外抛错时
+    // 不能变成 unhandledRejection。
+    monitor.syncAllHistory().catch(e =>
+      console.error('[startSync] syncAllHistory failed:', e && e.message),
+    );
     return { success: true };
   } catch (e) {
     return { success: false, message: e.message };

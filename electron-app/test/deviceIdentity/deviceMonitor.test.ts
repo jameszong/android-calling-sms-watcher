@@ -129,16 +129,16 @@ const syncState = vi.hoisted(() => ({
   summary: validSummary() as unknown,
   /** 非 null ⇒ mock 的 syncAll 抛该消息（走 syncAllHistory 的 catch 路径） */
   throws: null as string | null,
-  /** true ⇒ 构造出的实例 running=true，命中 syncAllHistory“已在进行中”早退 */
-  alreadyRunning: false,
 }));
 
 vi.mock('../../src/syncManager.js', () => {
   // 构造计数：canonical 保活态 start() 绝不允许 new SyncManager(null)。
+  // T5c-0b P2-8：这里不设 alreadyRunning 开关——syncAllHistory 的“已在进行”守卫读的是
+  // 实例字段 monitor.syncManager.running，用例直接伪造那个字段（见 P2-2 表驱动例）。
   function SyncManager(this: any, serial: string | null) {
     syncState.constructedSerials.push(serial);
     this.serial = serial;
-    this.running = syncState.alreadyRunning;
+    this.running = false;
     this.on = function on() {};
     this.syncAll = async () => {
       if (syncState.throws) throw new Error(syncState.throws);
@@ -193,7 +193,6 @@ beforeEach(() => {
   // T5c-0 P2-2：syncAll 返回值默认“有效完成”，早退开关全部复位。
   syncState.summary = validSummary();
   syncState.throws = null;
-  syncState.alreadyRunning = false;
   for (const [key, fn] of Object.entries(dbSpy)) {
     if (key !== 'settings') (fn as ReturnType<typeof vi.fn>).mockClear?.();
   }
@@ -574,7 +573,8 @@ describe('首次同步完成键（半同步不写键）', () => {
     expect(dbSpy.settings.get(KEY)).toBe('true');
   });
 
-  const incomplete: Array<[string, () => void]> = [
+  // arm(monitor)：需要伪造实例字段的路径（“已在进行”）直接拿到 monitor（T5c-0b P2-8）。
+  const incomplete: Array<[string, (monitor: any) => void]> = [
     ['用户取消（summary.cancelled）', () => {
       syncState.summary = { ...validSummary(), cancelled: true };
     }],
@@ -588,8 +588,9 @@ describe('首次同步完成键（半同步不写键）', () => {
         mms: { inserted: 0, skipped: 0 },
       };
     }],
-    ['早退：已有同步在进行中（syncAllHistory 返回 null）', () => {
-      syncState.alreadyRunning = true;
+    ['早退：已有同步在进行中（syncAllHistory 返回 null）', (monitor) => {
+      // “已在进行”守卫读的是实例字段，直接伪造一个未完成的旧同步。
+      monitor.syncManager = { running: true };
     }],
     ['早退：syncAll 抛异常走 catch（返回 null）', () => {
       syncState.throws = 'sync exploded';
@@ -597,12 +598,8 @@ describe('首次同步完成键（半同步不写键）', () => {
   ];
 
   it.each(incomplete)('%s ⇒ 不写完成键（下次连接仍会重试）', async (_name, arm) => {
-    arm();
     const { monitor } = makeCanonicalMonitor();
-    if (syncState.alreadyRunning) {
-      // “已在进行”守卫读的是实例字段，直接伪造一个未完成的旧同步。
-      (monitor as any).syncManager = { running: true };
-    }
+    arm(monitor);
     await monitor._maybeAutoSync();
     expect(dbSpy.setSetting).not.toHaveBeenCalled();
     expect(dbSpy.settings.has(KEY)).toBe(false);
@@ -718,6 +715,9 @@ describe('fetchAndSave* 通道同源守卫', () => {
   // 命令退化成不带 -s 的裸 adb，可能把**另一台**设备的采信按 (physical,epoch,android_id)
   // 唯一索引占位固化。
   // ---------------------------------------------------------------------------
+  // ⚠ T5c-0b P2-10：本例是 **wiring-pin**（钉住“入口一取、三命令与写入同源”这层接线），
+  // 修复前后都能过：它不断言“翻 null 时跳过”，也不断言游标。真回归保护在
+  // 下面两例（mid-poll 串设备 / 无通道不推游标）与 :777 的无通道守卫。
   it('mms：入口 serial 透传给 queryMmsHeader/Addr/Parts，addMms.device_id 与命令同源', async () => {
     // rowsByUri 按插入序试探：更具体的 URI 必须先注册（addr/parts 都包含 content://mms）
     adbState.rowsByUri.set('content://mms/55/addr', MMS_ADDR_ROW);
@@ -748,13 +748,20 @@ describe('fetchAndSave* 通道同源守卫', () => {
     expect(adbState.serialsSeen).not.toContain('');
   });
 
-  it('mms：mid-poll 翻 null ⇒ fetchAndSaveMmsLog 不发任何 adb 命令、不写库', async () => {
-    adbState.rowsByUri.set('content://mms', MMS_PROBE_ROW);
+  // T5c-0b P2-4 后本例口径变更：poll 把**本轮已解析的 serial** 透传给
+  // fetchAndSaveMmsLog ⇒ “mid-poll 翻 null”不再是“fetch 看不到通道而跳过”（那是旧写法
+  // 探测与采集不同源的副作用），而是“探测与采集仍打同一 transport”。
+  // 不变的保护：绝不出现不带 -s 的裸 adb、绝不串到另一台（WIFI）。
+  it('mms：mid-poll 翻 null ⇒ 探测与采集仍打本轮 USB（不裸 adb、不串设备），采成即推游标', async () => {
+    // 探测与 header 共用 content://mms 前缀：用 header 行同时满足两者（_id=55）
+    adbState.rowsByUri.set('content://mms/55/addr', MMS_ADDR_ROW);
+    adbState.rowsByUri.set('content://mms/part', MMS_PARTS_ROW);
+    adbState.rowsByUri.set('content://mms', MMS_HEADER_ROW);
     let reads = 0;
     const monitor: any = new DeviceMonitor({
       canonicalId: CANON,
       initialTransportSerial: USB,
-      // poll 入口读到 USB（所以探测会发生），之后翻 null（fetch 入口就看不到了）
+      // poll 入口读到 USB（本轮全程用它），之后翻 null
       getActiveTransportSerial: () => (reads++ === 0 ? USB : null),
       getEpoch: () => 1,
     });
@@ -763,18 +770,136 @@ describe('fetchAndSave* 通道同源守卫', () => {
 
     await monitor.poll();
 
-    expect(dbSpy.addMms).not.toHaveBeenCalled();
-    expect(dbSpy.addMmsAttachment).not.toHaveBeenCalled();
+    expect(dbSpy.addMms).toHaveBeenCalledTimes(1);
+    const arg = dbSpy.addMms.mock.calls[0][0];
+    expect(arg.device_id).toBe(USB);
+    expect(arg.physical_device_id).toBe(CANON);
+    expect(arg.identity_epoch).toBe(1);
+    expect(arg.content).toBe('开庭通知');
+    // 游标按采成推进（本例 fetch 返回 true）
+    expect(monitor.lastMmsId).toBe('55');
     // 关键：本轮所有 adb 调用（ping/dumpsys/content query）全部带着 -s USB；
     // 修复前 fetchAndSaveMmsLog 会发出三句不带 -s 的裸 adb（读到另一台设备）。
     expect(adbState.serialsSeen.length).toBeGreaterThan(0);
     expect(adbState.serialsSeen).not.toContain('');
     expect(adbState.serialsSeen).not.toContain(WIFI);
-    // 游标已推进到 55（旧行为不变），但本条采信留待下条自愈，绝不串设备
+  });
+
+  // ---------------------------------------------------------------------------
+  // T5c-0b P2-4：彩信游标不得早于 fetch 成功推进
+  // 修复前：checkMmsState 先 this.lastMmsId = latestMmsId 再 await fetch 且不读结果
+  // ⇒ “无通道跳过”那条彩信永不入库（对比 checkSmsState 是成功才推）。
+  // 现在：fetchAndSaveMmsLog 返回布尔，只有“无通道”是 false（解析/部分失败 true，
+  // 同一台设备侧那条彩信不会消失，重跑只会再失败一次 ⇒ 防死循环）。
+  // ---------------------------------------------------------------------------
+  const mmsCursorCases: Array<{
+    name: string;
+    active: string | null;
+    rows: Array<[string, string]>;
+    wantCursor: string;
+    wantSaved: number;
+    wantEmit: number;
+  }> = [
+    {
+      name: '采成（header/addr/parts 都有行）⇒ 游标推进',
+      active: USB,
+      rows: [
+        ['content://mms/55/addr', MMS_ADDR_ROW],
+        ['content://mms/part', MMS_PARTS_ROW],
+        ['content://mms', MMS_HEADER_ROW],
+      ],
+      wantCursor: '55',
+      wantSaved: 1,
+      wantEmit: 1,
+    },
+    {
+      name: 'header 查不到⇒ 仍算已处理（防同一条死循环重采），游标推进',
+      active: USB,
+      rows: [
+        // 更具体的键先注册：探测行仍能拿到，但 header 查询拿到空输出
+        ['--projection _id:sub', ''],
+        ['content://mms', MMS_PROBE_ROW],
+      ],
+      wantCursor: '55',
+      wantSaved: 0,
+      // 采过但解析失败时仍发事件（旧行为，前端只是刷新列表），只有“没采”必须静默
+      wantEmit: 1,
+    },
+    {
+      name: '无可用通道（fetch 返回 false）⇒ 游标不推进',
+      active: null,
+      rows: [
+        ['content://mms/55/addr', MMS_ADDR_ROW],
+        ['content://mms/part', MMS_PARTS_ROW],
+        ['content://mms', MMS_HEADER_ROW],
+      ],
+      wantCursor: '54',
+      wantSaved: 0,
+      wantEmit: 0,
+    },
+  ];
+
+  it.each(mmsCursorCases)('mms 游标口径：$name', async ({ active, rows, wantCursor, wantSaved, wantEmit }) => {
+    for (const [uri, row] of rows) adbState.rowsByUri.set(uri, row);
+    const monitor: any = new DeviceMonitor({
+      canonicalId: CANON,
+      initialTransportSerial: USB,
+      getActiveTransportSerial: () => active,
+      getEpoch: () => 1,
+    });
+    monitor.lastMmsId = '54';
+    const arrived = vi.fn();
+    monitor.on('mmsArrived', arrived);
+
+    // 本轮 serial 就是“轮入口解析值”（poll 不会把 null 送到这里，这里直接驱动
+    // checkMmsState 以钉住游标口径本身）
+    await monitor.checkMmsState(active);
+
+    expect(monitor.lastMmsId).toBe(wantCursor);
+    expect(dbSpy.addMms).toHaveBeenCalledTimes(wantSaved);
+    // 没采 ⇒ 不能报“新彩信”（前端不刷新）；采过（含解析失败）⇒ 照旧报一次
+    expect(arrived).toHaveBeenCalledTimes(wantEmit);
+  });
+
+  it('mms：无通道跳过的那条在通道恢复后补采（同一轮不报事件，恢复后游标才推）', async () => {
+    adbState.rowsByUri.set('content://mms/55/addr', MMS_ADDR_ROW);
+    adbState.rowsByUri.set('content://mms/part', MMS_PARTS_ROW);
+    adbState.rowsByUri.set('content://mms', MMS_HEADER_ROW);
+    let active: string | null = null;
+    const monitor: any = new DeviceMonitor({
+      canonicalId: CANON,
+      initialTransportSerial: USB,
+      getActiveTransportSerial: () => active,
+      getEpoch: () => 7,
+    });
+    monitor.lastMmsId = '54';
+    const arrived = vi.fn();
+    monitor.on('mmsArrived', arrived);
+
+    // 第一轮：无通道 ⇒ 不入库、不推游标、不报事件
+    await monitor.checkMmsState(active);
+    expect(monitor.lastMmsId).toBe('54');
+    expect(dbSpy.addMms).not.toHaveBeenCalled();
+    expect(arrived).not.toHaveBeenCalled();
+
+    // 第二轮：通道恢复（另一 transport WIFI）⇒ 同一台 id=55 被补采，游标才推进
+    active = WIFI;
+    await monitor.checkMmsState(active);
+    expect(dbSpy.addMms).toHaveBeenCalledTimes(1);
+    const arg = dbSpy.addMms.mock.calls[0][0];
+    expect(arg.device_id).toBe(WIFI);
+    expect(arg.identity_epoch).toBe(7);
+    expect(arg.content).toBe('开庭通知');
+    expect(monitor.lastMmsId).toBe('55');
+    expect(arrived).toHaveBeenCalledTimes(1);
+
+    // 第三轮：已采过 ⇒ 不重复入库也不回退游标
+    await monitor.checkMmsState(active);
+    expect(dbSpy.addMms).toHaveBeenCalledTimes(1);
     expect(monitor.lastMmsId).toBe('55');
   });
 
-  it('mms：无通道（保活态）直接 return，device_id 不回退构造期 serial', async () => {
+  it('mms：无通道（保活态）直接 return false，device_id 不回退构造期 serial', async () => {
     adbState.rowsByUri.set('content://mms', MMS_HEADER_ROW);
     const monitor = new DeviceMonitor({
       canonicalId: CANON,
@@ -783,7 +908,7 @@ describe('fetchAndSave* 通道同源守卫', () => {
       getEpoch: () => 1,
     });
 
-    await monitor.fetchAndSaveMmsLog('55');
+    expect(await monitor.fetchAndSaveMmsLog('55')).toBe(false);
 
     expect(dbSpy.addMms).not.toHaveBeenCalled();
     expect(adbState.serialsSeen).toHaveLength(0);

@@ -28,7 +28,10 @@ export interface SyncSummary {
 export interface TransportEventMeta {
   /** 物理设备 canonical id；legacy 实例为 null */
   canonicalId: string | null;
-  /** 事件发生时的 active transport serial；拿不到时为 null（legacy 兜底构造 serial） */
+  /**
+   * 事件发生时的 active transport serial；拿不到时回退构造期 serial（legacy 与 canonical
+   * 实例一视同仁：`serial ?? this.serial ?? null`），两者皆无才为 null。
+   */
   serial: string | null;
 }
 
@@ -97,8 +100,13 @@ export class DeviceMonitor extends EventEmitter {
   checkMmsState(serial?: string | null): Promise<void>;
   fetchAndSaveCallLog(): Promise<void>;
   fetchAndSaveSmsLog(): Promise<boolean>;
-  /** 入口解析一次 serial：无通道直接 return，命令与写入 device_id 同源（P2-3） */
-  fetchAndSaveMmsLog(mmsId: string): Promise<void>;
+  /**
+   * 入口解析一次 serial：无通道直接 return false，命令与写入 device_id 同源（P2-3）。
+   * 返回布尔口径（P2-4）：false **只**表示「本轮无可用通道⇒压根没采」，调用方
+   * （checkMmsState）据此不推 lastMmsId；查询/解析失败、写库异常、已存行一律 true
+   * （否则同一条会被反复重采而死循环）。
+   */
+  fetchAndSaveMmsLog(mmsId: string, serial?: string | null): Promise<boolean>;
   queryMmsHeader(mmsId: string, serial?: string | null): Promise<{ success: boolean; output: string }>;
   queryMmsAddr(mmsId: string, serial?: string | null): Promise<{ success: boolean; output: string }>;
   queryMmsParts(mmsId: string, serial?: string | null): Promise<{ success: boolean; output: string }>;

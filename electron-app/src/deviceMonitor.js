@@ -180,7 +180,11 @@ class DeviceMonitor extends EventEmitter {
       this._autoSyncArmed = true;
       console.log(`[${this.label}] 启动时无可用通道，首次历史同步推迟到通道首次恢复`);
     } else {
-      this._maybeAutoSync();
+      // T5c-0b P2-6：fire-and-forget 也必须兜住异常（无 .catch 时 Promise rejection
+      // 会成 unhandledRejection，主进程可能以非零码退出）。语义不变，仅补日志。
+      this._maybeAutoSync().catch(e =>
+        console.error(`[${this.label}] auto-sync failed:`, e && e.message),
+      );
     }
   }
 
@@ -248,7 +252,11 @@ class DeviceMonitor extends EventEmitter {
           // T5c-0 P2-1：把本轮已解析的 serial 传进去（不让 _maybeAutoSync 二次
           // 解析——healthCheck await 期间 provider 可能翻 null），且**不在这里退膛**，
           // 由 _maybeAutoSync 确认有通道可用后自行退膛。
-          this._maybeAutoSync(serial); // fire-and-forget
+          // T5c-0b P2-6：fire-and-forget 补 .catch（poll 自己的 try/catch 接不住
+          // 一个未 await 的 promise）。
+          this._maybeAutoSync(serial).catch(e =>
+            console.error(`[${this.label}] auto-sync failed:`, e && e.message),
+          );
         }
       }
       this.consecutiveFailures = 0;
@@ -407,10 +415,20 @@ class DeviceMonitor extends EventEmitter {
           this.lastMmsId = latestMmsId;
         } else if (latestMmsId !== this.lastMmsId) {
           console.log(`[${this.serial}] New MMS detected (id=${latestMmsId})`);
-          this.lastMmsId = latestMmsId;
 
-          // Fetch content, save to DB, push notifications, THEN emit
-          await this.fetchAndSaveMmsLog(latestMmsId);
+          // Fetch content, save to DB, push notifications, THEN advance cursor & emit.
+          // T5c-0b P2-4（与 checkSmsState 的 fetchSuccess 口径对齐）：游标**不得早于**
+          // fetch 成功推进。修复前这里先推 lastMmsId 再 await 且不读结果 ⇒ 无通道跳过
+          // 时该彩信永远不再入库。fetchAndSaveMmsLog 只在「本轮无可用通道」时返回
+          // false（解析/部分失败返回 true 防死循环），false ⇒ 游标原地不动，下轮补采。
+          const fetched = await this.fetchAndSaveMmsLog(latestMmsId, serial);
+          if (fetched === false) {
+            console.log(
+              `[${this.label}] 彩信 id=${latestMmsId} 本轮未采集（无可用通道），游标保持在 ${this.lastMmsId}，下轮补采`,
+            );
+            return;
+          }
+          this.lastMmsId = latestMmsId;
           this.emit('mmsArrived', this.lastMmsData || {});
         }
       }
@@ -565,8 +583,12 @@ class DeviceMonitor extends EventEmitter {
     const destPath = path.join(mmsDir, fileName);
 
     try {
-      // serial 在执行瞬间取 active；无通道（切换/全离线）则本轮跳过下载，
-      // 附件元数据已入库，下轮可自愈。
+      // serial 在执行瞬间取 active；无通道（切换/全离线）则本轮跳过下载。
+      // ⚠ T5c-0b P2-4 复核：这里**没有自愈**。游标已推进（彩信本体已入库），下轮
+      // latestMmsId 不变 ⇒ 不会再进 fetchAndSaveMmsLog；即便再进来，addMms 返回
+      // isNew=false 也会跳过附件。所以跳过即该附件文件永久缺档（mms_attachments 行
+      // 保留 filepath=NULL），附件补下载需要后续单独任务显式做（T5c-2 候选）。
+      // 口径与调用方一致：宁可少一个文件，也不发不带 -s 的裸 adb。
       const serial = this.currentSerial;
       if (!this._hasSerial(serial)) return null;
       // Use binary-safe exec-out to avoid UTF-8 encoding corruption
@@ -612,30 +634,39 @@ class DeviceMonitor extends EventEmitter {
   /**
    * Fetch, save, push MMS log
    *
-   * T5c-0 P2-3（与 call/sms 同口径）：入口只取**一次** currentSerial，无通道直接
-   * return；header/addr/parts 三条命令与写入 device_id 共用该 serial。修复前：
+   * T5c-0 P2-3（与 call/sms 同口径）：serial **只解析一次**（poll 透传优先，缺省才读
+   * currentSerial），无通道直接 return false；header/addr/parts 三条命令与写入
+   * device_id 共用该 serial。修复前：
    * 入口不解析、queryMms* 各自取三次，中途翻 null 时命令退化成不带 -s 的裸 adb
    * （可能读到**另一台**设备的彩信），而 device_id 又 `?? this.serial` 回退到构造期
    * 死通道；addMms 带本机 physical_device_id 后会按 (physical,epoch,android_id)
    * 唯一索引把错误内容**占位固化**。
+   *
+   * T5c-0b P2-4：返回布尔，供 checkMmsState 决定游标推不推。
+   *  - `false` **只**表示「本轮无可用通道 ⇒ 压根没采」，调用处回退游标下轮补采；
+   *  - 查询/解析失败、写库异常、已存在（!isNew）一律 `true`：那些情况下彩信在设备
+   *    侧并没有消失，重跑同一条只会再失败一次 ⇒ 不返回 false 以免死循环重采。
+   *
+   * @param {string} mmsId
+   * @param {string|null} [serial] 本轮已解析的 active serial（poll→checkMmsState 透传，
+   *   与探测命令同源）；缺省才在执行瞬间读 currentSerial（legacy 兼容）。
    */
-  async fetchAndSaveMmsLog(mmsId) {
-    const serial = this.currentSerial;
+  async fetchAndSaveMmsLog(mmsId, serial = this.currentSerial) {
     if (!this._hasSerial(serial)) {
       console.log(`[${this.label}] 当前无可用通道，跳过彩信 id=${mmsId} 的采集`);
-      return;
+      return false;
     }
     try {
       // Step 1: Query header (subject, date, msg_box)
       const headerRes = await this.queryMmsHeader(mmsId, serial);
       if (!headerRes.success) {
         console.log(`[${this.serial}] Failed to query MMS header for id=${mmsId}`);
-        return;
+        return true; // 采过但失败：算已处理，游标照常推进（防同一条死循环重采）
       }
       const header = this.parseMmsHeader(headerRes.output);
       if (!header) {
         console.log(`[${this.serial}] Could not parse MMS header for id=${mmsId}`);
-        return;
+        return true; // 同上
       }
 
       // Step 2: Query address (sender number)
@@ -686,7 +717,7 @@ class DeviceMonitor extends EventEmitter {
 
       if (!result.isNew) {
         console.log(`[${this.serial}] MMS already exists in DB, skipping`);
-        return;
+        return true; // 已在库中 ⇒ 采集成功
       }
 
       console.log(`[${this.serial}] MMS saved (id=${result.id}), ${attachments.length} attachments`);
@@ -712,8 +743,10 @@ class DeviceMonitor extends EventEmitter {
       }
 
       // Step 6: Push notification
+      // T5c-0b P2-7：展示口径与 addMms.device_id / forwardSmsViaRules 同源（本轮 serial），
+      // 不再用构造期 this.serial（保活/切换后是死通道，日志会指向错误的 transport）。
       const pushDict = {
-        '设备': this.serial,
+        '设备': writeSerial,
         '方向': direction,
         '号码': number || '(未知)',
         '时间': header.date || new Date().toLocaleString(),
@@ -745,8 +778,12 @@ class DeviceMonitor extends EventEmitter {
           })
           .catch(e => console.error(`[${this.serial}] MMS forward error:`, e.message));
       }
+
+      return true;
     } catch (error) {
       console.error(`[${this.serial}] Error saving MMS:`, error);
+      // 写库/推送过程异常：内容已在设备侧处理过，返回 true（游标不回收，防死循环）
+      return true;
     }
   }
 
@@ -990,9 +1027,9 @@ class DeviceMonitor extends EventEmitter {
           if (result.isNew) {
             console.log(`[${this.serial}] Call log saved (id=${result.id})`);
 
-            // Push notification for call
+            // Push notification for call（T5c-0b P2-7：设备标识与 addCall.device_id 同源）
             pushNotification('📞 通话记录', {
-              '设备': this.serial,
+              '设备': serial,
               '方向': logData.direction || '未知',
               '号码': logData.number || '未知',
               '时长': logData.formatted_duration || '0:00:00',
@@ -1047,8 +1084,9 @@ class DeviceMonitor extends EventEmitter {
             console.log(`[${this.serial}] SMS log saved (id=${result.id})`);
 
             // Push notification for SMS
+            // T5c-0b P2-7：设备标识与 addSms.device_id / forwardSmsViaRules 同源
             pushNotification('💬 短信消息', {
-              '设备': this.serial,
+              '设备': serial,
               '方向': logData.direction || '未知',
               '号码': logData.number || '未知',
               '短信内容': logData.body || '',
@@ -1424,11 +1462,15 @@ class DeviceMonitorManager extends EventEmitter {
    * （物理机全离线）为 false；ping 连续失败的短暂异常态通道仍在，计 true。
    * 不直接读 transportState：保活态下 active 突然非 null 但 ping 未恢复时
    * transportState 仍是 'unavailable'，而监控灯口径应以“通道是否回来”为准。
+   *
+   * T5c-0b P2-5：口径用 monitor._hasSerial（null/undefined/'' 均算无通道），而不是
+   * `!= null`：provider 返回空串时旧写法计 available=true，与 poll 的保活判定不一致。
+   * 谓词只在 DeviceMonitor 上（“无可用通道”的唯一出处），manager 转发不重写。
    */
   getMonitoredPhysicalDevices() {
     return Array.from(this.physicalMonitors.entries()).map(([canonicalId, monitor]) => ({
       canonicalId,
-      available: monitor.currentSerial != null,
+      available: monitor._hasSerial(monitor.currentSerial),
     }));
   }
 
