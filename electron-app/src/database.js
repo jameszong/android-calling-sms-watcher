@@ -393,6 +393,63 @@ function initDb() {
     )
   `);
 
+  // ==========================================================================
+  // 2026-09-15 物理设备身份归一 T5a（任务书 T5 / 设计方案 §4.2 / P2 架构拍板）：
+  // 业务表加列 + 部分唯一索引。只追加 schema，本轮**不**改任何写入路径
+  // （deviceMonitor/syncManager/database 的 add* 函数仍写旧列，新列靠
+  // DEFAULT 0/NULL 兜底）。
+  //   - calls/sms/mms 冗余 physical_device_id + identity_epoch：去重键
+  //     (physical_device_id, identity_epoch, android_id) 自包含、免 join；
+  //     恢复出厂后安卓 _id 从 1 重来，epoch 隔离不撞历史行。
+  //   - call_recordings 只加 physical_device_id（不加 epoch）：录音行经
+  //     call_id 关联话单，纪元隔离在话单侧一处完成；其列定义放在 DDL
+  //     单一事实源 src/db/schema.ts 的 CALL_RECORDINGS_ADD_COLUMNS，
+  //     由 ensureCallRecordingSchema(db)（上方已调用）幂等执行。
+  //   - sms_forward_rules 加 canonical_id（T6 才接线，device_serial 保留）。
+  // 旧索引 idx_{calls,sms,mms}_android_id 一律保留（D4），不删不改。
+  // ==========================================================================
+
+  // SQLite 无 ADD COLUMN IF NOT EXISTS：逐条 ALTER + 只吞 duplicate
+  // （沿用 court_documents / CALL_RECORDINGS_ADD_COLUMNS 模式；
+  // SQLITE_BUSY/磁盘满等真错误必须冒出来，不允许静默半迁移）。
+  const T5A_ADD_COLUMNS = [
+    'ALTER TABLE calls ADD COLUMN physical_device_id TEXT',
+    'ALTER TABLE calls ADD COLUMN identity_epoch INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE sms ADD COLUMN physical_device_id TEXT',
+    'ALTER TABLE sms ADD COLUMN identity_epoch INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE mms ADD COLUMN physical_device_id TEXT',
+    'ALTER TABLE mms ADD COLUMN identity_epoch INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE sms_forward_rules ADD COLUMN canonical_id TEXT',
+  ];
+  for (const sql of T5A_ADD_COLUMNS) {
+    try {
+      db.exec(sql);
+    } catch (e) {
+      if (!/duplicate column name|already exists/i.test(e.message || '')) throw e;
+    }
+  }
+
+  // 部分唯一索引：只约束“已归一 + 有安卓侧 _id”的行。
+  //  WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL 保证：
+  //   - 老数据 / 尚未拿到映射的裸写行（两列皆空）完全不进索引，升级零撞键；
+  //   - 不同 physical_device_id 各自独立 _id 空间（两台机同 _id 不冲突）；
+  //   - 同机 epoch 0 vs 1（恢复出厂）互不冲突。
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_calls_phys_dedup
+      ON calls(physical_device_id, identity_epoch, android_id)
+      WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL
+  `);
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_sms_phys_dedup
+      ON sms(physical_device_id, identity_epoch, android_id)
+      WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL
+  `);
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mms_phys_dedup
+      ON mms(physical_device_id, identity_epoch, android_id)
+      WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL
+  `);
+
   // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
   // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。
   db.close();

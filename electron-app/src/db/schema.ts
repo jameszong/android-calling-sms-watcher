@@ -152,6 +152,11 @@ export const CREATE_CALL_RECORDINGS_INDEXES: string[] = [
  */
 export const CALL_RECORDINGS_ADD_COLUMNS: string[] = [
   'asr_dialogue_json TEXT',
+  // T5a（2026-09-15 物理设备身份归一，设计方案 §4.2）：录音行挂物理设备。
+  // 刻意**不**加 identity_epoch——录音行经 call_id 关联话单，归属判定走
+  // calls(physical_device_id, identity_epoch, android_id) 即可，epoch 冗余
+  // 在此没有第二个 _id 空间要隔离，写两处只会制造口径分叉。
+  'physical_device_id TEXT',
 ];
 
 /** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */
