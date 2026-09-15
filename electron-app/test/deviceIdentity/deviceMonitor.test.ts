@@ -99,16 +99,38 @@ vi.mock('../../src/pusher.js', () => ({
   sendWecomWebhook: vi.fn(async () => undefined),
 }));
 
-vi.mock('../../src/courtPdfDownloader.js', () => ({
+const courtSpy = vi.hoisted(() => ({
   checkAndProcessCourtLinks: vi.fn(),
   extractCaseNumber: vi.fn(),
+  // T5c-0 P2-7：fetchAndSaveSmsLog 走的是动态 import 的同一条后处理管线，
+  // 这里必须给出实现（缺失会让 processCourtLinks 抛 not a function 被
+  // .catch 吞掉， serial 同源断言就看不到了）。
+  processSmsCourtLinks: vi.fn(async (..._args: unknown[]) => []),
 }));
+
+vi.mock('../../src/courtPdfDownloader.js', () => ({ ...courtSpy }));
+
+/** syncManager.syncAll() 的“有效完成”默认形状（T5c-0 P2-2 用） */
+function validSummary() {
+  return {
+    calls: { inserted: 12, skipped: 3 },
+    sms: { inserted: 40, skipped: 0, pdfCount: 0 },
+    mms: { inserted: 0, skipped: 0 },
+  };
+}
 
 const syncState = vi.hoisted(() => ({
   // 构造入参记录。mock 类必须用普通函数实现（不能是工厂里的 vi.fn(impl)：
   // vitest 在例间清理时会把它打成“not a constructor”）；普通函数不受
   // mock 生命周期影响，构造计数直接读 syncState.constructedSerials。
   constructedSerials: [] as (string | null)[],
+  // T5c-0 P2-2：syncAll 的返回值由每例覆盖（取消/error/零行），默认“有效完成”。
+  // 修复前 _maybeAutoSync 不看返回值就写完成键，所以旧夹具返回 undefined 也能过。
+  summary: validSummary() as unknown,
+  /** 非 null ⇒ mock 的 syncAll 抛该消息（走 syncAllHistory 的 catch 路径） */
+  throws: null as string | null,
+  /** true ⇒ 构造出的实例 running=true，命中 syncAllHistory“已在进行中”早退 */
+  alreadyRunning: false,
 }));
 
 vi.mock('../../src/syncManager.js', () => {
@@ -116,9 +138,12 @@ vi.mock('../../src/syncManager.js', () => {
   function SyncManager(this: any, serial: string | null) {
     syncState.constructedSerials.push(serial);
     this.serial = serial;
-    this.running = false;
+    this.running = syncState.alreadyRunning;
     this.on = function on() {};
-    this.syncAll = async () => undefined;
+    this.syncAll = async () => {
+      if (syncState.throws) throw new Error(syncState.throws);
+      return syncState.summary;
+    };
     this.cancel = function cancel() {};
   }
   return { SyncManager };
@@ -133,6 +158,11 @@ const CALL_ROW =
   'Row: 0 _id=42, date=1767323045000, type=1, number=13800000000, duration=12';
 const SMS_PROBE_ROW =
   'Row: 0 _id=7, date=1767323045000, type=1, address=13800000000, body=hi';
+// T5c-0 P2-3：彩信探测行 + header/addr/parts 三张表的假行
+const MMS_PROBE_ROW = 'Row: 0 _id=55, date=1767323045000';
+const MMS_HEADER_ROW = 'Row: 0 _id=55, sub=法院文书, date=1767323045000, msg_box=1';
+const MMS_ADDR_ROW = 'Row: 0 address=13800000000, type=151, msg_box=1';
+const MMS_PARTS_ROW = 'Row: 0 _id=88, mid=55, ct=text/plain, text=开庭通知, _data=null, fn=';
 
 function makeCanonicalMonitor(overrides: Partial<DeviceMonitorOptions> = {}) {
   let active: string | null = USB;
@@ -160,6 +190,10 @@ beforeEach(() => {
   adbState.serialsSeen.length = 0;
   adbState.rowsByUri.clear();
   dbSpy.settings.clear();
+  // T5c-0 P2-2：syncAll 返回值默认“有效完成”，早退开关全部复位。
+  syncState.summary = validSummary();
+  syncState.throws = null;
+  syncState.alreadyRunning = false;
   for (const [key, fn] of Object.entries(dbSpy)) {
     if (key !== 'settings') (fn as ReturnType<typeof vi.fn>).mockClear?.();
   }
@@ -416,13 +450,17 @@ describe('自动同步守卫（保活态/恢复/legacy）', () => {
     const { monitor } = ctx;
     expect(syncState.constructedSerials).toHaveLength(0);
 
-    // 首次恢复（USB）
+    // 首次恢复（USB）。T5c-0 P2-6：_maybeAutoSync 是 fire-and-forget，完成键在
+    // poll 返回后的微任务里才写，“await poll() 就立即断言”是时序赌命中 ⇒ 改用
+    // vi.waitFor 等终态（下面第二组断言同理）。
     ctx.setActive(USB);
     await monitor.poll();
     expect(monitor.transportState).toBe('available');
-    expect(syncState.constructedSerials).toEqual([USB]);
+    await vi.waitFor(() => expect(syncState.constructedSerials).toEqual([USB]));
     expect(monitor._autoSyncArmed).toBe(false);
-    expect(dbSpy.setSetting).toHaveBeenCalledWith(`sync_completed_${USB}`, 'true');
+    await vi.waitFor(() =>
+      expect(dbSpy.setSetting).toHaveBeenCalledWith(`sync_completed_${USB}`, 'true'),
+    );
 
     // 再次掉线、再次恢复（换通道 WIFI）：已退膛不重复全量
     ctx.setActive(null);
@@ -430,9 +468,51 @@ describe('自动同步守卫（保活态/恢复/legacy）', () => {
     expect(monitor.transportState).toBe('unavailable');
     ctx.setActive(WIFI);
     await monitor.poll();
-    expect(syncState.constructedSerials).toEqual([USB]);
-    // 第二次恢复没有再写完成键（第一道：_autoSyncArmed 已退膛）
+    await vi.waitFor(() => expect(syncState.constructedSerials).toEqual([USB]));
+    // 终态：第二次恢复没有再写完成键（第一道：_autoSyncArmed 已退膛）
     expect(dbSpy.setSetting).toHaveBeenCalledTimes(1);
+  });
+
+  // T5c-0 P2-1（真实回归点）：旧写法在 poll 恢复分支先退膛，再让 _maybeAutoSync
+  // 独立二次解析 currentSerial。healthCheck 的 await 期间 provider 翻 null 时：
+  // 膛已退 + 同步被跳过 ⇒ 本进程内首次全量永不再补。
+  it('恢复瞬间 provider 翻 null：poll 透传本轮 serial，仍补同步一次（不退膛后落空）', async () => {
+    let reads = 0;
+    const monitor: any = new DeviceMonitor({
+      canonicalId: CANON,
+      initialTransportSerial: null,
+      // 第一次读（poll 入口）给 USB，之后全翻 null（模拟 await 期间掉线）
+      getActiveTransportSerial: () => (reads++ === 0 ? USB : null),
+      getEpoch: () => 1,
+    });
+    liveMonitors.push(monitor);
+    monitor.running = true;
+    // 先处于保活态（真机上这是 start() 无通道后的常态），再模拟“恢复瞬间掉线”
+    monitor.transportState = 'unavailable';
+    monitor._autoSyncArmed = true;
+
+    await monitor.poll();
+
+    await vi.waitFor(() => expect(syncState.constructedSerials).toEqual([USB]));
+    expect(monitor._autoSyncArmed).toBe(false);
+    await vi.waitFor(() =>
+      expect(dbSpy.setSetting).toHaveBeenCalledWith(`sync_completed_${USB}`, 'true'),
+    );
+    // 同轮读侧不得出现不带 -s 的裸 adb（serial 全程透传）
+    expect(adbState.serialsSeen).not.toContain('');
+  });
+
+  it('_maybeAutoSync(null)：无通道不退膛、不同步、不写键（上膛留给下次恢复）', async () => {
+    // 不走 start()，避开 start() 自己触发的 fire-and-forget 同步干扰计数。
+    const { monitor } = makeCanonicalMonitor();
+    monitor._autoSyncArmed = true;
+
+    await monitor._maybeAutoSync(null);
+
+    expect(monitor._autoSyncArmed).toBe(true);
+    expect(syncState.constructedSerials).toHaveLength(0);
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
+    expect(dbSpy.getSetting).not.toHaveBeenCalled();
   });
 
   it('已存在 sync_completed_<恢复 serial> 标记：恢复时即使上膛也不重复全量（第二道 KV 幂等）', async () => {
@@ -472,6 +552,82 @@ describe('自动同步守卫（保活态/恢复/legacy）', () => {
     const { monitor } = startCanonical(null);
     await monitor.syncAllHistory();
     expect(syncState.constructedSerials).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T5c-0 P2-2：半同步不得永久标记完成（只有“有效完成”才写 sync_completed_*）
+// ---------------------------------------------------------------------------
+describe('首次同步完成键（半同步不写键）', () => {
+  const KEY = `sync_completed_${USB}`;
+
+  it('有效完成（inserted+skipped 总和 > 0）：写完成键', async () => {
+    // 只有 skipped（全量已存在）也算有效完成：设备确实被完整扫过。
+    syncState.summary = {
+      calls: { inserted: 0, skipped: 7 },
+      sms: { inserted: 0, skipped: 0, pdfCount: 0 },
+      mms: { inserted: 0, skipped: 0 },
+    };
+    const { monitor } = makeCanonicalMonitor();
+    await monitor._maybeAutoSync();
+    expect(dbSpy.setSetting).toHaveBeenCalledWith(KEY, 'true');
+    expect(dbSpy.settings.get(KEY)).toBe('true');
+  });
+
+  const incomplete: Array<[string, () => void]> = [
+    ['用户取消（summary.cancelled）', () => {
+      syncState.summary = { ...validSummary(), cancelled: true };
+    }],
+    ['内部异常（SyncManager 把 error 塞进 summary 不抛）', () => {
+      syncState.summary = { ...validSummary(), error: 'adb shell failed' };
+    }],
+    ['零行（查询失败/无数据都返回 inserted:0 skipped:0）', () => {
+      syncState.summary = {
+        calls: { inserted: 0, skipped: 0 },
+        sms: { inserted: 0, skipped: 0, pdfCount: 0 },
+        mms: { inserted: 0, skipped: 0 },
+      };
+    }],
+    ['早退：已有同步在进行中（syncAllHistory 返回 null）', () => {
+      syncState.alreadyRunning = true;
+    }],
+    ['早退：syncAll 抛异常走 catch（返回 null）', () => {
+      syncState.throws = 'sync exploded';
+    }],
+  ];
+
+  it.each(incomplete)('%s ⇒ 不写完成键（下次连接仍会重试）', async (_name, arm) => {
+    arm();
+    const { monitor } = makeCanonicalMonitor();
+    if (syncState.alreadyRunning) {
+      // “已在进行”守卫读的是实例字段，直接伪造一个未完成的旧同步。
+      (monitor as any).syncManager = { running: true };
+    }
+    await monitor._maybeAutoSync();
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
+    expect(dbSpy.settings.has(KEY)).toBe(false);
+    // 第二道闸（KV）仍会生效：完成键没写 ⇒ 下次仍走到同步分支
+    expect(dbSpy.getSetting).toHaveBeenCalledWith(KEY, 'false');
+  });
+
+  it('syncAllHistory 返回形状：成功透传 summary；已在进行/异常/无通道返回 null', async () => {
+    const ctx = makeCanonicalMonitor();
+    const { monitor } = ctx;
+
+    expect(await monitor.syncAllHistory()).toEqual(validSummary());
+
+    (monitor as any).syncManager = { running: true };
+    expect(await monitor.syncAllHistory()).toBeNull();
+    (monitor as any).syncManager = null;
+
+    syncState.throws = 'boom';
+    expect(await monitor.syncAllHistory()).toBeNull();
+
+    const constructedBefore = syncState.constructedSerials.length;
+    ctx.setActive(null);
+    expect(await monitor.syncAllHistory()).toBeNull();
+    // 无通道绝不再构造 SyncManager（旧行为 new SyncManager(null) 会退化成裸 adb）
+    expect(syncState.constructedSerials).toHaveLength(constructedBefore);
   });
 });
 
@@ -523,6 +679,17 @@ describe('fetchAndSave* 通道同源守卫', () => {
     expect(arg.device_id).toBe(WIFI);
     expect(arg.physical_device_id).toBe(CANON);
     expect(adbState.serialsSeen).toContain(WIFI);
+
+    // T5c-0 P2-7：法院文书后处理管线（共享 processSmsCourtLinks）收到的 serial 必须
+    // 与写入同源。processCourtLinks 走动态 import + fire-and-forget ⇒ 等终态。
+    await vi.waitFor(() =>
+      expect(courtSpy.processSmsCourtLinks).toHaveBeenCalledWith(
+        1,
+        'hi',
+        WIFI,
+        expect.any(Function),
+      ),
+    );
   });
 
   // 修复前真实缺陷：serial=null 时命令退化成裸 `adb shell`（另一台设备正连着
@@ -541,6 +708,84 @@ describe('fetchAndSave* 通道同源守卫', () => {
     expect(await monitor.fetchAndSaveSmsLog()).toBe(false);
     expect(dbSpy.addCall).not.toHaveBeenCalled();
     expect(dbSpy.addSms).not.toHaveBeenCalled();
+    expect(adbState.serialsSeen).toHaveLength(0);
+  });
+
+  // ---------------------------------------------------------------------------
+  // T5c-0 P2-3：采信采集与 call/sms 同口径（入口一取、三命令同源、device_id 不回退）
+  // 修复前：fetchAndSaveMmsLog 入口不解析 serial，queryMms* 各自取三次，且 device_id
+  // 写 `this.currentSerial ?? this.serial`（可回退到构造期死通道），中途翻 null 时
+  // 命令退化成不带 -s 的裸 adb，可能把**另一台**设备的采信按 (physical,epoch,android_id)
+  // 唯一索引占位固化。
+  // ---------------------------------------------------------------------------
+  it('mms：入口 serial 透传给 queryMmsHeader/Addr/Parts，addMms.device_id 与命令同源', async () => {
+    // rowsByUri 按插入序试探：更具体的 URI 必须先注册（addr/parts 都包含 content://mms）
+    adbState.rowsByUri.set('content://mms/55/addr', MMS_ADDR_ROW);
+    adbState.rowsByUri.set('content://mms/part', MMS_PARTS_ROW);
+    adbState.rowsByUri.set('content://mms', MMS_HEADER_ROW);
+    const ctx = makeCanonicalMonitor();
+    const { monitor } = ctx;
+    // 构造期 this.serial=USB（已死通道），active 现在是 WIFI
+    ctx.setActive(WIFI);
+    const headerSpy = vi.spyOn(monitor, 'queryMmsHeader');
+    const addrSpy = vi.spyOn(monitor, 'queryMmsAddr');
+    const partsSpy = vi.spyOn(monitor, 'queryMmsParts');
+
+    await monitor.fetchAndSaveMmsLog('55');
+
+    expect(headerSpy).toHaveBeenCalledWith('55', WIFI);
+    expect(addrSpy).toHaveBeenCalledWith('55', WIFI);
+    expect(partsSpy).toHaveBeenCalledWith('55', WIFI);
+    expect(dbSpy.addMms).toHaveBeenCalledTimes(1);
+    const arg = dbSpy.addMms.mock.calls[0][0];
+    expect(arg.device_id).toBe(WIFI);
+    expect(arg.physical_device_id).toBe(CANON);
+    expect(arg.identity_epoch).toBe(3);
+    expect(arg.content).toBe('开庭通知');
+    // 命令与写入同源：全程只打 WIFI，不出现构造期 USB，也不出现裸 adb（''）
+    expect(adbState.serialsSeen).toContain(WIFI);
+    expect(adbState.serialsSeen).not.toContain(USB);
+    expect(adbState.serialsSeen).not.toContain('');
+  });
+
+  it('mms：mid-poll 翻 null ⇒ fetchAndSaveMmsLog 不发任何 adb 命令、不写库', async () => {
+    adbState.rowsByUri.set('content://mms', MMS_PROBE_ROW);
+    let reads = 0;
+    const monitor: any = new DeviceMonitor({
+      canonicalId: CANON,
+      initialTransportSerial: USB,
+      // poll 入口读到 USB（所以探测会发生），之后翻 null（fetch 入口就看不到了）
+      getActiveTransportSerial: () => (reads++ === 0 ? USB : null),
+      getEpoch: () => 1,
+    });
+    monitor.running = true;
+    monitor.lastMmsId = '54';
+
+    await monitor.poll();
+
+    expect(dbSpy.addMms).not.toHaveBeenCalled();
+    expect(dbSpy.addMmsAttachment).not.toHaveBeenCalled();
+    // 关键：本轮所有 adb 调用（ping/dumpsys/content query）全部带着 -s USB；
+    // 修复前 fetchAndSaveMmsLog 会发出三句不带 -s 的裸 adb（读到另一台设备）。
+    expect(adbState.serialsSeen.length).toBeGreaterThan(0);
+    expect(adbState.serialsSeen).not.toContain('');
+    expect(adbState.serialsSeen).not.toContain(WIFI);
+    // 游标已推进到 55（旧行为不变），但本条采信留待下条自愈，绝不串设备
+    expect(monitor.lastMmsId).toBe('55');
+  });
+
+  it('mms：无通道（保活态）直接 return，device_id 不回退构造期 serial', async () => {
+    adbState.rowsByUri.set('content://mms', MMS_HEADER_ROW);
+    const monitor = new DeviceMonitor({
+      canonicalId: CANON,
+      initialTransportSerial: USB,
+      getActiveTransportSerial: () => null,
+      getEpoch: () => 1,
+    });
+
+    await monitor.fetchAndSaveMmsLog('55');
+
+    expect(dbSpy.addMms).not.toHaveBeenCalled();
     expect(adbState.serialsSeen).toHaveLength(0);
   });
 });

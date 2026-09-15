@@ -13,6 +13,17 @@
 // EventEmitter 的全局（UMD 模块）引用报成隐式 any / 模块外引用错误。
 import { EventEmitter } from 'node:events';
 
+/** syncManager.syncAll() 的 summary 形状（本卡只读判定，不改 syncManager.js） */
+export interface SyncSummary {
+  calls?: { inserted?: number; skipped?: number };
+  sms?: { inserted?: number; skipped?: number; pdfCount?: number };
+  mms?: { inserted?: number; skipped?: number };
+  /** 用户取消：syncAll 中途早退时置位 */
+  cancelled?: boolean;
+  /** SyncManager 内部捕获的异常消息（仍 return summary，不 rethrow） */
+  error?: string;
+}
+
 /** transport-* 事件 / getMonitoredPhysicalDevices 的载荷 */
 export interface TransportEventMeta {
   /** 物理设备 canonical id；legacy 实例为 null */
@@ -61,6 +72,8 @@ export class DeviceMonitor extends EventEmitter {
   /** 执行瞬间 active transport serial；canonical 全离线时为 null，legacy 回退 this.serial */
   readonly currentSerial: string | null;
   readonly label: string;
+  /** 「无可用通道」唯一判定口径：null / undefined / '' 均算无通道 */
+  _hasSerial(serial: string | null | undefined): boolean;
   /** canonical 写入两列；legacy 返回 null */
   canonicalWriteColumns(): { physical_device_id: string; identity_epoch: number } | null;
   eventMeta(serial?: string | null): TransportEventMeta;
@@ -77,12 +90,30 @@ export class DeviceMonitor extends EventEmitter {
     extra?: string,
     serial?: string | null,
   ): string;
+  /** serial 缺省才读 currentSerial；poll 会透传本轮已解析的 serial（读侧同源） */
+  checkCallState(serial?: string | null): Promise<void>;
+  checkSmsState(serial?: string | null): Promise<void>;
+  checkSmsViaNotification(serial?: string | null): Promise<void>;
+  checkMmsState(serial?: string | null): Promise<void>;
   fetchAndSaveCallLog(): Promise<void>;
   fetchAndSaveSmsLog(): Promise<boolean>;
+  /** 入口解析一次 serial：无通道直接 return，命令与写入 device_id 同源（P2-3） */
   fetchAndSaveMmsLog(mmsId: string): Promise<void>;
-  _maybeAutoSync(): Promise<void>;
-  /** serial 缺省时执行瞬间解析 currentSerial；无通道拒绝同步（不 new SyncManager(null)） */
-  syncAllHistory(serial?: string | null): Promise<void>;
+  queryMmsHeader(mmsId: string, serial?: string | null): Promise<{ success: boolean; output: string }>;
+  queryMmsAddr(mmsId: string, serial?: string | null): Promise<{ success: boolean; output: string }>;
+  queryMmsParts(mmsId: string, serial?: string | null): Promise<{ success: boolean; output: string }>;
+  /**
+   * serial 由调用方传入（poll 恢复分支传本轮已解析的 serial），缺省才读 currentSerial；
+   * 无通道直接 return 且**不退膛**。确认将实际发起后才退膛（P2-1）。
+   */
+  _maybeAutoSync(serial?: string | null): Promise<void>;
+  /** 历史同步 summary 是否「有效完成」（无 error、未 cancelled、行数总和 > 0） */
+  _syncSummaryCompleted(summary: unknown): boolean;
+  /**
+   * serial 缺省时执行瞬间解析 currentSerial；无通道拒绝同步（不 new SyncManager(null)）。
+   * 返回 summary（含 error/cancelled 形状）或 null（早退/异常）——P2-2。
+   */
+  syncAllHistory(serial?: string | null): Promise<SyncSummary | null>;
   cancelSync(): void;
 
   // ---- 事件重载：实例事件签名（manager 转发时插 serial，见 DeviceMonitorManager）----
