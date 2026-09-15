@@ -31,6 +31,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   startMonitoring: (serial) => ipcRenderer.invoke('startMonitoring', serial),
   stopMonitoring: (serial) => ipcRenderer.invoke('stopMonitoring', serial),
   getMonitoredDevices: () => ipcRenderer.invoke('getMonitoredDevices'),
+  // T5b2：按物理设备查监控态 [{canonicalId, available}]
+  getMonitoredPhysicalDevices: () => ipcRenderer.invoke('getMonitoredPhysicalDevices'),
   isMonitoring: (serial) => ipcRenderer.invoke('isMonitoring', serial),
 
   // Data queries

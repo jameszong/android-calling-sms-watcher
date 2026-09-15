@@ -186,8 +186,8 @@ async function changePreference(row: PhysicalDeviceView, value: string | number 
 }
 
 function isMonitored(row: PhysicalDeviceView): boolean {
-  const active = row.activeTransportSerial;
-  return active !== null && store.monitoredSerials.has(active);
+  // T5b2：监控灯按物理设备记账（保活态 active 为 null 也保持亮）
+  return store.monitoredPhysical.has(row.canonicalId);
 }
 
 async function toggleMonitor(row: PhysicalDeviceView, enabled: string | number | boolean): Promise<void> {
@@ -198,8 +198,9 @@ async function toggleMonitor(row: PhysicalDeviceView, enabled: string | number |
       return;
     }
     ElMessage.success(`已开始监控「${row.displayName || shortCanonicalLabel(row.canonicalId)}」`);
-  } else if (row.activeTransportSerial) {
-    await store.stopMonitoring(row.canonicalId, row.activeTransportSerial);
+  } else {
+    // T5b2：保活态 activeTransportSerial 为 null 也必须能停（按 canonicalId 停）
+    await store.stopMonitoring(row.canonicalId);
     ElMessage.success('已停止监控');
   }
 }

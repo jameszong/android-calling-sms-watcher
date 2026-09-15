@@ -22,8 +22,11 @@ import {
   isKnownCanonicalId,
   onRegistryEvent,
 } from './deviceIdentity/registryHost';
-// T4 r2：僵尸监控回收判定（零依赖纯函数，.js 接线只转发）
-import { staleMonitoredSerials, monitoredSerialsForCanonical } from './deviceIdentity/monitorBinding';
+// T4 r2：僵尸监控回收判定（零依赖纯函数，.js 接线只转发）。
+// T5b2：reconcile 只喂 legacy 裸 serial 监控（canonical 实例无通道时自暂停保活，
+// 不再需要也不应被回收），monitoredSerialsForCanonical 随之退役。
+import { staleMonitoredSerials } from './deviceIdentity/monitorBinding';
+import * as deviceRepository from './deviceIdentity/deviceRepository';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
@@ -363,22 +366,54 @@ ipcMain.handle('device:setRoutePreference', async (_event, canonicalId, preferen
 
 // IPC Handlers for device monitoring
 ipcMain.handle('startMonitoring', async (_event, target) => {
-  // T4（M1 适配）：新 UI 传 canonical id → 只允许对该在线设备的 active transport
-  // 启动旧 DeviceMonitor（其内部仍吃裸 serial，T5 再改造）；旧 UI 传裸 serial
-  // 维持旧行为，保证现有页面不受损。
-  let serial = target;
+  // T5b2：新 UI 传 canonical id → 启动物理设备监控（同机永远一个实例，
+  // adb serial 在执行瞬间由 provider 解析 active transport；全离线时实例自暂停
+  // 保活而非刷红字）。旧 UI 传裸 serial 维持 legacy 行为。
   if (isKnownCanonicalId(target)) {
-    const active = resolveActiveTransport(target);
-    if (!active) {
-      return { success: false, error: '设备当前不在线或无可用通道，无法启动监控' };
+    const initialSerial = resolveActiveTransport(target);
+    if (!initialSerial) {
+      // active 瞬态为 null 也允许启动：实例进入保活态，通道回来自动恢复轮询。
+      // 但设备完全不在线（registry 无视图）才拒绝——交给 startPhysicalDevice
+      // 的 provider 兜底，这里仅在两种 null 不可区分时保守放行（保活态即可）。
+      console.log(`[Monitor] startMonitoring(${target}): 当前无 active 通道，以保活态启动`);
     }
-    serial = active;
+    try {
+      monitorManager.startPhysicalDevice({
+        canonicalId: target,
+        activeTransportSerial: initialSerial,
+        // 每条 adb 命令执行瞬间实时解析当前 active transport（故障切换不重建实例）
+        getActiveTransportSerial: () => resolveActiveTransport(target),
+        getEpoch: () => {
+          try {
+            return deviceRepository.getDevice(target)?.identity_epoch ?? 0;
+          } catch {
+            return 0;
+          }
+        },
+      });
+    } catch (e) {
+      console.error('[Monitor] startPhysicalDevice failed:', e && e.message);
+      return { success: false, error: String((e && e.message) || e) };
+    }
+    // 通话录音 T7 遗留：CallAudioService 仍按 serial 跟踪，这里只能跟启动瞬间的
+    // active serial；active 切换后不随迁（T7 canonical 化时处理）。
+    if (initialSerial) {
+      try {
+        getCallAudio(callAudioHost).trackDevice(initialSerial);
+        primeOwnNumber(initialSerial, callAudioHost);
+      } catch (e) {
+        console.error('[CallAudio] trackDevice failed:', e && e.message);
+      }
+    }
+    return { success: true };
   }
-  monitorManager.startDevice(serial);
+
+  // legacy 裸 serial 分支（原始调试表格）
+  monitorManager.startDevice(target);
   // 通话录音：接入即纳入轮询；本机号码拿不到不影响录音
   try {
-    getCallAudio(callAudioHost).trackDevice(serial);
-    primeOwnNumber(serial, callAudioHost);
+    getCallAudio(callAudioHost).trackDevice(target);
+    primeOwnNumber(target, callAudioHost);
   } catch (e) {
     console.error('[CallAudio] trackDevice failed:', e && e.message);
   }
@@ -386,42 +421,37 @@ ipcMain.handle('startMonitoring', async (_event, target) => {
 });
 
 ipcMain.handle('stopMonitoring', async (_event, target) => {
-  // T4 r2：新 UI 传 canonical id（startMonitoring 已适配，stop 此前漏适配：
-  // monitorManager 的实例键是裸 serial，直接 stop 永远找不到）。这里把
-  // canonical 展开为该名下当前被监控的所有 serial（异常态可能有两个）；
-  // 旧 UI 传裸 serial 维持旧行为。
-  let serials = [target];
+  // T5b2：新 UI 传 canonical id → 停物理设备实例（同机唯一一个，含保活态）。
+  // 旧 UI 传裸 serial 维持 legacy（stopDevice 内部若命中 canonical 实例的当前
+  // active serial，也按停物理设备处理，避免“停不掉”）。
   if (isKnownCanonicalId(target)) {
-    const viewsResult = getPhysicalDevices();
-    if (viewsResult.ok) {
-      serials = monitoredSerialsForCanonical(
-        monitorManager.getMonitoredDevices(),
-        viewsResult.devices,
-        target,
-      );
-    } else {
-      // 视图读失败时宁可什么都不杀（安全语义不变），但必须如实返回失败，
-      // 不能让 UI 误报「已停止」。canonical 分支专属；裸 serial 分支不受影响。
-      console.error('[Monitor] stopMonitoring: 读取设备视图失败，无法适配 canonical:', viewsResult.error);
-      return { success: false, error: '设备视图暂时不可读，无法停止监控' };
+    const monitor = monitorManager.getPhysicalMonitor(target);
+    // 先取当前 active serial 供 callAudio 回收（T7 前录音仍按 serial 记账）
+    const activeSerial = monitor ? monitor.currentSerial : null;
+    monitorManager.stopPhysicalDevice(target);
+    if (activeSerial) {
+      try {
+        // 先收挂在它上面的投影窗口，再停录音跟踪（包装在 bootstrap，主进程不堆逻辑）
+        await callAudioUntrackDevice(activeSerial, callAudioHost);
+      } catch (e) {
+        console.error('[CallAudio] untrackDevice failed:', e && e.message);
+      }
     }
+    return { success: true };
   }
-  for (const serial of serials) {
-    monitorManager.stopDevice(serial);
-    try {
-      // 设备不再监控：先收挂在它上面的投影窗口，再停录音跟踪（包装在 bootstrap，主进程不堆逻辑）
-      await callAudioUntrackDevice(serial, callAudioHost);
-    } catch (e) {
-      console.error('[CallAudio] untrackDevice failed:', e && e.message);
-    }
+
+  monitorManager.stopDevice(target);
+  try {
+    await callAudioUntrackDevice(target, callAudioHost);
+  } catch (e) {
+    console.error('[CallAudio] untrackDevice failed:', e && e.message);
   }
   return { success: true };
 });
 
-// T4 r2（M1 止血）：拔线/故障切换后回收绑在旧 serial 上的僵尸监控。
-// 旧 DeviceMonitor 不会随通道迁移（热迁移是 T5），离线后只会对死通道反复
-// healthCheck 失败、每 9s 刷一条 deviceError。只回收、不在新 active 上自动
-// 重启监控（D6 手动原则）。整体 try/catch：视图读取失败绝不影响其他逻辑。
+// T4 r2（M1 止血）→ T5b2 收窄：只回收 **legacy 裸 serial** 僵尸监控
+// （原始调试表格启动的实例仍吃死一个 serial）。canonical 物理设备实例无通道时
+// 自暂停保活、回连自恢复，绝不在此 stop，否则与保活状态机打架。
 async function reconcileStaleMonitors(reason) {
   try {
     const viewsResult = getPhysicalDevices();
@@ -430,7 +460,7 @@ async function reconcileStaleMonitors(reason) {
       return;
     }
     const stale = staleMonitoredSerials(
-      monitorManager.getMonitoredDevices(),
+      monitorManager.getLegacyMonitoredSerials(),
       viewsResult.devices,
     );
     for (const serial of stale) {
@@ -448,7 +478,13 @@ async function reconcileStaleMonitors(reason) {
 }
 
 ipcMain.handle('getMonitoredDevices', async () => {
+  // legacy 兼容：legacy serial + canonical 实例当前 active serial（保活态不入列）
   return monitorManager.getMonitoredDevices();
+});
+
+// T5b2：监控灯按物理设备工作。返回 [{canonicalId, available}]
+ipcMain.handle('getMonitoredPhysicalDevices', async () => {
+  return monitorManager.getMonitoredPhysicalDevices();
 });
 
 ipcMain.handle('isMonitoring', async (_event, serial) => {

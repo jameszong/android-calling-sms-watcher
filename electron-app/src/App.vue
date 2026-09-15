@@ -1898,8 +1898,8 @@ const getPhoneNumber = async (serial) => {
 
 // --- T4 物理设备视图辅助（口径函数全在 deviceIdentity/display.ts，这里不写文案判定）---
 const isPhysicalMonitored = (row) => {
-  const active = row.activeTransportSerial
-  return active !== null && physicalDevices.monitoredSerials.has(active)
+  // T5b2：监控灯按物理设备记账（保活态 active 为 null 也保持亮）
+  return physicalDevices.monitoredPhysical.has(row.canonicalId)
 }
 
 // 监控开关：与 DeviceListPanel.toggleMonitor 同一语义（canonical id 启停，监控态由 store 回读）
@@ -1907,8 +1907,9 @@ const togglePhysicalMonitoring = async (row, enabled) => {
   if (enabled) {
     const r = await physicalDevices.startMonitoring(row.canonicalId)
     if (!r.ok) { ElMessage.error(r.error || '启动监控失败'); return }
-  } else if (row.activeTransportSerial) {
-    await physicalDevices.stopMonitoring(row.canonicalId, row.activeTransportSerial)
+  } else {
+    // T5b2：保活态 activeTransportSerial 为 null 也必须能停（按 canonicalId 停）
+    await physicalDevices.stopMonitoring(row.canonicalId)
   }
 }
 

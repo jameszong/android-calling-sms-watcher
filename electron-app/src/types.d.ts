@@ -26,6 +26,8 @@ interface ElectronAPI {
   startMonitoring: (serial: string) => Promise<{ success: boolean; error?: string }>;
   stopMonitoring: (serial: string) => Promise<{ success: boolean }>;
   getMonitoredDevices: () => Promise<string[]>;
+  /** T5b2：物理设备监控态（available=false = 无通道保活中） */
+  getMonitoredPhysicalDevices: () => Promise<Array<{ canonicalId: string; available: boolean }>>;
   isMonitoring: (serial: string) => Promise<boolean>;
   getCalls: (limit?: number, offset?: number) => Promise<any[]>;
   getCallsCount: () => Promise<number>;

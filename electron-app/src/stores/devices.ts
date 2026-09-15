@@ -18,8 +18,10 @@ export const useDevicesStore = defineStore('devices', () => {
   const loading = ref(false);
   /** 最近一次 list/refresh 错误（null = 正常） */
   const lastError = ref<string | null>(null);
-  /** 当前已监控的 serial（旧 DeviceMonitor 按裸 serial 记账，M1 维持） */
+  /** 当前已监控的 serial（legacy 裸 serial + canonical 实例当前 active serial） */
   const monitoredSerials = ref<Set<string>>(new Set());
+  /** T5b2：按物理设备记账的监控态（canonicalId → available） */
+  const monitoredPhysical = ref<Map<string, boolean>>(new Map());
 
   // 事件订阅引用计数：App.vue 仪表盘卡片常驻 + DeviceListPanel 两个消费者，
   // 只允许一份 onDeviceEvent 订阅、只首拉一次；最后一个消费者 release 才退订。
@@ -37,7 +39,8 @@ export const useDevicesStore = defineStore('devices', () => {
     const api = window.electronAPI;
     if (api && typeof api.onDeviceEvent === 'function') {
       unsubscribe = api.onDeviceEvent(() => {
-        // active serial 可能因故障切换变化，监控状态按 serial 记账（M1），一并回读。
+        // 故障切换/无通道保活均可能改变监控灯：canonical 集合不变但 available
+        // 会变（保活态），active serial 也会变，两本账一并回读。
         // 事件回调是 fire-and-forget，rejection 必须落 lastError，不能冒泡为 unhandledrejection。
         void syncMonitored().catch((err) => {
           lastError.value = String((err && err.message) || err);
@@ -101,11 +104,11 @@ export const useDevicesStore = defineStore('devices', () => {
     return { ok: false, error: r.error ?? '启动监控失败' };
   }
 
-  async function stopMonitoring(canonicalId: string, activeSerial: string | null): Promise<void> {
-    if (!activeSerial) return;
-    // 函数签名保持 void（T5b2 canonical 化时再统一收窄错误返回）；两个 IPC 的
-    // rejection 都落 lastError 兜住，避免冒出 unhandledrejection；成功路径不变。
-    await window.electronAPI.stopMonitoring(activeSerial).catch((err) => {
+  async function stopMonitoring(canonicalId: string): Promise<void> {
+    // T5b2：停监控按 canonicalId（保活态 activeSerial 可能为 null，旧签名会直接
+    // return 导致停不掉）；主进程内部自行回收当前 active serial 上的录音跟踪。
+    // rejection 落 lastError 兜住，避免冒出 unhandledrejection。
+    await window.electronAPI.stopMonitoring(canonicalId).catch((err) => {
       lastError.value = String((err && err.message) || err);
     });
     await syncMonitored().catch((err) => {
@@ -114,8 +117,12 @@ export const useDevicesStore = defineStore('devices', () => {
   }
 
   async function syncMonitored(): Promise<void> {
-    const list = await window.electronAPI.getMonitoredDevices();
+    const [list, physical] = await Promise.all([
+      window.electronAPI.getMonitoredDevices(),
+      window.electronAPI.getMonitoredPhysicalDevices(),
+    ]);
     monitoredSerials.value = new Set(list);
+    monitoredPhysical.value = new Map(physical.map((p) => [p.canonicalId, p.available]));
   }
 
 
@@ -132,6 +139,7 @@ export const useDevicesStore = defineStore('devices', () => {
     startMonitoring,
     stopMonitoring,
     syncMonitored,
+    monitoredPhysical,
     init,
     release,
   };
