@@ -50,6 +50,26 @@ describe('staleMonitoredSerials 表驱动', () => {
     expect(staleMonitoredSerials(['S1', 'S2'], views)).toEqual(['S1']);
   });
 
+  it('online 但 active=null（读库失败/无可用通道瞬态）→ 不确定不杀，保留', () => {
+    const views = [
+      view({ canonicalId: 'android:A', online: true, activeTransportSerial: null, transports: [transport('S1')] }),
+    ];
+    expect(staleMonitoredSerials(['S1'], views)).toEqual([]);
+  });
+
+  it('两台设备：A 瞬态 active=null 保留，B 正常故障切换只停 B 的旧 serial', () => {
+    const views = [
+      view({ canonicalId: 'android:A', online: true, activeTransportSerial: null, transports: [transport('SA')] }),
+      view({
+        canonicalId: 'android:B',
+        online: true,
+        activeTransportSerial: 'SB2',
+        transports: [transport('SB1'), transport('SB2')],
+      }),
+    ];
+    expect(staleMonitoredSerials(['SA', 'SB1', 'SB2'], views)).toEqual(['SB1']);
+  });
+
   it('设备 offline → 其 serial stale', () => {
     const views = [
       view({ canonicalId: 'android:A', online: false, activeTransportSerial: null, transports: [transport('S1', [], 'offline')] }),

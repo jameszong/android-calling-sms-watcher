@@ -400,8 +400,10 @@ ipcMain.handle('stopMonitoring', async (_event, target) => {
         target,
       );
     } else {
+      // 视图读失败时宁可什么都不杀（安全语义不变），但必须如实返回失败，
+      // 不能让 UI 误报「已停止」。canonical 分支专属；裸 serial 分支不受影响。
       console.error('[Monitor] stopMonitoring: 读取设备视图失败，无法适配 canonical:', viewsResult.error);
-      serials = [];
+      return { success: false, error: '设备视图暂时不可读，无法停止监控' };
     }
   }
   for (const serial of serials) {

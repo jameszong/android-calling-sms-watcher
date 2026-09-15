@@ -40,8 +40,10 @@ function uniqueSorted(values: readonly string[]): string[] {
  * 规则（对每个被监控 serial）：
  *  - 找不到归属物理设备（registry 不认识的裸 serial）→ **保留**，绝不停止；
  *  - 归属设备 online===false（拔线/掉线）→ stale；
+ *  - online 但 activeTransportSerial===null（selectActive 读库失败/无可用通道的瞬态）
+ *    → **保留**（不确定不杀：下 tick 可能恢复，恢复时 from=null 不发事件，停了只能手动重启）；
  *  - online 且 activeTransportSerial === serial（它就是当前 active）→ 保留；
- *  - online 但 active 是别的 serial（故障切换后旧通道）→ stale。
+ *  - online 但 active 是别的非 null serial（故障切换后旧通道）→ stale。
  */
 export function staleMonitoredSerials(
   monitoredSerials: readonly string[],
@@ -55,6 +57,10 @@ export function staleMonitoredSerials(
       stale.push(serial);
       continue;
     }
+    // online=true 却拿不到 active：selectActive 读库失败 / 无可用通道的瞬态。
+    // 下一 tick 可能恢复，而恢复时 active from=null 不会发事件；此刻停掉监控
+    // 就再也不会被自动拉起，只能等用户手动重启。「不确定不杀」，保守保留。
+    if (owner.activeTransportSerial === null) continue;
     if (owner.activeTransportSerial !== serial) {
       stale.push(serial);
     }
