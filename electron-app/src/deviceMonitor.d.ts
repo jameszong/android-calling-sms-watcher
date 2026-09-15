@@ -9,6 +9,10 @@
  * 其余成员维持无类型的 JS 使用面；等该模块整体收编为 TS 时删除本文件。
  */
 
+// T5b2 r1：显式 import 后本文件成为标准模块，避免不同 TS 版本把文件内对
+// EventEmitter 的全局（UMD 模块）引用报成隐式 any / 模块外引用错误。
+import { EventEmitter } from 'node:events';
+
 /** transport-* 事件 / getMonitoredPhysicalDevices 的载荷 */
 export interface TransportEventMeta {
   /** 物理设备 canonical id；legacy 实例为 null */
@@ -44,6 +48,11 @@ export class DeviceMonitor extends EventEmitter {
   getEpoch: (() => number) | null;
   running: boolean;
   transportState: TransportState;
+  /**
+   * canonical 保活态启动后“上膛”的首次同步：start() 时无通道置 true，
+   * null→首次恢复（ping 成功）触发一次后置 false；再 null→恢复不重复。
+   */
+  _autoSyncArmed: boolean;
   lastSmsId: string | null;
   lastMmsId: string | null;
   lastCallState: number;
@@ -62,11 +71,19 @@ export class DeviceMonitor extends EventEmitter {
   poll(): Promise<void>;
   healthCheck(serial?: string | null): Promise<boolean>;
   runShellCommand(cmd: string): Promise<{ success: boolean; output: string }>;
-  buildContentQueryCommand(uri: string, projection?: string, extra?: string): string;
+  buildContentQueryCommand(
+    uri: string,
+    projection?: string,
+    extra?: string,
+    serial?: string | null,
+  ): string;
   fetchAndSaveCallLog(): Promise<void>;
   fetchAndSaveSmsLog(): Promise<boolean>;
   fetchAndSaveMmsLog(mmsId: string): Promise<void>;
   _maybeAutoSync(): Promise<void>;
+  /** serial 缺省时执行瞬间解析 currentSerial；无通道拒绝同步（不 new SyncManager(null)） */
+  syncAllHistory(serial?: string | null): Promise<void>;
+  cancelSync(): void;
 
   // ---- 事件重载：实例事件签名（manager 转发时插 serial，见 DeviceMonitorManager）----
   on(event: 'transport-unavailable' | 'transport-restored', listener: (meta: TransportEventMeta) => void): this;
