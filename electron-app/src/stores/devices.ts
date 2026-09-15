@@ -37,9 +37,14 @@ export const useDevicesStore = defineStore('devices', () => {
     const api = window.electronAPI;
     if (api && typeof api.onDeviceEvent === 'function') {
       unsubscribe = api.onDeviceEvent(() => {
-        // active serial 可能因故障切换变化，监控状态按 serial 记账（M1），一并回读
-        void syncMonitored();
-        void refreshList();
+        // active serial 可能因故障切换变化，监控状态按 serial 记账（M1），一并回读。
+        // 事件回调是 fire-and-forget，rejection 必须落 lastError，不能冒泡为 unhandledrejection。
+        void syncMonitored().catch((err) => {
+          lastError.value = String((err && err.message) || err);
+        });
+        void refreshList().catch((err) => {
+          lastError.value = String((err && err.message) || err);
+        });
       });
     }
   }
@@ -98,8 +103,14 @@ export const useDevicesStore = defineStore('devices', () => {
 
   async function stopMonitoring(canonicalId: string, activeSerial: string | null): Promise<void> {
     if (!activeSerial) return;
-    await window.electronAPI.stopMonitoring(activeSerial);
-    await syncMonitored();
+    // 函数签名保持 void（T5b2 canonical 化时再统一收窄错误返回）；两个 IPC 的
+    // rejection 都落 lastError 兜住，避免冒出 unhandledrejection；成功路径不变。
+    await window.electronAPI.stopMonitoring(activeSerial).catch((err) => {
+      lastError.value = String((err && err.message) || err);
+    });
+    await syncMonitored().catch((err) => {
+      lastError.value = String((err && err.message) || err);
+    });
   }
 
   async function syncMonitored(): Promise<void> {

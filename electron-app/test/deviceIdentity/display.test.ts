@@ -112,13 +112,24 @@ describe('onlineChannelLabels / physicalChannelSummary', () => {
     expect(physicalChannelSummary(row)).toBe('USB / 无线 mDNS / 无线 IP');
   });
 
-  it('同类型多 transport 只出现一次（USB + 两个无线 → USB / 无线）', () => {
+  it('同类型多 transport 只出现一次（两条 online USB + 一条无线）', () => {
+    const row = physicalRow([
+      t({ serial: 'usb-a', kind: 'usb', state: 'online' }),
+      t({ serial: 'usb-b', kind: 'usb', state: 'online' }),
+      t({ serial: 'mdns-s', kind: 'wifi-mdns', state: 'online' }),
+    ]);
+    expect(onlineChannelLabels(row)).toEqual(['USB', '无线 mDNS']);
+    expect(physicalChannelSummary(row)).toBe('USB / 无线 mDNS');
+  });
+
+  it('三种不同 kind 各出现一次（USB / 无线 mDNS / 无线 IP）', () => {
     const row = physicalRow([
       t({ serial: 'usb-s', kind: 'usb', state: 'online' }),
       t({ serial: 'mdns-s', kind: 'wifi-mdns', state: 'online' }),
       t({ serial: 'ip-s', kind: 'wifi-ip', state: 'online' }),
     ]);
     expect(onlineChannelLabels(row)).toEqual(['USB', '无线 mDNS', '无线 IP']);
+    expect(physicalChannelSummary(row)).toBe('USB / 无线 mDNS / 无线 IP');
   });
 
   it('全部离线时为空数组 / “未连接”', () => {

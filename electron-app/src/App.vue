@@ -153,7 +153,11 @@
             <el-card shadow="never">
               <template #header><span>设备状态</span></template>
               <!-- T4：仪表盘按物理设备折叠（一台一行），与设置页 DeviceListPanel 同一 store/口径 -->
-              <div v-if="physicalDevices.devices.length === 0 && physicalDevices.pending.length === 0" style="color:#909399;text-align:center;padding:24px 0;">
+              <!-- 与 DeviceListPanel 同口径：首拉/刷新 loading 中不闪“未连接任何设备”，给识别中文案 -->
+              <div v-if="physicalDevices.loading" style="color:#909399;text-align:center;padding:24px 0;">
+                识别中…
+              </div>
+              <div v-else-if="physicalDevices.devices.length === 0 && physicalDevices.pending.length === 0" style="color:#909399;text-align:center;padding:24px 0;">
                 未连接任何设备
               </div>
               <div v-for="row in physicalDevices.devices" :key="row.canonicalId" class="dash-device-item">
