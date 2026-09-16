@@ -156,7 +156,12 @@ vi.mock('../../src/syncManager.js', () => {
   function SyncManager(this: any, serialOrOptions: string | null | Record<string, unknown>) {
     const options =
       serialOrOptions && typeof serialOrOptions === 'object'
-        ? (serialOrOptions as { serial?: string | null; canonicalId?: string | null; types?: string[] | null })
+        ? (serialOrOptions as {
+            serial?: string | null;
+            canonicalId?: string | null;
+            types?: string[] | null;
+            getSerial?: () => string | null;
+          })
         : null;
     syncState.constructedArgs.push(serialOrOptions);
     // legacy：入参就是冻结构造的裸 serial；canonical：入参对象不携带裸 serial（每阶段现取）。
@@ -726,7 +731,7 @@ describe('首次同步水位（逐类写位 / 不写位 / 抢占 / 重上膛 ≤
   it.each(notCompleted)('%s ⇒ 一个类都不写位、不写 KV、重新上膛（下次恢复只补这些）', async (_name, arm) => {
     const { monitor, store } = makeCanonicalMonitor();
     monitor._autoSyncArmed = true;
-    arm(monitor);
+    arm();
 
     await monitor._maybeAutoSync();
 

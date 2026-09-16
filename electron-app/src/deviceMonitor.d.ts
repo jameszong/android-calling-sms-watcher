@@ -70,6 +70,22 @@ export interface DeviceMonitorOptions {
 
 export type TransportState = 'available' | 'unavailable';
 
+/**
+ * syncAllHistory 期间挂在本实例上的 SyncManager（src/syncManager.js）。
+ * 主进程只读 `running`（“已在进行”守卫）并调 cancel/on/syncAll；
+ * 除 running 外均可选，便于单测伪造最小实例（见 test/deviceIdentity/deviceMonitor.test.ts）。
+ */
+export interface SyncManagerHandle {
+  running: boolean;
+  cancelled?: boolean;
+  serial?: string | null;
+  canonicalId?: string | null;
+  types?: string[] | null;
+  cancel?(): void;
+  on?(event: string, listener: (...args: any[]) => unknown): unknown;
+  syncAll?(): Promise<SyncSummary>;
+}
+
 /** 单台设备监控实例（legacy 或 canonical 物理设备） */
 export class DeviceMonitor extends EventEmitter {
   constructor(serialOrOptions?: string | DeviceMonitorOptions);
@@ -94,6 +110,8 @@ export class DeviceMonitor extends EventEmitter {
   _autoSyncAttempts: number;
   /** device_sync_state 水位端口（缺省 deviceRepository，单测可注入） */
   syncStateStore: import('./deviceIdentity/syncWatermark').SyncStateStore;
+  /** 首次同步进行中的 SyncManager；未开始/已结束为 null（守卫只读 running） */
+  syncManager: SyncManagerHandle | null;
   lastSmsId: string | null;
   lastMmsId: string | null;
   lastCallState: number;
