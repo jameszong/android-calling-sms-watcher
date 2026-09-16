@@ -72,8 +72,10 @@ import { setTestDbPath, openDb } from '../../src/db/connection.js';
 import * as deviceRepository from '../../src/deviceIdentity/deviceRepository.js';
 import {
   SYNC_DATA_TYPES,
+  bareSerialFromCanonicalId,
   completedDataTypes,
   hasLegacySyncEvidence,
+  legacySyncKey,
   missingSyncTypes,
   recordSyncCompletion,
   syncSummaryCompleted,
@@ -380,6 +382,116 @@ describe('device_sync_state 水位（临时库集成）', () => {
     expect(syncStateRows()).toHaveLength(0);
     // 不认识的 transport 不算证据
     expect(hasLegacySyncEvidence(store, { getSetting }, 'android:OTHER')).toBe(false);
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-2 修复：同址折叠后落选成员名永不成行 ⇒ 桥接加 endpoint / 裸序列号旁路探测
+  // -------------------------------------------------------------------------
+  describe('hasLegacySyncEvidence 旁路探测（T5c-1r2 P1-2，假 store/假 KV）', () => {
+    const MDNS = 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp';
+    const fakeLegacy = (doneKeys: string[]): { getSetting: (k: string, d?: string) => string } => ({
+      getSetting: (key, def = '') => (doneKeys.includes(key) ? 'true' : def),
+    });
+    const fakeStore = (
+      transports: Array<{ transport_serial: string; endpoint?: string | null }>,
+    ): SyncStateStore => ({
+      getSyncState: () => null,
+      upsertSyncState: () => undefined,
+      listTransports: () => transports,
+    });
+
+    it('bareSerialFromCanonicalId：android: 剥前缀，其余形态返回 null', () => {
+      expect(bareSerialFromCanonicalId(CANON)).toBe(USB);
+      expect(bareSerialFromCanonicalId('anon:0123456789abcdef')).toBeNull();
+      expect(bareSerialFromCanonicalId('')).toBeNull();
+      expect(bareSerialFromCanonicalId('android:')).toBeNull();
+      expect(bareSerialFromCanonicalId('android:a:b')).toBeNull();
+    });
+
+    const cases: Array<{
+      name: string;
+      canonicalId: string;
+      transports: Array<{ transport_serial: string; endpoint?: string | null }>;
+      doneKeys: string[];
+      expected: boolean;
+    }> = [
+      {
+        // 老无线用户：当年以 ip:port 同步，折叠后组内以 mDNS 名落库、ip:port 不成行
+        name: '① 仅 endpoint 命中（transport_serial 不命中）⇒ 有证据',
+        canonicalId: CANON,
+        transports: [{ transport_serial: MDNS, endpoint: WIFI }],
+        doneKeys: [legacySyncKey(WIFI)],
+        expected: true,
+      },
+      {
+        // 当年以裸序列号（USB 时代）同步过本机，如今 transport 行全换了名字
+        name: '② 仅 android: 裸序列号命中 ⇒ 有证据',
+        canonicalId: CANON,
+        transports: [{ transport_serial: MDNS, endpoint: '10.0.0.5:50000' }],
+        doneKeys: [legacySyncKey(USB)],
+        expected: true,
+      },
+      {
+        name: '③ 主键/endpoint/裸序列号三者都不命中 ⇒ 无证据',
+        canonicalId: CANON,
+        transports: [{ transport_serial: MDNS, endpoint: '10.0.0.5:50000' }],
+        doneKeys: [legacySyncKey('OTHERDEVICE:5555')],
+        expected: false,
+      },
+      {
+        // 旧版桥接原路径不许回归：transport_serial 命中仍然有效
+        name: '③b transport_serial 命中（原路径）⇒ 有证据',
+        canonicalId: CANON,
+        transports: [{ transport_serial: USB }],
+        doneKeys: [legacySyncKey(USB)],
+        expected: true,
+      },
+      {
+        name: '④ endpoint 为 null / 缺列 / 空串行：不炸、不误命中',
+        canonicalId: CANON,
+        transports: [
+          { transport_serial: USB, endpoint: null },
+          { transport_serial: WIFI },
+          { transport_serial: MDNS, endpoint: '' },
+        ],
+        doneKeys: [],
+        expected: false,
+      },
+      {
+        name: '④b 非 android: canonical 无裸序列号旁路，仅 endpoint 仍可命中',
+        canonicalId: 'anon:0123456789abcdef',
+        transports: [{ transport_serial: MDNS, endpoint: WIFI }],
+        doneKeys: [legacySyncKey(WIFI)],
+        expected: true,
+      },
+    ];
+    for (const c of cases) {
+      it(c.name, () => {
+        expect(hasLegacySyncEvidence(fakeStore(c.transports), fakeLegacy(c.doneKeys), c.canonicalId)).toBe(
+          c.expected,
+        );
+      });
+    }
+
+    it('⑤ listTransports 抛异常仍向上抛（fail-closed 不回归，含旁路探测后）', () => {
+      const broken: SyncStateStore = {
+        ...fakeStore([]),
+        listTransports: () => {
+          throw new Error('SQLITE_BUSY');
+        },
+      };
+      expect(() => hasLegacySyncEvidence(broken, fakeLegacy([legacySyncKey(USB)]), CANON)).toThrow(
+        /SQLITE_BUSY/,
+      );
+    });
+
+    it('⑥ missingSyncTypes 经 endpoint 旁路裁掉全部三类（升级不重灌的集成断言）', () => {
+      const s = fakeStore([{ transport_serial: MDNS, endpoint: WIFI }]);
+      const legacy = fakeLegacy([legacySyncKey(WIFI)]);
+      expect(missingSyncTypes(s, legacy, CANON)).toEqual([]);
+      // 反例：无任何命中 ⇒ 三类仍全缺
+      expect(missingSyncTypes(s, fakeLegacy([]), CANON)).toEqual(['calls', 'sms', 'mms']);
+    });
   });
 
   it('端口读失败（未登记 canonical 之外的 SQL 异常）向上抛：调用方须按保守处理', () => {

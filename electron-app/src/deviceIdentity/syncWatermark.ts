@@ -19,6 +19,10 @@
  *  - 旧 KV `sync_completed_<transportSerial>`（D4 只读保留）作为**桥接证据**：
  *    该 canonical 名下任一已知 transport 曾整体同步完成 ⇒ 视为已有位，
  *    迁移前旧用户升级后不会被重灌一遍全量。
+ *    同址折叠后每组只落一个代表主键（chooseCanonicalSerial），落选成员名
+ *    （典型：老用户当年以无线 ip:port 同步、升级后组内以 mDNS 名落库）永不
+ *    成行 ⇒ 桥接另走两条旁路探测：transport 行的 endpoint 列、canonical 的
+ *    `android:` 裸序列号（P1-2 修复，见 hasLegacySyncEvidence）。
  */
 
 /** 三个可独立记水位的同步阶段（与 SyncManager 的 phase 名、device_sync_state.data_type 一致） */
@@ -58,7 +62,8 @@ export interface SyncStateRowLike {
 export interface SyncStateStore {
   getSyncState(canonicalId: string, dataType: string): SyncStateRowLike | null;
   upsertSyncState(canonicalId: string, dataType: string, input: { completed?: boolean }): unknown;
-  listTransports(canonicalId: string): Array<{ transport_serial: string }>;
+  /** endpoint 列可选：桥接旁路探测用（deviceRepository.listTransports 的 SELECT * 本就返回） */
+  listTransports(canonicalId: string): Array<{ transport_serial: string; endpoint?: string | null }>;
 }
 
 /** settings KV 端口（生产实现＝database.js 的 getSetting） */
@@ -125,9 +130,24 @@ export function syncSummaryCompleted(summary: unknown, types: readonly string[] 
   return total > 0;
 }
 
+/** canonical `android:<serialno>` → 裸序列号；非该形态返回 null（anon: 等不猜） */
+export function bareSerialFromCanonicalId(canonicalId: string): string | null {
+  const m = /^android:([A-Za-z0-9_-]+)$/.exec(canonicalId);
+  return m ? m[1] : null;
+}
+
 /**
- * 旧 KV 桥接证据：该 canonical 名下**任一已知 transport**曾整体同步完成。
- * transport 列表读失败时向上抛（调用方 fail-closed，绝不静默当成“没同步过”去跑全量）。
+ * 旧 KV 桥接证据：该 canonical 名下**任一已知名字**曾整体同步完成。
+ * transport 列表读失败时向上抛（调用方 fail-closed，绝不静默当成”没同步过”去跑全量）。
+ *
+ * 探测三类候选名（P1-2 修复；同址折叠后每组只有 chooseCanonicalSerial 选出的代表
+ * 主键成行，落选成员名只活在 aliases，仅查 transport_serial 会漏）：
+ *  1. 行主键 `transport_serial`（原路径）；
+ *  2. 行 `endpoint` 列 —— formatEndpoint（identity.ts）输出 `host:port`，
+ *     IPv6 为 `[host]:port`，与旧版 `adb connect` 后的传输 serial 形态**完全一致**
+ *     （旧无线用户的 KV 键就是当年 connect 的 ip:port），直接作键、无需还原；
+ *  3. canonical 为 `android:<serialno>` 时的裸序列号 —— 覆盖”当年以别的名字
+ *     （如 USB 时代的裸 serial）同步过本机”。
  */
 export function hasLegacySyncEvidence(
   store: SyncStateStore,
@@ -135,7 +155,10 @@ export function hasLegacySyncEvidence(
   canonicalId: string,
 ): boolean {
   const transports = store.listTransports(canonicalId);
-  return transports.some((row) => legacy.getSetting(legacySyncKey(row.transport_serial), 'false') === 'true');
+  const hit = (name: string | null | undefined): boolean =>
+    !!name && legacy.getSetting(legacySyncKey(name), 'false') === 'true';
+  if (hit(bareSerialFromCanonicalId(canonicalId))) return true;
+  return transports.some((row) => hit(row.transport_serial) || hit(row.endpoint));
 }
 
 /** canonical 水位里该类是否已完成（含旧 KV 桥接证据） */
