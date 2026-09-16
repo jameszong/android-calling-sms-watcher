@@ -120,6 +120,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useDevicesStore } from '../stores/devices';
 import MirrorModeControl from './MirrorModeControl.vue';
 
 /**
@@ -141,6 +142,8 @@ const props = withDefaults(defineProps<{ visible?: boolean }>(), { visible: fals
 const emit = defineEmits<{ (e: 'navigate'): void; (e: 'settings'): void }>();
 
 const store = useCallRecordingsStore();
+// T11-C：别名映射单一出处（deviceOptions 的 label 已在 store 侧走 labelFor，含离线后缀）
+const devicesStore = useDevicesStore();
 const recent = ref<BridgeRow[]>([]);
 const enabling = ref(false);
 const now = ref(Date.now());
@@ -159,8 +162,12 @@ const gatingReason = computed(() => {
 });
 
 function deviceLabel(serial: string): string {
+  // opt.label 已由 store 统一走 devicesStore.labelFor（别名 + 离线后缀），此处只转发；
+  // 不在选项里的（如刚开播还没入历史）再按 别名 > recent 快照 device_name > 裸 serial 兜底。
   const opt = store.deviceOptions.find((d) => d.serial === serial);
   if (opt) return opt.label;
+  const aliased = devicesStore.labelFor(serial);
+  if (aliased !== serial) return aliased;
   return recent.value.find((r) => r.device_serial === serial)?.device_name || serial;
 }
 

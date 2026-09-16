@@ -232,7 +232,9 @@
           </el-table-column>
           <el-table-column label="显示名称" width="150">
             <template #default="{ row }">
-              <span>{{ deviceNames[row.serial] || '-' }}</span>
+              <!-- 此列语义是"备注/别名"：优先别名（labelFor 未命中会裸返回 serial，
+                   那种情况不该显示 serial —— 回退旧 deviceNames 快照，再无则 '-'） -->
+              <span>{{ physicalDevices.labelFor(row.serial) !== row.serial ? physicalDevices.labelFor(row.serial) : (deviceNames[row.serial] || '-') }}</span>
             </template>
           </el-table-column>
           <el-table-column label="监控" width="80" align="center">
@@ -302,7 +304,9 @@
                 <el-tag size="small" :type="eventTagType(row.type)">{{ row.type }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="serial" label="设备" width="160" />
+            <el-table-column label="设备" width="160">
+              <template #default="{ row }">{{ physicalDevices.labelFor(row.serial) }}</template>
+            </el-table-column>
             <el-table-column prop="data" label="数据" show-overflow-tooltip />
           </el-table>
         </div>
@@ -325,7 +329,9 @@
           </el-table-column>
           <el-table-column prop="number" label="号码" width="150" />
           <el-table-column prop="duration" label="时长" width="100" />
-          <el-table-column prop="device_id" label="设备" width="160" />
+          <el-table-column label="设备" width="160">
+            <template #default="{ row }">{{ physicalDevices.labelFor(row.device_id) }}</template>
+          </el-table-column>
         </el-table>
         <el-empty v-else description="暂无通话记录" />
         <div v-if="callsTotal > PAGE_SIZE" style="margin-top:12px;display:flex;justify-content:center;">
@@ -376,7 +382,9 @@
               </template>
             </el-table-column>
             <el-table-column prop="content" label="内容" min-width="200" show-overflow-tooltip />
-            <el-table-column prop="device_id" label="设备" width="150" />
+            <el-table-column label="设备" width="150">
+              <template #default="{ row }">{{ physicalDevices.labelFor(row.device_id) }}</template>
+            </el-table-column>
           </el-table>
           <el-empty v-else description="未找到匹配的短信" />
         </template>
@@ -500,7 +508,9 @@
               <span v-else>-</span>
             </template>
           </el-table-column>
-          <el-table-column prop="device_id" label="设备" width="150" />
+          <el-table-column label="设备" width="150">
+            <template #default="{ row }">{{ physicalDevices.labelFor(row.device_id) }}</template>
+          </el-table-column>
         </el-table>
         <el-empty v-else description="暂无彩信记录" />
         <div v-if="mmsTotal > PAGE_SIZE" style="margin-top:12px;display:flex;justify-content:center;">
@@ -874,7 +884,10 @@
           <el-button type="primary" size="small" @click="openAddRule">添加规则</el-button>
         </div>
         <el-table :data="rules" stripe size="small" style="width: 100%" v-if="rules.length > 0">
-          <el-table-column prop="device_serial" label="设备" width="160" />
+          <el-table-column label="设备" width="160">
+            <!-- 存储键不动：NULL（全部设备语义）此前渲染为空，保持一致不过 labelFor -->
+            <template #default="{ row }">{{ row.device_serial ? physicalDevices.labelFor(row.device_serial) : '' }}</template>
+          </el-table-column>
           <el-table-column prop="sender_number" label="发件人" width="140" />
           <el-table-column prop="wecom_name" label="应用名称" width="120" />
           <el-table-column prop="wecom_agentid" label="AgentID" width="100" />
@@ -1139,7 +1152,7 @@
       <el-form label-width="100px" size="small" @submit.prevent>
         <el-form-item label="设备序列号">
           <el-select v-model="ruleForm.device_serial" placeholder="选择设备" style="width: 100%">
-            <el-option v-for="d in deviceList" :key="d.serial" :label="d.serial" :value="d.serial" />
+            <el-option v-for="d in deviceList" :key="d.serial" :label="physicalDevices.labelFor(d.serial)" :value="d.serial" />
           </el-select>
         </el-form-item>
         <el-form-item label="发件人号码">
@@ -1236,7 +1249,7 @@
     </el-dialog>
 
     <!-- 历史同步进度对话框 -->
-    <el-dialog v-model="showSyncDialog" :title="`同步历史记录 - ${currentSyncSerial}`" width="480px" :close-on-click-modal="false">
+    <el-dialog v-model="showSyncDialog" :title="`同步历史记录 - ${physicalDevices.labelFor(currentSyncSerial)}`" width="480px" :close-on-click-modal="false">
       <div v-if="syncProgress[currentSyncSerial]">
         <!-- 通话记录 -->
         <div style="margin-bottom: 12px;">
@@ -3177,7 +3190,7 @@ onMounted(() => {
     syncProgress.value[serial].phase = 'error'
     syncProgress.value[serial].error = error
     addEvent('同步错误', serial, error)
-    ElMessage.error(`设备 ${serial} 同步出错: ${error}`)
+    ElMessage.error(`设备 ${physicalDevices.labelFor(serial)} 同步出错: ${error}`)
   })
 
   // Subpoena downloaded event — auto-extract using AI

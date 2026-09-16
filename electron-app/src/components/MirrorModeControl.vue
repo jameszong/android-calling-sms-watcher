@@ -40,6 +40,7 @@
 import { computed, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useDevicesStore } from '../stores/devices';
 
 const props = withDefaults(defineProps<{ compact?: boolean; alignDefault?: string | null }>(), {
   compact: false,
@@ -47,6 +48,15 @@ const props = withDefaults(defineProps<{ compact?: boolean; alignDefault?: strin
 });
 
 const store = useCallRecordingsStore();
+// T11-C：别名映射单一出处，本组件只转发
+const devicesStore = useDevicesStore();
+
+/** 投影目标显示名：别名优先；m.deviceName 是旧表快照，仅在 labelFor 未命中时兜底 */
+function mirrorDeviceLabel(serial: string | null, snapshotName?: string | null): string {
+  if (!serial) return snapshotName || '';
+  const aliased = devicesStore.labelFor(serial);
+  return aliased !== serial ? aliased : (snapshotName || serial);
+}
 const picked = ref('');
 
 /** 只有一台设备时不必占位下拉（首页上更紧凑） */
@@ -58,7 +68,7 @@ const running = computed(() => store.mirror.status === 'running' || store.mirror
 
 const stateText = computed(() => {
   const m = store.mirror;
-  if (m.status === 'running') return `正在投影 ${m.deviceName || m.serial}`;
+  if (m.status === 'running') return `正在投影 ${mirrorDeviceLabel(m.serial, m.deviceName)}`;
   if (m.status === 'starting') return '正在打开窗口…';
   if (m.status === 'error') return `启动失败：${m.error || '原因见日志'}`;
   // off 也分两种：主动收起 vs 窗口自己没了（看门狗到点 / 被关掉）

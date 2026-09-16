@@ -12,6 +12,7 @@
  */
 import { defineStore } from 'pinia';
 import { ref, reactive, computed } from 'vue';
+import { useDevicesStore } from './devices';
 import { coverageDisplay, type CoverageDisplay, type CoverageTone } from '../callAudio/coverageDisplay';
 import type { MirrorState } from '../callAudio/mirrorService';
 
@@ -174,17 +175,20 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   const enabled = computed(() => state.value?.enabled === true);
   const unavailable = computed(() => state.value?.unavailable ?? null);
 
-  /** 设备下拉：运行态里的受控设备 ∪ 历史里出现过的设备（含已拔线的） */
+  /** 设备下拉：运行态里的受控设备 ∪ 历史里出现过的设备（含已拔线的）。
+   *  T11-C：label 统一走 devices store 的 labelFor（别名映射单一出处，未命中原样 serial）；
+   *  serial 仍是 value/查询键，离线后缀逻辑不变。 */
   const deviceOptions = computed(() => {
+    const devicesStore = useDevicesStore();
     const map = new Map<string, string>();
     for (const s of state.value?.devices ?? []) map.set(s, s);
     // 历史设备从**未按设备过滤**的存储统计取：否则按设备 A 筛选后，
     // 离线设备 B 会从下拉里消失，“设备是第一维度”形同虚设。
     for (const d of storage.value?.byDevice ?? []) if (!map.has(d.device_serial)) map.set(d.device_serial, d.device_serial);
     for (const r of rows.value) if (!map.has(r.device_serial)) map.set(r.device_serial, r.device_serial);
-    return [...map.entries()].map(([serial, label]) => ({
+    return [...map.entries()].map(([serial]) => ({
       serial,
-      label: `${label}${state.value?.devices?.includes(serial) ? '' : '（离线）'}`,
+      label: `${devicesStore.labelFor(serial)}${state.value?.devices?.includes(serial) ? '' : '（离线）'}`,
     }));
   });
 
