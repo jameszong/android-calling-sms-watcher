@@ -25,7 +25,11 @@ import {
   manualRescanAdb,
   getAdbDiagnostic,
   ADB_SERVER_OWNED_SETTING_KEY,
+  isAdbServerOwnedByApp,
 } from './deviceIdentity/registryHost';
+// T4-quit-cleanup：退出受控 adb 收尾（纯决策 + 一次性闩执行器，单测零进程）。
+import { KILL_SERVER_TIMEOUT_SEC } from './deviceIdentity/adbServerControl';
+import { createQuitAdbCleanup } from './deviceIdentity/quitCleanup';
 // T4 r2：僵尸监控回收判定（零依赖纯函数，.js 接线只转发）。
 // T5b2：reconcile 只喂 legacy 裸 serial 监控（canonical 实例无通道时自暂停保活，
 // 不再需要也不应被回收），monitoredSerialsForCanonical 随之退役。
@@ -309,6 +313,15 @@ app.on('window-all-closed', () => {
   }
 });
 
+// T4-quit-cleanup：受控 adb 收尾执行器（决策/预算/闩全在 quitCleanup.ts，可单测）。
+// 依赖注入按纪律走既有口径：adb 执行 = adb.js runAdbCommand（命令级 3s 超时 kill、
+// 失败 resolve 不 throw）；归属 = 内存标记 ∪ settings 落盘（T2 接管时写入）。
+const quitAdbCleanup = createQuitAdbCleanup({
+  getMemoryOwned: () => isAdbServerOwnedByApp(),
+  readSetting: (key) => getSetting(key),
+  killServer: () => runAdbCommand(['kill-server'], { timeout: KILL_SERVER_TIMEOUT_SEC }),
+});
+
 let quitCleanupDone = false;
 app.on('before-quit', async (e) => {
   // Electron 不会 await 异步的 before-quit handler：不 preventDefault 就是在和
@@ -318,6 +331,17 @@ app.on('before-quit', async (e) => {
   e.preventDefault();
   quitCleanupDone = true;
   monitorManager.stopAll();
+  // T4-quit-cleanup：fork-server 是孤儿进程、退出后 adb.exe 必然残留，但只杀
+  // 「归属=本应用拉起」的 server 且 killAdbOnQuit 未关（默认 true）；归属未知
+  // （无记录/旧版升级）不杀仅提示；失败/超时只 warn，整体预算 3s 不阻塞退出。
+  try {
+    const r = await quitAdbCleanup.runOnce();
+    if (r.attempted) {
+      console.log(`[Main] adb 退出收尾: killed=${r.killed} timedOut=${r.timedOut}`);
+    }
+  } catch (err) {
+    console.warn('[Main] adb 退出收尾异常（忽略，不阻塞退出）:', err && err.message);
+  }
   shutdownRegistryHost();
   // 通话录音：未 finalize 的 WAV 会让播放器「不报错也不发声」，退出前必须收尾
   //（见 docs/通话录音实测记录-2026-09-11.md §6）。最多等 8s，不拖慢退出。
