@@ -60,7 +60,8 @@ const MDNS_FQDN_ROOT_DOT_SUFFIXES = ['._adb-tls-connect._tcp.', '._adb-tls-pairi
  * transport serial 的 FQDN 尾点归一（**唯一出处**，发现层与解析层共用）：
  * 仅当串以 mDNS FQDN 根点形态（上述两种服务后缀 + 一个根点）结尾时剥掉
  * **末尾那一个**根点，其余输入原样返回——绝不误伤 ip:port、裸 USB serial、
- * 主机名；`…_tcp..`（双点）这类畸形串只剥一个点，不循环剥。
+ * 主机名；`…_tcp..`（双点）这类畸形串不匹配单一根点形态（endsWith 判假），
+ * 原样返回，不循环剥。
  */
 export function normalizeTransportSerial(serial: string): string {
   if (typeof serial !== 'string') return serial;
@@ -427,7 +428,8 @@ export interface ResolveIdentityOptions {
   manualCanonicalId?: string | null;
 }
 
-const CANONICAL_ID_RE = /^(?:android:[A-Za-z0-9_-]+|anon:[0-9a-f]{16})$/;
+/** canonical id 形态正则（display.ts 的 CANONICAL_ID_SHAPE_RE 镜像它，防漂移守卫见 display.test.ts） */
+export const CANONICAL_ID_RE = /^(?:android:[A-Za-z0-9_-]+|anon:[0-9a-f]{16})$/;
 
 /** 判断字符串是否为本模块产出的 canonical id（T9 别名规则复用） */
 export function isCanonicalId(value: string | null | undefined): value is string {

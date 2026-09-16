@@ -175,7 +175,7 @@ export function shortCanonicalLabel(canonicalId: string | null | undefined): str
  * identity.ts 运行时 import node:crypto，渲染层（本模块经 store/组件消费）
  * 不能引它，故此处只复刻纯形态检查；改 canonical id 形态时两处同改。
  */
-const CANONICAL_ID_SHAPE_RE = /^(?:android:[A-Za-z0-9_-]+|anon:[0-9a-f]{16})$/;
+export const CANONICAL_ID_SHAPE_RE = /^(?:android:[A-Za-z0-9_-]+|anon:[0-9a-f]{16})$/;
 
 /**
  * T11-B2：渲染层 serial/别名 → 展示名 的映射构建（纯函数，单一出处）。
@@ -209,6 +209,11 @@ export function buildDeviceLabelMap(devices: PhysicalDeviceView[]): Map<string, 
 /**
  * 反查展示名：命中映射直接返回；未命中时 canonical 形态给 shortCanonicalLabel
  * 兜底，其余（裸序列号/号码等未知键）**原样返回入参**，不编造名字。
+ *
+ * ⚠ 调用方若用 `labelFor(x) !== x` 判「命中」，前提是 x 为 transport serial 形态
+ * （当前 call_recordings.device_serial 恒为 transport serial，该判定可靠）；
+ * 若日后数据面改存 canonical 形态，未命中的 canonical 串也会走 shortCanonicalLabel
+ * 分支返回不等值使该判定恒真，届时需改判法（如判 map.has）。
  */
 export function labelForDevice(map: Map<string, string>, serialOrCanonicalId: string): string {
   const key = (serialOrCanonicalId ?? '').trim();

@@ -74,7 +74,9 @@ export function resolveDeviceLabel(serialOrCanonicalId: string, dbPath?: string)
       db.close();
     }
     return null;
-  } catch {
+  } catch (error) {
+    // 仍返回 null 不抛（推送/通知不许炸主流程），但失败要留痕可查
+    console.warn('[resolveDeviceLabel] 解析失败，回退 null:', serialOrCanonicalId, (error as Error | undefined)?.message ?? error);
     return null;
   }
 }

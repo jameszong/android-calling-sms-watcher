@@ -16,7 +16,9 @@ import {
   formatRelativeSeenAt,
   buildDeviceLabelMap,
   labelForDevice,
+  CANONICAL_ID_SHAPE_RE,
 } from '../../src/deviceIdentity/display';
+import { CANONICAL_ID_RE } from '../../src/deviceIdentity/identity';
 import type { PhysicalDeviceView } from '../../src/deviceIdentity/transportRegistry';
 
 describe('transportKindLabel 表驱动', () => {
@@ -269,6 +271,14 @@ describe('buildDeviceLabelMap', () => {
     ]);
     expect(m2.has('')).toBe(false);
     expect(labelForDevice(m2, 'alias-x')).toBe('甲');
+  });
+});
+
+describe('正则镜像防漂移守卫（T11-R2）', () => {
+  it('display.CANONICAL_ID_SHAPE_RE 与 identity.CANONICAL_ID_RE 形态必须逐字一致', () => {
+    // display.ts 是渲染层安全的本地镜像（不能引 identity.ts 运行时的 node:crypto）；
+    // 任何一侧单独改动 canonical 形态即在此失败，强制两处同改。
+    expect(CANONICAL_ID_SHAPE_RE.source).toBe(CANONICAL_ID_RE.source);
   });
 });
 

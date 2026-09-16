@@ -432,7 +432,7 @@ function initDb() {
         `UPDATE device_transports
          SET kind = 'wifi-mdns'
          WHERE (kind IS NULL OR kind = 'unknown')
-           AND transport_serial LIKE '%.!_adb-tls-connect.!_tcp' ESCAPE '!'`
+           AND transport_serial LIKE 'adb-%.!_adb-tls-connect.!_tcp' ESCAPE '!'`
       ).run();
     });
     t11a();
