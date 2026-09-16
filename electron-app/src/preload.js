@@ -85,8 +85,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   testTelegram: (botToken, chatId) => ipcRenderer.invoke('testTelegram', botToken, chatId),
 
   // Historical sync
-  startSync: (serial) => ipcRenderer.invoke('startSync', serial),
-  cancelSync: (serial) => ipcRenderer.invoke('cancelSync', serial),
+  // T1：target = canonicalId（物理设备，新 UI）| legacy 裸 serial（旧裸表）；
+  // 主进程 resolveSyncMonitor 双支持，渲染层进度键统一为 canonicalId || serial。
+  startSync: (target) => ipcRenderer.invoke('startSync', target),
+  cancelSync: (target) => ipcRenderer.invoke('cancelSync', target),
 
   // Court PDF documents
   getCourtDocuments: (limit) => ipcRenderer.invoke('getCourtDocuments', limit),

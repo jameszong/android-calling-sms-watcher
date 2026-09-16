@@ -1,0 +1,235 @@
+/**
+ * syncProgress.test.ts — T1 同步入口 canonical 化：进度键统一 / 终态判定 /
+ * summary 落终态（交接文档:184 多窗口边角）/ store 转发与按键记账。
+ *
+ * 纯函数部分零依赖；store 部分 mock window.electronAPI（vitest environment=node）。
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { setActivePinia, createPinia } from 'pinia';
+import {
+  buildCompletedEntry,
+  initialSyncEntry,
+  isSyncTerminal,
+  syncProgressKey,
+} from '../../src/deviceIdentity/syncProgress';
+import type { SyncProgressEntry } from '../../src/deviceIdentity/syncProgress';
+import { useDevicesStore } from '../../src/stores/devices';
+
+describe('syncProgressKey（统一进度键：canonicalId 优先，legacy 回落裸 serial）', () => {
+  it('canonicalId 存在时取 canonicalId', () => {
+    expect(syncProgressKey({ serial: 'ABC123', canonicalId: 'candev_1' })).toBe('candev_1');
+  });
+
+  it('legacy 实例 canonicalId=null 时回落裸 serial', () => {
+    expect(syncProgressKey({ serial: 'ABC123', canonicalId: null })).toBe('ABC123');
+  });
+
+  it('未携带 canonicalId 字段时回落裸 serial', () => {
+    expect(syncProgressKey({ serial: 'ABC123' })).toBe('ABC123');
+  });
+
+  it('空串 canonicalId 视为缺失（falsy 回落）', () => {
+    expect(syncProgressKey({ serial: 'ABC123', canonicalId: '' })).toBe('ABC123');
+  });
+});
+
+describe('isSyncTerminal（按钮 :loading 复原的唯一依据）', () => {
+  it('null / undefined 非终态', () => {
+    expect(isSyncTerminal(null)).toBe(false);
+    expect(isSyncTerminal(undefined)).toBe(false);
+  });
+
+  it('进行中的各阶段非终态', () => {
+    for (const phase of ['starting', 'calls', 'sms', 'mms']) {
+      expect(isSyncTerminal({ phase })).toBe(false);
+    }
+  });
+
+  it('completed / error 是终态', () => {
+    expect(isSyncTerminal({ phase: 'completed' })).toBe(true);
+    expect(isSyncTerminal({ phase: 'error', error: 'x' })).toBe(true);
+  });
+});
+
+describe('initialSyncEntry', () => {
+  it('三阶段 0/0，phase=starting', () => {
+    const e = initialSyncEntry();
+    expect(e.phase).toBe('starting');
+    expect(e.calls).toEqual({ current: 0, total: 0 });
+    expect(e.sms).toEqual({ current: 0, total: 0 });
+    expect(e.mms).toEqual({ current: 0, total: 0 });
+    expect(e.serial).toBeUndefined();
+  });
+
+  it('可选 serial 记录裸 serial（旧表反查用）', () => {
+    expect(initialSyncEntry('ABC123').serial).toBe('ABC123');
+  });
+});
+
+describe('buildCompletedEntry（res.summary 直接落终态，交接文档:184）', () => {
+  it('实际跑过的阶段：current == total == inserted + skipped（✓ 成立）', () => {
+    const e = buildCompletedEntry({
+      calls: { inserted: 3, skipped: 1 },
+      sms: { inserted: 2, skipped: 0, pdfCount: 1 },
+      mms: { inserted: 0, skipped: 0 },
+    });
+    expect(e.phase).toBe('completed');
+    expect(e.calls).toEqual({ current: 4, total: 4 });
+    expect(e.sms).toEqual({ current: 2, total: 2 });
+    expect(e.mms).toEqual({ current: 0, total: 0 });
+    expect(e.pdfCount).toBe(1);
+    expect(e.completed?.calls?.inserted).toBe(3);
+  });
+
+  it('queryFailed=true 的阶段不标 ✓（0/0）', () => {
+    const e = buildCompletedEntry({
+      calls: { inserted: 0, skipped: 0, queryFailed: true },
+      sms: { inserted: 5, skipped: 0 },
+    });
+    expect(e.calls).toEqual({ current: 0, total: 0 });
+    expect(e.sms).toEqual({ current: 5, total: 5 });
+  });
+
+  it('summary 未含的阶段（水位裁剪没跑）为 0/0', () => {
+    const e = buildCompletedEntry({ calls: { inserted: 1, skipped: 0 } });
+    expect(e.calls).toEqual({ current: 1, total: 1 });
+    expect(e.sms).toEqual({ current: 0, total: 0 });
+    expect(e.mms).toEqual({ current: 0, total: 0 });
+  });
+
+  it('summary=null → completed=null、全 0/0（防御：success 但无 summary）', () => {
+    const e = buildCompletedEntry(null);
+    expect(e.phase).toBe('completed');
+    expect(e.completed).toBeNull();
+    expect(e.calls).toEqual({ current: 0, total: 0 });
+  });
+
+  it('cancelled 透传到 completed', () => {
+    const e = buildCompletedEntry({ cancelled: true, sms: { inserted: 1, skipped: 0 } });
+    expect(e.completed?.cancelled).toBe(true);
+  });
+
+  it('可选 serial 记录到条目', () => {
+    expect(buildCompletedEntry({ calls: { inserted: 1, skipped: 0 } }, 'S1').serial).toBe('S1');
+  });
+});
+
+describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', () => {
+  let prevWindow: unknown;
+
+  function mockElectronAPI(overrides: Record<string, unknown> = {}) {
+    (globalThis as Record<string, unknown>).window = {
+      electronAPI: {
+        getMonitoredDevices: async () => [],
+        getMonitoredPhysicalDevices: async () => [],
+        startSync: async (target: string) => ({ success: true, summary: { calls: { inserted: 2, skipped: 1 } } }),
+        cancelSync: async (_target: string) => ({ success: true }),
+        ...overrides,
+      },
+    };
+  }
+
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+    mockElectronAPI();
+  });
+
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  it('success 且事件缺失（多窗口迟注册边角）：用 res.summary 落 completed 终态', async () => {
+    const store = useDevicesStore();
+    const r = await store.syncHistory('candev_1');
+    expect(r.ok).toBe(true);
+    const e = store.syncProgress['candev_1'];
+    expect(e).toBeDefined();
+    expect(e!.phase).toBe('completed');
+    expect(e!.calls).toEqual({ current: 3, total: 3 }); // inserted 2 + skipped 1
+    expect(store.syncingDevices.has('candev_1')).toBe(false); // 终态 ⇒ 按钮复原
+  });
+
+  it('事件已先写终态：不得用 summary 反向覆盖（事件为准）', async () => {
+    const store = useDevicesStore();
+    store.syncProgress['candev_1'] = {
+      phase: 'completed',
+      serial: 'ABC123',
+      calls: { current: 9, total: 9 },
+      completed: { calls: { inserted: 8, skipped: 1 } },
+    } as SyncProgressEntry;
+    const r = await store.syncHistory('candev_1');
+    expect(r.ok).toBe(true);
+    const e = store.syncProgress['candev_1'];
+    expect(e!.calls).toEqual({ current: 9, total: 9 }); // 事件数据保留
+    expect(e!.completed?.calls?.inserted).toBe(8);
+  });
+
+  it('事件停在非终态（completed 事件丢失）：summary 接管落终态', async () => {
+    const store = useDevicesStore();
+    store.syncProgress['candev_1'] = {
+      phase: 'calls',
+      calls: { current: 1, total: 50 },
+    } as SyncProgressEntry;
+    await store.syncHistory('candev_1');
+    expect(store.syncProgress['candev_1']!.phase).toBe('completed');
+  });
+
+  it('IPC 失败（无通道/未监控）：ok:false + error，不写进度条目', async () => {
+    const store = useDevicesStore();
+    mockElectronAPI({
+      startSync: async (_target: string) => ({ success: false, message: '设备未处于监控状态' }),
+    });
+    const r = await store.syncHistory('candev_1');
+    expect(r).toEqual({ ok: false, error: '设备未处于监控状态' });
+    expect(Object.keys(store.syncProgress)).toHaveLength(0);
+  });
+
+  it('IPC 抛错（context 异常）：捕获为 {ok:false,error}，不冒出 rejection', async () => {
+    const store = useDevicesStore();
+    mockElectronAPI({
+      startSync: async () => {
+        throw new Error('ipc blown');
+      },
+    });
+    const r = await store.syncHistory('candev_1');
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('ipc blown');
+  });
+
+  it('cancelSync 转发 target', async () => {
+    const calls: string[] = [];
+    mockElectronAPI({
+      cancelSync: async (t: string) => {
+        calls.push(t);
+        return { success: true };
+      },
+    });
+    const store = useDevicesStore();
+    const r = await store.cancelSync('candev_1');
+    expect(r.ok).toBe(true);
+    expect(calls).toEqual(['candev_1']);
+  });
+
+  it('syncingDevices：进行中条目同时含 target 键与事件裸 serial 键（旧裸表反查）', () => {
+    const store = useDevicesStore();
+    store.syncProgress['candev_1'] = {
+      phase: 'sms',
+      serial: 'ABC123',
+      calls: { current: 0, total: 0 },
+      sms: { current: 3, total: 20 },
+    } as SyncProgressEntry;
+    store.syncProgress['legacy_serial_X'] = {
+      phase: 'calls',
+      calls: { current: 1, total: 9 },
+    } as SyncProgressEntry;
+    store.syncProgress['done_dev'] = {
+      phase: 'completed',
+      completed: null,
+    } as SyncProgressEntry;
+    expect(store.syncingDevices.has('candev_1')).toBe(true);
+    expect(store.syncingDevices.has('ABC123')).toBe(true); // 裸 serial 反查
+    expect(store.syncingDevices.has('legacy_serial_X')).toBe(true);
+    expect(store.syncingDevices.has('done_dev')).toBe(false); // 终态不占位
+  });
+});

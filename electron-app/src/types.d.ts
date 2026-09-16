@@ -55,12 +55,15 @@ interface ElectronAPI {
   onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => () => void;
   onWindowShown: (callback: () => void) => void;
   /**
-   * 启动（并等待）一轮历史同步。T5c-1 起 promise 在同步**完成后**才 resolve，
-   * 返回 `{ success, summary }`；实时进度/终态仍走 onSyncProgress /
-   * onSyncCompleted / onSyncError 事件，且这些事件在 promise resolve **之前**
-   * 就已发出（syncManager 在 syncAll 返回前 emit）。消费端（App.vue
-   * startSyncDevice）因此不得用 promise 结果覆写 syncProgress 里事件已写入的
-   * completed/error 终态，只能对无记录/进行中的 serial 条件初始化进度。
+   * 启动（并等待）一轮历史同步。target = canonicalId（物理设备，新 UI）|
+   * legacy 裸 serial（旧裸表）；主进程 resolveSyncMonitor 双支持。T5c-1 起
+   * promise 在同步**完成后**才 resolve，返回 `{ success, summary }`；实时
+   * 进度/终态仍走 onSyncProgress / onSyncCompleted / onSyncError 事件，且这
+   * 些事件在 promise resolve **之前**就已发出（syncManager 在 syncAll 返回前
+   * emit）。消费端（stores/devices.ts syncHistory）因此不得用 promise 结果
+   * 覆写 syncProgress 里事件已写入的 completed/error 终态，只能对无记录/
+   * 进行中的 target 条件初始化；事件缺失时（多窗口迟注册）用 res.summary
+   * 直接落终态（T1，交接文档:184 边角）。
    */
   startSync: (target: string) => Promise<{
     success: boolean;
@@ -71,14 +74,26 @@ interface ElectronAPI {
      * T5c-1：IPC 现在等本轮同步完成再返。只含**实际跑过**的阶段（按缺失水位裁剪），
      * 每阶段 `{ inserted, skipped, queryFailed }`（sms 另有 pdfCount）；
      * queryFailed=true ⇒ 该类本轮没采成，不写水位，下次恢复/重启只补该类。
+     * 形状与 deviceIdentity/syncProgress.ts 的 SyncCompletedSummary 对齐。
      */
-    summary?: Record<string, { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean }>;
+    summary?: {
+      calls?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+      sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean };
+      mms?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+      cancelled?: boolean;
+      error?: string;
+    };
   }>;
-  /** target = canonical id（物理设备）或 legacy 裸 serial（与 startSync 同口径） */
+  /** target = canonicalId（物理设备）或 legacy 裸 serial（与 startSync 同口径） */
   cancelSync: (target: string) => Promise<{ success: boolean }>;
-  onSyncProgress: (callback: (data: { serial: string; phase: string; current: number; total: number; pdfCount?: number }) => void) => void;
-  onSyncCompleted: (callback: (data: { serial: string; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => void;
-  onSyncError: (callback: (data: { serial: string; error: string }) => void) => void;
+  /**
+   * T1：同步事件载荷。serial = 事件发出瞬间的 active 裸 serial；canonicalId =
+   * 物理设备键（legacy 实例为 null）。渲染层进度键统一为 canonicalId || serial
+   *（deviceIdentity/syncProgress.ts 单一出处）。
+   */
+  onSyncProgress: (callback: (data: { serial: string; canonicalId?: string | null; phase: string; current: number; total: number; pdfCount?: number }) => void) => void;
+  onSyncCompleted: (callback: (data: { serial: string; canonicalId?: string | null; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => void;
+  onSyncError: (callback: (data: { serial: string; canonicalId?: string | null; error: string }) => void) => void;
   getCourtDocuments: (limit?: number) => Promise<any[]>;
   getCourtDocumentsBySms: (smsId: number) => Promise<any[]>;
   getCourtDocCountsBySms: (smsIds: number[]) => Promise<Record<number, number>>;

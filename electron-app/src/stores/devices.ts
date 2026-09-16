@@ -12,6 +12,12 @@ import type {
 } from '../deviceIdentity/transportRegistry';
 import type { RoutePreference } from '../deviceIdentity/deviceRepository';
 import { buildDeviceLabelMap, labelForDevice } from '../deviceIdentity/display';
+import {
+  buildCompletedEntry,
+  initialSyncEntry,
+  isSyncTerminal,
+} from '../deviceIdentity/syncProgress';
+import type { SyncCompletedSummary, SyncProgressEntry } from '../deviceIdentity/syncProgress';
 
 export const useDevicesStore = defineStore('devices', () => {
   const devices = ref<PhysicalDeviceView[]>([]);
@@ -23,6 +29,27 @@ export const useDevicesStore = defineStore('devices', () => {
   const monitoredSerials = ref<Set<string>>(new Set());
   /** T5b2：按物理设备记账的监控态（canonicalId → available） */
   const monitoredPhysical = ref<Map<string, boolean>>(new Map());
+
+  /**
+   * T1：历史同步进度（单一出处；App.vue 对话框与 DeviceListPanel 共享）。
+   * 键 = canonicalId（物理设备）或 legacy 裸 serial：事件键由 App.vue 经
+   * syncProgressKey(data) 统一（canonicalId 优先），条目同时带裸 serial
+   *（entry.serial）供旧裸表反查 loading。状态写侧在 App.vue 的同步事件
+   * 监听（与 T4 前同一位置，只改写入目标），本 store 持有状态 + 动作。
+   */
+  const syncProgress = ref<Record<string, SyncProgressEntry>>({});
+
+  /** 进行中的同步目标：target 键 + 事件裸 serial 键并存（新面板/旧裸表各自命中） */
+  const syncingDevices = computed(() => {
+    const set = new Set<string>();
+    for (const [target, entry] of Object.entries(syncProgress.value)) {
+      if (entry && !isSyncTerminal(entry)) {
+        set.add(target);
+        if (entry.serial && entry.serial !== target) set.add(entry.serial);
+      }
+    }
+    return set;
+  });
 
   // T11-B2：serial/别名 → 展示名 的反查入口。映射构建是 display.ts 纯函数
   // （单一出处），这里只按 devices 派生 computed 转发，刷新列表自动重算。
@@ -135,6 +162,42 @@ export const useDevicesStore = defineStore('devices', () => {
     monitoredPhysical.value = new Map(physical.map((p) => [p.canonicalId, p.available]));
   }
 
+  /**
+   * T1：启动（并等待）一轮历史同步。target = canonicalId（物理设备行）|
+   * legacy 裸 serial（旧裸表行），主进程 resolveSyncMonitor 双支持。
+   * promise 在同步完成后才 resolve：终态以事件写入为准（单窗口 IPC 保序，
+   * 事件先于 resolve 到达）；仅当事件缺失/未到终态（多窗口迟注册监听，
+   * 交接文档:184 边角）才用 res.summary 直接落 completed 终态，保证按钮
+   * 一定能从 loading 复原。rejection 不冒出，统一 {ok:false,error}。
+   */
+  async function syncHistory(target: string): Promise<{ ok: boolean; error?: string }> {
+    let r: { success: boolean; message?: string; error?: string; summary?: SyncCompletedSummary };
+    try {
+      r = await window.electronAPI.startSync(target);
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+    if (r.success) {
+      const cur = syncProgress.value[target];
+      if (!isSyncTerminal(cur)) {
+        syncProgress.value[target] = r.summary
+          ? buildCompletedEntry(r.summary)
+          : initialSyncEntry();
+      }
+      return { ok: true };
+    }
+    return { ok: false, error: r.message || r.error || '启动同步失败' };
+  }
+
+  /** T1：取消同步（与 syncHistory 同口径 target） */
+  async function cancelSync(target: string): Promise<{ ok: boolean }> {
+    try {
+      const r = await window.electronAPI.cancelSync(target);
+      return { ok: r.success };
+    } catch {
+      return { ok: false };
+    }
+  }
 
 
   return {
@@ -152,6 +215,10 @@ export const useDevicesStore = defineStore('devices', () => {
     monitoredPhysical,
     deviceLabelMap,
     labelFor,
+    syncProgress,
+    syncingDevices,
+    syncHistory,
+    cancelSync,
     init,
     release,
   };

@@ -112,6 +112,21 @@
           </el-select>
         </template>
       </el-table-column>
+
+      <!-- T1：历史同步入口（设计方案:198 要求同步按钮以 canonical id 为参数）。
+           旧裸表断连时为空 → 按钮不可见的回归在此补齐；进度态来自 store 的
+           syncingDevices（target 键 + 事件裸 serial 键并存）。 -->
+      <el-table-column label="同步" width="180" align="center">
+        <template #default="{ row }">
+          <el-tooltip v-if="!row.online && !isSyncing(row)" content="通道不可用，通道恢复后可补同步" placement="top">
+            <span><el-button size="small" type="success" disabled>同步历史</el-button></span>
+          </el-tooltip>
+          <el-button v-else size="small" type="success" :loading="isSyncing(row)"
+            @click="emit('sync', row.canonicalId)">同步历史</el-button>
+          <el-button v-if="isSyncing(row)" size="small" type="danger" plain
+            @click="emit('cancel-sync', row.canonicalId)">取消同步</el-button>
+        </template>
+      </el-table-column>
     </el-table>
 
     <!-- 待授权 / 身份冲突：见得到但不可用的 transport，灰显区 -->
@@ -153,6 +168,13 @@ import type { PhysicalDeviceView, TransportSummary } from '../deviceIdentity/tra
 import type { RoutePreference } from '../deviceIdentity/deviceRepository';
 
 const store = useDevicesStore();
+
+// T1：同步入口只发 canonicalId，对话框编排（打开/标题/取消）留在 App.vue，
+// 避免面板与仪表盘各自维护一套同步 UI 状态。
+const emit = defineEmits<{
+  (e: 'sync', canonicalId: string): void;
+  (e: 'cancel-sync', canonicalId: string): void;
+}>();
 
 // 展开行的 key（canonicalId 原始字符串数组）。
 // CLAUDE.md 铁律：watch 源不得返回新建数组/对象。本组件不使用 watch 维护展开态——
@@ -225,6 +247,11 @@ async function renameDevice(row: PhysicalDeviceView): Promise<void> {
 function isMonitored(row: PhysicalDeviceView): boolean {
   // T5b2：监控灯按物理设备记账（保活态 active 为 null 也保持亮）
   return store.monitoredPhysical.has(row.canonicalId);
+}
+
+/** T1：该物理设备是否有同步在进行（store 键 = canonicalId） */
+function isSyncing(row: PhysicalDeviceView): boolean {
+  return store.syncingDevices.has(row.canonicalId);
 }
 
 async function toggleMonitor(row: PhysicalDeviceView, enabled: string | number | boolean): Promise<void> {

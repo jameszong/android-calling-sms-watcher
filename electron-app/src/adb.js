@@ -135,7 +135,10 @@ async function runAdbCommand(cmdArgs, options = {}) {
  */
 async function getAdbDevices() {
   const devices = {};
-  const { success, output } = await runAdbCommand(['devices'], { timeout: 2 });
+  // T1：2s → 5s，对齐发现层预算（adbDiscovery DISCOVERY_TIMEOUT_SEC=5）：
+  // adb server 冷启动（首个 client 隐式拉起 daemon）常 >2s，超时即空表，
+  // 旧裸表静默变空 → 同步历史按钮不可见。
+  const { success, output } = await runAdbCommand(['devices'], { timeout: 5 });
   
   if (success) {
     const lines = output.trim().split('\n');

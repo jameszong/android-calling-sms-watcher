@@ -715,21 +715,25 @@ monitorManager.on('courtDocsArrived', (serial, data) => {
 });
 
 // Sync events forwarding
-monitorManager.on('syncProgress', (serial, data) => {
+// T1：manager 转发事件末参已带 canonicalId（deviceMonitor.wireMonitorEvents；
+// legacy 实例为 null）——此前这里被丢弃，导致新 UI 按 canonical 发起的同步
+// 进度事件只能落到裸 serial 键，canonical 按钮永远判不出 loading。现随载荷
+// 透传，渲染层统一键 = canonicalId || serial（syncProgress.ts）。
+monitorManager.on('syncProgress', (serial, data, canonicalId) => {
   BrowserWindow.getAllWindows().forEach(window => {
-    window.webContents.send('sync-progress', { serial, ...data });
+    window.webContents.send('sync-progress', { serial, canonicalId, ...data });
   });
 });
 
-monitorManager.on('syncCompleted', (serial, summary) => {
+monitorManager.on('syncCompleted', (serial, summary, canonicalId) => {
   BrowserWindow.getAllWindows().forEach(window => {
-    window.webContents.send('sync-completed', { serial, ...summary });
+    window.webContents.send('sync-completed', { serial, canonicalId, ...summary });
   });
 });
 
-monitorManager.on('syncError', (serial, message) => {
+monitorManager.on('syncError', (serial, message, canonicalId) => {
   BrowserWindow.getAllWindows().forEach(window => {
-    window.webContents.send('sync-error', { serial, error: message });
+    window.webContents.send('sync-error', { serial, canonicalId, error: message });
   });
 });
 

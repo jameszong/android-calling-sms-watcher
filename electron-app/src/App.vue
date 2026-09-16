@@ -219,8 +219,9 @@
           </div>
         </div>
 
-        <!-- T4：物理设备折叠视图（主视图，自动识别；监控仍手动，D6） -->
-        <DeviceListPanel />
+        <!-- T4：物理设备折叠视图（主视图，自动识别；监控仍手动，D6）
+             T1：同步入口随迁（面板 emit canonicalId，对话框编排留在本文件） -->
+        <DeviceListPanel @sync="startSyncDevice" @cancel-sync="cancelSyncDevice" />
 
         <!-- 旧裸 transport 列表保留（D4：旧 IPC 数据共存一版，调试/过渡期用） -->
         <el-table :data="deviceList" stripe size="small" style="width: 100%">
@@ -246,7 +247,7 @@
             <template #default="{ row }">
               <el-button size="small" @click="getPhoneNumber(row.serial)">手机号</el-button>
               <el-button size="small" @click="editDeviceName(row.serial)">命名</el-button>
-              <el-button size="small" type="success" :loading="syncingDevices.has(row.serial)" @click="startSyncDevice(row.serial)">同步历史</el-button>
+              <el-button size="small" type="success" :loading="physicalDevices.syncingDevices.has(row.serial)" @click="startSyncDevice(row.serial)">同步历史</el-button>
               <el-button size="small" type="danger" @click="disconnectDev(row.serial)">断开</el-button>
             </template>
           </el-table-column>
@@ -1249,15 +1250,15 @@
     </el-dialog>
 
     <!-- 历史同步进度对话框 -->
-    <el-dialog v-model="showSyncDialog" :title="`同步历史记录 - ${physicalDevices.labelFor(currentSyncSerial)}`" width="480px" :close-on-click-modal="false">
-      <div v-if="syncProgress[currentSyncSerial]">
+    <el-dialog v-model="showSyncDialog" :title="`同步历史记录 - ${physicalDevices.labelFor(currentSyncTarget)}`" width="480px" :close-on-click-modal="false">
+      <div v-if="syncProgress[currentSyncTarget]">
         <!-- 通话记录 -->
         <div style="margin-bottom: 12px;">
           <div style="display:flex;align-items:center;gap:8px;">
             <span>📞 通话记录:</span>
-            <span>{{ syncProgress[currentSyncSerial].calls?.current || 0 }} / {{ syncProgress[currentSyncSerial].calls?.total || 0 }}</span>
-            <el-tag v-if="syncProgress[currentSyncSerial].calls?.total > 0 && syncProgress[currentSyncSerial].calls?.current >= syncProgress[currentSyncSerial].calls?.total" size="small" type="success">✓</el-tag>
-            <el-tag v-else-if="syncProgress[currentSyncSerial].phase === 'calls'" size="small" type="warning">⏳</el-tag>
+            <span>{{ syncProgress[currentSyncTarget].calls?.current || 0 }} / {{ syncProgress[currentSyncTarget].calls?.total || 0 }}</span>
+            <el-tag v-if="syncProgress[currentSyncTarget].calls?.total > 0 && syncProgress[currentSyncTarget].calls?.current >= syncProgress[currentSyncTarget].calls?.total" size="small" type="success">✓</el-tag>
+            <el-tag v-else-if="syncProgress[currentSyncTarget].phase === 'calls'" size="small" type="warning">⏳</el-tag>
           </div>
         </div>
 
@@ -1265,12 +1266,12 @@
         <div style="margin-bottom: 12px;">
           <div style="display:flex;align-items:center;gap:8px;">
             <span>💬 短信记录:</span>
-            <span>{{ syncProgress[currentSyncSerial].sms?.current || 0 }} / {{ syncProgress[currentSyncSerial].sms?.total || 0 }}</span>
-            <el-tag v-if="syncProgress[currentSyncSerial].sms?.total > 0 && syncProgress[currentSyncSerial].sms?.current >= syncProgress[currentSyncSerial].sms?.total" size="small" type="success">✓</el-tag>
-            <el-tag v-else-if="syncProgress[currentSyncSerial].phase === 'sms'" size="small" type="warning">⏳</el-tag>
+            <span>{{ syncProgress[currentSyncTarget].sms?.current || 0 }} / {{ syncProgress[currentSyncTarget].sms?.total || 0 }}</span>
+            <el-tag v-if="syncProgress[currentSyncTarget].sms?.total > 0 && syncProgress[currentSyncTarget].sms?.current >= syncProgress[currentSyncTarget].sms?.total" size="small" type="success">✓</el-tag>
+            <el-tag v-else-if="syncProgress[currentSyncTarget].phase === 'sms'" size="small" type="warning">⏳</el-tag>
           </div>
-          <div v-if="(syncProgress[currentSyncSerial].pdfCount || 0) > 0" style="margin-left: 28px; font-size: 12px; color: #909399;">
-            └ 法院PDF: {{ syncProgress[currentSyncSerial].pdfCount }} 个已下载
+          <div v-if="(syncProgress[currentSyncTarget].pdfCount || 0) > 0" style="margin-left: 28px; font-size: 12px; color: #909399;">
+            └ 法院PDF: {{ syncProgress[currentSyncTarget].pdfCount }} 个已下载
           </div>
         </div>
 
@@ -1278,25 +1279,25 @@
         <div style="margin-bottom: 16px;">
           <div style="display:flex;align-items:center;gap:8px;">
             <span>📷 彩信记录:</span>
-            <span>{{ syncProgress[currentSyncSerial].mms?.current || 0 }} / {{ syncProgress[currentSyncSerial].mms?.total || 0 }}</span>
-            <el-tag v-if="syncProgress[currentSyncSerial].mms?.total > 0 && syncProgress[currentSyncSerial].mms?.current >= syncProgress[currentSyncSerial].mms?.total" size="small" type="success">✓</el-tag>
-            <el-tag v-else-if="syncProgress[currentSyncSerial].phase === 'mms'" size="small" type="warning">⏳</el-tag>
+            <span>{{ syncProgress[currentSyncTarget].mms?.current || 0 }} / {{ syncProgress[currentSyncTarget].mms?.total || 0 }}</span>
+            <el-tag v-if="syncProgress[currentSyncTarget].mms?.total > 0 && syncProgress[currentSyncTarget].mms?.current >= syncProgress[currentSyncTarget].mms?.total" size="small" type="success">✓</el-tag>
+            <el-tag v-else-if="syncProgress[currentSyncTarget].phase === 'mms'" size="small" type="warning">⏳</el-tag>
           </div>
         </div>
 
         <!-- 总体进度条 -->
-        <div v-if="syncProgress[currentSyncSerial].phase !== 'completed'">
+        <div v-if="syncProgress[currentSyncTarget].phase !== 'completed'">
           <el-progress :percentage="syncOverallPercentage" :stroke-width="16" :text-inside="true" />
         </div>
 
         <!-- 完成汇总 -->
-        <el-alert v-if="syncProgress[currentSyncSerial].phase === 'completed'"
-          :title="`同步完成：通话${syncProgress[currentSyncSerial].completed?.calls?.inserted || 0}条，短信${syncProgress[currentSyncSerial].completed?.sms?.inserted || 0}条，彩信${syncProgress[currentSyncSerial].completed?.mms?.inserted || 0}条`"
+        <el-alert v-if="syncProgress[currentSyncTarget].phase === 'completed'"
+          :title="`同步完成：通话${syncProgress[currentSyncTarget].completed?.calls?.inserted || 0}条，短信${syncProgress[currentSyncTarget].completed?.sms?.inserted || 0}条，彩信${syncProgress[currentSyncTarget].completed?.mms?.inserted || 0}条`"
           type="success" :closable="false" show-icon />
-        <el-alert v-if="syncProgress[currentSyncSerial].phase === 'completed' && syncProgress[currentSyncSerial].completed?.cancelled"
+        <el-alert v-if="syncProgress[currentSyncTarget].phase === 'completed' && syncProgress[currentSyncTarget].completed?.cancelled"
           title="同步已被取消" type="warning" :closable="false" show-icon style="margin-top:8px;" />
-        <el-alert v-if="syncProgress[currentSyncSerial].phase === 'error'"
-          :title="`同步出错: ${syncProgress[currentSyncSerial].error || '未知错误'}`"
+        <el-alert v-if="syncProgress[currentSyncTarget].phase === 'error'"
+          :title="`同步出错: ${syncProgress[currentSyncTarget].error || '未知错误'}`"
           type="error" :closable="false" show-icon />
       </div>
       <div v-else style="text-align:center;padding:40px;color:#909399;">
@@ -1304,8 +1305,8 @@
       </div>
 
       <template #footer>
-        <el-button v-if="syncProgress[currentSyncSerial]?.phase !== 'completed' && syncProgress[currentSyncSerial]?.phase !== 'error'"
-          @click="cancelSyncDevice(currentSyncSerial)">取消同步</el-button>
+        <el-button v-if="syncProgress[currentSyncTarget]?.phase !== 'completed' && syncProgress[currentSyncTarget]?.phase !== 'error'"
+          @click="cancelSyncDevice(currentSyncTarget)">取消同步</el-button>
         <el-button @click="closeSyncDialog">关闭</el-button>
       </template>
     </el-dialog>
@@ -1408,6 +1409,7 @@ import CallRecordingHomeCard from './components/CallRecordingHomeCard.vue'
 import CallRecordingSettings from './components/CallRecordingSettings.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
 import { useDevicesStore } from './stores/devices'
+import { initialSyncEntry, syncProgressKey } from './deviceIdentity/syncProgress'
 import {
   confidenceLabel,
   confidenceTagType,
@@ -1530,17 +1532,13 @@ const legalDocPendingFiles = ref([])
 const legalDocDetectedCaseNumber = ref('')
 
 // Sync state
-const syncProgress = ref({})       // { [serial]: { phase, calls, sms, mms, pdfCount, completed, error } }
 const showSyncDialog = ref(false)
-const currentSyncSerial = ref('')
-const syncingDevices = computed(() => new Set(
-  Object.keys(syncProgress.value).filter(k => {
-    const p = syncProgress.value[k];
-    return p && p.phase !== 'completed' && p.phase !== 'error';
-  })
-))
+const currentSyncTarget = ref('')   // T1：同步目标键（canonicalId | legacy 裸 serial），统一口径
+// T1：同步进度状态提升到 devices store（DeviceListPanel 与本文件对话框共享）；
+// 模板/脚本仍经 syncProgress 别名读取（源是 store 记录，getter 不返回新对象）
+const syncProgress = computed(() => physicalDevices.syncProgress)
 const syncOverallPercentage = computed(() => {
-  const s = syncProgress.value[currentSyncSerial.value];
+  const s = syncProgress.value[currentSyncTarget.value];
   if (!s) return 0;
   // Each phase contributes 33% (calls, sms, mms)
   let pct = 0;
@@ -2999,36 +2997,24 @@ const onLegalDocDrop = (e) => {
 }
 
 // --- Sync Operations ---
-const startSyncDevice = async (serial) => {
-  try {
-    const res = await window.electronAPI.startSync(serial)
-    if (res.success) {
-      // T5c-1r1（P1-1 修法 A）：startSync IPC 现在等同步完成后才 resolve，而
-      // syncManager 在返回前就已 emit syncCompleted/syncError —— 此刻该 serial
-      // 多半已是终态。只有无记录/进行中才初始化进度，否则会把 completed/error
-      // 覆写成 'starting'，syncingDevices 永判 in-progress（按钮 :loading 卡死、
-      // 完成统计被抹）。终态统计以事件写入为准，res.summary 不反向覆盖。
-      const cur = syncProgress.value[serial]
-      if (!cur || (cur.phase !== 'completed' && cur.phase !== 'error')) {
-        syncProgress.value[serial] = { phase: 'starting', calls: { current: 0, total: 0 }, sms: { current: 0, total: 0 }, mms: { current: 0, total: 0 } }
-      }
-      // 两种情况都要打开对话框：快速同步已完成时用户应看到完成态，而非无反馈。
-      currentSyncSerial.value = serial
-      showSyncDialog.value = true
-    } else {
-      ElMessage.warning(res.message || '启动同步失败')
-    }
-  } catch (e) {
-    ElMessage.error(e.message)
+// T1：target = canonicalId（DeviceListPanel 物理设备行）| legacy 裸 serial
+//（旧裸表行）；后端 resolveSyncMonitor 双支持，进度事件键 = canonicalId||serial。
+const startSyncDevice = async (target) => {
+  const r = await physicalDevices.syncHistory(target)
+  if (r.ok) {
+    // 快速同步/水位裁剪无进度事件时 IPC resolve 即终态：也要打开对话框，
+    // 用户应看到完成态而非无反馈（与 T5c-1r1 两种情况都要打开的口径一致）。
+    currentSyncTarget.value = target
+    showSyncDialog.value = true
+  } else {
+    ElMessage.warning(r.error || '启动同步失败')
   }
 }
 
-const cancelSyncDevice = async (serial) => {
-  try {
-    await window.electronAPI.cancelSync(serial)
+const cancelSyncDevice = async (target) => {
+  const r = await physicalDevices.cancelSync(target)
+  if (r.ok) {
     ElMessage.info('正在取消同步...')
-  } catch (e) {
-    ElMessage.error(e.message)
   }
 }
 
@@ -3144,36 +3130,41 @@ onMounted(() => {
     loadHearingSubpoenas()
   })
 
-  // Sync events
+  // Sync events — T1：进度状态写入 devices store（键 = canonicalId || serial，
+  // 口径在 syncProgress.ts 纯函数单一出处）；本监听只保留副作用：事件流 /
+  // 数据刷新 / 对话框自动打开 / 错误 toast。
   window.electronAPI.onSyncProgress((data) => {
-    const { serial, phase, current, total, pdfCount } = data
-    if (!syncProgress.value[serial]) {
-      syncProgress.value[serial] = { phase: 'starting', calls: { current: 0, total: 0 }, sms: { current: 0, total: 0 }, mms: { current: 0, total: 0 } }
+    let entry = physicalDevices.syncProgress[syncProgressKey(data)]
+    if (!entry) {
+      entry = initialSyncEntry(data.serial)
+      physicalDevices.syncProgress[syncProgressKey(data)] = entry
     }
-    syncProgress.value[serial].phase = phase
-    if (phase === 'calls') {
-      syncProgress.value[serial].calls = { current, total }
-    } else if (phase === 'sms') {
-      syncProgress.value[serial].sms = { current, total }
-      if (pdfCount !== undefined) syncProgress.value[serial].pdfCount = pdfCount
-    } else if (phase === 'mms') {
-      syncProgress.value[serial].mms = { current, total }
+    entry.phase = data.phase
+    if (data.phase === 'calls') {
+      entry.calls = { current: data.current, total: data.total }
+    } else if (data.phase === 'sms') {
+      entry.sms = { current: data.current, total: data.total }
+      if (data.pdfCount !== undefined) entry.pdfCount = data.pdfCount
+    } else if (data.phase === 'mms') {
+      entry.mms = { current: data.current, total: data.total }
     }
     // Auto-open dialog when sync starts if not already open
-    if (!showSyncDialog.value && phase !== 'completed' && phase !== 'error') {
-      currentSyncSerial.value = serial
+    if (!showSyncDialog.value && data.phase !== 'completed' && data.phase !== 'error') {
+      currentSyncTarget.value = syncProgressKey(data)
       showSyncDialog.value = true
     }
   })
 
   window.electronAPI.onSyncCompleted((data) => {
-    const { serial, calls, sms, mms, cancelled } = data
-    if (!syncProgress.value[serial]) {
-      syncProgress.value[serial] = {}
+    const key = syncProgressKey(data)
+    let entry = physicalDevices.syncProgress[key]
+    if (!entry) {
+      entry = initialSyncEntry(data.serial)
+      physicalDevices.syncProgress[key] = entry
     }
-    syncProgress.value[serial].phase = 'completed'
-    syncProgress.value[serial].completed = { calls, sms, mms, cancelled }
-    addEvent('同步完成', serial, `通话${calls?.inserted || 0} 短信${sms?.inserted || 0} 彩信${mms?.inserted || 0}`)
+    entry.phase = 'completed'
+    entry.completed = { calls: data.calls, sms: data.sms, mms: data.mms, cancelled: data.cancelled }
+    addEvent('同步完成', key, `通话${data.calls?.inserted || 0} 短信${data.sms?.inserted || 0} 彩信${data.mms?.inserted || 0}`)
     loadCalls()
     loadSmsGroups()
     loadMms()
@@ -3183,14 +3174,16 @@ onMounted(() => {
   })
 
   window.electronAPI.onSyncError((data) => {
-    const { serial, error } = data
-    if (!syncProgress.value[serial]) {
-      syncProgress.value[serial] = {}
+    const key = syncProgressKey(data)
+    let entry = physicalDevices.syncProgress[key]
+    if (!entry) {
+      entry = initialSyncEntry(data.serial)
+      physicalDevices.syncProgress[key] = entry
     }
-    syncProgress.value[serial].phase = 'error'
-    syncProgress.value[serial].error = error
-    addEvent('同步错误', serial, error)
-    ElMessage.error(`设备 ${physicalDevices.labelFor(serial)} 同步出错: ${error}`)
+    entry.phase = 'error'
+    entry.error = data.error
+    addEvent('同步错误', key, data.error)
+    ElMessage.error(`设备 ${physicalDevices.labelFor(key)} 同步出错: ${data.error}`)
   })
 
   // Subpoena downloaded event — auto-extract using AI
