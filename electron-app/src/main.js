@@ -524,24 +524,39 @@ monitorManager.on('callStateChanged', (state, serial, callData) => {
 });
 
 // IPC Handlers for historical sync
-ipcMain.handle('startSync', async (_event, serial) => {
-  const monitor = monitorManager.getMonitor(serial);
+// T5c-1：target 可以是 canonical id（新 UI / 手动“同步历史”按物理设备）或裸 serial
+//（legacy 原始表格）。canonical 分支等 syncAllHistory 返完成后拿 summary，并**逐
+// data_type 写 device_sync_state 水位**（与自动路径共用 DeviceMonitor.recordSyncWatermark
+// 单一出口）；早退（无通道/已在进行）返 success:false，调用方可提示原因。
+function resolveSyncMonitor(target) {
+  return isKnownCanonicalId(target)
+    ? monitorManager.getPhysicalMonitor(target)
+    : monitorManager.getMonitor(target);
+}
+
+ipcMain.handle('startSync', async (_event, target) => {
+  const monitor = resolveSyncMonitor(target);
   if (!monitor) return { success: false, message: '设备未处于监控状态，请先开启监控' };
   try {
-    // T5c-0b P2-6：fire-and-forget（IPC 不等完成就返 success:true，行为不变），
-    // 但必须兜住 rejection：syncAllHistory 内部已自己 catch，意外抛错时
-    // 不能变成 unhandledRejection。
-    monitor.syncAllHistory().catch(e =>
-      console.error('[startSync] syncAllHistory failed:', e && e.message),
-    );
-    return { success: true };
+    // T5c-1：不再 fire-and-forget——必须等 summary 才能逐类写水位（否则部分失败
+    // 会被当成“已完成”永久丢补）。进度仍走 syncProgress/syncCompleted 事件通道，
+    // 渲染层的弹框体验不变。
+    const summary = await monitor.syncAllHistory();
+    if (!summary) {
+      // null = 无可用通道 / 已有同步在跑 / 内部异常（syncAllHistory 已 emit syncError）
+      const msg = '设备当前无可用通道或同步已在进行';
+      return { success: false, error: msg, message: msg };
+    }
+    // canonical 实例：有效完成的类才写位；legacy 实例返回 []（旧行为不变）
+    monitor.recordSyncWatermark(summary);
+    return { success: true, summary };
   } catch (e) {
     return { success: false, message: e.message };
   }
 });
 
-ipcMain.handle('cancelSync', async (_event, serial) => {
-  const monitor = monitorManager.getMonitor(serial);
+ipcMain.handle('cancelSync', async (_event, target) => {
+  const monitor = resolveSyncMonitor(target);
   if (!monitor) return { success: false };
   monitor.cancelSync();
   return { success: true };

@@ -54,8 +54,20 @@ interface ElectronAPI {
   onDeviceChange: (callback: (devices: Record<string, string>) => void) => void;
   onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => () => void;
   onWindowShown: (callback: () => void) => void;
-  startSync: (serial: string) => Promise<{ success: boolean; message?: string }>;
-  cancelSync: (serial: string) => Promise<{ success: boolean }>;
+  startSync: (target: string) => Promise<{
+    success: boolean;
+    message?: string;
+    /** T5c-1：canonical 目标早退（无可用通道 / 同步已在进行）时的原因 */
+    error?: string;
+    /**
+     * T5c-1：IPC 现在等本轮同步完成再返。只含**实际跑过**的阶段（按缺失水位裁剪），
+     * 每阶段 `{ inserted, skipped, queryFailed }`（sms 另有 pdfCount）；
+     * queryFailed=true ⇒ 该类本轮没采成，不写水位，下次恢复/重启只补该类。
+     */
+    summary?: Record<string, { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean }>;
+  }>;
+  /** target = canonical id（物理设备）或 legacy 裸 serial（与 startSync 同口径） */
+  cancelSync: (target: string) => Promise<{ success: boolean }>;
   onSyncProgress: (callback: (data: { serial: string; phase: string; current: number; total: number; pdfCount?: number }) => void) => void;
   onSyncCompleted: (callback: (data: { serial: string; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => void;
   onSyncError: (callback: (data: { serial: string; error: string }) => void) => void;

@@ -10,6 +10,23 @@ import { pushNotification, forwardSmsViaRules, sendTelegramDocument, sendWecomWe
 import { checkAndProcessCourtLinks, extractCaseNumber } from './courtPdfDownloader.js';
 import { SyncManager } from './syncManager.js';
 import { isCanonicalId } from './deviceIdentity/identity';
+import * as deviceRepository from './deviceIdentity/deviceRepository';
+import {
+  missingSyncTypes,
+  recordSyncCompletion,
+  syncSummaryCompleted,
+  legacySyncKey,
+} from './deviceIdentity/syncWatermark';
+
+/**
+ * 生产环境的 device_sync_state 端口（短连接，与 deviceRepository 其余函数一致）。
+ * 单测可经构造参数 syncStateStore 注入假端口（不碰真库）。
+ */
+const DEFAULT_SYNC_STATE_STORE = {
+  getSyncState: (canonicalId, dataType) => deviceRepository.getSyncState(canonicalId, dataType),
+  upsertSyncState: (canonicalId, dataType, input) => deviceRepository.upsertSyncState(canonicalId, dataType, input),
+  listTransports: (canonicalId) => deviceRepository.listTransports(canonicalId),
+};
 
 const execAsync = promisify(exec);
 
@@ -20,10 +37,11 @@ const execAsync = promisify(exec);
  *   new DeviceMonitor(serial)                                      —— legacy：
  *     吃死一个裸 transport serial，写入走旧路径（不带 physical_device_id）；
  *   new DeviceMonitor({ canonicalId, initialTransportSerial,
- *                       getActiveTransportSerial, getEpoch })      —— canonical：
+ *                       getActiveTransportSerial, getEpoch, syncStateStore })  —— canonical：
  *     监控绑定物理设备（canonicalId），每条 adb 命令在**执行瞬间**通过
  *     getActiveTransportSerial() 取当前 active transport；该物理机全部
- *     transport 离线时返回 null，监控进入“暂停轮询保活”而非刷红字。
+ * *     transport 离线时返回 null，监控进入“暂停轮询保活”而非刷红字。
+ *     syncStateStore 缺省走 deviceRepository（device_sync_state 水位），单测可注入。
  */
 class DeviceMonitor extends EventEmitter {
   constructor(serialOrOptions) {
@@ -68,6 +86,12 @@ class DeviceMonitor extends EventEmitter {
     this.maxFailures = 3;
     this.syncManager = null; // For historical sync
     /**
+     * T5c-1：device_sync_state 读端口（canonical 实例的水位唯一来源）。
+     * 默认走 deviceRepository（真库），单测注入假端口。
+     * @type {import('./deviceIdentity/syncWatermark').SyncStateStore}
+     */
+    this.syncStateStore = (options && options.syncStateStore) || DEFAULT_SYNC_STATE_STORE;
+    /**
      * 保活状态机（仅 canonical 实例）：
      *   'available'   —— 有可用通道（active 非 null），正常轮询；
      *   'unavailable' —— getActiveTransportSerial() 返回 null（物理机全离线），
@@ -87,10 +111,17 @@ class DeviceMonitor extends EventEmitter {
      * _maybeAutoSync 在“确认本轮有通道可用”之后自行完成**（T5c-0 P2-1：早先在
      * poll 里先退膛再调用，若调用方与 _maybeAutoSync 之间 provider 翻 null，
      * 本次补同步被跳过而膛已退 ⇒ 本进程内首次全量永不再补），再 null→再恢复
-     * 不重复跑。完成键仍沿用 'sync_completed_'+当轮 serial（动态通道换 serial
-     * 会换键，由 T5c 统一成 canonical 键，这里只保证保活态绝不误同步）。
+     * 不重复跑。幂等的第二道闸自 T5c-1 起是 **canonical 逐类水位**（device_sync_state
+     * + 旧 KV 桥接证据，见 _maybeAutoSync）：三类都有位 ⇒ 退膛；无效完成时
+     * _maybeAutoSync 会重新上膛（≤ 3 次，P2-1r）。保活态绝不误同步的守卫不变。
      */
     this._autoSyncArmed = false;
+    /**
+     * T5c-1（P2-1r）：本进程内已发起过几次自动全量。无效完成（summary 早退 /
+     * 部分类查询失败）时只在 **< 3 次** 的前提下重新上膛，避免旧行为“一次部分
+     * 失败就退膛 ⇒ 本进程永不再补”与另一极端“每 3s 无限重试”两个窗口。
+     */
+    this._autoSyncAttempts = 0;
   }
 
   /**
@@ -165,12 +196,14 @@ class DeviceMonitor extends EventEmitter {
     this.running = true;
     console.log(`[${this.serial}] Starting device monitor...`);
 
+    // T5c-0b 复审 P2-7：poll 内部的意外异常不得变成 unhandledRejection
+    //（interval 回调不 await，无 .catch 时 Node 默认告警并可能终止进程）。
     this.intervalId = setInterval(() => {
-      this.poll();
+      this.poll().catch(e => console.error(`[${this.label}] poll failed:`, e && e.message));
     }, this.pollInterval);
 
     // Initial poll
-    this.poll();
+    this.poll().catch(e => console.error(`[${this.label}] initial poll failed:`, e && e.message));
 
     // Trigger auto-sync for historical data on first connection (fire-and-forget)。
     // T5b2 r1 P2-1：canonical 实例启动瞬间无可用通道（currentSerial=null）时绝不
@@ -329,7 +362,9 @@ class DeviceMonitor extends EventEmitter {
           // If call ended (state 0 from non-0), fetch and save call log, THEN emit
           if (state === 0 && this.lastCallState !== 0 && this.lastCallState !== -1) {
             this.lastCallState = state;
-            await this.fetchAndSaveCallLog();
+            // T5c-0b 复审第 8 条：本轮已解析的 serial 透传给 fetch（与 MMS 同形状），
+            // 不再让 fetchAndSaveCallLog 二次取 currentSerial（两次取值可跨切换窗口）。
+            await this.fetchAndSaveCallLog(serial);
             this.emit('callStateChanged', state, this.lastCallData);
           } else {
             this.lastCallState = state;
@@ -361,7 +396,8 @@ class DeviceMonitor extends EventEmitter {
         console.log(`[${this.serial}] New SMS detected (id=${latestId}, prev=${prevId})`);
 
         // Fetch, save, push, THEN emit so renderer refreshes after DB is updated
-        const fetchSuccess = await this.fetchAndSaveSmsLog();
+        // T5c-0b 复审第 8 条：透传本轮 serial（命令与写入 device_id/转发同源）。
+        const fetchSuccess = await this.fetchAndSaveSmsLog(serial);
         if (fetchSuccess) {
           this.lastSmsId = latestId; // Only advance ID on successful fetch
           this.emit('smsArrived', this.lastSmsData);
@@ -634,7 +670,8 @@ class DeviceMonitor extends EventEmitter {
   /**
    * Fetch, save, push MMS log
    *
-   * T5c-0 P2-3（与 call/sms 同口径）：serial **只解析一次**（poll 透传优先，缺省才读
+   * T5c-0 P2-3（T5c-1 起 checkCallState/checkSmsState 也透传本轮 serial，三条 fetch
+   * 真正同口径）：serial **只解析一次**（poll 透传优先，缺省才读
    * currentSerial），无通道直接 return false；header/addr/parts 三条命令与写入
    * device_id 共用该 serial。修复前：
    * 入口不解析、queryMms* 各自取三次，中途翻 null 时命令退化成不带 -s 的裸 adb
@@ -786,33 +823,96 @@ class DeviceMonitor extends EventEmitter {
       return true;
     }
   }
-
   /**
    * Auto-sync historical data on first connection (no push notifications).
    *
-   * T5b2 r1 P2-1 最小守卫（T5c 前不大改 syncManager 水位体系）：
-   *  - serial 由调用方传入（poll 恢复分支传本轮已解析的 active serial）；
-   *    缺省才在本瞬间解析 currentSerial。不能用构造期 this.serial（保活态启动时
-   *    它是 null），也不允许“先退膛再二次解析”（解析成 null 就本进程永不补同步）；
-   *  - 无可用通道（canonical 保活态）直接跳过——new SyncManager(null) 会退化成
-   *    裸 `adb shell`，另一台设备正连着时会误采别人历史并写 device_id NULL；
-   *  - 完成键仍沿用 'sync_completed_'+当前 serial（动态 serial 换键问题留给 T5c）。
+   * T5c-1 canonical 实例：完成判定从 settings KV **迁到 device_sync_state**，并且
+   * **逐 data_type 独立记位**（根治旧「一次全量一个键」的四个窗口）：
+   *  - 只跑缺水位的那几类（三类全有 ⇒ 跳过并退膛）；旧 KV 作为**桥接证据**
+   *    （该 canonical 名下任一 transport 曾整体完成 ⇒ 升级用户不会被重灌全量）；
+   *  - 本轮查询失败的那类**不写位** ⇒ 下次恢复/重启只补失败类（phase 部分失败
+   *    不再永久丢补）；
+   *  - 本实例已有 SyncManager 在跑 ⇒ **静默保留上膛**（不退膛，也不走
+   *    syncAllHistory 的「已在进行」报错分支）⇒ 手动全量结束后通道再恢复仍会补差；
+   *  - 无效完成（早退/异常/仍有失败类）⇒ `_autoSyncAttempts < 3` 时重新上膛，
+   *    等下一次 transport-restored 或进程重启，不无限重跑。
    *
-   * T5c-0 P2-2：**半同步不得永久标记完成**。旧实现无条件 setSetting，而
-   * syncAllHistory 的四条早退/异常路径（拒绝、已在进行、catch、SyncManager 内部
-   * error 只塞 summary 不抛）与用户取消都会走到这里 ⇒ 历史不全但永远不再同步。
-   * 现在：只有 _syncSummaryCompleted() 判定“有效完成”才写键，否则留痕不写（下次
-   * 连接仍可重试）。
+   * 不变项：
+   *  - serial 由调用方传入（poll 恢复分支传本轮已解析的 active serial），缺省才
+   *    在本瞬间解析 currentSerial；无通道直接 return 且**不退膛**（T5c-0 P2-1）；
+   *  - legacy 实例仍走 KV 'sync_completed_<serial>' 旧行为（仅完成判定收口到
+   *    syncWatermark.ts：新增 queryFailed 的类不计入 Σ）。
    */
   async _maybeAutoSync(serial = this.currentSerial) {
     if (!this._hasSerial(serial)) {
       console.log(`[${this.label}] 当前无可用通道，跳过自动同步（保持上膛态）`);
       return;
     }
+
+    if (!this.canonicalId) {
+      await this._maybeAutoSyncLegacy(serial);
+      return;
+    }
+
+    // 抢占（T5c-0b P2-1r）：本实例已有同步在跑（手动「同步历史」或上一轮未完的自动
+    // 同步）⇒ 静默保留上膛，既不另开第二路全量，也不退膛。
+    if (this.syncManager && this.syncManager.running) {
+      console.log(`[${this.label}] 历史同步正在进行，保留上膛态（本轮不发起第二路）`);
+      return;
+    }
+
+    let requested;
+    try {
+      requested = missingSyncTypes(this._syncStore(), { getSetting }, this.canonicalId);
+    } catch (e) {
+      // 水位读失败（SQLITE_BUSY 等）⇒ 保守不发起全量、也不退膛：绝不把「读不到」
+      // 当成「没同步过」去重灌一遍。
+      console.error(`[${this.label}] 读取同步水位失败，本轮不发起全量（保持上膛态）:`, e && e.message);
+      return;
+    }
+    if (requested.length === 0) {
+      this._autoSyncArmed = false;
+      this._autoSyncAttempts = 0;
+      console.log(`[${this.label}] 三类均有同步水位（含旧 KV 桥接证据），跳过全量并退膛`);
+      return;
+    }
+
+    // 确认本轮有通道、水位确有缺口、且无并发同步 ⇒ 此刻（而非 poll 恢复分支）退膛。
+    this._autoSyncArmed = false;
+    this._autoSyncAttempts += 1;
+    console.log(
+      `[${this.label}] 缺水位 [${requested.join(',')}]，发起历史同步（本进程第 ${this._autoSyncAttempts} 次尝试）...`,
+    );
+    const summary = await this.syncAllHistory(serial, { types: requested });
+    const written = this.recordSyncWatermark(summary, requested);
+    if (written.length === requested.length) {
+      this._autoSyncAttempts = 0;
+      return;
+    }
+    const stillMissing = requested.filter((type) => !written.includes(type));
+    console.log(
+      `[${this.label}] 本轮已补齐 [${written.join(',') || '无'}]，仍缺 [${stillMissing.join(',')}]（下次恢复只补这些）`,
+    );
+    if (this._autoSyncAttempts < 3) {
+      this._autoSyncArmed = true; // 重新上膛：等 transport-restored / 进程重启
+    } else {
+      console.error(
+        `[${this.label}] 自动同步已尝试 ${this._autoSyncAttempts} 次仍未补齐，本进程不再重试（下次启动仍会补）`,
+      );
+    }
+  }
+
+  /**
+   * legacy 实例的自动同步：KV 'sync_completed_<serial>' 旧行为逐字保留
+   * （完成判定本体已收口到 syncWatermark.ts，此处只转发）。
+   * @private
+   */
+  async _maybeAutoSyncLegacy(serial) {
     // 确认本轮有可用通道、将实际发起同步 ⇒ 在此（而非 poll 恢复分支）退膛：
     // 之后再 null→恢复不重复跑全量。
     this._autoSyncArmed = false;
-    const synced = getSetting(`sync_completed_${serial}`, 'false');
+    const key = legacySyncKey(serial);
+    const synced = getSetting(key, 'false');
     if (synced === 'true') {
       console.log(`[${this.label}] Already synced, skipping auto-sync`);
       return;
@@ -820,7 +920,7 @@ class DeviceMonitor extends EventEmitter {
     console.log(`[${this.label}] First-time connection, starting auto-sync...`);
     const summary = await this.syncAllHistory(serial);
     if (this._syncSummaryCompleted(summary)) {
-      setSetting(`sync_completed_${serial}`, 'true');
+      setSetting(key, 'true');
       return;
     }
     console.log(
@@ -828,41 +928,58 @@ class DeviceMonitor extends EventEmitter {
     );
   }
 
+  /** device_sync_state 端口（默认 deviceRepository 真库；单测注入假端口） */
+  _syncStore() {
+    return this.syncStateStore || DEFAULT_SYNC_STATE_STORE;
+  }
+
   /**
-   * 历史同步“有效完成”判定（唯一出口）。syncManager.js 的 summary 形状（见其
-   * syncAll）：`{ calls:{inserted,skipped}, sms:{inserted,skipped,pdfCount},
-   * mms:{inserted,skipped} }`，中途取消加 `cancelled:true`，抛异常加
-   * `error:<message>`（仍 return summary，不 rethrow）。本方法不改 syncManager。
+   * 本轮 summary → **逐 data_type 写 canonical 水位**（唯一写位出口）。
+   * 自动路径（_maybeAutoSync）与手动路径（main.js 的 startSync）都调本方法，
+   * 判定规则本体在 deviceIdentity/syncWatermark.ts（一处出处）。
+   * legacy 实例（无 canonicalId）**不写位**——手动同步的旧行为不变。
+   * @param {object|null} summary SyncManager.syncAll() 的 summary（null = 早退）
+   * @param {string[]} [types] 本轮实际请求的类型；缺省三类全认
+   * @returns {string[]} 实际写入 completed_at 的类型
+   */
+  recordSyncWatermark(summary, types) {
+    if (!this.canonicalId) return [];
+    try {
+      return recordSyncCompletion(this._syncStore(), this.canonicalId, summary, types);
+    } catch (e) {
+      console.error(`[${this.label}] 写同步水位失败（下轮仍会补）:`, e && e.message);
+      return [];
+    }
+  }
+
+  /**
+   * 历史同步「有效完成」判定（转发到唯一出处 syncWatermark.ts）。
+   * summary 形状：`{ calls:{inserted,skipped,queryFailed}, sms:{…,pdfCount,queryFailed},
+   * mms:{…,queryFailed} }`（未跑的阶段没有键），中途取消加 `cancelled:true`，
+   * 抛异常加 `error:<message>`（仍 return summary，不 rethrow）。
+   * Σ 只累加三类 phase 对象并**跳过 queryFailed 的类**（与写位同一谓词）。
    */
   _syncSummaryCompleted(summary) {
-    if (!summary || typeof summary !== 'object') return false;
-    if (summary.error) return false;
-    if (summary.cancelled) return false;
-    let total = 0;
-    for (const phase of ['calls', 'sms', 'mms']) {
-      const part = summary[phase];
-      if (!part || typeof part !== 'object') continue;
-      const inserted = Number(part.inserted) || 0;
-      const skipped = Number(part.skipped) || 0;
-      total += inserted + skipped;
-    }
-    // 零行：要么设备真没历史（写不写差别不大），要么是早期失败返回
-    // {inserted:0,skipped:0}（查不到/解析空）——保守不写，保留重试机会。
-    return total > 0;
+    return syncSummaryCompleted(summary);
   }
 
   /**
    * Trigger historical sync for this device (manual or auto).
    * Fires progress/completed/error events.
-   * @param {string|null} [serial] 同步使用的 transport serial（恢复补同步时传入
+   *
+   * T5c-1：canonical 实例给 SyncManager 传 **provider 对象**（每个阶段开始时
+   * 才解析 active serial），legacy 实例依旧传冻结的裸 serial。
+   *
+   * @param {string|null} [serial] 同步入口用的 transport serial（恢复补同步时传入
    *   恢复后的 currentSerial）；缺省在执行瞬间解析 currentSerial，仍为空则拒绝
    *   同步（绝不 new SyncManager(null) 走裸 adb shell，P2-1 同一守卫）。
+   * @param {{types?: string[]}} [options] types = 本轮只需补的 data_type（仅 canonical
+   *   生效；legacy 永远三类全跑，旧行为不变）
    * @returns {Promise<object|null>} T5c-0 P2-2：成功返回 SyncManager.syncAll() 的
    *   summary（可能带 error/cancelled 字段，由调用方判定）；任一早退/异常返回
-   *   null。调用处：_maybeAutoSync 据此决定写不写完成键；main.js 的 startSync
-   *   不读返回值（fire-and-forget）也不写键，行为不变。
+   *   null。调用处：_maybeAutoSync / main.js startSync 据此逐类写水位。
    */
-  async syncAllHistory(serial = this.currentSerial) {
+  async syncAllHistory(serial = this.currentSerial, options = {}) {
     if (!this._hasSerial(serial)) {
       console.log(`[${this.label}] 当前无可用通道，拒绝启动历史同步`);
       this.emit('syncError', '设备当前无可用通道，请在通道恢复后重试');
@@ -874,20 +991,29 @@ class DeviceMonitor extends EventEmitter {
       return null;
     }
 
-    this.syncManager = new SyncManager(serial);
+    this.syncManager = this.canonicalId
+      ? new SyncManager({
+          // 阶段开始时现取 active serial（通道切换后不会打到死 serial）
+          getSerial: () => this.currentSerial,
+          canonicalId: this.canonicalId,
+          // epoch 取值走 canonicalWriteColumns（与实时写入同一口径/同一容错）
+          epoch: () => this.canonicalWriteColumns()?.identity_epoch ?? 0,
+          types: Array.isArray(options.types) ? options.types : null,
+        })
+      : new SyncManager(serial);
 
     this.syncManager.on('progress', (data) => {
       this.emit('syncProgress', data);
     });
 
     this.syncManager.on('completed', (summary) => {
-      console.log(`[${this.serial}] Historical sync completed:`, summary);
+      console.log(`[${this.label}] Historical sync completed:`, summary);
       this.emit('syncCompleted', summary);
       this.syncManager = null;
     });
 
     this.syncManager.on('error', (message) => {
-      console.error(`[${this.serial}] Historical sync error:`, message);
+      console.error(`[${this.label}] Historical sync error:`, message);
       this.emit('syncError', message);
     });
 
@@ -985,74 +1111,87 @@ class DeviceMonitor extends EventEmitter {
 
   /**
    * Fetch and save call log from device
+   *
+   * T5c-0b 复审第 8 条：serial 改为**可由调用方透传**（checkCallState 传本轮
+   * 已解析值），默认参数保留旧行为；返回值与 sms/mms 统一成布尔口径：
+   * **false = 本轮根本没采到**（无通道 / 查询失败 / 解析失败），调用方据此
+   * 可以保留重试；true = 采过（已写库或已存在），话单无需游标所以目前仅测试断言。
+   * @param {string|null} [serial] 本轮已解析的 active serial
+   * @returns {Promise<boolean>}
    */
-  async fetchAndSaveCallLog() {
-    // T5b2 r1 P2-4：serial 在函数入口只取一次，命令串与 addCall 写入同源；
-    // 无通道直接 return，绝不写 device_id NULL 的溯源行（与
-    // downloadMmsAttachment 的守卫口径一致）。
-    const serial = this.currentSerial;
-    if (!this._hasSerial(serial)) return;
+  async fetchAndSaveCallLog(serial = this.currentSerial) {
+    // T5b2 r1 P2-4：serial 在函数入口只取一次（本轮优先用传入值），命令串与
+    // addCall 写入同源；无通道直接 return false，绝不写 device_id NULL 的溯源行
+    //（与 downloadMmsAttachment 的守卫口径一致）。
+    if (!this._hasSerial(serial)) return false;
     const cmd = this.buildContentQueryCommand(
       'content://call_log/calls', '_id:date:type:number:duration', "--sort 'date DESC'", serial,
     );
 
     const { success, output } = await this.runShellCommand(cmd);
 
-    if (success && output.includes('Row: 0')) {
-      try {
-        const logData = this.parseCallLog(output);
-        if (logData) {
-          const result = addCall({
-            ...(this.canonicalWriteColumns() || {}),
-            time: logData.formatted_time || new Date().toISOString(),
-            direction: logData.direction || '未知',
-            number: logData.number || '未知',
-            duration: logData.formatted_duration || '0:00:00',
-            device_id: serial,
-            recording_file: null,
-            android_id: logData._id || null
-          });
+    if (!success || !output || !output.includes('Row: 0')) return false; // 查询失败 / 无行
+    try {
+      const logData = this.parseCallLog(output);
+      if (!logData) return false; // 解析失败
+      const result = addCall({
+        ...(this.canonicalWriteColumns() || {}),
+        time: logData.formatted_time || new Date().toISOString(),
+        direction: logData.direction || '未知',
+        number: logData.number || '未知',
+        duration: logData.formatted_duration || '0:00:00',
+        device_id: serial,
+        recording_file: null,
+        android_id: logData._id || null
+      });
 
-          this.lastCallData = {
-            direction: logData.direction || '未知',
-            number: logData.number || '未知',
-            duration: logData.formatted_duration || '0:00:00',
-            // 通话录音需要这两个字段把录音行挂到话单行上（findCallIdNear）：
-            // time 必须与 addCall 写入 calls.time 的格式一致，android_id 是去重键的一部分。
-            time: logData.formatted_time || new Date().toISOString(),
-            android_id: logData._id || null,
-            isNew: result.isNew,
-          };
+      this.lastCallData = {
+        direction: logData.direction || '未知',
+        number: logData.number || '未知',
+        duration: logData.formatted_duration || '0:00:00',
+        // 通话录音需要这两个字段把录音行挂到话单行上（findCallIdNear）：
+        // time 必须与 addCall 写入 calls.time 的格式一致，android_id 是去重键的一部分。
+        time: logData.formatted_time || new Date().toISOString(),
+        android_id: logData._id || null,
+        isNew: result.isNew,
+      };
 
-          if (result.isNew) {
-            console.log(`[${this.serial}] Call log saved (id=${result.id})`);
+      if (result.isNew) {
+        console.log(`[${this.serial}] Call log saved (id=${result.id})`);
 
-            // Push notification for call（T5c-0b P2-7：设备标识与 addCall.device_id 同源）
-            pushNotification('📞 通话记录', {
-              '设备': serial,
-              '方向': logData.direction || '未知',
-              '号码': logData.number || '未知',
-              '时长': logData.formatted_duration || '0:00:00',
-              '时间': logData.formatted_display_time || new Date().toLocaleString(),
-            }).catch(e => console.error(`[${this.serial}] Push call notification error:`, e.message));
-          } else {
-            console.log(`[${this.serial}] Call log already exists, skipping push`);
-          }
-        }
-      } catch (error) {
-        console.error(`[${this.serial}] Error saving call log:`, error);
+        // Push notification for call（T5c-0b P2-7：设备标识与 addCall.device_id 同源）
+        pushNotification('📞 通话记录', {
+          '设备': serial,
+          '方向': logData.direction || '未知',
+          '号码': logData.number || '未知',
+          '时长': logData.formatted_duration || '0:00:00',
+          '时间': logData.formatted_display_time || new Date().toLocaleString(),
+        }).catch(e => console.error(`[${this.serial}] Push call notification error:`, e.message));
+      } else {
+        console.log(`[${this.serial}] Call log already exists, skipping push`);
       }
+      return true;
+    } catch (error) {
+      console.error(`[${this.serial}] Error saving call log:`, error);
+      return false;
     }
   }
 
   /**
    * Fetch and save SMS log from device
+   *
+   * T5c-0b 复审第 8 条：serial 可由调用方透传（checkSmsState 传本轮已解析值），
+   * 默认参数保留旧行为。返回布尔口径与 fetchAndSaveMmsLog 的差异**有意保留**：
+   *  - 短信侧 false = 「本轮未采到 ⇒ 游标不推，下轮重试」（含查询/解析/写库异常，
+   *    短信在设备侧不会消失，重采同一条只多一次查询）；
+   *  - 彩信侧 false **只**表示无通道（否则同一条会被反复重采而死循环）。
+   * @param {string|null} [serial] 本轮已解析的 active serial
+   * @returns {Promise<boolean>}
    */
-  async fetchAndSaveSmsLog() {
-    // T5b2 r1 P2-4：serial 在函数入口只取一次，命令串与 addSms 写入/转发同源；
-    // 无通道直接返回 false（checkSmsState 会保留下轮重试），绝不写 device_id
-    // NULL 的溯源行（与 downloadMmsAttachment 的守卫口径一致）。
-    const serial = this.currentSerial;
+  async fetchAndSaveSmsLog(serial = this.currentSerial) {
+    // T5b2 r1 P2-4：serial 在函数入口只取一次（本轮优先用传入值），命令串与 addSms
+    // 写入/转发同源；无通道直接返回 false（checkSmsState 会保留下轮重试），绝不写
+    // device_id NULL 的溯源行（与 downloadMmsAttachment 的守卫口径一致）。
     if (!this._hasSerial(serial)) return false;
     const cmd = this.buildContentQueryCommand(
       'content://sms', '_id:date:type:address:body', "--sort 'date DESC'", serial,
