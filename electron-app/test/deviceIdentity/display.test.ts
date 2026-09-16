@@ -1,0 +1,296 @@
+import { describe, it, expect } from 'vitest';
+import {
+  transportKindLabel,
+  transportStateTagType,
+  transportStateLabel,
+  confidenceLabel,
+  confidenceTagType,
+  monitoredLabel,
+  onlineChannelLabels,
+  pendingReasonLabel,
+  pendingReasonShortLabel,
+  physicalChannelSummary,
+  ROUTE_PREFERENCE_OPTIONS,
+  routePreferenceLabel,
+  shortCanonicalLabel,
+  formatRelativeSeenAt,
+  buildDeviceLabelMap,
+  labelForDevice,
+  CANONICAL_ID_SHAPE_RE,
+} from '../../src/deviceIdentity/display';
+import { CANONICAL_ID_RE } from '../../src/deviceIdentity/identity';
+import type { PhysicalDeviceView } from '../../src/deviceIdentity/transportRegistry';
+
+describe('transportKindLabel 表驱动', () => {
+  const cases: Array<[Parameters<typeof transportKindLabel>[0], string]> = [
+    ['usb', 'USB'],
+    ['wifi-mdns', '无线 mDNS'],
+    ['wifi-ip', '无线 IP'],
+    ['unknown', '未知通道'],
+  ];
+  it.each(cases)('%s → %s', (kind, expected) => {
+    expect(transportKindLabel(kind)).toBe(expected);
+  });
+});
+
+describe('transportState 徽标', () => {
+  it.each([
+    ['online', '在线', 'success'],
+    ['pending', '待授权', 'warning'],
+    ['offline', '离线', 'info'],
+  ] as const)('%s → %s/%s', (state, label, tagType) => {
+    expect(transportStateLabel(state)).toBe(label);
+    expect(transportStateTagType(state)).toBe(tagType);
+  });
+});
+
+describe('confidence 徽标', () => {
+  it.each([
+    ['high', '身份明确', 'success'],
+    ['medium', '身份推定', 'warning'],
+    ['conflict', '身份冲突', 'danger'],
+  ] as const)('%s → %s/%s', (confidence, label, tagType) => {
+    expect(confidenceLabel(confidence)).toBe(label);
+    expect(confidenceTagType(confidence)).toBe(tagType);
+  });
+
+  it('null 不显示徽标但给中性 tag type', () => {
+    expect(confidenceLabel(null)).toBeNull();
+    expect(confidenceTagType(null)).toBe('info');
+  });
+});
+
+describe('pendingReasonLabel', () => {
+  it.each([
+    ['unauthorized', '请在手机上允许 USB/无线调试'],
+    ['identity-conflict', expect.stringContaining('冲突')],
+    ['resolving', expect.stringContaining('识别')],
+  ] as const)('%s', (reason, expected) => {
+    expect(pendingReasonLabel(reason)).toEqual(expected);
+  });
+});
+
+describe('pendingReasonShortLabel 仪表盘紧凑行', () => {
+  it.each([
+    ['unauthorized', '待授权'],
+    ['identity-conflict', '身份冲突'],
+    ['resolving', '识别中'],
+  ] as const)('%s → %s', (reason, expected) => {
+    expect(pendingReasonShortLabel(reason)).toBe(expected);
+  });
+});
+
+function physicalRow(
+  transports: PhysicalDeviceView['transports'],
+): PhysicalDeviceView {
+  return {
+    canonicalId: 'android:SERIAL',
+    displayName: null,
+    confidence: null,
+    online: transports.some((t) => t.state === 'online' || t.state === 'pending'),
+    activeTransportSerial: transports.find((t) => t.state === 'online')?.serial ?? null,
+    routePreference: 'usb-first',
+    transports,
+  };
+}
+
+function t(partial: Partial<PhysicalDeviceView['transports'][number]>): PhysicalDeviceView['transports'][number] {
+  return {
+    serial: partial.serial ?? 's',
+    kind: partial.kind ?? 'usb',
+    endpoint: partial.endpoint ?? null,
+    state: partial.state ?? 'online',
+    lastSeenAt: partial.lastSeenAt ?? null,
+    aliases: partial.aliases ?? [],
+  };
+}
+
+describe('onlineChannelLabels / physicalChannelSummary', () => {
+  it('三个 transport 折叠为去重保序的通道类型标签', () => {
+    const row = physicalRow([
+      t({ serial: 'usb-s', kind: 'usb', state: 'online' }),
+      t({ serial: 'mdns-s', kind: 'wifi-mdns', state: 'online' }),
+      t({ serial: 'ip-s', kind: 'wifi-ip', state: 'pending' }),
+    ]);
+    expect(onlineChannelLabels(row)).toEqual(['USB', '无线 mDNS', '无线 IP']);
+    expect(physicalChannelSummary(row)).toBe('USB / 无线 mDNS / 无线 IP');
+  });
+
+  it('同类型多 transport 只出现一次（两条 online USB + 一条无线）', () => {
+    const row = physicalRow([
+      t({ serial: 'usb-a', kind: 'usb', state: 'online' }),
+      t({ serial: 'usb-b', kind: 'usb', state: 'online' }),
+      t({ serial: 'mdns-s', kind: 'wifi-mdns', state: 'online' }),
+    ]);
+    expect(onlineChannelLabels(row)).toEqual(['USB', '无线 mDNS']);
+    expect(physicalChannelSummary(row)).toBe('USB / 无线 mDNS');
+  });
+
+  it('三种不同 kind 各出现一次（USB / 无线 mDNS / 无线 IP）', () => {
+    const row = physicalRow([
+      t({ serial: 'usb-s', kind: 'usb', state: 'online' }),
+      t({ serial: 'mdns-s', kind: 'wifi-mdns', state: 'online' }),
+      t({ serial: 'ip-s', kind: 'wifi-ip', state: 'online' }),
+    ]);
+    expect(onlineChannelLabels(row)).toEqual(['USB', '无线 mDNS', '无线 IP']);
+    expect(physicalChannelSummary(row)).toBe('USB / 无线 mDNS / 无线 IP');
+  });
+
+  it('全部离线时为空数组 / “未连接”', () => {
+    const row = physicalRow([
+      t({ serial: 'usb-s', kind: 'usb', state: 'offline' }),
+    ]);
+    expect(onlineChannelLabels(row)).toEqual([]);
+    expect(physicalChannelSummary(row)).toBe('未连接');
+  });
+});
+
+describe('monitoredLabel', () => {
+  it.each([[true, '监控中'], [false, '未监控']] as const)('%s → %s', (monitored, expected) => {
+    expect(monitoredLabel(monitored)).toBe(expected);
+  });
+});
+
+describe('routePreference 选项', () => {
+  it('固定三档且与持久化值一一对应', () => {
+    expect(ROUTE_PREFERENCE_OPTIONS.map((o) => o.value)).toEqual([
+      'usb-first',
+      'usb-only',
+      'wireless-only',
+    ]);
+  });
+
+  it.each([
+    ['usb-first', 'USB 优先'],
+    ['usb-only', '仅 USB'],
+    ['wireless-only', '仅无线'],
+  ] as const)('%s → %s', (value, label) => {
+    expect(routePreferenceLabel(value)).toBe(label);
+  });
+});
+
+describe('shortCanonicalLabel', () => {
+  it.each([
+    ['android:R5CN90784DH', 'R5CN90784DH'],
+    ['anon:abcdef0123456789', '未识别设备 abcdef01'],
+    ['manual:something', 'manual:something'],
+    ['', '未命名设备'],
+    [null, '未命名设备'],
+    [undefined, '未命名设备'],
+    ['android:', '未命名设备'],
+    ['  ', '未命名设备'],
+  ])('%j → %j', (input, expected) => {
+    expect(shortCanonicalLabel(input)).toBe(expected);
+  });
+});
+
+describe('formatRelativeSeenAt', () => {
+  const now = Date.parse('2026-09-14T12:00:00.000Z');
+  it.each([
+    ['2026-09-14T11:59:30.000Z', '刚刚'],
+    ['2026-09-14T11:55:00.000Z', '5 分钟前'],
+    ['2026-09-14T10:00:00.000Z', '2 小时前'],
+    ['2026-09-12T12:00:00.000Z', '2 天前'],
+    ['2026-08-01T12:00:00.000Z', '2026-08-01'],
+    [null, ''],
+    ['not-a-date', ''],
+  ])('%j → %j', (iso, expected) => {
+    expect(formatRelativeSeenAt(iso, now)).toBe(expected);
+  });
+
+  it('时钟之后（轻微漂移）显示刚刚', () => {
+    expect(formatRelativeSeenAt('2026-09-14T12:00:05.000Z', now)).toBe('刚刚');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T11-B2 buildDeviceLabelMap / labelForDevice（渲染层 serial→别名 映射单一出处）
+// ---------------------------------------------------------------------------
+
+function dev(
+  canonicalId: string,
+  displayName: string | null,
+  transports: PhysicalDeviceView['transports'],
+): PhysicalDeviceView {
+  return {
+    canonicalId,
+    displayName,
+    confidence: null,
+    online: true,
+    activeTransportSerial: transports.find((x) => x.state === 'online')?.serial ?? null,
+    routePreference: 'usb-first',
+    transports,
+  };
+}
+
+describe('buildDeviceLabelMap', () => {
+  it('canonicalId / 每个 transport serial / 每个别名 都反查到 displayName', () => {
+    const devices = [
+      dev('android:SERIAL_A', '老王的一加', [
+        t({ serial: 'SERIAL_A', kind: 'usb', aliases: ['mdns-old-a'] }),
+        t({ serial: 'a.b.c.d:5555', kind: 'wifi-ip', aliases: [] }),
+      ]),
+      dev('anon:abcdef0123456789', '测试机', [
+        t({ serial: 'R5CN90784DH', kind: 'usb', aliases: ['pixel-7-1234'] }),
+      ]),
+    ];
+    const map = buildDeviceLabelMap(devices);
+    expect(labelForDevice(map, 'android:SERIAL_A')).toBe('老王的一加');
+    expect(labelForDevice(map, 'SERIAL_A')).toBe('老王的一加');
+    expect(labelForDevice(map, 'mdns-old-a')).toBe('老王的一加');
+    expect(labelForDevice(map, 'a.b.c.d:5555')).toBe('老王的一加');
+    expect(labelForDevice(map, 'anon:abcdef0123456789')).toBe('测试机');
+    expect(labelForDevice(map, 'R5CN90784DH')).toBe('测试机');
+    expect(labelForDevice(map, 'pixel-7-1234')).toBe('测试机');
+  });
+
+  it('displayName 为 null/空白时登记 shortCanonicalLabel 兜底', () => {
+    const map = buildDeviceLabelMap([
+      dev('android:R5CN90784DH', null, [t({ serial: 'R5CN90784DH' })]),
+      dev('anon:abcdef0123456789', '   ', []),
+    ]);
+    expect(labelForDevice(map, 'android:R5CN90784DH')).toBe('R5CN90784DH');
+    expect(labelForDevice(map, 'anon:abcdef0123456789')).toBe('未识别设备 abcdef01');
+  });
+
+  it('同键冲突先到先得（脏数据：别名撞另一台的 serial 不覆盖）', () => {
+    const devices = [
+      dev('android:AAA', '先注册的', [t({ serial: 'AAA', aliases: ['BBB'] })]),
+      dev('android:BBB', '后注册的', [t({ serial: 'BBB' })]),
+    ];
+    const map = buildDeviceLabelMap(devices);
+    expect(labelForDevice(map, 'BBB')).toBe('先注册的'); // 别名先登记，第二台 serial 键被跳过
+    expect(labelForDevice(map, 'android:BBB')).toBe('后注册的'); // 自己的 canonicalId 不受影响
+  });
+
+  it('空列表 / 键 trim：空白键不登记', () => {
+    const map = buildDeviceLabelMap([]);
+    expect(map.size).toBe(0);
+    const m2 = buildDeviceLabelMap([
+      dev('android:AAA', '甲', [t({ serial: '  ', aliases: ['', ' alias-x '] })]),
+    ]);
+    expect(m2.has('')).toBe(false);
+    expect(labelForDevice(m2, 'alias-x')).toBe('甲');
+  });
+});
+
+describe('正则镜像防漂移守卫（T11-R2）', () => {
+  it('display.CANONICAL_ID_SHAPE_RE 与 identity.CANONICAL_ID_RE 形态必须逐字一致', () => {
+    // display.ts 是渲染层安全的本地镜像（不能引 identity.ts 运行时的 node:crypto）；
+    // 任何一侧单独改动 canonical 形态即在此失败，强制两处同改。
+    expect(CANONICAL_ID_SHAPE_RE.source).toBe(CANONICAL_ID_RE.source);
+  });
+});
+
+describe('labelForDevice 未命中兜底', () => {
+  const map = buildDeviceLabelMap([dev('android:AAA', '甲', [t({ serial: 'AAA' })])]);
+  it.each([
+    ['anon:0123456789abcdef', '未识别设备 01234567'], // canonical 形态 → 短显
+    ['manual:whatever', 'manual:whatever'], // 非 canonical 形态 → 原样
+    ['R5CN90784DH', 'R5CN90784DH'], // 裸 serial 未知 → 原样，不编造
+    ['', ''],
+    ['   ', ''],
+  ])('%j → %j', (input, expected) => {
+    expect(labelForDevice(map, input)).toBe(expected);
+  });
+});

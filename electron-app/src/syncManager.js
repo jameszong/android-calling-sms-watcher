@@ -13,15 +13,129 @@ import { EventEmitter } from 'events';
 import { addCallsBatch, addSmsBatch, addMmsBatch, addMmsAttachment, updateMmsAttachmentFilepath, updateMmsDetails, addCourtDocument, getSetting } from './database.js';
 import { checkAndProcessCourtLinks, extractCaseNumber } from './courtPdfDownloader.js';
 import { runAdbExecOut } from './adb.js';
+import { isCanonicalId } from './deviceIdentity/identity';
+import { SYNC_DATA_TYPES } from './deviceIdentity/syncWatermark';
 
 const execAsync = promisify(exec);
 
+/**
+ * SyncManager - 历史数据同步引擎（单台设备一轮全量）
+ *
+ * T5c-1：构造支持两种形态（与 DeviceMonitor 的 provider 风格一致）：
+ *   new SyncManager(serial)                                      —— legacy：
+ *     吃死一个裸 transport serial，写入不带 canonical 两列；
+ *   new SyncManager({ getSerial, canonicalId, epoch, types? })    —— canonical：
+ *     `getSerial()` 在**每个阶段开始时解析一次**（不是每条命令、更不是构造瞬间
+ *     冻结），该阶段的所有 adb 命令与写入 device_id 共用这一个值；
+ *     `canonicalId` + `epoch`（数字或 `() => number`）用于给每条记录盖
+ *     physical_device_id / identity_epoch 两列（跨 transport 折叠去重）；
+ *     `types`（'calls'|'sms'|'mms' 子集）只跑缺失的阶段，summary 里**只登记
+ *     实际跑过的阶段**（未跑的阶段没有键 ⇒ 上层不会误写水位）。
+ *
+ * 阶段结果除既有 {inserted,skipped}（+sms 的 pdfCount）外**新增 queryFailed 布尔**：
+ * 无可用通道 / adb 失败 / 空响应 / 解析异常 ⇒ true（该类本轮不写水位，下次补）；
+ * 「查到 0 行」⇒ false（设备确实没有该类历史）。
+ *
+ * 通道缺失时**绝不发不带 -s 的裸 adb**（旧代码的三元式裸 adb 分支已删除，
+ * legacy 传空 serial 的旧行为一并收紧为“拒绝 + queryFailed”）。
+ */
 class SyncManager extends EventEmitter {
-  constructor(serial) {
+  constructor(serialOrOptions) {
     super();
-    this.serial = serial;
+    const options = serialOrOptions && typeof serialOrOptions === 'object'
+      ? serialOrOptions
+      : null;
+    // legacy 形态：new SyncManager(serial) / new SyncManager()
+    this.serial = options ? (options.serial ?? null) : (serialOrOptions ?? null);
+    /** 阶段开始时解析当前可用 transport serial（null/空 ⇒ 本阶段判查询失败） */
+    this.getSerial = options && typeof options.getSerial === 'function' ? options.getSerial : null;
+    /** 物理设备 id；null = legacy（batch 不带 canonical 两列） */
+    this.canonicalId = null;
+    /** identity_epoch 快照来源：数字或 () => number，非法/异常按 0 */
+    this._epochInput = null;
+    /** 本轮要跑的阶段（null = 三类全跑） */
+    this.types = null;
+    if (options) {
+      const id = options.canonicalId == null ? null : String(options.canonicalId);
+      // 与 DeviceMonitor 同口径：只认真合法形态，非法值退回 legacy 写入（fail-closed，
+      // 绝不静默落脏 physical_device_id）。
+      if (id && isCanonicalId(id)) {
+        this.canonicalId = id;
+      } else if (id) {
+        console.error(`[Sync] 非法 canonicalId（${id}），退回 legacy 写入路径`);
+      }
+      this._epochInput = options.epoch === undefined ? null : options.epoch;
+      if (Array.isArray(options.types)) {
+        // 空数组也照实保留：含义是「本轮没有需要跑的阶段」，绝不能退回“全跑”。
+        this.types = options.types.filter((type) => SYNC_DATA_TYPES.includes(type));
+      }
+    }
     this.cancelled = false;
     this.running = false;
+  }
+
+  /** 日志/溯源标签：canonical 实例带物理 id，legacy 用裸 serial */
+  get label() {
+    if (this.canonicalId) return this.canonicalId;
+    return this.serial === null || this.serial === undefined ? '?' : String(this.serial);
+  }
+
+  /**
+   * 阶段开始时解析一次本轮使用的 transport serial。
+   * 无 provider（legacy）时取构造值；null / undefined / 空串 / 纯空白一律归一为
+   * null（= 无可用通道，判定口径同 DeviceMonitor._hasSerial，只是本类无实例方法）。
+   * provider 抛异常按“无通道”保守处理（宁可这一轮不采，也不对死通道发命令）。
+   */
+  _resolveSerial() {
+    let raw = this.serial;
+    if (this.getSerial) {
+      try {
+        raw = this.getSerial();
+      } catch (e) {
+        console.error(`[Sync:${this.label}] getSerial 失败，本阶段按无通道处理:`, e && e.message);
+        return null;
+      }
+    }
+    if (raw === null || raw === undefined) return null;
+    const text = String(raw).trim();
+    return text === '' ? null : text;
+  }
+
+  /** identity_epoch（canonical 写入两列之一）；数字或取值函数，异常/非法按 0 */
+  _resolveEpoch() {
+    let value = this._epochInput;
+    if (typeof value === 'function') {
+      try {
+        value = value();
+      } catch (e) {
+        console.error(`[Sync:${this.label}] epoch 取值失败，本轮按 0:`, e && e.message);
+        return 0;
+      }
+    }
+    return Number.isInteger(value) && value >= 0 ? value : 0;
+  }
+
+  /** canonical 写入两列；legacy（无 canonicalId）返回 null ⇒ 调用方走旧写入 */
+  _canonicalColumns() {
+    if (!this.canonicalId) return null;
+    return { physical_device_id: this.canonicalId, identity_epoch: this._resolveEpoch() };
+  }
+
+  /** 本阶段是否需要跑（types 过滤；未给 types = 全跑） */
+  _shouldRun(type) {
+    return !Array.isArray(this.types) || this.types.includes(type);
+  }
+
+  /**
+   * content query 命令串。**唯一出口**：serial 缺失时返回 null，调用方直接判
+   * 该阶段失败，绝不拼出不带 -s 的裸 adb（旧三元式的裸 adb 分支即跨通道重复灌入的窗口）。
+   */
+  _contentQueryCommand(serial, uri, projection, extra = '') {
+    if (!serial) return null;
+    const tail = extra ? ` ${extra}` : '';
+    const projectionPart = projection ? ` --projection ${projection}` : '';
+    const inner = `content query --uri ${uri}${projectionPart}${tail}`;
+    return `adb -s ${serial} shell "${inner}"`;
   }
 
   /**
@@ -29,7 +143,7 @@ class SyncManager extends EventEmitter {
    */
   cancel() {
     this.cancelled = true;
-    console.log(`[Sync:${this.serial}] Cancellation requested`);
+    console.log(`[Sync:${this.label}] Cancellation requested`);
   }
 
   /**
@@ -59,30 +173,28 @@ class SyncManager extends EventEmitter {
     this.running = true;
     this.cancelled = false;
 
-    const summary = { calls: { inserted: 0, skipped: 0 }, sms: { inserted: 0, skipped: 0, pdfCount: 0 }, mms: { inserted: 0, skipped: 0 } };
+    // 只登记**实际跑过**的阶段：未跑（types 过滤）的阶段没有键，上层逐类写水位
+    // 时不会把它们误认成“已完成”（旧形状默认给齐 {0,0} 与“查不到”不可区分）。
+    const summary = {};
+    const phases = [
+      ['calls', () => this.syncCalls()],
+      ['sms', () => this.syncSms()],
+      ['mms', () => this.syncMms()],
+    ].filter(([type]) => this._shouldRun(type));
 
     try {
-      // Phase 1: Sync call logs
-      console.log(`[Sync:${this.serial}] Phase 1: Syncing call logs...`);
-      const callResult = await this.syncCalls();
-      summary.calls = callResult;
-      if (this.cancelled) { summary.cancelled = true; return summary; }
+      for (const [type, run] of phases) {
+        console.log(`[Sync:${this.label}] Syncing ${type}...`);
+        summary[type] = await run();
+        if (this.cancelled) {
+          summary.cancelled = true;
+          return summary;
+        }
+      }
 
-      // Phase 2: Sync SMS
-      console.log(`[Sync:${this.serial}] Phase 2: Syncing SMS...`);
-      const smsResult = await this.syncSms();
-      summary.sms = smsResult;
-      if (this.cancelled) { summary.cancelled = true; return summary; }
-
-      // Phase 3: Sync MMS
-      console.log(`[Sync:${this.serial}] Phase 3: Syncing MMS...`);
-      const mmsResult = await this.syncMms();
-      summary.mms = mmsResult;
-      if (this.cancelled) { summary.cancelled = true; return summary; }
-
-      console.log(`[Sync:${this.serial}] Sync completed:`, summary);
+      console.log(`[Sync:${this.label}] Sync completed:`, summary);
     } catch (error) {
-      console.error(`[Sync:${this.serial}] Sync error:`, error);
+      console.error(`[Sync:${this.label}] Sync error:`, error);
       this.emit('error', error.message);
       summary.error = error.message;
     } finally {
@@ -95,25 +207,44 @@ class SyncManager extends EventEmitter {
 
   /**
    * Sync all call logs from the device
+   * @returns {Promise<{inserted:number,skipped:number,queryFailed:boolean}>}
    */
   async syncCalls() {
-    const cmd = this.serial
-      ? `adb -s ${this.serial} shell "content query --uri content://call_log/calls --projection _id:date:type:number:duration --sort 'date ASC'"`
-      : `adb shell "content query --uri content://call_log/calls --projection _id:date:type:number:duration --sort 'date ASC'"`;
-
+    // 阶段开始时解析一次（同阶段命令与写入 device_id 同源）
+    const serial = this._resolveSerial();
     this.emit('progress', { phase: 'calls', current: 0, total: 0 });
+    if (!serial) {
+      console.log(`[Sync:${this.label}] calls 阶段无可用通道，跳过（不发裸 adb）`);
+      return { inserted: 0, skipped: 0, queryFailed: true };
+    }
+    const columns = this._canonicalColumns();
+
+    const cmd = this._contentQueryCommand(
+      serial,
+      'content://call_log/calls',
+      '_id:date:type:number:duration',
+      "--sort 'date ASC'",
+    );
 
     const { success, output } = await this.runShellCommand(cmd);
-    if (!success || !output) {
-      console.log(`[Sync:${this.serial}] No call log data or query failed`);
+    if (!success || !output || !output.trim()) {
+      // adb 失败 / 空响应：分不清“真没数据”还是“没读到”，一律保守判失败（下次补）。
+      console.log(`[Sync:${this.label}] Call query failed or empty response`);
       this.emit('progress', { phase: 'calls', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0 };
+      return { inserted: 0, skipped: 0, queryFailed: true };
     }
 
-    const records = this.parseCallLogs(output);
+    let records;
+    try {
+      records = this.parseCallLogs(output, serial, columns);
+    } catch (e) {
+      console.error(`[Sync:${this.label}] Call parse error:`, e.message);
+      return { inserted: 0, skipped: 0, queryFailed: true };
+    }
     if (records.length === 0) {
+      // 设备回包但无 Row: 行 ⇒ 确实没有话单历史（queryFailed=false ⇒ 可以写位）
       this.emit('progress', { phase: 'calls', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0 };
+      return { inserted: 0, skipped: 0, queryFailed: false };
     }
 
     this.emit('progress', { phase: 'calls', current: 0, total: records.length });
@@ -132,31 +263,47 @@ class SyncManager extends EventEmitter {
       this.emit('progress', { phase: 'calls', current: Math.min(i + BATCH_SIZE, records.length), total: records.length });
     }
 
-    console.log(`[Sync:${this.serial}] Calls: ${totalInserted} inserted, ${totalSkipped} skipped`);
-    return { inserted: totalInserted, skipped: totalSkipped };
+    console.log(`[Sync:${this.label}] Calls: ${totalInserted} inserted, ${totalSkipped} skipped`);
+    return { inserted: totalInserted, skipped: totalSkipped, queryFailed: false };
   }
 
   /**
    * Sync all SMS records from the device
+   * @returns {Promise<{inserted:number,skipped:number,pdfCount:number,queryFailed:boolean}>}
    */
   async syncSms() {
-    const cmd = this.serial
-      ? `adb -s ${this.serial} shell "content query --uri content://sms --projection _id:date:type:address:body --sort 'date ASC'"`
-      : `adb shell "content query --uri content://sms --projection _id:date:type:address:body --sort 'date ASC'"`;
-
+    const serial = this._resolveSerial();
     this.emit('progress', { phase: 'sms', current: 0, total: 0 });
+    if (!serial) {
+      console.log(`[Sync:${this.label}] sms 阶段无可用通道，跳过（不发裸 adb）`);
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true };
+    }
+    const columns = this._canonicalColumns();
+
+    const cmd = this._contentQueryCommand(
+      serial,
+      'content://sms',
+      '_id:date:type:address:body',
+      "--sort 'date ASC'",
+    );
 
     const { success, output } = await this.runShellCommand(cmd);
-    if (!success || !output) {
-      console.log(`[Sync:${this.serial}] No SMS data or query failed`);
+    if (!success || !output || !output.trim()) {
+      console.log(`[Sync:${this.label}] SMS query failed or empty response`);
       this.emit('progress', { phase: 'sms', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0, pdfCount: 0 };
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true };
     }
 
-    const records = this.parseSmsLogs(output);
+    let records;
+    try {
+      records = this.parseSmsLogs(output, serial, columns);
+    } catch (e) {
+      console.error(`[Sync:${this.label}] SMS parse error:`, e.message);
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true };
+    }
     if (records.length === 0) {
       this.emit('progress', { phase: 'sms', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0, pdfCount: 0 };
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: false };
     }
 
     this.emit('progress', { phase: 'sms', current: 0, total: records.length });
@@ -195,52 +342,72 @@ class SyncManager extends EventEmitter {
       await this._sleep(100);
     }
 
-    console.log(`[Sync:${this.serial}] SMS: ${totalInserted} inserted, ${totalSkipped} skipped, ${totalPdfCount} PDFs`);
-    return { inserted: totalInserted, skipped: totalSkipped, pdfCount: totalPdfCount };
+    console.log(`[Sync:${this.label}] SMS: ${totalInserted} inserted, ${totalSkipped} skipped, ${totalPdfCount} PDFs`);
+    return { inserted: totalInserted, skipped: totalSkipped, pdfCount: totalPdfCount, queryFailed: false };
   }
 
   /**
    * Sync all MMS records from the device.
    * Phase 1: Batch fetch all MMS headers, batch insert.
    * Phase 2: For new MMS, fetch addr + parts + download attachments.
+   *
+   * 整个方法（含 Phase 2 与附件下载）**只用入口解析出的这一个 serial**（与
+   * 写入 device_id 同源），中途通道切换也不会把 header 与 addr 拆到两台机上。
+   * @returns {Promise<{inserted:number,skipped:number,queryFailed:boolean}>}
    */
   async syncMms() {
-    const cmd = this.serial
-      ? `adb -s ${this.serial} shell "content query --uri content://mms --projection _id:sub:date:msg_box --sort 'date ASC'"`
-      : `adb shell "content query --uri content://mms --projection _id:sub:date:msg_box --sort 'date ASC'"`;
-
+    const serial = this._resolveSerial();
     this.emit('progress', { phase: 'mms', current: 0, total: 0 });
+    if (!serial) {
+      console.log(`[Sync:${this.label}] mms 阶段无可用通道，跳过（不发裸 adb）`);
+      return { inserted: 0, skipped: 0, queryFailed: true };
+    }
+    const columns = this._canonicalColumns();
+
+    const cmd = this._contentQueryCommand(
+      serial,
+      'content://mms',
+      '_id:sub:date:msg_box',
+      "--sort 'date ASC'",
+    );
 
     const { success, output } = await this.runShellCommand(cmd);
-    if (!success || !output) {
-      console.log(`[Sync:${this.serial}] No MMS data or query failed`);
+    if (!success || !output || !output.trim()) {
+      console.log(`[Sync:${this.label}] MMS query failed or empty response`);
       this.emit('progress', { phase: 'mms', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0 };
+      return { inserted: 0, skipped: 0, queryFailed: true };
     }
 
     // Phase 1: Parse all headers and batch insert
-    const headers = this.parseMmsLogs(output);
+    let headers;
+    try {
+      headers = this.parseMmsLogs(output);
+    } catch (e) {
+      console.error(`[Sync:${this.label}] MMS parse error:`, e.message);
+      return { inserted: 0, skipped: 0, queryFailed: true };
+    }
     if (headers.length === 0) {
       this.emit('progress', { phase: 'mms', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0 };
+      return { inserted: 0, skipped: 0, queryFailed: false };
     }
 
     this.emit('progress', { phase: 'mms', current: 0, total: headers.length });
 
     // Build records from headers (direction/number/attachment_count filled later)
     const mmsRecords = headers.map(h => ({
+      ...(columns || {}),
       time: h.date || '',
       direction: '接收', // Will be updated after addr query
       number: '',        // Will be updated after addr query
       subject: h.subject || '',
       content: '',       // Will be updated after parts query
       attachment_count: 0, // Will be updated
-      device_id: this.serial,
+      device_id: serial,
       android_id: h.android_id || null,
     }));
 
     const batchResult = addMmsBatch(mmsRecords);
-    console.log(`[Sync:${this.serial}] MMS headers: ${batchResult.inserted} inserted, ${batchResult.skipped} skipped`);
+    console.log(`[Sync:${this.label}] MMS headers: ${batchResult.inserted} inserted, ${batchResult.skipped} skipped`);
 
     // Phase 2: For new MMS records, fetch full details (addr + parts + attachments)
     if (batchResult.newRecords && batchResult.newRecords.length > 0) {
@@ -250,9 +417,9 @@ class SyncManager extends EventEmitter {
 
         const { id: dbId, androidId } = batchResult.newRecords[i];
         try {
-          await this.fetchAndUpdateMmsDetails(dbId, androidId);
+          await this.fetchAndUpdateMmsDetails(dbId, androidId, serial);
         } catch (e) {
-          console.error(`[Sync:${this.serial}] Error fetching MMS details for id=${androidId}:`, e.message);
+          console.error(`[Sync:${this.label}] Error fetching MMS details for id=${androidId}:`, e.message);
         }
 
         this.emit('progress', { phase: 'mms', current: i + 1, total: totalNew, detailFetch: true });
@@ -262,16 +429,19 @@ class SyncManager extends EventEmitter {
     }
 
     this.emit('progress', { phase: 'mms', current: headers.length, total: headers.length });
-    return { inserted: batchResult.inserted, skipped: batchResult.skipped };
+    return { inserted: batchResult.inserted, skipped: batchResult.skipped, queryFailed: false };
   }
 
   /**
    * Fetch full MMS details (addr, parts, attachments) and update the DB record.
    * This mirrors the logic in DeviceMonitor.fetchAndSaveMmsLog but is adapted for sync.
+   * @param {string|null} [serial] 调用阶段（syncMms）解析并沿用的同一 serial；
+   *   缺省才在瞬间解析一次（单独调用时的兼容）。
    */
-  async fetchAndUpdateMmsDetails(dbId, mmsId) {
+  async fetchAndUpdateMmsDetails(dbId, mmsId, serial = this._resolveSerial()) {
+    const usedSerial = this._resolveSerialForPhase(serial);
     // Query address
-    const addrRes = await this.queryMmsAddr(mmsId);
+    const addrRes = await this.queryMmsAddr(mmsId, usedSerial);
     let number = '';
     let direction = '接收';
     if (addrRes.success) {
@@ -283,7 +453,7 @@ class SyncManager extends EventEmitter {
     }
 
     // Query parts
-    const partsRes = await this.queryMmsParts(mmsId);
+    const partsRes = await this.queryMmsParts(mmsId, usedSerial);
     let textContent = '';
     const attachments = [];
     if (partsRes.success) {
@@ -313,33 +483,45 @@ class SyncManager extends EventEmitter {
 
       // Download attachment
       try {
-        const fileInfo = await this.downloadMmsAttachment(att.partId, att.contentType, att.filename);
+        const fileInfo = await this.downloadMmsAttachment(att.partId, att.contentType, att.filename, usedSerial);
         if (fileInfo) {
           updateMmsAttachmentFilepath(attId, fileInfo.filepath, fileInfo.fileSize);
         }
       } catch (e) {
-        console.error(`[Sync:${this.serial}] MMS attachment download error:`, e.message);
+        console.error(`[Sync:${this.label}] MMS attachment download error:`, e.message);
       }
     }
   }
 
   /**
+   * 把显式传入的 serial 归一为可用值（空/空白 ⇒ null，宁可不发也绝不裸 adb）。
+   */
+  _resolveSerialForPhase(serial) {
+    if (serial === null || serial === undefined) return null;
+    const text = String(serial).trim();
+    return text === '' ? null : text;
+  }
+
+  /**
    * Query MMS address
    */
-  async queryMmsAddr(mmsId) {
-    const cmd = this.serial
-      ? `adb -s ${this.serial} shell "content query --uri content://mms/${mmsId}/addr"`
-      : `adb shell "content query --uri content://mms/${mmsId}/addr"`;
+  async queryMmsAddr(mmsId, serial = this._resolveSerial()) {
+    const cmd = this._contentQueryCommand(this._resolveSerialForPhase(serial), `content://mms/${mmsId}/addr`, '');
+    if (!cmd) return { success: false, output: '' };
     return await this.runShellCommand(cmd);
   }
 
   /**
    * Query MMS parts
    */
-  async queryMmsParts(mmsId) {
-    const cmd = this.serial
-      ? `adb -s ${this.serial} shell "content query --uri content://mms/part --projection _id:mid:ct:text:_data:fn --where 'mid=${mmsId}'"`
-      : `adb shell "content query --uri content://mms/part --projection _id:mid:ct:text:_data:fn --where 'mid=${mmsId}'"`;
+  async queryMmsParts(mmsId, serial = this._resolveSerial()) {
+    const cmd = this._contentQueryCommand(
+      this._resolveSerialForPhase(serial),
+      'content://mms/part',
+      '_id:mid:ct:text:_data:fn',
+      `--where 'mid=${mmsId}'`,
+    );
+    if (!cmd) return { success: false, output: '' };
     return await this.runShellCommand(cmd);
   }
 
@@ -413,8 +595,15 @@ class SyncManager extends EventEmitter {
 
   /**
    * Download an MMS attachment
+   * @param {string|null} [serial] 与本次采集阶段同源的 serial（syncMms 透传）；
+   *   缺省才在瞬间解析一次。null ⇒ 直接跳过，**不发不带 -s 的裸 adb**。
    */
-  async downloadMmsAttachment(partId, contentType, filename) {
+  async downloadMmsAttachment(partId, contentType, filename, serial = this._resolveSerial()) {
+    const usedSerial = this._resolveSerialForPhase(serial);
+    if (!usedSerial) {
+      console.log(`[Sync:${this.label}] 无可用通道，跳过彩信附件 ${partId} 下载`);
+      return null;
+    }
     const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_') || `part_${partId}`;
     const ext = this._extFromMime(contentType);
     const fileName = `${partId}_${safeName}${ext}`;
@@ -427,19 +616,19 @@ class SyncManager extends EventEmitter {
 
     try {
       // Use binary-safe exec-out to avoid UTF-8 encoding corruption
-      const { success, data } = await runAdbExecOut(this.serial, [
+      const { success, data } = await runAdbExecOut(usedSerial, [
         'content', 'read', '--uri', `content://mms/part/${partId}`,
       ]);
       if (!success || !data || data.length < 50) {
-        console.log(`[Sync:${this.serial}] MMS attachment ${partId}: empty or failed, skipped`);
+        console.log(`[Sync:${this.label}] MMS attachment ${partId}: empty or failed, skipped`);
         return null;
       }
       fs.writeFileSync(destPath, data);
       const stats = fs.statSync(destPath);
-      console.log(`[Sync:${this.serial}] MMS attachment saved: ${destPath} (${stats.size} bytes)`);
+      console.log(`[Sync:${this.label}] MMS attachment saved: ${destPath} (${stats.size} bytes)`);
       return { filepath: destPath, fileSize: stats.size };
     } catch (e) {
-      console.error(`[Sync:${this.serial}] Download MMS attachment ${partId} failed:`, e.message);
+      console.error(`[Sync:${this.label}] Download MMS attachment ${partId} failed:`, e.message);
       return null;
     }
   }
@@ -481,10 +670,10 @@ class SyncManager extends EventEmitter {
 
     const caseNumber = extractCaseNumber(smsContent);
     if (caseNumber) {
-      console.log(`[Sync:${this.serial}] Case number detected: ${caseNumber}`);
+      console.log(`[Sync:${this.label}] Case number detected: ${caseNumber}`);
     }
 
-    console.log(`[Sync:${this.serial}] Checking for court PDF links in SMS #${smsId}...`);
+    console.log(`[Sync:${this.label}] Checking for court PDF links in SMS #${smsId}...`);
 
     try {
       const downloadedFiles = await checkAndProcessCourtLinks(smsContent, downloadDir, caseNumber, smsId);
@@ -505,10 +694,10 @@ class SyncManager extends EventEmitter {
         });
       }
 
-      console.log(`[Sync:${this.serial}] Downloaded ${downloadedFiles.length} court PDF(s) for SMS #${smsId}`);
+      console.log(`[Sync:${this.label}] Downloaded ${downloadedFiles.length} court PDF(s) for SMS #${smsId}`);
       return downloadedFiles.length;
     } catch (e) {
-      console.error(`[Sync:${this.serial}] Court PDF processing error:`, e.message);
+      console.error(`[Sync:${this.label}] Court PDF processing error:`, e.message);
       return 0;
     }
   }
@@ -517,9 +706,15 @@ class SyncManager extends EventEmitter {
 
   /**
    * Parse ALL call log rows from content query output.
-   * Returns array of call record objects.
+   * @param {string} output
+   * @param {string|null} serial 本阶段解析出的 transport serial（写进 device_id 旧列，
+   *   与查询命令同源；绝不再用构造期 this.serial——通道切换后那是死通道）。
+   * @param {{physical_device_id:string,identity_epoch:number}|null} [canonical]
+   *   canonical 两列（T5c-1：batch 走 idx_calls_phys_dedup 跨 transport 折叠）；
+   *   legacy 传 null ⇒ 行内不带这两列，database.js 走旧逻辑。
+   * @returns {Array<object>} 记录对象
    */
-  parseCallLogs(output) {
+  parseCallLogs(output, serial = this._resolveSerial(), canonical = this._canonicalColumns()) {
     if (!output) return [];
     const records = [];
 
@@ -567,11 +762,12 @@ class SyncManager extends EventEmitter {
       }
 
       records.push({
+        ...(canonical || {}),
         time: formattedTime || new Date().toISOString(),
         direction,
         number: logData.number || '未知',
         duration: formattedDuration,
-        device_id: this.serial,
+        device_id: serial,
         recording_file: null,
         android_id: logData._id || null,
       });
@@ -582,9 +778,9 @@ class SyncManager extends EventEmitter {
 
   /**
    * Parse ALL SMS rows from content query output.
-   * Returns array of SMS record objects.
+   * serial / canonical 含义同 parseCallLogs（同源写入）。
    */
-  parseSmsLogs(output) {
+  parseSmsLogs(output, serial = this._resolveSerial(), canonical = this._canonicalColumns()) {
     if (!output) return [];
     const records = [];
 
@@ -618,11 +814,12 @@ class SyncManager extends EventEmitter {
         const direction = typeMap[logData.type] || `其他(${logData.type})`;
 
         records.push({
+          ...(canonical || {}),
           time: formattedTime || new Date().toISOString(),
           direction,
           number: logData.number || '未知',
           content: logData.body || '',
-          device_id: this.serial,
+          device_id: serial,
           android_id: logData._id || null,
         });
       } else {
@@ -647,11 +844,12 @@ class SyncManager extends EventEmitter {
           const direction = typeMap[data.type] || `其他(${data.type})`;
 
           records.push({
+            ...(canonical || {}),
             time: formattedTime || new Date().toISOString(),
             direction,
             number: data.address || '未知',
             content: data.body || '',
-            device_id: this.serial,
+            device_id: serial,
             android_id: data._id || null,
           });
         }
@@ -664,6 +862,7 @@ class SyncManager extends EventEmitter {
   /**
    * Parse ALL MMS header rows from content query output.
    * Returns array of { android_id, date, subject, msg_box } objects.
+   * （canonical / serial 在 syncMms 的记象构造处盖上，本函数保持纯解析）
    */
   parseMmsLogs(output) {
     if (!output) return [];

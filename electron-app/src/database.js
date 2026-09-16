@@ -8,6 +8,10 @@ import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
 import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash } from './db/documentService';
 // 通话录音（2026-09-11）：call_recordings 的 DDL 单一事实源在 src/db/schema.ts，此处只做幂等执行。
 import { ensureCallRecordingSchema } from './db/callRecordingService';
+// 设备身份归一 T5b1：写入路径 canonical 两列与内容级孪生判定的纯函数事实源
+// （零 IO，.js 直接 import .ts，esbuild 编译）。规则口径见
+// src/deviceIdentity/writeCanonical.ts 与任务书 T5b1。
+import { withCanonical, dedupeKey, sameBusinessRow } from './deviceIdentity/writeCanonical';
 
 // Case number pattern (案号), e.g. （2026）云2504民初1928号
 // Used to derive case_number from file paths / document names
@@ -257,16 +261,10 @@ function initDb() {
     console.log(`[DB] Backfilled case_number for ${backfillDocs.length} court document(s)`);
   }
 
-  // Unique indexes for android_id + device_id dedup
-  db.exec(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_calls_android_id ON calls(android_id, device_id)
-  `);
-  db.exec(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_sms_android_id ON sms(android_id, device_id)
-  `);
-  db.exec(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_mms_android_id ON mms(android_id, device_id)
-  `);
+  // Unique indexes for android_id + device_id dedup（旧写入路径专用）。
+  // T5b1（决策 E）：这三个旧索引在下方 T5a 列就位后被 DROP 并就地重建为
+  // “只管 legacy 行”的部分唯一索引（索引名保持不变），故此处不再创建——
+  // 旧库升级与全新建库统一走下方迁移块。
 
   // ==========================================================================
   // 2026-09 文书卷宗能力迁移（幂等，与 src/db/schema.ts 等价；详见
@@ -345,6 +343,223 @@ function initDb() {
   //    也不让录音功能静默半失效（表不存在时所有查询都会报错）。
   ensureCallRecordingSchema(db);
 
+  // ==========================================================================
+  // 2026-09-14 物理设备身份归一（T2，依据设计方案 §4.1/§4.2/§9）：
+  // devices 物理设备 / device_transports 通道 / device_sync_state 同步水位。
+  // 只追加新表，不删改任何旧表旧列旧索引（device_names、sync_completed_*
+  // 旧 KV 保留一个发布周期只读）。数据访问全部走
+  // src/deviceIdentity/deviceRepository.ts，本文件只放 DDL。
+  // ==========================================================================
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS devices (
+      canonical_id      TEXT PRIMARY KEY,
+      display_name      TEXT,
+      own_number        TEXT,
+      identity_source   TEXT,
+      confidence        TEXT,
+      fingerprint_json  TEXT,
+      identity_epoch    INTEGER NOT NULL DEFAULT 0,
+      route_preference  TEXT NOT NULL DEFAULT 'usb-first',
+      created_at        TEXT,
+      updated_at        TEXT,
+      last_seen_at      TEXT
+    )
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_transports (
+      transport_serial  TEXT PRIMARY KEY,
+      canonical_id      TEXT NOT NULL,
+      kind              TEXT,
+      endpoint          TEXT,
+      state             TEXT,
+      first_seen_at     TEXT,
+      last_seen_at      TEXT
+    )
+  `);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_device_transports_canonical
+      ON device_transports(canonical_id)
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_sync_state (
+      canonical_id      TEXT NOT NULL,
+      data_type         TEXT NOT NULL,
+      last_android_id   INTEGER,
+      last_tick_at      TEXT,
+      completed_at      TEXT,
+      PRIMARY KEY (canonical_id, data_type)
+    )
+  `);
+
+  // ==========================================================================
+  // 2026-09-16 T11-A：mDNS FQDN 尾点存量清理（真机 SM-G9880 实证：部分 adb 把
+  // 无线 transport 列成 `adb-…_adb-tls-connect._tcp.` 带 DNS 根点形态，曾被
+  // 持久化成 unknown 通道行且与无尾点同名服务字符串不等，同址合并失效）。
+  // 解析层归一见 src/deviceIdentity/identity.ts normalizeTransportSerial（唯一
+  // 出处）；这里只清存量脏行。幂等迁移：库干净时三条语句命中 0 行，可反复执行；
+  // 不删表不重定义。transport_serial 是主键，顺序保证 UPDATE 不撞约束：
+  //  1) 剥点后同名行已存在 → DELETE 尾点行（保留规范名行）；
+  //  2) 否则 UPDATE 原地剥掉末尾一个根点；
+  //  3) 尾点存续期间 kind 被记成 unknown/NULL 的规范 connect 名行补正为
+  //     wifi-mdns（upsertTransport 冲突时不改 kind，不补 UI 仍显示"未知通道"）。
+  // LIKE 里 `_` 是通配符，用 ESCAPE '!' 逐字面化，绝不误伤别的形态。
+  // ==========================================================================
+  {
+    const dottedConnect = '%.!_adb-tls-connect.!_tcp.';
+    const dottedPairing = '%.!_adb-tls-pairing.!_tcp.';
+    const isDottedRootForm =
+      `(transport_serial LIKE '${dottedConnect}' ESCAPE '!' OR transport_serial LIKE '${dottedPairing}' ESCAPE '!')`;
+    const t11a = db.transaction(() => {
+      // 子查询里必须显式限定外层 device_transports.transport_serial：
+      // 裸列名会优先解析到子查询自身（别名 keep），条件恒假，删除永不生效。
+      db.prepare(
+        `DELETE FROM device_transports
+         WHERE ${isDottedRootForm}
+           AND EXISTS (
+             SELECT 1 FROM device_transports keep
+             WHERE keep.transport_serial = substr(
+               device_transports.transport_serial,
+               1, length(device_transports.transport_serial) - 1
+             )
+           )`
+      ).run();
+      db.prepare(
+        `UPDATE device_transports
+         SET transport_serial = substr(transport_serial, 1, length(transport_serial) - 1)
+         WHERE ${isDottedRootForm}`
+      ).run();
+      db.prepare(
+        `UPDATE device_transports
+         SET kind = 'wifi-mdns'
+         WHERE (kind IS NULL OR kind = 'unknown')
+           AND transport_serial LIKE 'adb-%.!_adb-tls-connect.!_tcp' ESCAPE '!'`
+      ).run();
+    });
+    t11a();
+  }
+
+  // ==========================================================================
+  // 2026-09-16 T11-B1：device_names 存量名字种子回填 devices.display_name
+  //（用户拍板：别名唯一真源 = devices.display_name，默认兜底 = 型号名；
+  // 旧表保留只读 + 旧 setDeviceName 双写过渡，读侧统一 T9 收敛）。
+  // 关联路径：device_names.serial → device_transports.transport_serial →
+  // canonical_id → devices。幂等守卫：仅 display_name IS NULL 才回填，
+  // 绝不覆盖用户已显式设置的别名；纯空白名不算名。不删旧表不改旧表结构。
+  // ⚠ 边界（T11-R1）：本迁移每次启动都跑 ⇒“恢复默认”（清空 display_name）必须
+  // 走 `device:setDisplayName` IPC——它成功后同步删除该 canonical 名下的
+  // device_names 旧行才不回灌。直接调 deviceRepository.setDisplayName(null)
+  // 只清列、不清旧表，旧别名会在下次启动复活（后来者勿绕开 IPC）。
+  // ==========================================================================
+  {
+    const t11b1 = db.transaction(() => {
+      db.prepare(
+        `UPDATE devices
+         SET display_name = (
+           SELECT TRIM(dn.display_name)
+           FROM device_names dn
+           JOIN device_transports dt ON dt.transport_serial = dn.serial
+           WHERE dt.canonical_id = devices.canonical_id
+             AND dn.display_name IS NOT NULL AND TRIM(dn.display_name) <> ''
+           LIMIT 1
+         ),
+         updated_at = ?
+         WHERE display_name IS NULL
+           AND EXISTS (
+             SELECT 1 FROM device_names dn
+             JOIN device_transports dt ON dt.transport_serial = dn.serial
+             WHERE dt.canonical_id = devices.canonical_id
+               AND dn.display_name IS NOT NULL AND TRIM(dn.display_name) <> ''
+           )`
+      ).run(new Date().toISOString());
+    });
+    t11b1();
+  }
+
+  // ==========================================================================
+  // 2026-09-15 物理设备身份归一 T5a（任务书 T5 / 设计方案 §4.2 / P2 架构拍板）：
+  // 业务表加列 + 部分唯一索引。只追加 schema，本轮**不**改任何写入路径
+  // （deviceMonitor/syncManager/database 的 add* 函数仍写旧列，新列靠
+  // DEFAULT 0/NULL 兜底）。
+  //   - calls/sms/mms 冗余 physical_device_id + identity_epoch：去重键
+  //     (physical_device_id, identity_epoch, android_id) 自包含、免 join；
+  //     恢复出厂后安卓 _id 从 1 重来，epoch 隔离不撞历史行。
+  //   - call_recordings 只加 physical_device_id（不加 epoch）：录音行经
+  //     call_id 关联话单，纪元隔离在话单侧一处完成；其列定义放在 DDL
+  //     单一事实源 src/db/schema.ts 的 CALL_RECORDINGS_ADD_COLUMNS，
+  //     由 ensureCallRecordingSchema(db)（上方已调用）幂等执行。
+  //   - sms_forward_rules 加 canonical_id（T6 才接线，device_serial 保留）。
+  // 旧索引 idx_{calls,sms,mms}_android_id：T5b1（主代理决策 E，对 D4 的受控修订）
+  // 由全表唯一索引就地收窄为“只管 legacy 行”的部分唯一索引，索引名保持不变。
+  // ==========================================================================
+
+  // SQLite 无 ADD COLUMN IF NOT EXISTS：逐条 ALTER + 只吞 duplicate
+  // （沿用 court_documents / CALL_RECORDINGS_ADD_COLUMNS 模式；
+  // SQLITE_BUSY/磁盘满等真错误必须冒出来，不允许静默半迁移）。
+  const T5A_ADD_COLUMNS = [
+    'ALTER TABLE calls ADD COLUMN physical_device_id TEXT',
+    'ALTER TABLE calls ADD COLUMN identity_epoch INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE sms ADD COLUMN physical_device_id TEXT',
+    'ALTER TABLE sms ADD COLUMN identity_epoch INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE mms ADD COLUMN physical_device_id TEXT',
+    'ALTER TABLE mms ADD COLUMN identity_epoch INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE sms_forward_rules ADD COLUMN canonical_id TEXT',
+  ];
+  for (const sql of T5A_ADD_COLUMNS) {
+    try {
+      db.exec(sql);
+    } catch (e) {
+      if (!/duplicate column name|already exists/i.test(e.message || '')) throw e;
+    }
+  }
+
+  // T5b1 决策 E：旧唯一索引 (android_id, device_id) 会拦截恢复出厂场景
+  // （同 device_id、同 android_id、epoch 0 vs 1 的两行 canonical）。DROP 后
+  // 用原名重建为部分唯一索引——保护面收窄到 physical_device_id IS NULL 的
+  // legacy 写入路径；canonical 行只受下方 idx_<t>_phys_dedup 约束。
+  // 必须放在 T5A_ADD_COLUMNS 之后（WHERE 引用 physical_device_id）；
+  // DROP + CREATE 对全新建库同样幂等（IF EXISTS / IF NOT EXISTS）。
+  const T5B1_LEGACY_INDEXES = [
+    ['idx_calls_android_id', 'calls'],
+    ['idx_sms_android_id', 'sms'],
+    ['idx_mms_android_id', 'mms'],
+  ];
+  const indexSqlStmt = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type='index' AND name = ?"
+  );
+  for (const [indexName, table] of T5B1_LEGACY_INDEXES) {
+    // 只在“索引不存在”或“仍是 D4 全表旧形态”时重建；已是部分索引则跳过，
+    // 避免每次启动全表重建（生产库 calls/sms 各近两千行，且徒增 WAL 抖动）。
+    const existing = indexSqlStmt.get(indexName);
+    const existingSql = existing && existing.sql ? existing.sql : '';
+    if (/physical_device_id IS NULL/i.test(existingSql)) continue;
+    db.exec(`DROP INDEX IF EXISTS ${indexName}`);
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS ${indexName} ON ${table}(android_id, device_id)
+      WHERE android_id IS NOT NULL AND physical_device_id IS NULL
+    `);
+  }
+
+  // 部分唯一索引：只约束“已归一 + 有安卓侧 _id”的行。
+  //  WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL 保证：
+  //   - 老数据 / 尚未拿到映射的裸写行（两列皆空）完全不进索引，升级零撞键；
+  //   - 不同 physical_device_id 各自独立 _id 空间（两台机同 _id 不冲突）；
+  //   - 同机 epoch 0 vs 1（恢复出厂）互不冲突。
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_calls_phys_dedup
+      ON calls(physical_device_id, identity_epoch, android_id)
+      WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL
+  `);
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_sms_phys_dedup
+      ON sms(physical_device_id, identity_epoch, android_id)
+      WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL
+  `);
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mms_phys_dedup
+      ON mms(physical_device_id, identity_epoch, android_id)
+      WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL
+  `);
+
   // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
   // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。
   db.close();
@@ -404,6 +619,98 @@ function getDb() {
   return db;
 }
 
+// ============================================================================
+// T5b1：canonical 写入去重（calls/sms/mms 六个 add* 函数的唯一事实源）。
+// 兼容契约：调用方（deviceMonitor/syncManager，T5b2 才改）不传
+// physical_device_id 时，六个函数走**完全旧逻辑**（旧 (android_id,device_id)
+// 索引 + 旧 device_id 内容 fallback），新两列分别落 NULL / DEFAULT 0。
+// ============================================================================
+
+/**
+ * android_id 入库/查重绑定的唯一口径（T5c-1 深评 P1-3）：与
+ * writeCanonical.dedupeKey 完全同判据——null/undefined/空串/纯空白 → NULL
+ * （视为取不到 _id），否则一律 String(v)（数字 0 是合法 _id，'0' 不被吞）。
+ * 旧写法 `android_id || null` 会把数字 0 吞成 NULL，与 dedupeKey 按 '0' 查
+ * 活行的口径分叉 ⇒ findCanonicalLiveRow 查不到、插入落 NULL、脱离
+ * idx_*_phys_dedup 折叠约束，重复静默累积。
+ * @param {unknown} v
+ * @returns {string | null}
+ */
+function normalizeAndroidId(v) {
+  if (v === null || v === undefined) return null;
+  const s = String(v);
+  return s.trim() === '' ? null : s;
+}
+
+/**
+ * 从一行待入库数据提取 canonical 两列并做 fail-closed 校验。
+ * @returns {{ canonicalId: string, epoch: number } | null}
+ *   null = 未归一（旧调用），调用方必须走旧逻辑；
+ *   非 null = 已归一；physical_device_id 给了但不是 android:/anon: 合法形态
+ *   （或 epoch 不是非负整数）→ withCanonical 直接抛 TypeError，禁止静默落脏键。
+ * 注意：只有 physical_device_id 真的给了值才认；null/undefined/空串/纯空白
+ * 一律视为旧调用（identity_epoch 单独给了也不算归一——两列必须成对出现）。
+ */
+function resolveCanonicalRow(row) {
+  const physical = row && row.physical_device_id;
+  if (physical === null || physical === undefined || String(physical).trim() === '') {
+    return null;
+  }
+  // withCanonical 不可变、自带 isCanonicalId 与 epoch 校验；不消费其返回值，
+  // 仅复用唯一校验口径（避免 database.js 再抄一份正则）。
+  withCanonical({}, String(physical), row.identity_epoch == null ? 0 : row.identity_epoch);
+  return {
+    canonicalId: String(physical),
+    epoch: row.identity_epoch == null ? 0 : row.identity_epoch,
+  };
+}
+
+/** 各表插入前的字段规整（与旧 add* 内联的 || 兜底保持逐字一致） */
+function canonicalContentFields(kind, row) {
+  if (kind === 'calls') {
+    return {
+      time: row.time, direction: row.direction, number: row.number,
+    };
+  }
+  if (kind === 'sms') {
+    return {
+      time: row.time, direction: row.direction, number: row.number, content: row.content,
+    };
+  }
+  return {
+    time: row.time || '', direction: row.direction || '未知', number: row.number || '',
+    subject: row.subject || '', content: row.content || '',
+  };
+}
+
+/**
+ * canonical 路径的活行判定（仅在 physical_device_id 已归一时使用）：
+ *  1) 有安卓侧 _id → 查新部分唯一索引同源键
+ *     (physical_device_id, identity_epoch, android_id)，跨 transport 折叠；
+ *  2) 取不到 _id（老版本/通知栏降级）→ 按同 physical_device_id + 同时间窗口
+ *     捞出候选，再用 sameBusinessRow 做内容级判定（口径唯一事实源在
+ *     writeCanonical.ts，calls: time+number+direction；
+ *     sms: time+number+content+direction；mms: time+number+subject+content）。
+ * @returns {Record<string, unknown> | null} 命中的活行（含 id / recording_file）
+ */
+function findCanonicalLiveRow(db, kind, row, canonical) {
+  const table = kind; // 'calls' | 'sms' | 'mms'，表名硬编码不可注入
+  const androidKey = dedupeKey(canonical.canonicalId, canonical.epoch, row.android_id);
+  if (androidKey) {
+    return db.prepare(
+      `SELECT * FROM ${table}
+       WHERE physical_device_id = ? AND identity_epoch = ? AND android_id = ?
+       LIMIT 1`
+    ).get(androidKey.canonicalId, androidKey.epoch, androidKey.androidId) || null;
+  }
+  const content = canonicalContentFields(kind, row);
+  const candidates = db.prepare(
+    `SELECT * FROM ${table}
+     WHERE physical_device_id = ? AND time IS ? AND number IS ?`
+  ).all(canonical.canonicalId, content.time, content.number);
+  return candidates.find((cand) => sameBusinessRow(kind, content, cand)) || null;
+}
+
 /**
  * Settings operations
  */
@@ -440,48 +747,81 @@ function getAllSettings() {
  */
 function addCall(callData) {
   const db = getDb();
+  try {
+    const canonical = resolveCanonicalRow(callData);
 
-  // Dedup: prefer android_id + device_id unique index
-  if (callData.android_id) {
-    const byAndroid = db.prepare(
-      'SELECT id, recording_file FROM calls WHERE android_id = ? AND device_id = ?'
-    ).get(callData.android_id, callData.device_id);
-    if (byAndroid) {
-      if (!byAndroid.recording_file && callData.recording_file) {
-        db.prepare('UPDATE calls SET recording_file = ? WHERE id = ?').run(callData.recording_file, byAndroid.id);
+    if (canonical) {
+      // T5b1 canonical 路径：按物理设备去重（跨 transport），device_id 旧列照写溯源。
+      const live = findCanonicalLiveRow(db, 'calls', callData, canonical);
+      if (live) {
+        // recording_file 回填语义保留：活行无文件而新数据带文件时 UPDATE 活行。
+        if (!live.recording_file && callData.recording_file) {
+          db.prepare('UPDATE calls SET recording_file = ? WHERE id = ?')
+            .run(callData.recording_file, live.id);
+        }
+        return { id: live.id, isNew: false };
       }
-      db.close();
-      return { id: byAndroid.id, isNew: false };
-    }
-  }
 
-  // Fallback dedup: same time + number + device_id
-  const existing = db.prepare(
-    'SELECT id, recording_file FROM calls WHERE time = ? AND number = ? AND device_id = ?'
-  ).get(callData.time, callData.number, callData.device_id);
-  if (existing) {
-    if (!existing.recording_file && callData.recording_file) {
-      db.prepare('UPDATE calls SET recording_file = ? WHERE id = ?').run(callData.recording_file, existing.id);
+      const result = db.prepare(`
+        INSERT INTO calls (time, direction, number, duration, device_id, recording_file, android_id,
+                           physical_device_id, identity_epoch)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        callData.time,
+        callData.direction,
+        callData.number,
+        callData.duration,
+        callData.device_id,
+        callData.recording_file || null,
+        normalizeAndroidId(callData.android_id),
+        canonical.canonicalId,
+        canonical.epoch
+      );
+      return { id: result.lastInsertRowid, isNew: true };
     }
+
+    // Dedup: prefer android_id + device_id unique index
+    const androidId = normalizeAndroidId(callData.android_id);
+    if (androidId) {
+      const byAndroid = db.prepare(
+        'SELECT id, recording_file FROM calls WHERE android_id = ? AND device_id = ?'
+      ).get(androidId, callData.device_id);
+      if (byAndroid) {
+        if (!byAndroid.recording_file && callData.recording_file) {
+          db.prepare('UPDATE calls SET recording_file = ? WHERE id = ?').run(callData.recording_file, byAndroid.id);
+        }
+        return { id: byAndroid.id, isNew: false };
+      }
+    }
+
+    // Fallback dedup: same time + number + device_id
+    const existing = db.prepare(
+      'SELECT id, recording_file FROM calls WHERE time = ? AND number = ? AND device_id = ?'
+    ).get(callData.time, callData.number, callData.device_id);
+    if (existing) {
+      if (!existing.recording_file && callData.recording_file) {
+        db.prepare('UPDATE calls SET recording_file = ? WHERE id = ?').run(callData.recording_file, existing.id);
+      }
+      return { id: existing.id, isNew: false };
+    }
+
+    const stmt = db.prepare(`
+      INSERT INTO calls (time, direction, number, duration, device_id, recording_file, android_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    const result = stmt.run(
+      callData.time,
+      callData.direction,
+      callData.number,
+      callData.duration,
+      callData.device_id,
+      callData.recording_file || null,
+      androidId
+    );
+    return { id: result.lastInsertRowid, isNew: true };
+  } finally {
     db.close();
-    return { id: existing.id, isNew: false };
   }
-
-  const stmt = db.prepare(`
-    INSERT INTO calls (time, direction, number, duration, device_id, recording_file, android_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
-  const result = stmt.run(
-    callData.time,
-    callData.direction,
-    callData.number,
-    callData.duration,
-    callData.device_id,
-    callData.recording_file || null,
-    callData.android_id || null
-  );
-  db.close();
-  return { id: result.lastInsertRowid, isNew: true };
 }
 
 function getCalls(limit = 100, offset = 0) {
@@ -528,41 +868,68 @@ function updateCallRecordingFile(callId, recordingFile) {
  */
 function addSms(smsData) {
   const db = getDb();
+  try {
+    const canonical = resolveCanonicalRow(smsData);
 
-  // Dedup: prefer android_id + device_id unique index
-  if (smsData.android_id) {
-    const byAndroid = db.prepare(
-      'SELECT id FROM sms WHERE android_id = ? AND device_id = ?'
-    ).get(smsData.android_id, smsData.device_id);
-    if (byAndroid) {
-      db.close();
-      return { id: byAndroid.id, isNew: false };
+    if (canonical) {
+      // T5b1 canonical 路径：同物理设备跨 transport 只活一行。
+      const live = findCanonicalLiveRow(db, 'sms', smsData, canonical);
+      if (live) {
+        return { id: live.id, isNew: false };
+      }
+
+      const result = db.prepare(`
+        INSERT INTO sms (time, direction, number, content, device_id, android_id,
+                         physical_device_id, identity_epoch)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        smsData.time,
+        smsData.direction,
+        smsData.number,
+        smsData.content,
+        smsData.device_id,
+        normalizeAndroidId(smsData.android_id),
+        canonical.canonicalId,
+        canonical.epoch
+      );
+      return { id: result.lastInsertRowid, isNew: true };
     }
-  }
 
-  // Fallback dedup: same time + number + content + device_id
-  const existing = db.prepare(
-    'SELECT id FROM sms WHERE time = ? AND number = ? AND content = ? AND device_id = ?'
-  ).get(smsData.time, smsData.number, smsData.content, smsData.device_id);
-  if (existing) {
+    // Dedup: prefer android_id + device_id unique index
+    const androidId = normalizeAndroidId(smsData.android_id);
+    if (androidId) {
+      const byAndroid = db.prepare(
+        'SELECT id FROM sms WHERE android_id = ? AND device_id = ?'
+      ).get(androidId, smsData.device_id);
+      if (byAndroid) {
+        return { id: byAndroid.id, isNew: false };
+      }
+    }
+
+    // Fallback dedup: same time + number + content + device_id
+    const existing = db.prepare(
+      'SELECT id FROM sms WHERE time = ? AND number = ? AND content = ? AND device_id = ?'
+    ).get(smsData.time, smsData.number, smsData.content, smsData.device_id);
+    if (existing) {
+      return { id: existing.id, isNew: false };
+    }
+
+    const stmt = db.prepare(`
+      INSERT INTO sms (time, direction, number, content, device_id, android_id)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    const result = stmt.run(
+      smsData.time,
+      smsData.direction,
+      smsData.number,
+      smsData.content,
+      smsData.device_id,
+      androidId
+    );
+    return { id: result.lastInsertRowid, isNew: true };
+  } finally {
     db.close();
-    return { id: existing.id, isNew: false };
   }
-
-  const stmt = db.prepare(`
-    INSERT INTO sms (time, direction, number, content, device_id, android_id)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
-  const result = stmt.run(
-    smsData.time,
-    smsData.direction,
-    smsData.number,
-    smsData.content,
-    smsData.device_id,
-    smsData.android_id || null
-  );
-  db.close();
-  return { id: result.lastInsertRowid, isNew: true };
 }
 
 function getSms(limit = 100, offset = 0) {
@@ -677,43 +1044,74 @@ function getSmsByDevice(deviceId, limit = 100) {
  */
 function addMms(mmsData) {
   const db = getDb();
+  try {
+    const canonical = resolveCanonicalRow(mmsData);
 
-  // Dedup: prefer android_id + device_id unique index
-  if (mmsData.android_id) {
-    const byAndroid = db.prepare(
-      'SELECT id FROM mms WHERE android_id = ? AND device_id = ?'
-    ).get(mmsData.android_id, mmsData.device_id || '');
-    if (byAndroid) {
-      db.close();
-      return { id: byAndroid.id, isNew: false };
+    if (canonical) {
+      // T5b1 canonical 路径：同物理设备跨 transport 只活一行。
+      // android_id 统一走 normalizeAndroidId 口径（P1-3 修复：数字 0 是合法
+      // _id，与 findCanonicalLiveRow 内部 dedupeKey 的 '0' 判定不再分叉）。
+      const live = findCanonicalLiveRow(db, 'mms', mmsData, canonical);
+      if (live) {
+        return { id: live.id, isNew: false };
+      }
+
+      const result = db.prepare(`
+        INSERT INTO mms (time, direction, number, subject, content, attachment_count, device_id, android_id,
+                         physical_device_id, identity_epoch)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        mmsData.time || '',
+        mmsData.direction || '未知',
+        mmsData.number || '',
+        mmsData.subject || '',
+        mmsData.content || '',
+        mmsData.attachment_count || 0,
+        mmsData.device_id || '',
+        normalizeAndroidId(mmsData.android_id),
+        canonical.canonicalId,
+        canonical.epoch
+      );
+      return { id: result.lastInsertRowid, isNew: true };
     }
-  }
 
-  // Fallback dedup: same time + number + subject + device_id
-  const existing = db.prepare(
-    "SELECT id FROM mms WHERE time = ? AND number = ? AND COALESCE(subject, '') = ? AND device_id = ?"
-  ).get(mmsData.time || '', mmsData.number || '', mmsData.subject || '', mmsData.device_id || '');
-  if (existing) {
+    // Dedup: prefer android_id + device_id unique index
+    const androidId = normalizeAndroidId(mmsData.android_id);
+    if (androidId) {
+      const byAndroid = db.prepare(
+        'SELECT id FROM mms WHERE android_id = ? AND device_id = ?'
+      ).get(androidId, mmsData.device_id || '');
+      if (byAndroid) {
+        return { id: byAndroid.id, isNew: false };
+      }
+    }
+
+    // Fallback dedup: same time + number + subject + device_id
+    const existing = db.prepare(
+      "SELECT id FROM mms WHERE time = ? AND number = ? AND COALESCE(subject, '') = ? AND device_id = ?"
+    ).get(mmsData.time || '', mmsData.number || '', mmsData.subject || '', mmsData.device_id || '');
+    if (existing) {
+      return { id: existing.id, isNew: false };
+    }
+
+    const stmt = db.prepare(`
+      INSERT INTO mms (time, direction, number, subject, content, attachment_count, device_id, android_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const result = stmt.run(
+      mmsData.time || '',
+      mmsData.direction || '未知',
+      mmsData.number || '',
+      mmsData.subject || '',
+      mmsData.content || '',
+      mmsData.attachment_count || 0,
+      mmsData.device_id || '',
+      androidId
+    );
+    return { id: result.lastInsertRowid, isNew: true };
+  } finally {
     db.close();
-    return { id: existing.id, isNew: false };
   }
-
-  const stmt = db.prepare(`
-    INSERT INTO mms (time, direction, number, subject, content, attachment_count, device_id, android_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const result = stmt.run(
-    mmsData.time || '',
-    mmsData.direction || '未知',
-    mmsData.number || '',
-    mmsData.subject || '',
-    mmsData.content || '',
-    mmsData.attachment_count || 0,
-    mmsData.device_id || '',
-    mmsData.android_id || null
-  );
-  db.close();
-  return { id: result.lastInsertRowid, isNew: true };
 }
 
 function getMms(limit = 100, offset = 0) {
@@ -1496,34 +1894,44 @@ function addCallsBatch(callsArray) {
   const db = getDb();
   let inserted = 0;
   let skipped = 0;
+  try {
+    // T5b1：语句多带 canonical 两列；未归一的旧调用行绑 (NULL, 0)，与旧行为
+    // 逐字等价（新部分索引 WHERE physical_device_id IS NOT NULL 不收这种行）。
+    // 归一行撞 idx_calls_phys_dedup 时 IGNORE，changes===0 计入 skipped。
+    const insertStmt = db.prepare(`
+      INSERT OR IGNORE INTO calls (time, direction, number, duration, device_id, recording_file, android_id,
+                                   physical_device_id, identity_epoch)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
 
-  const insertStmt = db.prepare(`
-    INSERT OR IGNORE INTO calls (time, direction, number, duration, device_id, recording_file, android_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const transaction = db.transaction((records) => {
-    for (const call of records) {
-      const result = insertStmt.run(
-        call.time || '',
-        call.direction || '未知',
-        call.number || '未知',
-        call.duration || '0:00:00',
-        call.device_id || '',
-        call.recording_file || null,
-        call.android_id || null
-      );
-      if (result.changes > 0) {
-        inserted++;
-      } else {
-        skipped++;
+    const transaction = db.transaction((records) => {
+      for (const call of records) {
+        // 非法 physical_device_id 在此抛 TypeError，事务整体回滚（fail-closed）。
+        const canonical = resolveCanonicalRow(call);
+        const result = insertStmt.run(
+          call.time || '',
+          call.direction || '未知',
+          call.number || '未知',
+          call.duration || '0:00:00',
+          call.device_id || '',
+          call.recording_file || null,
+          normalizeAndroidId(call.android_id),
+          canonical ? canonical.canonicalId : null,
+          canonical ? canonical.epoch : 0
+        );
+        if (result.changes > 0) {
+          inserted++;
+        } else {
+          skipped++;
+        }
       }
-    }
-  });
+    });
 
-  transaction(callsArray);
-  db.close();
-  return { inserted, skipped };
+    transaction(callsArray);
+    return { inserted, skipped };
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -1538,41 +1946,49 @@ function addSmsBatch(smsArray) {
   let inserted = 0;
   let skipped = 0;
   const newRecords = [];
+  try {
+    // T5b1：同 addCallsBatch——canonical 两列入语句，归一行由 idx_sms_phys_dedup
+    // 自然去重；newRecords 只在 changes>0（真正新插入）时收 lastInsertRowid。
+    const insertStmt = db.prepare(`
+      INSERT OR IGNORE INTO sms (time, direction, number, content, device_id, android_id,
+                                 physical_device_id, identity_epoch)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
 
-  const insertStmt = db.prepare(`
-    INSERT OR IGNORE INTO sms (time, direction, number, content, device_id, android_id)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
-
-  const transaction = db.transaction((records) => {
-    for (const sms of records) {
-      const result = insertStmt.run(
-        sms.time || '',
-        sms.direction || '未知',
-        sms.number || '未知',
-        sms.content || '',
-        sms.device_id || '',
-        sms.android_id || null
-      );
-      if (result.changes > 0) {
-        inserted++;
-        newRecords.push({ id: result.lastInsertRowid, content: sms.content || '' });
-      } else {
-        skipped++;
+    const transaction = db.transaction((records) => {
+      for (const sms of records) {
+        const canonical = resolveCanonicalRow(sms);
+        const result = insertStmt.run(
+          sms.time || '',
+          sms.direction || '未知',
+          sms.number || '未知',
+          sms.content || '',
+          sms.device_id || '',
+          normalizeAndroidId(sms.android_id),
+          canonical ? canonical.canonicalId : null,
+          canonical ? canonical.epoch : 0
+        );
+        if (result.changes > 0) {
+          inserted++;
+          newRecords.push({ id: result.lastInsertRowid, content: sms.content || '' });
+        } else {
+          skipped++;
+        }
       }
-    }
-  });
+    });
 
-  transaction(smsArray);
-  db.close();
-  return { inserted, skipped, newRecords };
+    transaction(smsArray);
+    return { inserted, skipped, newRecords };
+  } finally {
+    db.close();
+  }
 }
 
 /**
  * Batch insert MMS records with dedup.
  * Uses a single transaction for performance.
  * @param {Array} mmsArray - Array of MMS record objects
- * @returns {{ inserted: number, skipped: number, newRecords: Array<{id: number, androidId: string}> }}
+ * @returns {{ inserted: number, skipped: number, newRecords: Array<{id: number, androidId: string | null}> }}
  */
 function addMmsBatch(mmsArray) {
   if (!mmsArray || mmsArray.length === 0) return { inserted: 0, skipped: 0, newRecords: [] };
@@ -1580,41 +1996,50 @@ function addMmsBatch(mmsArray) {
   let inserted = 0;
   let skipped = 0;
   const newRecords = [];
+  try {
+    // T5b1：canonical 两列入语句，归一行由 idx_mms_phys_dedup 自然去重。
+    const insertStmt = db.prepare(`
+      INSERT OR IGNORE INTO mms (time, direction, number, subject, content, attachment_count, device_id, android_id,
+                                 physical_device_id, identity_epoch)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
 
-  const insertStmt = db.prepare(`
-    INSERT OR IGNORE INTO mms (time, direction, number, subject, content, attachment_count, device_id, android_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const transaction = db.transaction((records) => {
-    for (const mms of records) {
-      const result = insertStmt.run(
-        mms.time || '',
-        mms.direction || '未知',
-        mms.number || '',
-        mms.subject || '',
-        mms.content || '',
-        mms.attachment_count || 0,
-        mms.device_id || '',
-        mms.android_id || null
-      );
-      if (result.changes > 0) {
-        inserted++;
-        newRecords.push({ id: result.lastInsertRowid, androidId: mms.android_id || null });
-      } else {
-        skipped++;
+    const transaction = db.transaction((records) => {
+      for (const mms of records) {
+        const canonical = resolveCanonicalRow(mms);
+        const androidId = normalizeAndroidId(mms.android_id);
+        const result = insertStmt.run(
+          mms.time || '',
+          mms.direction || '未知',
+          mms.number || '',
+          mms.subject || '',
+          mms.content || '',
+          mms.attachment_count || 0,
+          mms.device_id || '',
+          androidId,
+          canonical ? canonical.canonicalId : null,
+          canonical ? canonical.epoch : 0
+        );
+        if (result.changes > 0) {
+          inserted++;
+          newRecords.push({ id: result.lastInsertRowid, androidId });
+        } else {
+          skipped++;
+        }
       }
-    }
-  });
+    });
 
-  transaction(mmsArray);
-  db.close();
-  return { inserted, skipped, newRecords };
+    transaction(mmsArray);
+    return { inserted, skipped, newRecords };
+  } finally {
+    db.close();
+  }
 }
 
 export {
   initDb,
   runPostSchemaMigrations,
+  normalizeAndroidId,
   getSetting,
   setSetting,
   getAllSettings,

@@ -10,6 +10,26 @@ import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings
 import { decorateDocRow } from './db/documentService';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
+// 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
+import {
+  initRegistryHost,
+  bindRendererEmitter,
+  shutdownRegistryHost,
+  getPhysicalDevices,
+  refreshDevices,
+  setRoutePreference as setDeviceRoutePreference,
+  resolveActiveTransport,
+  isKnownCanonicalId,
+  onRegistryEvent,
+} from './deviceIdentity/registryHost';
+// T4 r2：僵尸监控回收判定（零依赖纯函数，.js 接线只转发）。
+// T5b2：reconcile 只喂 legacy 裸 serial 监控（canonical 实例无通道时自暂停保活，
+// 不再需要也不应被回收），monitoredSerialsForCanonical 随之退役。
+import { staleMonitoredSerials } from './deviceIdentity/monitorBinding';
+import * as deviceRepository from './deviceIdentity/deviceRepository';
+// T11-D：推送/toast 展示文本的别名单一出处（null ⇒ 调用方退 serial）。
+import { resolveDeviceLabel } from './deviceIdentity/deviceLabels';
+
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
   callAudioState, callAudioList, callAudioGet, callAudioConfirm, callAudioAssignCase,
@@ -21,7 +41,10 @@ import {
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
 const callAudioHost = {
-  deviceName: (serial) => getDeviceName(serial),
+  // T11-D：resolveDeviceLabel 的兜底链第三级就是旧 device_names 表（与 getDeviceName
+  // 同表同 SQL），再叠加 display_name/型号两级；null 语义与原 getDeviceName 一致
+  // （bootstrap.ts 调用方对 null 已有退 serial 兜底），故无需再串 getDeviceName。
+  deviceName: (serial) => resolveDeviceLabel(serial),
   ownNumber: (serial) => getDevicePhoneNumber(serial),
 };
 
@@ -94,6 +117,13 @@ const createWindow = () => {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+  });
+
+  // T4：registry 事件经 webContents 转发渲染层（窗口重建后重新绑定）
+  bindRendererEmitter((channel, payload) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(channel, payload);
+    }
   });
 
   // The window can be hidden in the tray for a long time. Notify the renderer
@@ -173,6 +203,15 @@ async function getNtpTime() {
 
 app.whenReady().then(() => {
   initDb();
+  // T4（D6）：app ready 后启动身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring
+  initRegistryHost();
+  // T4 r2：设备离线 / 上线 / 故障切换后回收旧 serial 上的僵尸监控（不做热迁移）。
+  // device-pending（未授权/冲突中）不触发：设备可能本来就在线，误停监控。
+  onRegistryEvent((event) => {
+    if (event && (event.type === 'device-offline' || event.type === 'device-online' || event.type === 'transport-changed')) {
+      void reconcileStaleMonitors(event.type);
+    }
+  });
   createWindow();
   createTray();
 
@@ -259,6 +298,7 @@ app.on('before-quit', async (e) => {
   e.preventDefault();
   quitCleanupDone = true;
   monitorManager.stopAll();
+  shutdownRegistryHost();
   // 通话录音：未 finalize 的 WAV 会让播放器「不报错也不发声」，退出前必须收尾
   //（见 docs/通话录音实测记录-2026-09-11.md §6）。最多等 8s，不拖慢退出。
   try {
@@ -308,32 +348,184 @@ ipcMain.handle('getDevicePhoneNumber', async (_event, serial) => {
   return await getDevicePhoneNumber(serial);
 });
 
+// T4 设备身份归一 IPC（与旧 getDevices/监控 IPC 共存，D4 旧 IPC 保留）。
+// 一律返回结构化结果，读库异常由 registryHost 兜底为 { ok:false,error }，不向渲染层抛。
+ipcMain.handle('device:list', async () => {
+  return getPhysicalDevices();
+});
+
+ipcMain.handle('device:refresh', async () => {
+  return await refreshDevices();
+});
+
+const ROUTE_PREFERENCES = new Set(['usb-first', 'usb-only', 'wireless-only']);
+ipcMain.handle('device:setRoutePreference', async (_event, canonicalId, preference) => {
+  if (!canonicalId || typeof canonicalId !== 'string') {
+    return { ok: false, error: 'canonicalId 不能为空' };
+  }
+  if (!ROUTE_PREFERENCES.has(preference)) {
+    return { ok: false, error: `非法选路偏好: ${String(preference)}` };
+  }
+  return setDeviceRoutePreference(canonicalId, preference);
+});
+
+// T11-B1：别名唯一真源 = devices.display_name（显式 UPDATE 路径，upsertDevice 的
+// COALESCE 清不掉字段）。displayName=null 或 trim 后空串 → 清空恢复型号兜底。
+ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName) => {
+  try {
+    if (!canonicalId || typeof canonicalId !== 'string') {
+      return { ok: false, error: 'canonicalId 不能为空' };
+    }
+    let name = null;
+    if (displayName !== null && displayName !== undefined) {
+      if (typeof displayName !== 'string') {
+        return { ok: false, error: 'displayName 必须是字符串或 null' };
+      }
+      const trimmed = displayName.trim();
+      name = trimmed === '' ? null : trimmed;
+    }
+    const hit = deviceRepository.setDisplayName(canonicalId, name);
+    if (!hit) {
+      return { ok: false, error: `设备行不存在或 canonical id 非法: ${String(canonicalId)}` };
+    }
+    // T11-R1：写别名唯一真源成功后必须同步清理旧 device_names 行，否则
+    // initDb 的 T11-B1 种子迁移（每次启动）会在下次启动把旧名回灌进
+    // display_name（“恢复默认”形同虚设）。失败隔离：清理失败不影响本次
+    // 写入结果（旧 setDeviceName 双写路径有意保留旧表写入，不走此处）。
+    try {
+      if (!deviceRepository.clearLegacyDeviceNames(canonicalId)) {
+        console.warn('[setDisplayName] 清理旧 device_names 未命中设备行（异常？），别名可能在下次启动被种子迁移回灌:', String(canonicalId));
+      }
+    } catch (error) {
+      console.warn('[setDisplayName] 清理旧 device_names 失败，别名可能在下次启动被种子迁移回灌:', error?.message ?? error);
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) };
+  }
+});
+
 // IPC Handlers for device monitoring
-ipcMain.handle('startMonitoring', async (_event, serial) => {
-  monitorManager.startDevice(serial);
+ipcMain.handle('startMonitoring', async (_event, target) => {
+  // T5b2：新 UI 传 canonical id → 启动物理设备监控（同机永远一个实例，
+  // adb serial 在执行瞬间由 provider 解析 active transport；全离线时实例自暂停
+  // 保活而非刷红字）。旧 UI 传裸 serial 维持 legacy 行为。
+  if (isKnownCanonicalId(target)) {
+    const initialSerial = resolveActiveTransport(target);
+    if (!initialSerial) {
+      // active 瞬态为 null 也允许启动：实例进入保活态，通道回来自动恢复轮询。
+      // 但设备完全不在线（registry 无视图）才拒绝——交给 startPhysicalDevice
+      // 的 provider 兜底，这里仅在两种 null 不可区分时保守放行（保活态即可）。
+      console.log(`[Monitor] startMonitoring(${target}): 当前无 active 通道，以保活态启动`);
+    }
+    try {
+      monitorManager.startPhysicalDevice({
+        canonicalId: target,
+        activeTransportSerial: initialSerial,
+        // 每条 adb 命令执行瞬间实时解析当前 active transport（故障切换不重建实例）
+        getActiveTransportSerial: () => resolveActiveTransport(target),
+        getEpoch: () => {
+          try {
+            return deviceRepository.getDevice(target)?.identity_epoch ?? 0;
+          } catch {
+            return 0;
+          }
+        },
+      });
+    } catch (e) {
+      console.error('[Monitor] startPhysicalDevice failed:', e && e.message);
+      return { success: false, error: String((e && e.message) || e) };
+    }
+    // 通话录音 T7 遗留：CallAudioService 仍按 serial 跟踪，这里只能跟启动瞬间的
+    // active serial；active 切换后不随迁（T7 canonical 化时处理）。
+    if (initialSerial) {
+      try {
+        getCallAudio(callAudioHost).trackDevice(initialSerial);
+        primeOwnNumber(initialSerial, callAudioHost);
+      } catch (e) {
+        console.error('[CallAudio] trackDevice failed:', e && e.message);
+      }
+    }
+    return { success: true };
+  }
+
+  // legacy 裸 serial 分支（原始调试表格）
+  monitorManager.startDevice(target);
   // 通话录音：接入即纳入轮询；本机号码拿不到不影响录音
   try {
-    getCallAudio(callAudioHost).trackDevice(serial);
-    primeOwnNumber(serial, callAudioHost);
+    getCallAudio(callAudioHost).trackDevice(target);
+    primeOwnNumber(target, callAudioHost);
   } catch (e) {
     console.error('[CallAudio] trackDevice failed:', e && e.message);
   }
   return { success: true };
 });
 
-ipcMain.handle('stopMonitoring', async (_event, serial) => {
-  monitorManager.stopDevice(serial);
+ipcMain.handle('stopMonitoring', async (_event, target) => {
+  // T5b2：新 UI 传 canonical id → 停物理设备实例（同机唯一一个，含保活态）。
+  // 旧 UI 传裸 serial 维持 legacy（stopDevice 内部若命中 canonical 实例的当前
+  // active serial，也按停物理设备处理，避免“停不掉”）。
+  if (isKnownCanonicalId(target)) {
+    const monitor = monitorManager.getPhysicalMonitor(target);
+    // 先取当前 active serial 供 callAudio 回收（T7 前录音仍按 serial 记账）
+    const activeSerial = monitor ? monitor.currentSerial : null;
+    monitorManager.stopPhysicalDevice(target);
+    if (activeSerial) {
+      try {
+        // 先收挂在它上面的投影窗口，再停录音跟踪（包装在 bootstrap，主进程不堆逻辑）
+        await callAudioUntrackDevice(activeSerial, callAudioHost);
+      } catch (e) {
+        console.error('[CallAudio] untrackDevice failed:', e && e.message);
+      }
+    }
+    return { success: true };
+  }
+
+  monitorManager.stopDevice(target);
   try {
-    // 设备不再监控：先收挂在它上面的投影窗口，再停录音跟踪（包装在 bootstrap，主进程不堆逻辑）
-    await callAudioUntrackDevice(serial, callAudioHost);
+    await callAudioUntrackDevice(target, callAudioHost);
   } catch (e) {
     console.error('[CallAudio] untrackDevice failed:', e && e.message);
   }
   return { success: true };
 });
 
+// T4 r2（M1 止血）→ T5b2 收窄：只回收 **legacy 裸 serial** 僵尸监控
+// （原始调试表格启动的实例仍吃死一个 serial）。canonical 物理设备实例无通道时
+// 自暂停保活、回连自恢复，绝不在此 stop，否则与保活状态机打架。
+async function reconcileStaleMonitors(reason) {
+  try {
+    const viewsResult = getPhysicalDevices();
+    if (!viewsResult.ok) {
+      console.error('[Monitor] reconcile: 读取设备视图失败，跳过:', viewsResult.error);
+      return;
+    }
+    const stale = staleMonitoredSerials(
+      monitorManager.getLegacyMonitoredSerials(),
+      viewsResult.devices,
+    );
+    for (const serial of stale) {
+      monitorManager.stopDevice(serial);
+      try {
+        await callAudioUntrackDevice(serial, callAudioHost);
+      } catch (e) {
+        console.error('[CallAudio] untrackDevice failed during reconcile:', e && e.message);
+      }
+      console.log(`[Monitor] 回收僵尸监控: serial=${serial}（触发: ${reason}）`);
+    }
+  } catch (e) {
+    console.error('[Monitor] reconcileStaleMonitors failed:', e && e.message);
+  }
+}
+
 ipcMain.handle('getMonitoredDevices', async () => {
+  // legacy 兼容：legacy serial + canonical 实例当前 active serial（保活态不入列）
   return monitorManager.getMonitoredDevices();
+});
+
+// T5b2：监控灯按物理设备工作。返回 [{canonicalId, available}]
+ipcMain.handle('getMonitoredPhysicalDevices', async () => {
+  return monitorManager.getMonitoredPhysicalDevices();
 });
 
 ipcMain.handle('isMonitoring', async (_event, serial) => {
@@ -373,19 +565,39 @@ monitorManager.on('callStateChanged', (state, serial, callData) => {
 });
 
 // IPC Handlers for historical sync
-ipcMain.handle('startSync', async (_event, serial) => {
-  const monitor = monitorManager.getMonitor(serial);
+// T5c-1：target 可以是 canonical id（新 UI / 手动“同步历史”按物理设备）或裸 serial
+//（legacy 原始表格）。canonical 分支等 syncAllHistory 返完成后拿 summary，并**逐
+// data_type 写 device_sync_state 水位**（与自动路径共用 DeviceMonitor.recordSyncWatermark
+// 单一出口）；早退（无通道/已在进行）返 success:false，调用方可提示原因。
+function resolveSyncMonitor(target) {
+  return isKnownCanonicalId(target)
+    ? monitorManager.getPhysicalMonitor(target)
+    : monitorManager.getMonitor(target);
+}
+
+ipcMain.handle('startSync', async (_event, target) => {
+  const monitor = resolveSyncMonitor(target);
   if (!monitor) return { success: false, message: '设备未处于监控状态，请先开启监控' };
   try {
-    monitor.syncAllHistory();
-    return { success: true };
+    // T5c-1：不再 fire-and-forget——必须等 summary 才能逐类写水位（否则部分失败
+    // 会被当成“已完成”永久丢补）。进度仍走 syncProgress/syncCompleted 事件通道，
+    // 渲染层的弹框体验不变。
+    const summary = await monitor.syncAllHistory();
+    if (!summary) {
+      // null = 无可用通道 / 已有同步在跑 / 内部异常（syncAllHistory 已 emit syncError）
+      const msg = '设备当前无可用通道或同步已在进行';
+      return { success: false, error: msg, message: msg };
+    }
+    // canonical 实例：有效完成的类才写位；legacy 实例返回 []（旧行为不变）
+    monitor.recordSyncWatermark(summary);
+    return { success: true, summary };
   } catch (e) {
     return { success: false, message: e.message };
   }
 });
 
-ipcMain.handle('cancelSync', async (_event, serial) => {
-  const monitor = monitorManager.getMonitor(serial);
+ipcMain.handle('cancelSync', async (_event, target) => {
+  const monitor = resolveSyncMonitor(target);
   if (!monitor) return { success: false };
   monitor.cancelSync();
   return { success: true };
@@ -415,10 +627,12 @@ monitorManager.on('callStateChanged', (state, serial, callData) => {
 
   // Desktop notification when a new call record is saved
   if (state === 0 && isNew) {
+    // T11-D\uff1atoast \u5c55\u793a\u6587\u672c\u8d70\u522b\u540d\uff08null \u9000 serial\uff09\uff1b\u4e8b\u4ef6 payload \u7684 serial \u952e\u4e0d\u52a8
+    const label = resolveDeviceLabel(serial) || serial;
     const title = '\ud83d\udcde \u65b0\u7684\u901a\u8bdd\u8bb0\u5f55';
     const body = callData
       ? `${callData.direction} ${callData.number} (${callData.duration})`
-      : `\u8bbe\u5907 ${serial} \u901a\u8bdd\u7ed3\u675f`;
+      : `\u8bbe\u5907 ${label} \u901a\u8bdd\u7ed3\u675f`;
 
     // Show local Windows toast notification
     showLocalNotification(title, body, () => {
@@ -441,10 +655,12 @@ monitorManager.on('smsArrived', (serial, smsData) => {
 
   // Desktop notification only for new SMS
   if (isNew) {
+    // T11-D\uff1atoast \u5c55\u793a\u6587\u672c\u8d70\u522b\u540d\uff08null \u9000 serial\uff09
+    const label = resolveDeviceLabel(serial) || serial;
     const title = '\u2709\ufe0f \u65b0\u7684\u77ed\u4fe1';
     const body = smsData
       ? `${smsData.number}: ${(smsData.content || '').substring(0, 100)}`
-      : `\u8bbe\u5907 ${serial} \u6536\u5230\u65b0\u77ed\u4fe1`;
+      : `\u8bbe\u5907 ${label} \u6536\u5230\u65b0\u77ed\u4fe1`;
 
     // Show local Windows toast notification
     showLocalNotification(title, body, () => {
@@ -463,10 +679,11 @@ monitorManager.on('mmsArrived', (serial, data) => {
     window.webContents.send('mms-arrived', { serial, ...data });
   });
 
-  // Show local notification for new MMS
+  // Show local notification for new MMS（T11-D：toast 展示文本走别名，null 退 serial）
+  const label = resolveDeviceLabel(serial) || serial;
   const body = data?.number
     ? `${data.number}: ${(data.content || data.subject || '(图片彩信)').substring(0, 100)}`
-    : `设备 ${serial} 收到新彩信`;
+    : `设备 ${label} 收到新彩信`;
   showLocalNotification('📷 彩信消息', body, () => {
     if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
   });
@@ -485,7 +702,9 @@ monitorManager.on('courtDocsArrived', (serial, data) => {
 
   // Show local notification for court document downloads
   if (data?.count > 0) {
-    let body = `设备 ${serial} 下载了 ${data.count} 份法院文书`;
+    // T11-D：toast 展示文本走别名（null 退 serial）
+    const label = resolveDeviceLabel(serial) || serial;
+    let body = `设备 ${label} 下载了 ${data.count} 份法院文书`;
     if (data?.hasSubpoena) {
       body += '（含传票）';
     }
@@ -594,7 +813,25 @@ ipcMain.handle('getRules', async () => {
 });
 
 ipcMain.handle('setDeviceName', async (_event, serial, displayName) => {
+  // T11-B1 双写过渡期：旧表照写（iOS udid 与尚未映射进新体系的 serial 只认它），
+  // serial 能经 device_transports 映射到 canonical 时同步写别名唯一真源
+  // devices.display_name。读侧统一走 deviceLabels.resolveDeviceLabel；
+  // T9 收敛：旧表停写、getDeviceName 变纯转发后删除本双写。
   setDeviceName(serial, displayName);
+  try {
+    if (typeof serial === 'string' && serial.trim()) {
+      const mapped = deviceRepository.getCanonicalByTransport(serial.trim());
+      if (mapped) {
+        deviceRepository.setDisplayName(
+          mapped.canonicalId,
+          typeof displayName === 'string' && displayName.trim() ? displayName.trim() : null,
+        );
+      }
+    }
+  } catch (error) {
+    // 新表读失败绝不阻断旧命名路径（旧 UI 行为优先保持）
+    console.warn('[identity] setDeviceName 双写 display_name 失败:', error?.message ?? error);
+  }
   return { success: true };
 });
 

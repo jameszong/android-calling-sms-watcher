@@ -8,6 +8,7 @@
   },
   "include": [
     "src/types.d.ts",
+    "src/db/better-sqlite3-multiple-ciphers.d.ts",
     "src/stores/**/*.ts",
     "src/components/**/*.vue",
     "src/db/types.ts",

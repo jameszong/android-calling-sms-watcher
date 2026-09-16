@@ -152,21 +152,46 @@
           <div style="flex:1;min-width:0;">
             <el-card shadow="never">
               <template #header><span>设备状态</span></template>
-              <div v-if="deviceList.length === 0" style="color:#909399;text-align:center;padding:24px 0;">
+              <!-- T4：仪表盘按物理设备折叠（一台一行），与设置页 DeviceListPanel 同一 store/口径 -->
+              <!-- 与 DeviceListPanel 同口径：首拉/刷新 loading 中不闪“未连接任何设备”，给识别中文案 -->
+              <div v-if="physicalDevices.loading" style="color:#909399;text-align:center;padding:24px 0;">
+                识别中…
+              </div>
+              <div v-else-if="physicalDevices.devices.length === 0 && physicalDevices.pending.length === 0" style="color:#909399;text-align:center;padding:24px 0;">
                 未连接任何设备
               </div>
-              <div v-for="d in deviceList" :key="d.serial" class="dash-device-item">
-                <el-tag size="small" :type="d.state === 'device' ? 'success' : 'danger'">{{ d.state === 'device' ? '已连接' : '离线' }}</el-tag>
+              <div v-for="row in physicalDevices.devices" :key="row.canonicalId" class="dash-device-item">
+                <el-tag size="small" :type="row.online ? 'success' : 'danger'">{{ row.online ? '已连接' : '离线' }}</el-tag>
                 <div class="dash-device-main">
-                  <div class="dash-device-name">{{ deviceNames[d.serial] || d.serial }}</div>
-                  <div class="dash-device-sub">{{ monitoredDevices.has(d.serial) ? '监控中' : '未监控' }}</div>
+                  <div class="dash-device-name">
+                    {{ row.displayName || shortCanonicalLabel(row.canonicalId) }}
+                    <el-tag
+                      v-if="confidenceLabel(row.confidence)"
+                      size="small"
+                      class="dash-device-confidence"
+                      :type="confidenceTagType(row.confidence)"
+                    >{{ confidenceLabel(row.confidence) }}</el-tag>
+                  </div>
+                  <div class="dash-device-sub">{{ physicalChannelSummary(row) }} · {{ monitoredLabel(isPhysicalMonitored(row)) }}</div>
                 </div>
                 <el-switch
-                  :model-value="monitoredDevices.has(d.serial)"
-                  @change="toggleMonitoring(d.serial)"
+                  :model-value="isPhysicalMonitored(row)"
+                  @change="(v) => togglePhysicalMonitoring(row, v)"
                   size="small"
-                  :disabled="d.state !== 'device'"
+                  :disabled="!row.online"
                 />
+                <el-button size="small" link type="primary" @click="activeTab = 'devices'">管理</el-button>
+              </div>
+              <!-- 待授权/识别中/身份冲突：仪表盘只显示一行灰态，细节到设备管理页看 -->
+              <div
+                v-if="physicalDevices.pending.length > 0"
+                class="dash-device-item dash-device-pending"
+              >
+                <el-tag size="small" type="warning">{{ pendingReasonShortLabel(physicalDevices.pending[0].reason) }}</el-tag>
+                <div class="dash-device-main">
+                  <div class="dash-device-name">待处理设备（{{ physicalDevices.pending.length }}）</div>
+                  <div class="dash-device-sub">{{ transportKindLabel(physicalDevices.pending[0].kind) }}</div>
+                </div>
                 <el-button size="small" link type="primary" @click="activeTab = 'devices'">管理</el-button>
               </div>
             </el-card>
@@ -189,11 +214,15 @@
         <div class="page-header">
           <h2>设备管理</h2>
           <div>
-            <el-button type="primary" size="small" @click="getDevices">刷新设备</el-button>
+            <el-button size="small" @click="getDevices">刷新原始列表</el-button>
             <el-button size="small" @click="showConnectDialog = true">添加设备</el-button>
           </div>
         </div>
 
+        <!-- T4：物理设备折叠视图（主视图，自动识别；监控仍手动，D6） -->
+        <DeviceListPanel />
+
+        <!-- 旧裸 transport 列表保留（D4：旧 IPC 数据共存一版，调试/过渡期用） -->
         <el-table :data="deviceList" stripe size="small" style="width: 100%">
           <el-table-column prop="serial" label="设备序列号" min-width="200"></el-table-column>
           <el-table-column prop="state" label="连接状态" width="100">
@@ -203,7 +232,9 @@
           </el-table-column>
           <el-table-column label="显示名称" width="150">
             <template #default="{ row }">
-              <span>{{ deviceNames[row.serial] || '-' }}</span>
+              <!-- 此列语义是"备注/别名"：优先别名（labelFor 未命中会裸返回 serial，
+                   那种情况不该显示 serial —— 回退旧 deviceNames 快照，再无则 '-'） -->
+              <span>{{ physicalDevices.labelFor(row.serial) !== row.serial ? physicalDevices.labelFor(row.serial) : (deviceNames[row.serial] || '-') }}</span>
             </template>
           </el-table-column>
           <el-table-column label="监控" width="80" align="center">
@@ -273,7 +304,9 @@
                 <el-tag size="small" :type="eventTagType(row.type)">{{ row.type }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="serial" label="设备" width="160" />
+            <el-table-column label="设备" width="160">
+              <template #default="{ row }">{{ physicalDevices.labelFor(row.serial) }}</template>
+            </el-table-column>
             <el-table-column prop="data" label="数据" show-overflow-tooltip />
           </el-table>
         </div>
@@ -296,7 +329,9 @@
           </el-table-column>
           <el-table-column prop="number" label="号码" width="150" />
           <el-table-column prop="duration" label="时长" width="100" />
-          <el-table-column prop="device_id" label="设备" width="160" />
+          <el-table-column label="设备" width="160">
+            <template #default="{ row }">{{ physicalDevices.labelFor(row.device_id) }}</template>
+          </el-table-column>
         </el-table>
         <el-empty v-else description="暂无通话记录" />
         <div v-if="callsTotal > PAGE_SIZE" style="margin-top:12px;display:flex;justify-content:center;">
@@ -347,7 +382,9 @@
               </template>
             </el-table-column>
             <el-table-column prop="content" label="内容" min-width="200" show-overflow-tooltip />
-            <el-table-column prop="device_id" label="设备" width="150" />
+            <el-table-column label="设备" width="150">
+              <template #default="{ row }">{{ physicalDevices.labelFor(row.device_id) }}</template>
+            </el-table-column>
           </el-table>
           <el-empty v-else description="未找到匹配的短信" />
         </template>
@@ -471,7 +508,9 @@
               <span v-else>-</span>
             </template>
           </el-table-column>
-          <el-table-column prop="device_id" label="设备" width="150" />
+          <el-table-column label="设备" width="150">
+            <template #default="{ row }">{{ physicalDevices.labelFor(row.device_id) }}</template>
+          </el-table-column>
         </el-table>
         <el-empty v-else description="暂无彩信记录" />
         <div v-if="mmsTotal > PAGE_SIZE" style="margin-top:12px;display:flex;justify-content:center;">
@@ -845,7 +884,10 @@
           <el-button type="primary" size="small" @click="openAddRule">添加规则</el-button>
         </div>
         <el-table :data="rules" stripe size="small" style="width: 100%" v-if="rules.length > 0">
-          <el-table-column prop="device_serial" label="设备" width="160" />
+          <el-table-column label="设备" width="160">
+            <!-- 存储键不动：NULL（全部设备语义）此前渲染为空，保持一致不过 labelFor -->
+            <template #default="{ row }">{{ row.device_serial ? physicalDevices.labelFor(row.device_serial) : '' }}</template>
+          </el-table-column>
           <el-table-column prop="sender_number" label="发件人" width="140" />
           <el-table-column prop="wecom_name" label="应用名称" width="120" />
           <el-table-column prop="wecom_agentid" label="AgentID" width="100" />
@@ -1110,7 +1152,7 @@
       <el-form label-width="100px" size="small" @submit.prevent>
         <el-form-item label="设备序列号">
           <el-select v-model="ruleForm.device_serial" placeholder="选择设备" style="width: 100%">
-            <el-option v-for="d in deviceList" :key="d.serial" :label="d.serial" :value="d.serial" />
+            <el-option v-for="d in deviceList" :key="d.serial" :label="physicalDevices.labelFor(d.serial)" :value="d.serial" />
           </el-select>
         </el-form-item>
         <el-form-item label="发件人号码">
@@ -1207,7 +1249,7 @@
     </el-dialog>
 
     <!-- 历史同步进度对话框 -->
-    <el-dialog v-model="showSyncDialog" :title="`同步历史记录 - ${currentSyncSerial}`" width="480px" :close-on-click-modal="false">
+    <el-dialog v-model="showSyncDialog" :title="`同步历史记录 - ${physicalDevices.labelFor(currentSyncSerial)}`" width="480px" :close-on-click-modal="false">
       <div v-if="syncProgress[currentSyncSerial]">
         <!-- 通话记录 -->
         <div style="margin-bottom: 12px;">
@@ -1359,15 +1401,28 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import DeviceListPanel from './components/DeviceListPanel.vue'
 import CasesPage from './components/CasesPage.vue'
 import CallRecordingsPage from './components/CallRecordingsPage.vue'
 import CallRecordingHomeCard from './components/CallRecordingHomeCard.vue'
 import CallRecordingSettings from './components/CallRecordingSettings.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
+import { useDevicesStore } from './stores/devices'
+import {
+  confidenceLabel,
+  confidenceTagType,
+  monitoredLabel,
+  pendingReasonShortLabel,
+  physicalChannelSummary,
+  shortCanonicalLabel,
+  transportKindLabel,
+} from './deviceIdentity/display'
 
 // --- State ---
 const activeTab = ref('dashboard')
 const callRecordings = useCallRecordingsStore()
+// T4 物理设备折叠视图（仪表盘 + DeviceListPanel 共享 store 与同一份事件订阅）
+const physicalDevices = useDevicesStore()
 const devices = ref({})
 const deviceNames = ref({})
 const phoneNumber = ref('')
@@ -1852,6 +1907,23 @@ const getPhoneNumber = async (serial) => {
   try {
     phoneNumber.value = await window.electronAPI.getDevicePhoneNumber(serial)
   } catch (e) { console.error(e) }
+}
+
+// --- T4 物理设备视图辅助（口径函数全在 deviceIdentity/display.ts，这里不写文案判定）---
+const isPhysicalMonitored = (row) => {
+  // T5b2：监控灯按物理设备记账（保活态 active 为 null 也保持亮）
+  return physicalDevices.monitoredPhysical.has(row.canonicalId)
+}
+
+// 监控开关：与 DeviceListPanel.toggleMonitor 同一语义（canonical id 启停，监控态由 store 回读）
+const togglePhysicalMonitoring = async (row, enabled) => {
+  if (enabled) {
+    const r = await physicalDevices.startMonitoring(row.canonicalId)
+    if (!r.ok) { ElMessage.error(r.error || '启动监控失败'); return }
+  } else {
+    // T5b2：保活态 activeTransportSerial 为 null 也必须能停（按 canonicalId 停）
+    await physicalDevices.stopMonitoring(row.canonicalId)
+  }
 }
 
 const toggleMonitoring = async (serial) => {
@@ -2931,8 +3003,16 @@ const startSyncDevice = async (serial) => {
   try {
     const res = await window.electronAPI.startSync(serial)
     if (res.success) {
-      // Initialize progress tracking
-      syncProgress.value[serial] = { phase: 'starting', calls: { current: 0, total: 0 }, sms: { current: 0, total: 0 }, mms: { current: 0, total: 0 } }
+      // T5c-1r1（P1-1 修法 A）：startSync IPC 现在等同步完成后才 resolve，而
+      // syncManager 在返回前就已 emit syncCompleted/syncError —— 此刻该 serial
+      // 多半已是终态。只有无记录/进行中才初始化进度，否则会把 completed/error
+      // 覆写成 'starting'，syncingDevices 永判 in-progress（按钮 :loading 卡死、
+      // 完成统计被抹）。终态统计以事件写入为准，res.summary 不反向覆盖。
+      const cur = syncProgress.value[serial]
+      if (!cur || (cur.phase !== 'completed' && cur.phase !== 'error')) {
+        syncProgress.value[serial] = { phase: 'starting', calls: { current: 0, total: 0 }, sms: { current: 0, total: 0 }, mms: { current: 0, total: 0 } }
+      }
+      // 两种情况都要打开对话框：快速同步已完成时用户应看到完成态，而非无反馈。
       currentSyncSerial.value = serial
       showSyncDialog.value = true
     } else {
@@ -3110,7 +3190,7 @@ onMounted(() => {
     syncProgress.value[serial].phase = 'error'
     syncProgress.value[serial].error = error
     addEvent('同步错误', serial, error)
-    ElMessage.error(`设备 ${serial} 同步出错: ${error}`)
+    ElMessage.error(`设备 ${physicalDevices.labelFor(serial)} 同步出错: ${error}`)
   })
 
   // Subpoena downloaded event — auto-extract using AI
@@ -3133,6 +3213,9 @@ onMounted(() => {
     loadDashboard()
   })
 
+  // T4：首拉物理设备折叠视图 + registry 事件订阅（引用计数，DeviceListPanel 共享同一份）
+  physicalDevices.init()
+
   // Initial load
   getDevices()
   loadCalls()
@@ -3148,6 +3231,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   callRecordings.detach()
+  physicalDevices.release()
   if (clockTimer) clearInterval(clockTimer)
   if (ntpRefreshTimer) clearInterval(ntpRefreshTimer)
 })
@@ -3370,6 +3454,13 @@ html, body {
 }
 .dash-device-item:last-child {
   border-bottom: none;
+}
+.dash-device-pending {
+  opacity: 0.85;
+}
+.dash-device-confidence {
+  margin-left: 6px;
+  font-weight: 400;
 }
 .dash-device-main {
   flex: 1;

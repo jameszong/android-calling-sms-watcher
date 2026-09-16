@@ -162,7 +162,8 @@
 
       <el-table-column label="设备" min-width="150">
         <template #default="{ row }">
-          <div>{{ row.device_name || labelOf(row.device_serial) }}</div>
+          <!-- T11-C：别名/快照统一走 labelOf（副行保留裸 serial 作调试信息） -->
+          <div>{{ labelOf(row.device_serial) }}</div>
           <div class="cr-sub">
             <template v-if="row.phone_number_owner">本机 {{ row.phone_number_owner}} · </template>
             <template v-if="row.sim_slot != null">卡{{ row.sim_slot + 1 }} · </template>{{ row.device_serial }}
@@ -272,12 +273,15 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import { useDevicesStore } from '../stores/devices';
 import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import MirrorModeControl from './MirrorModeControl.vue';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
+// T11-C：设备显示名单一出处 = devices store 的 labelFor（本组件只转发，不建映射）
+const devicesStore = useDevicesStore();
 const filters = store.filters;
 const enabledSw = ref(false);
 const toggling = ref(false);
@@ -515,6 +519,9 @@ function audioSrc(row: CallRecordingRow) {
 }
 
 function labelOf(serial: string) {
+  // T11-C：别名优先（devices store labelFor 单一出处）；未命中回退历史行 device_name 快照，再回退裸 serial
+  const aliased = devicesStore.labelFor(serial);
+  if (aliased !== serial) return aliased;
   const named = store.rows.find((r) => r.device_serial === serial)?.device_name;
   return named || serial;
 }

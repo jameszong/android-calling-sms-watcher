@@ -38,7 +38,7 @@
         <el-tag size="small" :type="row.direction === 'in' ? 'success' : 'info'">
           {{ directionLabel }}
         </el-tag>
-        <span>{{ row.device_name || row.device_serial }}</span>
+        <span>{{ deviceDisplay(row) }}</span>
         <span v-if="row.phone_number_owner" class="crd-sub">本机 {{ row.phone_number_owner }}</span>
         <span v-if="row.sim_slot != null" class="crd-sub">卡{{ row.sim_slot + 1 }}</span>
         <span>{{ fmtTime(row.call_start_ms) }}</span>
@@ -201,6 +201,7 @@
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import { useDevicesStore } from '../stores/devices';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import type { CallRecordingRow } from '../db/types';
 
@@ -220,6 +221,14 @@ const props = withDefaults(
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>();
 
 const store = useCallRecordingsStore();
+// T11-C：别名映射单一出处，本组件只转发
+const devicesStore = useDevicesStore();
+
+/** 设备显示名：serial→别名映射优先（历史行 device_name 可能是旧名快照，仅在 labelFor 未命中时兜底） */
+function deviceDisplay(r: CallRecordingRow): string {
+  const aliased = devicesStore.labelFor(r.device_serial);
+  return aliased !== r.device_serial ? aliased : (r.device_name || r.device_serial);
+}
 const audioEl = ref<HTMLAudioElement | null>(null);
 const text = ref('');
 const note = ref('');

@@ -502,7 +502,11 @@ export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtD
       const fileList = downloadedFiles.map(f =>
         `- ${f.name} (${(f.fileSize / 1024).toFixed(1)} KB)`
       ).join('\n');
-      const message = `法院文书 PDF 已下载\n\n设备: ${deviceId}\n共 ${downloadedFiles.length} 个文件:\n${fileList}`;
+      // T11-D：推送正文"设备"行走别名（deviceId 可能是 serial 或 iOS udid，
+      // resolveDeviceLabel 旧 device_names 兜底层按原入参键查，两种形态都安全）。
+      const { resolveDeviceLabel } = await import('./deviceIdentity/deviceLabels');
+      const deviceLabel = resolveDeviceLabel(deviceId) || deviceId;
+      const message = `法院文书 PDF 已下载\n\n设备: ${deviceLabel}\n共 ${downloadedFiles.length} 个文件:\n${fileList}`;
       sendWecomWebhook(webhookUrl, '⚖️ 法院文书下载', { '内容': message })
         .then(res => console.log(`[${deviceId}] WeCom court notification: ${res.success ? 'OK' : 'FAIL'}`))
         .catch(e => console.error(`[${deviceId}] WeCom court notification error:`, e.message));

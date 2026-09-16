@@ -15,10 +15,27 @@ contextBridge.exposeInMainWorld('electronAPI', {
   disconnectDevice: (target) => ipcRenderer.invoke('disconnectDevice', target),
   getDevicePhoneNumber: (serial) => ipcRenderer.invoke('getDevicePhoneNumber', serial),
 
+  // T4 设备身份归一（物理设备折叠视图；与旧 getDevices 共存，D4）
+  deviceList: () => ipcRenderer.invoke('device:list'),
+  deviceRefresh: () => ipcRenderer.invoke('device:refresh'),
+  deviceSetRoutePreference: (canonicalId, preference) =>
+    ipcRenderer.invoke('device:setRoutePreference', canonicalId, preference),
+  // T11-B1：设置/清空设备别名（displayName=null 恢复型号兜底）
+  deviceSetDisplayName: (canonicalId, displayName) =>
+    ipcRenderer.invoke('device:setDisplayName', canonicalId, displayName),
+  // registry 全事件一条通道（载荷自带 type 自分发）；返回反订阅函数
+  onDeviceEvent: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('device:event', listener);
+    return () => ipcRenderer.removeListener('device:event', listener);
+  },
+
   // Device monitoring
   startMonitoring: (serial) => ipcRenderer.invoke('startMonitoring', serial),
   stopMonitoring: (serial) => ipcRenderer.invoke('stopMonitoring', serial),
   getMonitoredDevices: () => ipcRenderer.invoke('getMonitoredDevices'),
+  // T5b2：按物理设备查监控态 [{canonicalId, available}]
+  getMonitoredPhysicalDevices: () => ipcRenderer.invoke('getMonitoredPhysicalDevices'),
   isMonitoring: (serial) => ipcRenderer.invoke('isMonitoring', serial),
 
   // Data queries
