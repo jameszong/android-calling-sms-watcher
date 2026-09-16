@@ -45,6 +45,31 @@ export interface MdnsServiceName {
  */
 // 捕获组只到服务后缀前的那个点为止（点写在捕获组外）：adb-(<SERIAL>-<6位组>)._adb-…
 const MDNS_SERVICE_NAME_RE = /^adb-(.+)\._adb-tls-connect\._tcp$/;
+
+/**
+ * mDNS FQDN 根点形态后缀（T11-A）。部分 adb 版本（真机 SM-G9880/Android 13
+ * 实测）会把无线 transport 列成带 DNS 根点的 FQDN：
+ *   `adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp.`（末尾多一个点）
+ * 不剥这一点则 parseMdnsServiceName 不匹配、SEGMENT_CHAR 不含点 → 整行归
+ * unknown（UI 出现"未知通道"），且与 `adb mdns services` 的无尾点同名服务
+ * 字符串不等，同址合并失效。
+ */
+const MDNS_FQDN_ROOT_DOT_SUFFIXES = ['._adb-tls-connect._tcp.', '._adb-tls-pairing._tcp.'] as const;
+
+/**
+ * transport serial 的 FQDN 尾点归一（**唯一出处**，发现层与解析层共用）：
+ * 仅当串以 mDNS FQDN 根点形态（上述两种服务后缀 + 一个根点）结尾时剥掉
+ * **末尾那一个**根点，其余输入原样返回——绝不误伤 ip:port、裸 USB serial、
+ * 主机名；`…_tcp..`（双点）这类畸形串只剥一个点，不循环剥。
+ */
+export function normalizeTransportSerial(serial: string): string {
+  if (typeof serial !== 'string') return serial;
+  for (const sfx of MDNS_FQDN_ROOT_DOT_SUFFIXES) {
+    if (serial.endsWith(sfx)) return serial.slice(0, -1);
+  }
+  return serial;
+}
+
 const SEGMENT_CHAR_RE = /^[A-Za-z0-9_-]+$/;
 /** 随机组：恰好 6 位字母数字（无连字符/下划线），{6} 即 adb 固定长度 */
 const RANDOM_GROUP_RE = /^[A-Za-z0-9]{6}$/;
@@ -60,7 +85,8 @@ const RANDOM_GROUP_RE = /^[A-Za-z0-9]{6}$/;
  */
 export function parseMdnsServiceName(name: string | null | undefined): MdnsServiceName | null {
   if (typeof name !== 'string') return null;
-  const trimmed = name.trim();
+  // 先过尾点归一（T11-A）：已持久化的尾点旧值再进来时仍须可解析
+  const trimmed = normalizeTransportSerial(name.trim());
   const m = MDNS_SERVICE_NAME_RE.exec(trimmed);
   if (!m) return null;
 
@@ -307,7 +333,8 @@ export function sameEndpoint(
  */
 export function classifyTransportKind(serial: string | null | undefined): TransportKind {
   if (typeof serial !== 'string') return 'unknown';
-  const trimmed = serial.trim();
+  // 尾点归一先于分类（T11-A，防御已持久化的尾点旧值）
+  const trimmed = normalizeTransportSerial(serial.trim());
   if (!trimmed) return 'unknown';
 
   if (parseMdnsServiceName(trimmed)) return 'wifi-mdns';

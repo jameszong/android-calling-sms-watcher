@@ -6,7 +6,7 @@
  * 表驱动测试钉死，拿不准的行一律「跳过或 unknown 保留」，绝不抛异常——
  * 上游是 5s 轮询循环，任何解析崩溃都会打断设备发现。
  */
-import { parseEndpoint, formatEndpoint } from './identity';
+import { parseEndpoint, formatEndpoint, normalizeTransportSerial } from './identity';
 
 // ---------------------------------------------------------------------------
 // `adb devices -l`
@@ -77,7 +77,9 @@ export function parseAdbDevicesOutput(stdout: string | null | undefined): RawTra
     const tokens = line.split(/\s+/);
     if (tokens.length < 2) continue;
 
-    const serial = tokens[0];
+    // FQDN 尾点归一（T11-A）：部分 adb 把无线 transport 列成 `…_tcp.` 带根点形态，
+    // 在解析边界统一剥点，保证与 mdns services 两源名字字符串相等（同址合并前提）。
+    const serial = normalizeTransportSerial(tokens[0]);
     // 版本失配噪声（T3a 评审 P2-1）：新版 adbd 对旧 platform-tools 时会在
     // 设备行前打整段诊断，首词就是 `adb:` / `error:`，如
     // `adb: error: failed to get feature set: protocol fault (couldn't read status)`。
@@ -161,7 +163,8 @@ export function parseAdbMdnsOutput(stdout: string | null | undefined): RawMdnsSe
     if (line === '') continue;
 
     const tokens = line.split(/\s+/);
-    const name = tokens[0];
+    // 服务名同样过尾点归一（T11-A），与 devices -l 解析同一口径
+    const name = normalizeTransportSerial(tokens[0]);
     if (!looksLikeAdbMdnsName(name)) continue;
 
     // 其余列里找第一个能严格解析成 host:port 的 token（CNAME 尾巴不影响）

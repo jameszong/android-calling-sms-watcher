@@ -508,3 +508,76 @@ describe('createAdbDiscovery.listMdnsServices', () => {
     expect(r).toMatchObject({ ok: false, reason: 'exec-failed', services: [] });
   });
 });
+
+// ---------------------------------------------------------------------------
+// T11-A：FQDN 尾点（真机 SM-G9880 实证形态）在解析边界归一
+// ---------------------------------------------------------------------------
+
+describe('parseAdbDevicesOutput · FQDN 尾点归一（T11-A）', () => {
+  it('用户真机形态：`adb-…_tcp.` 带根点 → serial 已剥点，model/transport_id 提取不回归', () => {
+    const got = parseAdbDevicesOutput(
+      'List of devices attached\n' +
+        'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp. device product:o1qxxx model:SM_G9880 device:o1q transport_id:3\n',
+    );
+    expect(got).toEqual([
+      {
+        serial: 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp',
+        state: 'device',
+        model: 'SM_G9880',
+        transportId: 3,
+      },
+    ]);
+  });
+
+  it('无尾点行为原样（不回归）；尾点/无尾点两行解析后 serial 字符串相等（同址合并前提）', () => {
+    const dotted = parseAdbDevicesOutput(
+      'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp. device transport_id:3\n',
+    );
+    const plain = parseAdbDevicesOutput(
+      'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp device transport_id:3\n',
+    );
+    expect(dotted[0].serial).toBe('adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp');
+    expect(dotted[0].serial).toBe(plain[0].serial);
+  });
+
+  it('ip:port 与裸 USB serial 绝不被误剥', () => {
+    const got = parseAdbDevicesOutput(
+      'R5CN90784DH device transport_id:1\n' + '192.168.100.175:43013 device transport_id:2\n',
+    );
+    expect(got.map((t) => t.serial)).toEqual(['R5CN90784DH', '192.168.100.175:43013']);
+  });
+});
+
+describe('parseAdbMdnsOutput · FQDN 尾点归一（T11-A）', () => {
+  it('尾点服务名（connect/pairing 均含 endpoint 列）→ name 剥点、endpoint 照旧', () => {
+    const got = parseAdbMdnsOutput(
+      'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp.    192.168.100.175:43013\r\n' +
+        'adb-R5CN90784DH-aB3xZ9._adb-tls-pairing._tcp.    192.168.100.175:39075\r\n',
+    );
+    expect(got).toEqual([
+      {
+        name: 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp',
+        endpoint: '192.168.100.175:43013',
+        state: 'resolved',
+      },
+      {
+        name: 'adb-R5CN90784DH-aB3xZ9._adb-tls-pairing._tcp',
+        endpoint: '192.168.100.175:39075',
+        state: 'resolved',
+      },
+    ]);
+  });
+
+  it('devices -l 与 mdns services 两源同一尾点设备 → 名字字符串相等（合并前提）', () => {
+    const dev = parseAdbDevicesOutput('adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp. device transport_id:3\n');
+    const mdns = parseAdbMdnsOutput('adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp.    192.168.100.175:43013\n');
+    expect(mdns[0].name).toBe(dev[0].serial);
+  });
+
+  it('尾点服务名无 endpoint 列 → pending + null（归一不改变状态判定）', () => {
+    const got = parseAdbMdnsOutput('adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp.\n');
+    expect(got).toEqual([
+      { name: 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp', endpoint: null, state: 'pending' },
+    ]);
+  });
+});

@@ -16,6 +16,7 @@
 import { describe, it, expect } from 'vitest';
 import { createHash } from 'node:crypto';
 import {
+  normalizeTransportSerial,
   parseMdnsServiceName,
   classifyTransportKind,
   parseEndpoint,
@@ -524,5 +525,70 @@ describe('overlapEvidence · 交集/并集/Jaccard（T9 证据，阈值不在这
     expect(e.shared).toBe(95);
     expect(e.ratio).toBeCloseTo(95 / 105, 10);
     expect(e.ratio).toBeGreaterThanOrEqual(0.9);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T11-A：mDNS FQDN 尾点归一（真机 SM-G9880 实证：devices 列表带 DNS 根点）
+// ---------------------------------------------------------------------------
+
+const DOTTED_CONNECT = 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp.';
+const DOTTED_PAIRING = 'adb-R5CN90784DH-aB3xZ9._adb-tls-pairing._tcp.';
+
+describe('normalizeTransportSerial · FQDN 根点剥离/不误伤矩阵（T11-A）', () => {
+  it.each([
+    ['尾点 connect 名 → 剥一个根点', DOTTED_CONNECT, REAL_MDNS],
+    ['尾点 pairing 名 → 剥一个根点', DOTTED_PAIRING, 'adb-R5CN90784DH-aB3xZ9._adb-tls-pairing._tcp'],
+    ['无尾点 connect 名原样', REAL_MDNS, REAL_MDNS],
+    ['无尾点 pairing 名原样', 'adb-R5CN90784DH-aB3xZ9._adb-tls-pairing._tcp', 'adb-R5CN90784DH-aB3xZ9._adb-tls-pairing._tcp'],
+    ['ip:port 原样（绝不误伤）', REAL_WIFI_IP, REAL_WIFI_IP],
+    ['方括号 IPv6:port 原样', '[2001:db8::1]:43013', '[2001:db8::1]:43013'],
+    ['裸 USB serial 原样', REAL_USB, REAL_USB],
+    ['域名主机原样', 'phone.lan:5555', 'phone.lan:5555'],
+    ['任意主机.结尾 原样（非 adb 服务后缀）', 'myhost.example.', 'myhost.example.'],
+    // 边界：双点畸形串**不**以单一根点形态结尾（结尾是 `..`），按"只认合法
+    // FQDN 根点形态、其余绝不误伤"的规格原样返回；单次剥点、无循环剥。
+    ['`…_tcp..` 双点畸形 → 原样（不匹配单一根点形态）', `${REAL_MDNS}..`, `${REAL_MDNS}..`],
+    ['剥点单次性：对已剥结果再调用不再变（幂等）', REAL_MDNS, normalizeTransportSerial(REAL_MDNS)],
+    ['大小写异形的 adb 服务名原样（协议名小写，不放宽）', 'ADB-X-9vHkWU._ADB-TLS-CONNECT._TCP.', 'ADB-X-9vHkWU._ADB-TLS-CONNECT._TCP.'],
+    ['空串原样', '', ''],
+  ])('%s', (_label, input, want) => {
+    expect(normalizeTransportSerial(input)).toBe(want);
+  });
+
+  it('尾点名归一后 parseMdnsServiceName/classify 与规范名收敛到同一结果（幂等）', () => {
+    const norm = normalizeTransportSerial(DOTTED_CONNECT);
+    expect(norm).toBe(REAL_MDNS);
+    expect(normalizeTransportSerial(norm)).toBe(norm);
+  });
+});
+
+describe('classifyTransportKind · 尾点 FQDN 名归 wifi-mdns（T11-A）', () => {
+  it('尾点 connect 名 → wifi-mdns（旧行为是 unknown，UI 出"未知通道"）', () => {
+    expect(classifyTransportKind(DOTTED_CONNECT)).toBe('wifi-mdns');
+  });
+  it('尾点名与无尾点名分类一致', () => {
+    expect(classifyTransportKind(DOTTED_CONNECT)).toBe(classifyTransportKind(REAL_MDNS));
+  });
+  it('尾点 pairing 名不归 usb（含点），维持 unknown（配对通道不是数据通道）', () => {
+    expect(classifyTransportKind(DOTTED_PAIRING)).toBe('unknown');
+  });
+});
+
+describe('parseMdnsServiceName · 直接喂尾点串仍可解析（防御已持久化旧值，T11-A）', () => {
+  it('尾点 connect 名解析出与无尾点相同的 {serial,suffix}', () => {
+    expect(parseMdnsServiceName(DOTTED_CONNECT)).toEqual({ serial: 'R5CN90784DH', suffix: '9vHkWu' });
+  });
+  it('尾点名 → mdnsSerialHint 与规范名同值 ⇒ canonical 仍归 android:R5CN90784DH（身份连续性）', () => {
+    const hint = parseMdnsServiceName(DOTTED_CONNECT)?.serial ?? null;
+    expect(hint).toBe(REAL_USB);
+    const r = resolveIdentity({
+      serialno: hint,
+      bootSerialno: null,
+      manufacturer: 'samsung',
+      model: 'SM-G9880',
+      androidId: 'c2b1b4a5f3407f29',
+    });
+    expect(r.canonicalId).toBe(`android:${REAL_USB}`);
   });
 });

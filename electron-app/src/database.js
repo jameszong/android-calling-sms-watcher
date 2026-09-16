@@ -392,6 +392,53 @@ function initDb() {
   `);
 
   // ==========================================================================
+  // 2026-09-16 T11-A：mDNS FQDN 尾点存量清理（真机 SM-G9880 实证：部分 adb 把
+  // 无线 transport 列成 `adb-…_adb-tls-connect._tcp.` 带 DNS 根点形态，曾被
+  // 持久化成 unknown 通道行且与无尾点同名服务字符串不等，同址合并失效）。
+  // 解析层归一见 src/deviceIdentity/identity.ts normalizeTransportSerial（唯一
+  // 出处）；这里只清存量脏行。幂等迁移：库干净时三条语句命中 0 行，可反复执行；
+  // 不删表不重定义。transport_serial 是主键，顺序保证 UPDATE 不撞约束：
+  //  1) 剥点后同名行已存在 → DELETE 尾点行（保留规范名行）；
+  //  2) 否则 UPDATE 原地剥掉末尾一个根点；
+  //  3) 尾点存续期间 kind 被记成 unknown/NULL 的规范 connect 名行补正为
+  //     wifi-mdns（upsertTransport 冲突时不改 kind，不补 UI 仍显示"未知通道"）。
+  // LIKE 里 `_` 是通配符，用 ESCAPE '!' 逐字面化，绝不误伤别的形态。
+  // ==========================================================================
+  {
+    const dottedConnect = '%.!_adb-tls-connect.!_tcp.';
+    const dottedPairing = '%.!_adb-tls-pairing.!_tcp.';
+    const isDottedRootForm =
+      `(transport_serial LIKE '${dottedConnect}' ESCAPE '!' OR transport_serial LIKE '${dottedPairing}' ESCAPE '!')`;
+    const t11a = db.transaction(() => {
+      // 子查询里必须显式限定外层 device_transports.transport_serial：
+      // 裸列名会优先解析到子查询自身（别名 keep），条件恒假，删除永不生效。
+      db.prepare(
+        `DELETE FROM device_transports
+         WHERE ${isDottedRootForm}
+           AND EXISTS (
+             SELECT 1 FROM device_transports keep
+             WHERE keep.transport_serial = substr(
+               device_transports.transport_serial,
+               1, length(device_transports.transport_serial) - 1
+             )
+           )`
+      ).run();
+      db.prepare(
+        `UPDATE device_transports
+         SET transport_serial = substr(transport_serial, 1, length(transport_serial) - 1)
+         WHERE ${isDottedRootForm}`
+      ).run();
+      db.prepare(
+        `UPDATE device_transports
+         SET kind = 'wifi-mdns'
+         WHERE (kind IS NULL OR kind = 'unknown')
+           AND transport_serial LIKE '%.!_adb-tls-connect.!_tcp' ESCAPE '!'`
+      ).run();
+    });
+    t11a();
+  }
+
+  // ==========================================================================
   // 2026-09-15 物理设备身份归一 T5a（任务书 T5 / 设计方案 §4.2 / P2 架构拍板）：
   // 业务表加列 + 部分唯一索引。只追加 schema，本轮**不**改任何写入路径
   // （deviceMonitor/syncManager/database 的 add* 函数仍写旧列，新列靠
