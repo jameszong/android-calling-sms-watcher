@@ -21,6 +21,8 @@ const adbState = vi.hoisted(() => ({
   pingFail: false,
   serialsSeen: [] as string[],
   rowsByUri: new Map<string, string>(),
+  /** dumpsys telephony.registry 的输出（checkCallState 透传用例需要） */
+  dumpsysOut: '' as string,
 }));
 
 vi.mock('../../src/adb.js', () => ({
@@ -31,6 +33,9 @@ vi.mock('../../src/adb.js', () => ({
       return adbState.pingFail
         ? { success: false, output: '' }
         : { success: true, output: 'ping\n' };
+    }
+    if (cmdArgs.includes('dumpsys')) {
+      return { success: true, output: adbState.dumpsysOut };
     }
     return { success: true, output: '' };
   }),
@@ -124,6 +129,19 @@ const syncState = vi.hoisted(() => ({
   // vitest 在例间清理时会把它打成“not a constructor”）；普通函数不受
   // mock 生命周期影响，构造计数直接读 syncState.constructedSerials。
   constructedSerials: [] as (string | null)[],
+  /**
+   * T5c-1：SyncManager 的**原始构造入参**（legacy = 裸 serial 字符串，
+   * canonical = `{ getSerial, canonicalId, epoch, types }` 对象）。
+   * constructedSerials 只够看“legacy 冻结构造值”，断言 provider 化必须看原始入参。
+   */
+  constructedArgs: [] as unknown[],
+  /**
+   * T5c-1：mock 在**每个阶段开始时**调用一次 getSerial() 并记录返回值，
+   * 用于钉「阶段现取、不冻结构造期 serial」这条新语义（真实现同理）。
+   */
+  resolvedSerials: [] as (string | null)[],
+  /** 本轮实际跑过的阶段名（真 SyncManager 只登记跑过的阶段 ⇒ summary 只有这些键） */
+  ranTypes: [] as string[],
   // T5c-0 P2-2：syncAll 的返回值由每例覆盖（取消/error/零行），默认“有效完成”。
   // 修复前 _maybeAutoSync 不看返回值就写完成键，所以旧夹具返回 undefined 也能过。
   summary: validSummary() as unknown,
@@ -135,14 +153,42 @@ vi.mock('../../src/syncManager.js', () => {
   // 构造计数：canonical 保活态 start() 绝不允许 new SyncManager(null)。
   // T5c-0b P2-8：这里不设 alreadyRunning 开关——syncAllHistory 的“已在进行”守卫读的是
   // 实例字段 monitor.syncManager.running，用例直接伪造那个字段（见 P2-2 表驱动例）。
-  function SyncManager(this: any, serial: string | null) {
-    syncState.constructedSerials.push(serial);
+  function SyncManager(this: any, serialOrOptions: string | null | Record<string, unknown>) {
+    const options =
+      serialOrOptions && typeof serialOrOptions === 'object'
+        ? (serialOrOptions as { serial?: string | null; canonicalId?: string | null; types?: string[] | null })
+        : null;
+    syncState.constructedArgs.push(serialOrOptions);
+    // legacy：入参就是冻结构造的裸 serial；canonical：入参对象不携带裸 serial（每阶段现取）。
+    const serial = options ? (options.serial ?? null) : (serialOrOptions as string | null);
+    syncState.constructedSerials.push(serial === undefined ? null : serial);
     this.serial = serial;
+    this.canonicalId = options ? options.canonicalId ?? null : null;
+    this.types = options && Array.isArray(options.types) ? options.types : null;
+    this.getSerial = options && typeof options.getSerial === 'function' ? options.getSerial : null;
     this.running = false;
     this.on = function on() {};
     this.syncAll = async () => {
+      const types = this.types ?? ['calls', 'sms', 'mms'];
+      const full = (syncState.summary || {}) as Record<string, unknown>;
+      // 真实现口径：阶段开始时才解析 serial；summary 只登记实际跑过的阶段。
+      const picked: Record<string, unknown> = {};
+      for (const type of types) {
+        syncState.ranTypes.push(type);
+        const resolved = this.getSerial ? this.getSerial() : this.serial;
+        syncState.resolvedSerials.push(resolved);
+        // 真实现口径：阶段开始时取不到通道 ⇒ 该类 queryFailed（不写位、不发裸 adb）
+        if (resolved === null || String(resolved).trim() === '') {
+          picked[type] = { inserted: 0, skipped: 0, queryFailed: true };
+        } else if (type in full) {
+          picked[type] = full[type];
+        }
+      }
+      for (const extra of ['cancelled', 'error']) {
+        if (extra in full) picked[extra] = full[extra];
+      }
       if (syncState.throws) throw new Error(syncState.throws);
-      return syncState.summary;
+      return types.length === 3 && !this.types ? syncState.summary : picked;
     };
     this.cancel = function cancel() {};
   }
@@ -164,21 +210,61 @@ const MMS_HEADER_ROW = 'Row: 0 _id=55, sub=法院文书, date=1767323045000, msg
 const MMS_ADDR_ROW = 'Row: 0 address=13800000000, type=151, msg_box=1';
 const MMS_PARTS_ROW = 'Row: 0 _id=88, mid=55, ct=text/plain, text=开庭通知, _data=null, fn=';
 
-function makeCanonicalMonitor(overrides: Partial<DeviceMonitorOptions> = {}) {
+/**
+ * 假 device_sync_state 端口（T5c-1）：canonical 自动同步的水位唯一来源。
+ *
+ * 不注入的话，DeviceMonitor 会用生产端口（deviceRepository → 真库），在单测里
+ * 抛错被 _maybeAutoSync 的 try/catch 保守吃掉（“读不到 ⇒ 不发起全量”），
+ * 测试就看不出水位到底写没写。真库集成见 test/deviceIdentity/syncCanonical.test.ts。
+ */
+function makeSyncStore(
+  initial: { completed?: string[]; transports?: string[]; failRead?: boolean; failWrite?: boolean } = {},
+) {
+  const stamp = '2026-09-16T00:00:00.000Z';
+  const rows = new Map<string, { completed_at: string | null }>();
+  for (const type of initial.completed ?? []) rows.set(type, { completed_at: stamp });
+  const transports = (initial.transports ?? [USB]).map((serial) => ({ transport_serial: serial }));
+  return {
+    rows,
+    transports,
+    getSyncState: vi.fn((canonicalId: string, dataType: string) => {
+      if (initial.failRead) throw new Error('SQLITE_BUSY read');
+      return canonicalId === CANON ? rows.get(dataType) ?? null : null;
+    }),
+    upsertSyncState: vi.fn((canonicalId: string, dataType: string, input: { completed?: boolean }) => {
+      if (initial.failWrite) throw new Error('SQLITE_BUSY write');
+      const row = { completed_at: input.completed === true ? stamp : null };
+      rows.set(dataType, row);
+      return row;
+    }),
+    listTransports: vi.fn(() => transports),
+  };
+}
+
+type FakeSyncStore = ReturnType<typeof makeSyncStore>;
+
+function makeCanonicalMonitor(
+  overrides: Partial<DeviceMonitorOptions> & { syncStore?: FakeSyncStore } = {},
+) {
   let active: string | null = USB;
   const getActiveTransportSerial = vi.fn(() => active);
   const getEpoch = vi.fn(() => 3);
+  const { syncStore = makeSyncStore(), ...rest } = overrides;
   const monitor = new DeviceMonitor({
     canonicalId: CANON,
     initialTransportSerial: USB,
     getActiveTransportSerial,
     getEpoch,
-    ...overrides,
+    syncStateStore: syncStore,
+    ...rest,
   });
   return {
     monitor,
     getActiveTransportSerial,
     getEpoch,
+    /** 水位端口（store / syncStore 同一对象，便于用例两种读法） */
+    store: syncStore,
+    syncStore,
     setActive(s: string | null) {
       active = s;
     },
@@ -187,6 +273,7 @@ function makeCanonicalMonitor(overrides: Partial<DeviceMonitorOptions> = {}) {
 
 beforeEach(() => {
   adbState.pingFail = false;
+  adbState.dumpsysOut = '';
   adbState.serialsSeen.length = 0;
   adbState.rowsByUri.clear();
   dbSpy.settings.clear();
@@ -197,6 +284,9 @@ beforeEach(() => {
     if (key !== 'settings') (fn as ReturnType<typeof vi.fn>).mockClear?.();
   }
   syncState.constructedSerials.length = 0;
+  syncState.constructedArgs.length = 0;
+  syncState.resolvedSerials.length = 0;
+  syncState.ranTypes.length = 0;
 });
 
 afterEach(() => {
@@ -416,18 +506,23 @@ describe('自动同步守卫（保活态/恢复/legacy）', () => {
     while (liveMonitors.length) liveMonitors.pop()?.stop();
   });
 
-  function startCanonical(initialActive: string | null) {
+  function startCanonical(
+    initialActive: string | null,
+    store: FakeSyncStore = makeSyncStore(),
+  ) {
     let active: string | null = initialActive;
     const monitor = new DeviceMonitor({
       canonicalId: CANON,
       initialTransportSerial: initialActive,
       getActiveTransportSerial: () => active,
       getEpoch: () => 1,
+      syncStateStore: store,
     });
     liveMonitors.push(monitor);
     monitor.start();
     return {
       monitor,
+      store,
       setActive(s: string | null) {
         active = s;
       },
@@ -444,45 +539,62 @@ describe('自动同步守卫（保活态/恢复/legacy）', () => {
     expect(monitor.transportState).toBe('unavailable');
   });
 
-  it('null→首次恢复（ping 成功）：补触发一次同步（SyncManager 用恢复后的 serial），再 null→恢复不重复；完成键随恢复 serial', async () => {
+  it('canonical null→首次恢复：provider 对象构造 SyncManager、阶段现取 serial、逐类写 device_sync_state 水位（不写旧 KV）；再恢复不重跑', async () => {
     const ctx = startCanonical(null);
-    const { monitor } = ctx;
-    expect(syncState.constructedSerials).toHaveLength(0);
+    const { monitor, store } = ctx;
+    expect(syncState.constructedArgs).toHaveLength(0);
 
-    // 首次恢复（USB）。T5c-0 P2-6：_maybeAutoSync 是 fire-and-forget，完成键在
-    // poll 返回后的微任务里才写，“await poll() 就立即断言”是时序赌命中 ⇒ 改用
-    // vi.waitFor 等终态（下面第二组断言同理）。
+    // 首次恢复（USB）。T5c-0 P2-6：_maybeAutoSync 是 fire-and-forget，水位在 poll
+    // 返回后的微任务里才写 ⇒ 用 vi.waitFor 等终态，不赌时序。
     ctx.setActive(USB);
     await monitor.poll();
     expect(monitor.transportState).toBe('available');
-    await vi.waitFor(() => expect(syncState.constructedSerials).toEqual([USB]));
-    expect(monitor._autoSyncArmed).toBe(false);
-    await vi.waitFor(() =>
-      expect(dbSpy.setSetting).toHaveBeenCalledWith(`sync_completed_${USB}`, 'true'),
-    );
+    await vi.waitFor(() => expect(syncState.constructedArgs).toHaveLength(1));
 
-    // 再次掉线、再次恢复（换通道 WIFI）：已退膛不重复全量
+    // T5c-1：不再冻结构造 serial，而是交 provider 对象 + 本轮仍缺水位的类型
+    const arg = syncState.constructedArgs[0] as {
+      canonicalId: string;
+      getSerial: () => string | null;
+      epoch: () => number;
+      types: string[];
+    };
+    expect(arg.canonicalId).toBe(CANON);
+    expect(arg.types).toEqual(['calls', 'sms', 'mms']);
+    expect(arg.getSerial()).toBe(USB);
+    expect(arg.epoch()).toBe(1);
+    // 阶段开始时各解析一次（三类 ⇒ 3 次），同阶段的命令与写入 device_id 同源
+    expect(syncState.resolvedSerials).toEqual([USB, USB, USB]);
+    expect(monitor._autoSyncArmed).toBe(false);
+    // 三类水位全部落位；旧 KV 不再由 canonical 路径书写（D4：KV 只读保留）
+    await vi.waitFor(() => expect([...store.rows.keys()].sort()).toEqual(['calls', 'mms', 'sms']));
+    expect([...store.rows.values()].every((row) => typeof row.completed_at === 'string')).toBe(true);
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
+
+    // 再掉线、再恢复（换通道 WIFI）：退膛 + 水位两道闸都不重复全量
     ctx.setActive(null);
     await monitor.poll();
     expect(monitor.transportState).toBe('unavailable');
     ctx.setActive(WIFI);
     await monitor.poll();
-    await vi.waitFor(() => expect(syncState.constructedSerials).toEqual([USB]));
-    // 终态：第二次恢复没有再写完成键（第一道：_autoSyncArmed 已退膛）
-    expect(dbSpy.setSetting).toHaveBeenCalledTimes(1);
+    expect(syncState.constructedArgs).toHaveLength(1);
+    expect(store.rows.size).toBe(3);
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
   });
 
   // T5c-0 P2-1（真实回归点）：旧写法在 poll 恢复分支先退膛，再让 _maybeAutoSync
-  // 独立二次解析 currentSerial。healthCheck 的 await 期间 provider 翻 null 时：
-  // 膛已退 + 同步被跳过 ⇒ 本进程内首次全量永不再补。
-  it('恢复瞬间 provider 翻 null：poll 透传本轮 serial，仍补同步一次（不退膛后落空）', async () => {
+  // 独立二次解析 currentSerial ⇒ healthCheck 的 await 期间 provider 翻 null 时
+  // 膛已退 + 同步被跳过，本进程内首次全量永不再补。
+  // T5c-1 追加口径：阶段现取到 null ⇒ 该类 queryFailed ⇒ 不写位、绝不发裸 adb。
+  it('恢复瞬间 provider 翻 null：poll 透传本轮 serial 仍补同步一次；阶段现取 null ⇒ 不写位、保持上膛', async () => {
     let reads = 0;
+    const store = makeSyncStore();
     const monitor: any = new DeviceMonitor({
       canonicalId: CANON,
       initialTransportSerial: null,
       // 第一次读（poll 入口）给 USB，之后全翻 null（模拟 await 期间掉线）
       getActiveTransportSerial: () => (reads++ === 0 ? USB : null),
       getEpoch: () => 1,
+      syncStateStore: store,
     });
     liveMonitors.push(monitor);
     monitor.running = true;
@@ -492,11 +604,17 @@ describe('自动同步守卫（保活态/恢复/legacy）', () => {
 
     await monitor.poll();
 
-    await vi.waitFor(() => expect(syncState.constructedSerials).toEqual([USB]));
-    expect(monitor._autoSyncArmed).toBe(false);
-    await vi.waitFor(() =>
-      expect(dbSpy.setSetting).toHaveBeenCalledWith(`sync_completed_${USB}`, 'true'),
-    );
+    await vi.waitFor(() => expect(syncState.constructedArgs).toHaveLength(1));
+    const arg = syncState.constructedArgs[0] as { getSerial: () => string | null };
+    // 本轮确实发起了（入口 serial 用 poll 透传的 USB，不是二次取值落空）
+    expect(arg.getSerial()).toBeNull();
+    // 阶段开始时现取 ⇒ 拿到掉线后的 null（不是构造期冻结的 USB）
+    expect(syncState.resolvedSerials).toEqual([null, null, null]);
+    // 三类都没采成 ⇒ 一个位都不写；旧 KV 也不写；无效完成 ⇒ 重新上膛（1 < 3）
+    expect(store.rows.size).toBe(0);
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
+    expect(monitor._autoSyncAttempts).toBe(1);
+    expect(monitor._autoSyncArmed).toBe(true);
     // 同轮读侧不得出现不带 -s 的裸 adb（serial 全程透传）
     expect(adbState.serialsSeen).not.toContain('');
   });
@@ -514,25 +632,32 @@ describe('自动同步守卫（保活态/恢复/legacy）', () => {
     expect(dbSpy.getSetting).not.toHaveBeenCalled();
   });
 
-  it('已存在 sync_completed_<恢复 serial> 标记：恢复时即使上膛也不重复全量（第二道 KV 幂等）', async () => {
+  it('旧 KV 桥接证据：canonical 名下任一 transport 曾整体完成 ⇒ 升级后不重灌全量（跳过并退膛，不新写位）', async () => {
     dbSpy.settings.set(`sync_completed_${USB}`, 'true');
-    const ctx = startCanonical(null);
-    const { monitor } = ctx;
+    const ctx = startCanonical(null, makeSyncStore({ transports: [USB, WIFI] }));
+    const { monitor, store } = ctx;
 
     ctx.setActive(USB);
     await monitor.poll();
-    expect(syncState.constructedSerials).toHaveLength(0);
+    expect(syncState.constructedArgs).toHaveLength(0);
     expect(monitor._autoSyncArmed).toBe(false);
     expect(dbSpy.setSetting).not.toHaveBeenCalled();
+    // 桥接只读不写：device_sync_state 不新增行（正式迁移留 T9）
+    expect(store.rows.size).toBe(0);
+    expect(store.getSyncState).toHaveBeenCalledWith(CANON, 'calls');
+    expect(dbSpy.getSetting).toHaveBeenCalledWith(`sync_completed_${USB}`, 'false');
   });
 
-  it('canonical 启动即在线（serial 非空）：照旧 start() 立即同步一次（旧行为）', async () => {
-    startCanonical(USB);
-    // start() 内 fire-and-forget：构造同步发生，setSetting 在 await syncAll 后
-    await vi.waitFor(() =>
-      expect(dbSpy.setSetting).toHaveBeenCalledWith(`sync_completed_${USB}`, 'true'),
-    );
-    expect(syncState.constructedSerials).toEqual([USB]);
+  it('canonical 启动即在线：start() 照旧立即发起一次，逐类写 device_sync_state（不再写旧 KV）', async () => {
+    const ctx = startCanonical(USB);
+    // start() 内 fire-and-forget：旧断言等的是 setSetting，T5c-1 起等水位落位
+    await vi.waitFor(() => expect([...ctx.store.rows.keys()].sort()).toEqual(['calls', 'mms', 'sms']));
+    expect(syncState.constructedArgs).toHaveLength(1);
+    const arg = syncState.constructedArgs[0] as { canonicalId: string; types: string[] };
+    expect(arg.canonicalId).toBe(CANON);
+    expect(arg.types).toEqual(['calls', 'sms', 'mms']);
+    expect(ctx.monitor._autoSyncArmed).toBe(false);
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
   });
 
   it('对照：legacy new DeviceMonitor(serial) start() 旧行为不变——立即同步 1 次，serial 即裸 serial', async () => {
@@ -553,58 +678,152 @@ describe('自动同步守卫（保活态/恢复/legacy）', () => {
     expect(syncState.constructedSerials).toHaveLength(0);
   });
 });
-
 // ---------------------------------------------------------------------------
-// T5c-0 P2-2：半同步不得永久标记完成（只有“有效完成”才写 sync_completed_*）
+// T5c-1：canonical 逐 data_type 写水位（queryFailed 的类不写、0 行的类照写、
+// 抢占保留上膛、无效完成重上膛 ≤3 次）。旧 KV sync_completed_* 只有 legacy
+// 路径仍会写（见下一组 legacy 对照），本组一律断言“不写 KV”。
 // ---------------------------------------------------------------------------
-describe('首次同步完成键（半同步不写键）', () => {
+describe('首次同步水位（逐类写位 / 不写位 / 抢占 / 重上膛 ≤3）', () => {
   const KEY = `sync_completed_${USB}`;
+  const ok = (inserted: number, skipped: number) => ({ inserted, skipped, queryFailed: false });
+  const failed = { inserted: 0, skipped: 0, queryFailed: true };
 
-  it('有效完成（inserted+skipped 总和 > 0）：写完成键', async () => {
-    // 只有 skipped（全量已存在）也算有效完成：设备确实被完整扫过。
+  it('三类均采集成功（哪怕 0 行）⇒ 三类都写位、不写 KV、attempts 归零', async () => {
+    // 「查到 0 行」在新口径下就是完成：否则确无历史的设备每次重启都会重跑全量。
     syncState.summary = {
-      calls: { inserted: 0, skipped: 7 },
-      sms: { inserted: 0, skipped: 0, pdfCount: 0 },
-      mms: { inserted: 0, skipped: 0 },
+      calls: { ...ok(0, 7) },
+      sms: { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: false },
+      mms: { ...ok(0, 0) },
     };
-    const { monitor } = makeCanonicalMonitor();
+    const { monitor, store } = makeCanonicalMonitor();
+    monitor._autoSyncAttempts = 2;
+    monitor._autoSyncArmed = true;
+
     await monitor._maybeAutoSync();
-    expect(dbSpy.setSetting).toHaveBeenCalledWith(KEY, 'true');
-    expect(dbSpy.settings.get(KEY)).toBe('true');
+
+    expect([...store.rows.keys()].sort()).toEqual(['calls', 'mms', 'sms']);
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
+    expect(dbSpy.settings.has(KEY)).toBe(false);
+    expect(monitor._autoSyncAttempts).toBe(0);
+    expect(monitor._autoSyncArmed).toBe(false);
   });
 
-  // arm(monitor)：需要伪造实例字段的路径（“已在进行”）直接拿到 monitor（T5c-0b P2-8）。
-  const incomplete: Array<[string, (monitor: any) => void]> = [
+  const notCompleted: Array<[string, () => void]> = [
     ['用户取消（summary.cancelled）', () => {
       syncState.summary = { ...validSummary(), cancelled: true };
     }],
     ['内部异常（SyncManager 把 error 塞进 summary 不抛）', () => {
       syncState.summary = { ...validSummary(), error: 'adb shell failed' };
     }],
-    ['零行（查询失败/无数据都返回 inserted:0 skipped:0）', () => {
-      syncState.summary = {
-        calls: { inserted: 0, skipped: 0 },
-        sms: { inserted: 0, skipped: 0, pdfCount: 0 },
-        mms: { inserted: 0, skipped: 0 },
-      };
+    ['三类查询全部失败（每类 queryFailed:true）', () => {
+      syncState.summary = { calls: { ...failed }, sms: { ...failed }, mms: { ...failed } };
     }],
-    ['早退：已有同步在进行中（syncAllHistory 返回 null）', (monitor) => {
-      // “已在进行”守卫读的是实例字段，直接伪造一个未完成的旧同步。
-      monitor.syncManager = { running: true };
-    }],
-    ['早退：syncAll 抛异常走 catch（返回 null）', () => {
+    ['早退：syncAll 抛异常走 syncAllHistory 的 catch（返回 null）', () => {
       syncState.throws = 'sync exploded';
     }],
   ];
 
-  it.each(incomplete)('%s ⇒ 不写完成键（下次连接仍会重试）', async (_name, arm) => {
-    const { monitor } = makeCanonicalMonitor();
+  it.each(notCompleted)('%s ⇒ 一个类都不写位、不写 KV、重新上膛（下次恢复只补这些）', async (_name, arm) => {
+    const { monitor, store } = makeCanonicalMonitor();
+    monitor._autoSyncArmed = true;
     arm(monitor);
+
     await monitor._maybeAutoSync();
+
+    expect(store.rows.size).toBe(0);
     expect(dbSpy.setSetting).not.toHaveBeenCalled();
     expect(dbSpy.settings.has(KEY)).toBe(false);
-    // 第二道闸（KV）仍会生效：完成键没写 ⇒ 下次仍走到同步分支
-    expect(dbSpy.getSetting).toHaveBeenCalledWith(KEY, 'false');
+    expect(monitor._autoSyncAttempts).toBe(1);
+    expect(monitor._autoSyncArmed).toBe(true);
+  });
+
+  it('抢占：本实例已有 SyncManager 在跑 ⇒ 静默保留上膛、不开第二路、不计数', async () => {
+    const { monitor, store } = makeCanonicalMonitor();
+    monitor._autoSyncArmed = true;
+    monitor.syncManager = { running: true };
+
+    await monitor._maybeAutoSync();
+
+    expect(syncState.constructedArgs).toHaveLength(0);
+    expect(store.rows.size).toBe(0);
+    expect(monitor._autoSyncAttempts).toBe(0);
+    expect(monitor._autoSyncArmed).toBe(true);
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
+  });
+
+  it('部分失败（P2-2a 根治）：只有 sms queryFailed ⇒ calls/mms 写位、sms 不写；第二轮 types 只裁到 sms', async () => {
+    syncState.summary = {
+      calls: { ...ok(3, 0) },
+      sms: { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true },
+      mms: { ...ok(1, 2) },
+    };
+    const { monitor, store } = makeCanonicalMonitor();
+    monitor._autoSyncArmed = true;
+
+    await monitor._maybeAutoSync();
+
+    expect([...store.rows.keys()].sort()).toEqual(['calls', 'mms']);
+    expect(monitor._autoSyncArmed).toBe(true);
+    expect(monitor._autoSyncAttempts).toBe(1);
+
+    // 第二轮（通道再恢复）：只补仍缺的 sms，不再重跑已完成的 calls/mms
+    syncState.summary = { sms: { inserted: 5, skipped: 0, pdfCount: 0, queryFailed: false } };
+    await monitor._maybeAutoSync();
+    const second = syncState.constructedArgs[1] as { types: string[] };
+    expect(second.types).toEqual(['sms']);
+    expect([...store.rows.keys()].sort()).toEqual(['calls', 'mms', 'sms']);
+    expect(monitor._autoSyncArmed).toBe(false);
+    expect(monitor._autoSyncAttempts).toBe(0);
+  });
+
+  it('重上膛熔断：连续 3 轮全失败后不再自动重试（armed 保持 false），水位一格不写', async () => {
+    syncState.summary = { calls: { ...failed }, sms: { ...failed }, mms: { ...failed } };
+    const { monitor, store } = makeCanonicalMonitor();
+
+    for (let round = 1; round <= 3; round += 1) {
+      monitor._autoSyncArmed = true; // 模拟每轮 transport-restored
+      await monitor._maybeAutoSync();
+      expect(syncState.constructedArgs).toHaveLength(round);
+      expect(monitor._autoSyncAttempts).toBe(round);
+    }
+    // 第 3 次后不再上膛 ⇒ poll 的恢复分支不会再触发（不是无限重试）
+    expect(monitor._autoSyncArmed).toBe(false);
+    expect(store.rows.size).toBe(0);
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
+  });
+
+  it('水位读失败（SQLITE_BUSY）⇒ 保守不发起全量、不退膛（不把“读不到”当“没同步过”）', async () => {
+    const { monitor } = makeCanonicalMonitor({ syncStore: makeSyncStore({ failRead: true }) });
+    monitor._autoSyncArmed = true;
+
+    await monitor._maybeAutoSync();
+
+    expect(syncState.constructedArgs).toHaveLength(0);
+    expect(monitor._autoSyncArmed).toBe(true);
+    expect(dbSpy.setSetting).not.toHaveBeenCalled();
+  });
+
+  it('水位写失败（SQLITE_BUSY）⇒ 不抛给调用方、不误判为已补齐 ⇒ 保持上膛', async () => {
+    const { monitor, store } = makeCanonicalMonitor({ syncStore: makeSyncStore({ failWrite: true }) });
+    monitor._autoSyncArmed = true;
+
+    await expect(monitor._maybeAutoSync()).resolves.toBeUndefined();
+
+    expect(store.rows.size).toBe(0);
+    expect(monitor._autoSyncArmed).toBe(true);
+    expect(monitor._autoSyncAttempts).toBe(1);
+  });
+
+  it('已有水位的类不再重复请求：只把缺水位类型交给 SyncManager（types 裁剪）', async () => {
+    const store = makeSyncStore({ completed: ['calls'] });
+    const { monitor } = makeCanonicalMonitor({ syncStore: store });
+    monitor._autoSyncArmed = true;
+
+    await monitor._maybeAutoSync();
+
+    const arg = syncState.constructedArgs[0] as { types: string[] };
+    expect(arg.types).toEqual(['sms', 'mms']);
+    expect(syncState.ranTypes).toEqual(['sms', 'mms']);
   });
 
   it('syncAllHistory 返回形状：成功透传 summary；已在进行/异常/无通道返回 null', async () => {
@@ -828,6 +1047,19 @@ describe('fetchAndSave* 通道同源守卫', () => {
     {
       name: '无可用通道（fetch 返回 false）⇒ 游标不推进',
       active: null,
+      rows: [
+        ['content://mms/55/addr', MMS_ADDR_ROW],
+        ['content://mms/part', MMS_PARTS_ROW],
+        ['content://mms', MMS_HEADER_ROW],
+      ],
+      wantCursor: '54',
+      wantSaved: 0,
+      wantEmit: 0,
+    },
+    {
+      // '' 也是“无可用通道”：_hasSerial 把空串/纯空白归 null，不得退化成裸 adb。
+      name: 'active 为空串⇒ 同无通道（不推游标、不入库、不报事件）',
+      active: '',
       rows: [
         ['content://mms/55/addr', MMS_ADDR_ROW],
         ['content://mms/part', MMS_PARTS_ROW],
@@ -1068,5 +1300,103 @@ describe('DeviceMonitorManager', () => {
     cm.emit('transport-unavailable', cm.eventMeta());
     expect(transportEvents).toEqual([{ canonicalId: CANON, serial: USB }]);
     manager.stopAll();
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// T5c-0b 复审遗留缺口（卡面 §5/§6）：check* 透传、poll().catch 兜底、
+// '' 视为无通道、busy/无通道时 emit 的文案
+// ---------------------------------------------------------------------------
+describe('serial 透传链与 fire-and-forget 兜底（T5c-0b 缺口）', () => {
+  it('poll 把本轮解析的 serial 透传给 checkCallState/checkSmsState/checkMmsState', async () => {
+    const ctx = makeCanonicalMonitor();
+    const { monitor } = ctx;
+    (monitor as any).running = true;
+    ctx.setActive(WIFI);
+    const callSpy = vi.spyOn(monitor as any, 'checkCallState');
+    const smsSpy = vi.spyOn(monitor as any, 'checkSmsState');
+    const mmsSpy = vi.spyOn(monitor as any, 'checkMmsState');
+
+    await monitor.poll();
+
+    // 三条 check 都吃同一轮解析值（provider 已被 poll 入口读过，不再各自二次取数）
+    expect(callSpy).toHaveBeenCalledWith(WIFI);
+    expect(smsSpy).toHaveBeenCalledWith(WIFI);
+    expect(mmsSpy).toHaveBeenCalledWith(WIFI);
+  });
+
+  it('checkCallState：通话结束把同一 serial 透传给 fetchAndSaveCallLog', async () => {
+    adbState.dumpsysOut = 'mCallState=0';
+    const { monitor } = makeCanonicalMonitor();
+    (monitor as any).lastCallState = 1; // 上一轮：拨号中 ⇒ 本轮 0 = 通话结束
+    const fetchSpy = vi.spyOn(monitor as any, 'fetchAndSaveCallLog').mockResolvedValue(true);
+
+    await monitor.checkCallState(USB);
+
+    expect(fetchSpy).toHaveBeenCalledWith(USB);
+    expect((monitor as any).lastCallState).toBe(0);
+  });
+
+  it('checkSmsState：新短信把同一 serial 透传给 fetchAndSaveSmsLog，成功才推游标', async () => {
+    adbState.rowsByUri.set('content://sms', SMS_PROBE_ROW); // _id=7
+    const { monitor } = makeCanonicalMonitor();
+    (monitor as any).lastSmsId = '6';
+    const fetchSpy = vi.spyOn(monitor as any, 'fetchAndSaveSmsLog').mockResolvedValue(true);
+
+    await monitor.checkSmsState(WIFI);
+
+    expect(fetchSpy).toHaveBeenCalledWith(WIFI);
+    expect(monitor.lastSmsId).toBe('7');
+  });
+
+  it('checkSmsState：fetch 返回 false ⇒ 游标不推进（下轮重试，与 mms 口径一致）', async () => {
+    adbState.rowsByUri.set('content://sms', SMS_PROBE_ROW);
+    const { monitor } = makeCanonicalMonitor();
+    (monitor as any).lastSmsId = '6';
+    vi.spyOn(monitor as any, 'fetchAndSaveSmsLog').mockResolvedValue(false);
+
+    await monitor.checkSmsState(WIFI);
+
+    expect(monitor.lastSmsId).toBe('6');
+  });
+
+  it("start() 的两处 poll() 都挂 .catch：意外 reject 只落 console.error，不成 unhandledRejection", async () => {
+    vi.useFakeTimers();
+    try {
+      const { monitor } = makeCanonicalMonitor();
+      (monitor as any).poll = vi.fn().mockRejectedValue(new Error('poll exploded'));
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      (monitor as any).start();
+      await vi.advanceTimersByTimeAsync(0); // 初次 poll 那一路
+      expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('initial poll failed'), 'poll exploded');
+
+      await vi.advanceTimersByTimeAsync((monitor as any).pollInterval); // interval 那一路
+      expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('poll failed'), 'poll exploded');
+
+      (monitor as any).stop();
+      errSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('syncAllHistory 早退文案：已在进行 / 无可用通道都 emit syncError（前端弹框靠它收尾）', async () => {
+    const ctx = makeCanonicalMonitor();
+    const { monitor } = ctx;
+    const errors: string[] = [];
+    monitor.on('syncError', (message: string) => errors.push(message));
+
+    (monitor as any).syncManager = { running: true };
+    expect(await monitor.syncAllHistory()).toBeNull();
+    expect(errors).toEqual(['同步已在进行中']);
+
+    (monitor as any).syncManager = null;
+    ctx.setActive(null);
+    expect(await monitor.syncAllHistory()).toBeNull();
+    expect(errors).toEqual(['同步已在进行中', '设备当前无可用通道，请在通道恢复后重试']);
+    // 两条早退都不写任何水位
+    expect(ctx.store.rows.size).toBe(0);
   });
 });
