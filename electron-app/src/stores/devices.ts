@@ -5,12 +5,13 @@
  * 不放任何文案/徽标口径（那些在 src/deviceIdentity/display.ts，纯函数可单测）。
  */
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import type {
   PendingTransportView,
   PhysicalDeviceView,
 } from '../deviceIdentity/transportRegistry';
 import type { RoutePreference } from '../deviceIdentity/deviceRepository';
+import { buildDeviceLabelMap, labelForDevice } from '../deviceIdentity/display';
 
 export const useDevicesStore = defineStore('devices', () => {
   const devices = ref<PhysicalDeviceView[]>([]);
@@ -22,6 +23,15 @@ export const useDevicesStore = defineStore('devices', () => {
   const monitoredSerials = ref<Set<string>>(new Set());
   /** T5b2：按物理设备记账的监控态（canonicalId → available） */
   const monitoredPhysical = ref<Map<string, boolean>>(new Map());
+
+  // T11-B2：serial/别名 → 展示名 的反查入口。映射构建是 display.ts 纯函数
+  // （单一出处），这里只按 devices 派生 computed 转发，刷新列表自动重算。
+  const deviceLabelMap = computed(() => buildDeviceLabelMap(devices.value));
+
+  /** 任意已知键（canonicalId / transport serial / 别名）→ 展示名；未知键原样返回 */
+  function labelFor(serialOrCanonicalId: string): string {
+    return labelForDevice(deviceLabelMap.value, serialOrCanonicalId);
+  }
 
   // 事件订阅引用计数：App.vue 仪表盘卡片常驻 + DeviceListPanel 两个消费者，
   // 只允许一份 onDeviceEvent 订阅、只首拉一次；最后一个消费者 release 才退订。
@@ -140,6 +150,8 @@ export const useDevicesStore = defineStore('devices', () => {
     stopMonitoring,
     syncMonitored,
     monitoredPhysical,
+    deviceLabelMap,
+    labelFor,
     init,
     release,
   };

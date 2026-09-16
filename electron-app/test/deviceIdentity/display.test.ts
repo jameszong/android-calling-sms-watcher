@@ -14,6 +14,8 @@ import {
   routePreferenceLabel,
   shortCanonicalLabel,
   formatRelativeSeenAt,
+  buildDeviceLabelMap,
+  labelForDevice,
 } from '../../src/deviceIdentity/display';
 import type { PhysicalDeviceView } from '../../src/deviceIdentity/transportRegistry';
 
@@ -196,5 +198,89 @@ describe('formatRelativeSeenAt', () => {
 
   it('时钟之后（轻微漂移）显示刚刚', () => {
     expect(formatRelativeSeenAt('2026-09-14T12:00:05.000Z', now)).toBe('刚刚');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T11-B2 buildDeviceLabelMap / labelForDevice（渲染层 serial→别名 映射单一出处）
+// ---------------------------------------------------------------------------
+
+function dev(
+  canonicalId: string,
+  displayName: string | null,
+  transports: PhysicalDeviceView['transports'],
+): PhysicalDeviceView {
+  return {
+    canonicalId,
+    displayName,
+    confidence: null,
+    online: true,
+    activeTransportSerial: transports.find((x) => x.state === 'online')?.serial ?? null,
+    routePreference: 'usb-first',
+    transports,
+  };
+}
+
+describe('buildDeviceLabelMap', () => {
+  it('canonicalId / 每个 transport serial / 每个别名 都反查到 displayName', () => {
+    const devices = [
+      dev('android:SERIAL_A', '老王的一加', [
+        t({ serial: 'SERIAL_A', kind: 'usb', aliases: ['mdns-old-a'] }),
+        t({ serial: 'a.b.c.d:5555', kind: 'wifi-ip', aliases: [] }),
+      ]),
+      dev('anon:abcdef0123456789', '测试机', [
+        t({ serial: 'R5CN90784DH', kind: 'usb', aliases: ['pixel-7-1234'] }),
+      ]),
+    ];
+    const map = buildDeviceLabelMap(devices);
+    expect(labelForDevice(map, 'android:SERIAL_A')).toBe('老王的一加');
+    expect(labelForDevice(map, 'SERIAL_A')).toBe('老王的一加');
+    expect(labelForDevice(map, 'mdns-old-a')).toBe('老王的一加');
+    expect(labelForDevice(map, 'a.b.c.d:5555')).toBe('老王的一加');
+    expect(labelForDevice(map, 'anon:abcdef0123456789')).toBe('测试机');
+    expect(labelForDevice(map, 'R5CN90784DH')).toBe('测试机');
+    expect(labelForDevice(map, 'pixel-7-1234')).toBe('测试机');
+  });
+
+  it('displayName 为 null/空白时登记 shortCanonicalLabel 兜底', () => {
+    const map = buildDeviceLabelMap([
+      dev('android:R5CN90784DH', null, [t({ serial: 'R5CN90784DH' })]),
+      dev('anon:abcdef0123456789', '   ', []),
+    ]);
+    expect(labelForDevice(map, 'android:R5CN90784DH')).toBe('R5CN90784DH');
+    expect(labelForDevice(map, 'anon:abcdef0123456789')).toBe('未识别设备 abcdef01');
+  });
+
+  it('同键冲突先到先得（脏数据：别名撞另一台的 serial 不覆盖）', () => {
+    const devices = [
+      dev('android:AAA', '先注册的', [t({ serial: 'AAA', aliases: ['BBB'] })]),
+      dev('android:BBB', '后注册的', [t({ serial: 'BBB' })]),
+    ];
+    const map = buildDeviceLabelMap(devices);
+    expect(labelForDevice(map, 'BBB')).toBe('先注册的'); // 别名先登记，第二台 serial 键被跳过
+    expect(labelForDevice(map, 'android:BBB')).toBe('后注册的'); // 自己的 canonicalId 不受影响
+  });
+
+  it('空列表 / 键 trim：空白键不登记', () => {
+    const map = buildDeviceLabelMap([]);
+    expect(map.size).toBe(0);
+    const m2 = buildDeviceLabelMap([
+      dev('android:AAA', '甲', [t({ serial: '  ', aliases: ['', ' alias-x '] })]),
+    ]);
+    expect(m2.has('')).toBe(false);
+    expect(labelForDevice(m2, 'alias-x')).toBe('甲');
+  });
+});
+
+describe('labelForDevice 未命中兜底', () => {
+  const map = buildDeviceLabelMap([dev('android:AAA', '甲', [t({ serial: 'AAA' })])]);
+  it.each([
+    ['anon:0123456789abcdef', '未识别设备 01234567'], // canonical 形态 → 短显
+    ['manual:whatever', 'manual:whatever'], // 非 canonical 形态 → 原样
+    ['R5CN90784DH', 'R5CN90784DH'], // 裸 serial 未知 → 原样，不编造
+    ['', ''],
+    ['   ', ''],
+  ])('%j → %j', (input, expected) => {
+    expect(labelForDevice(map, input)).toBe(expected);
   });
 });

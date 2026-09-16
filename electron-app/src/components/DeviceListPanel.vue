@@ -54,6 +54,7 @@
         <template #default="{ row }">
           <span class="status-dot" :class="row.online ? 'online' : 'offline'" />
           <span class="device-name">{{ row.displayName || shortCanonicalLabel(row.canonicalId) }}</span>
+          <el-button link size="small" class="rename-btn" @click="renameDevice(row)">改名</el-button>
         </template>
       </el-table-column>
 
@@ -134,7 +135,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount } from 'vue';
 // 生命周期：首拉 + onDeviceEvent 订阅已提升到 store（引用计数，App.vue 仪表盘与本组件共享一份订阅）
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import { useDevicesStore } from '../stores/devices';
 import {
   ROUTE_PREFERENCE_OPTIONS,
@@ -182,6 +183,42 @@ async function changePreference(row: PhysicalDeviceView, value: string | number 
     ElMessage.success(`已将「${row.displayName || shortCanonicalLabel(row.canonicalId)}」选路改为${routePreferenceLabel(preference)}`);
   } else {
     ElMessage.error('选路偏好保存失败');
+  }
+}
+
+/**
+ * T11-B2：别名编辑（唯一真源 devices.display_name，走 device:setDisplayName）。
+ * prompt 的取消按钮 = 恢复默认（传 null，主进程读时回落到型号兜底）；
+ * 右上角关闭 = 放弃。留空直接确认同样视为恢复默认（主进程 trim 后空串归 null）。
+ */
+async function renameDevice(row: PhysicalDeviceView): Promise<void> {
+  const current = row.displayName ?? '';
+  let input: string | null;
+  try {
+    const res = await ElMessageBox.prompt('为设备起一个显示名（列表与推送都会用）', `改名 · ${current || shortCanonicalLabel(row.canonicalId)}`, {
+      inputValue: current,
+      inputPlaceholder: '留空 = 恢复默认名',
+      inputValidator: (v: string) => (String(v ?? '').trim().length <= 30 ? true : '别名最长 30 字'),
+      confirmButtonText: '保存',
+      cancelButtonText: '恢复默认',
+      distinguishCancelAndClose: true,
+      closeOnClickModal: false,
+    });
+    input = String(res.value ?? '').trim() || null;
+  } catch (action) {
+    if (action === 'cancel') input = null; // 恢复默认
+    else return; // close / esc：放弃
+  }
+  try {
+    const r = await window.electronAPI.deviceSetDisplayName(row.canonicalId, input);
+    if (!r.ok) {
+      ElMessage.error(r.error || '别名保存失败');
+      return;
+    }
+    await store.refreshList();
+    ElMessage.success(input ? `已改名为「${input}」` : '已恢复默认名');
+  } catch (err) {
+    ElMessage.error(String((err as Error)?.message ?? err));
   }
 }
 
@@ -242,6 +279,10 @@ onBeforeUnmount(() => {
 }
 .device-name {
   font-weight: 500;
+}
+.rename-btn {
+  margin-left: 6px;
+  vertical-align: baseline;
 }
 .channel-tag {
   margin-right: 6px;
