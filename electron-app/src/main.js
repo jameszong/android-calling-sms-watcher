@@ -385,9 +385,21 @@ ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName)
       name = trimmed === '' ? null : trimmed;
     }
     const hit = deviceRepository.setDisplayName(canonicalId, name);
-    return hit
-      ? { ok: true }
-      : { ok: false, error: `设备行不存在或 canonical id 非法: ${String(canonicalId)}` };
+    if (!hit) {
+      return { ok: false, error: `设备行不存在或 canonical id 非法: ${String(canonicalId)}` };
+    }
+    // T11-R1：写别名唯一真源成功后必须同步清理旧 device_names 行，否则
+    // initDb 的 T11-B1 种子迁移（每次启动）会在下次启动把旧名回灌进
+    // display_name（“恢复默认”形同虚设）。失败隔离：清理失败不影响本次
+    // 写入结果（旧 setDeviceName 双写路径有意保留旧表写入，不走此处）。
+    try {
+      if (!deviceRepository.clearLegacyDeviceNames(canonicalId)) {
+        console.warn('[setDisplayName] 清理旧 device_names 未命中设备行（异常？），别名可能在下次启动被种子迁移回灌:', String(canonicalId));
+      }
+    } catch (error) {
+      console.warn('[setDisplayName] 清理旧 device_names 失败，别名可能在下次启动被种子迁移回灌:', error?.message ?? error);
+    }
+    return { ok: true };
   } catch (error) {
     return { ok: false, error: String(error?.message ?? error) };
   }

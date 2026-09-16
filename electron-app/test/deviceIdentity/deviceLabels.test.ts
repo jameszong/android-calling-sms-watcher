@@ -5,7 +5,9 @@
  *  ② deviceLabels.resolveDeviceLabel：四层兜底链逐级（display_name → 型号 →
  *     旧 device_names → null）、serial 与 canonical 两种入参、读失败不抛；
  *  ③ database.js initDb 内的 device_names → devices.display_name 种子回填
- *     （有名回填 / 已命名不覆盖 / 连跑两遍幂等 / 无关联 transport 零改动）。
+ *     （有名回填 / 已命名不覆盖 / 连跑两遍幂等 / 无关联 transport 零改动）；
+ *  ④ T11-R1 clearLegacyDeviceNames：恢复默认后重跑 initDb 不回灌（含缺陷
+ *     反面对照 / 多 transport 全覆盖不误删 / 落选成员名惰性残留 / 非法入参）。
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'node:fs';
@@ -20,6 +22,7 @@ vi.mock('electron', () => ({
 import { setTestDbPath, openDb } from '../../src/db/connection.js';
 import {
   setDisplayName,
+  clearLegacyDeviceNames,
   upsertDevice,
   upsertTransport,
   updateFingerprint,
@@ -44,6 +47,15 @@ function setLegacyName(serial: string, name: string | null): void {
   const db = openDb();
   try {
     db.prepare('INSERT OR REPLACE INTO device_names (serial, display_name) VALUES (?, ?)').run(serial, name);
+  } finally {
+    db.close();
+  }
+}
+
+function countLegacyNames(serial: string): number {
+  const db = openDb();
+  try {
+    return (db.prepare('SELECT COUNT(*) AS n FROM device_names WHERE serial = ?').get(serial) as { n: number }).n;
   } finally {
     db.close();
   }
@@ -288,5 +300,91 @@ describe('T11-D getDeviceDisplayName 走别名链', () => {
 
   it('全空：null（null 语义不变，调用方自己退 serial）', () => {
     expect(getDeviceDisplayName('ghost-serial-nobody')).toBe(null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T11-R1：恢复默认不再被种子迁移复活 —— setDisplayName IPC 成功即清
+// device_names 旧行（IPC 层 = repository.setDisplayName + clearLegacyDeviceNames
+// 的固定组合，本测试直接钉这两原语与 initDb 种子迁移的三方博弈）。
+// ---------------------------------------------------------------------------
+
+describe('T11-R1 clearLegacyDeviceNames 回灌防御', () => {
+  const CR = 'android:rclear0001';
+  const SR1 = 'rclear-usb001';
+  const SR2 = 'rclear-mdns002';
+  const CO = 'android:rclear0002'; // 旁观设备
+  const SO = 'rclear-other003';
+
+  it('主测：种子回填 → 清空+清旧表 → 再跑 initDb，display_name 仍为 NULL', () => {
+    wipeAll();
+    upsertDevice(CR);
+    upsertTransport(SR1, CR, 'usb', null, 'online');
+    setLegacyName(SR1, '旧系统别名');
+    dbMod.initDb(); // 启动①：种子回填
+    expect(displayNameOfRow(CR)).toBe('旧系统别名');
+    // 用户点「恢复默认」（device:setDisplayName IPC 的两步组合）
+    expect(setDisplayName(CR, null)).toBe(true);
+    expect(clearLegacyDeviceNames(CR)).toBe(true);
+    expect(displayNameOfRow(CR)).toBe(null);
+    dbMod.initDb(); // 启动②：无旧名可回灌
+    expect(displayNameOfRow(CR)).toBe(null);
+  });
+
+  it('反面对照钉死缺陷本身：只清 display_name 不清旧表 ⇒ 下次启动必复活', () => {
+    wipeAll();
+    upsertDevice(CR);
+    upsertTransport(SR1, CR, 'usb', null, 'online');
+    setLegacyName(SR1, '会复活的别名');
+    dbMod.initDb();
+    expect(displayNameOfRow(CR)).toBe('会复活的别名');
+    expect(setDisplayName(CR, null)).toBe(true); // 缺陷现场：不清 device_names
+    dbMod.initDb();
+    expect(displayNameOfRow(CR)).toBe('会复活的别名'); // 证明回灌真实存在 → 上面的清表才是有效防御
+  });
+
+  it('覆盖该 canonical 的全部 transport_serial 行，不误删其它设备的 device_names 行', () => {
+    wipeAll();
+    upsertDevice(CR);
+    upsertTransport(SR1, CR, 'usb', null, 'online');
+    upsertTransport(SR2, CR, 'wifi-mdns', '192.168.1.5:5555', 'online');
+    upsertDevice(CO);
+    upsertTransport(SO, CO, 'usb', null, 'online');
+    setLegacyName(SR1, 'USB名');
+    setLegacyName(SR2, 'mDNS名');
+    setLegacyName(SO, '别人家的名');
+    expect(clearLegacyDeviceNames(CR)).toBe(true);
+    expect(countLegacyNames(SR1)).toBe(0);
+    expect(countLegacyNames(SR2)).toBe(0);
+    expect(countLegacyNames(SO)).toBe(1);
+  });
+
+  it('落选成员名（aliases 不落库）不在清理范围，但其旧表行永不参与回灌', () => {
+    // aliases 调查结论：同址折叠落选成员名只存在于 transportRegistry 内存
+    // （RuntimeGroup.members/serviceAliases），无落库列；种子 JOIN 只认
+    // transport_serial ⇒ 此类行是惰性残留，clear 不删（也无需删）。
+    wipeAll();
+    upsertDevice(CR);
+    upsertTransport(SR1, CR, 'usb', null, 'online');
+    setLegacyName(SR1, '主行名');
+    setLegacyName('rclear-lostmember', '落选成员名'); // 无 transport 行关联
+    expect(clearLegacyDeviceNames(CR)).toBe(true);
+    expect(countLegacyNames(SR1)).toBe(0);
+    expect(countLegacyNames('rclear-lostmember')).toBe(1); // 惰性残留，不清
+    setDisplayName(CR, null);
+    dbMod.initDb();
+    expect(displayNameOfRow(CR)).toBe(null); // 残留名不复活任何东西
+  });
+
+  it('canonicalId 非法 / 设备行不存在：false 且不抛、不删任何行', () => {
+    wipeAll();
+    upsertDevice(CR);
+    upsertTransport(SR1, CR, 'usb', null, 'online');
+    setLegacyName(SR1, '锚定旧名');
+    for (const bad of ['', '   ', SR1, 'android:', 'android:冒号:非法', 'anon:xyz']) {
+      expect(clearLegacyDeviceNames(bad)).toBe(false);
+    }
+    expect(clearLegacyDeviceNames('android:rclear-ghost')).toBe(false); // 格式合法但不存在
+    expect(countLegacyNames(SR1)).toBe(1); // 全部非法入参零删除
   });
 });

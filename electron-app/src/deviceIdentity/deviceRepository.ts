@@ -357,6 +357,38 @@ export function setDisplayName(
   }
 }
 
+/**
+ * 清空/改设置别名后，同步清理该 canonical 名下已落库的旧 device_names 行，
+ * 防止 src/database.js initDb 的 T11-B1 种子迁移（每次启动都跑、
+ * `WHERE display_name IS NULL` 且经 transport 关联有名即回填）把用户
+ * “恢复默认”清掉的旧别名在下次启动回灌复活（T11-R1）。
+ *
+ * 覆盖面调查结论：同址折叠落选成员名只活在 transportRegistry 的内存
+ * aliases（RuntimeGroup.members / serviceAliases，不落任何表），且种子
+ * JOIN 条件为 `dt.transport_serial = dn.serial` ⇒ 能参与回灌的旧键必然
+ * 已落为 device_transports 行，**仅 transport_serial 即可覆盖落库旧键**；
+ * 落选成员名对应的 device_names 行永不匹配种子 JOIN，属惰性残留，不清。
+ *
+ * canonicalId 非法 / 设备行不存在 → 返回 false，不抛；本函数只删不改
+ * devices 行，DB 异常沿用本文件既有写操作风格向上抛（由 IPC 层隔离）。
+ */
+export function clearLegacyDeviceNames(canonicalId: string, dbPath?: string): boolean {
+  const id = cleanText(canonicalId);
+  if (!id || !isCanonicalId(id)) return false;
+  const db = openDb(dbPath);
+  try {
+    const dev = db.prepare('SELECT 1 FROM devices WHERE canonical_id = ?').get(id);
+    if (!dev) return false;
+    db.prepare(
+      `DELETE FROM device_names
+       WHERE serial IN (SELECT transport_serial FROM device_transports WHERE canonical_id = ?)`,
+    ).run(id);
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
 /** 在线心跳：刷新 last_seen_at（设备行不存在返回 false，不隐式建设备） */
 export function touchSeen(canonicalId: string, dbPath?: string): boolean {
   const id = cleanText(canonicalId);

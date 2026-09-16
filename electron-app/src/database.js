@@ -445,6 +445,10 @@ function initDb() {
   // 关联路径：device_names.serial → device_transports.transport_serial →
   // canonical_id → devices。幂等守卫：仅 display_name IS NULL 才回填，
   // 绝不覆盖用户已显式设置的别名；纯空白名不算名。不删旧表不改旧表结构。
+  // ⚠ 边界（T11-R1）：本迁移每次启动都跑 ⇒“恢复默认”（清空 display_name）必须
+  // 走 `device:setDisplayName` IPC——它成功后同步删除该 canonical 名下的
+  // device_names 旧行才不回灌。直接调 deviceRepository.setDisplayName(null)
+  // 只清列、不清旧表，旧别名会在下次启动复活（后来者勿绕开 IPC）。
   // ==========================================================================
   {
     const t11b1 = db.transaction(() => {
