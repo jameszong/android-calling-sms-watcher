@@ -11,6 +11,7 @@
     "build": "vite build",
     "dev:all": "concurrently \"npm run dev\" \"npm start\"",
     "package": "electron-forge package",
+    "package:clean": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='SilentlyContinue'; $root=(Get-Location).Path.TrimEnd('\\'); $prefix=$root+'\\out\\'; $procs=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) }); foreach ($p in $procs) { Write-Host ('[package:clean] killing PID ' + $p.ProcessId + ' -> ' + $p.ExecutablePath); Stop-Process -Id $p.ProcessId -Force }; Write-Host ('[package:clean] killed ' + $procs.Count + ' process(es) under out\\'); exit 0\" && npm run package",
     "make": "electron-forge make",
     "publish": "electron-forge publish",
     "lint": "eslint .",

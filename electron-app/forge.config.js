@@ -1,6 +1,60 @@
 const { FusesPlugin } = require('@electron-forge/plugin-fuses');
 const { FuseV1Options, FuseVersion } = require('@electron/fuses');
 
+// 打包守卫纯函数（T3）：与 test/packageGuards.test.ts 共用同一份规则。
+// .ts 直接 require 依赖 Node ≥ 23.6 的原生类型擦除（本机 v24 已验证）。
+let packageGuards;
+try {
+  packageGuards = require('./build/packageGuards.ts');
+} catch (e) {
+  throw new Error(
+    '[forge.config] 加载 build/packageGuards.ts 失败：打包守卫要求 Node.js >= 23.6（原生 require TS 能力）。当前 ' +
+      process.version + '。错误：' + e.message,
+    { cause: e }
+  );
+}
+
+/** 递归列出目录内全部文件的相对路径（'/' 分隔）；目录不存在返回 [] */
+function listFilesRecursive(dir, base) {
+  const fs = require('fs-extra');
+  const path = require('path');
+  const out = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      out.push(...listFilesRecursive(abs, base));
+    } else {
+      out.push(path.relative(base, abs).split(path.sep).join('/'));
+    }
+  }
+  return out;
+}
+
+/** 用 PowerShell 查询 Win32_Process 的 ProcessId/Name/ExecutablePath（≤10s 超时；失败返回 null，由调用方 warn 跳过） */
+function queryWin32Processes() {
+  const { execFileSync } = require('node:child_process');
+  const script =
+    "$ErrorActionPreference='SilentlyContinue';" +
+    " Get-CimInstance Win32_Process" +
+    " | Where-Object { $_.ExecutablePath }" +
+    " | Select-Object ProcessId,Name,ExecutablePath" +
+    " | ConvertTo-Json -Compress";
+  try {
+    const stdout = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      { timeout: 10000, encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024 }
+    );
+    const text = (stdout || '').trim();
+    if (!text) return [];
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch (e) {
+    console.warn('[prePackage] WARN: 进程占用查询失败（' + e.message + '），按 warn 跳过检查（宁漏报勿卡死）。');
+    return null;
+  }
+}
+
 module.exports = {
   packagerConfig: {
     asar: false,
@@ -37,6 +91,29 @@ module.exports = {
         process.exit(1);
       }
       console.log('[prePackage] better-sqlite3-multiple-ciphers NAPI prebuild OK (' + fs.statSync(prebuild).size + ' bytes)');
+
+      // 守卫 a（坑5）：resources/scrcpy/ 禁含 adb.exe/AdbWinApi.dll/AdbWinUsbApi.dll，
+      // 命中即中断打包（错误信息列命中文件并指向交接文档）。
+      const scrcpyDir = path.join(__dirname, 'resources', 'scrcpy');
+      const scrcpyFiles = fs.existsSync(scrcpyDir) ? listFilesRecursive(scrcpyDir, scrcpyDir) : [];
+      packageGuards.assertNoForbiddenScrcpyFiles(scrcpyFiles);
+      console.log('[prePackage] resources/scrcpy adb 文件守卫通过（扫描 ' + scrcpyFiles.length + ' 个文件）');
+
+      // 守卫 b（EBUSY 真锁源）：out/ 或 resources/scrcpy/ 下有正在运行的映像进程即中断打包。
+      // 仅 win32 有意义；查询失败按 warn 跳过（见 queryWin32Processes）。规则在 build/packageGuards.ts（可单测）。
+      if (platform === 'win32') {
+        const lockPrefixes = [path.join(__dirname, 'out'), path.join(__dirname, 'resources', 'scrcpy')];
+        const processes = queryWin32Processes();
+        const verdict = packageGuards.evaluateOccupancy(platform, processes, lockPrefixes);
+        if (verdict.action === 'locked') {
+          throw new Error(packageGuards.buildOccupancyErrorMessage(verdict.hits, lockPrefixes));
+        }
+        if (verdict.action === 'ok') {
+          console.log('[prePackage] out/ 与 resources/scrcpy/ 占用检查通过（' + processes.length + ' 个带映像路径的进程）');
+        }
+      } else {
+        console.warn('[prePackage] 非 win32 平台（' + platform + '），跳过进程占用检查');
+      }
     },
 
     postPackage: async (packageResult) => {
