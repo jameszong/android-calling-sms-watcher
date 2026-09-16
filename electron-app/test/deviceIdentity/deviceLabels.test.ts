@@ -260,3 +260,33 @@ describe('T11-B1 device_names → devices.display_name 种子回填', () => {
     expect(displayNameOfRow(C1)).toBe('回填后用户又改');
   });
 });
+
+// ---------------------------------------------------------------------------
+// T11-D：callRecordingService.getDeviceDisplayName 改为转调 resolveDeviceLabel
+// （call_recordings.device_name 快照与投影标题的数据源；签名与 null 语义不变）。
+// ---------------------------------------------------------------------------
+
+const { getDeviceDisplayName } = await import('../../src/db/callRecordingService');
+
+describe('T11-D getDeviceDisplayName 走别名链', () => {
+  const CS = 'android:R5CNDISP01';
+  const DS = 'R5CNDISP01';
+
+  it('display_name 命中：返回别名（旧实现只查 device_names ⇒ 曾为 null）', () => {
+    wipeAll();
+    upsertDevice(CS);
+    upsertTransport(DS, CS, 'usb', null, 'online');
+    setDisplayName(CS, '话单快照别名');
+    expect(getDeviceDisplayName(DS)).toBe('话单快照别名');
+  });
+
+  it('未映射旧键：device_names 表兜底仍生效（兼容 iOS udid 等旧命名）', () => {
+    const UDID = '00008110-0000DEADBEEF0001';
+    setLegacyName(UDID, '旧表里的 iPhone');
+    expect(getDeviceDisplayName(UDID)).toBe('旧表里的 iPhone');
+  });
+
+  it('全空：null（null 语义不变，调用方自己退 serial）', () => {
+    expect(getDeviceDisplayName('ghost-serial-nobody')).toBe(null);
+  });
+});

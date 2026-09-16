@@ -11,6 +11,7 @@
  */
 import fs from 'node:fs';
 import { openDb, type DB } from './connection';
+import { resolveDeviceLabel } from '../deviceIdentity/deviceLabels';
 import {
   CALL_RECORDINGS_ADD_COLUMNS,
   CREATE_CALL_RECORDINGS_INDEXES,
@@ -1085,14 +1086,14 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
   };
 }
 
-/** 设备展示信息（device_names 表；本手机号码由主进程从 adb 缓存后注入） */
+/**
+ * 设备展示信息（T11-D：改走 deviceLabels.resolveDeviceLabel 单一出处）。
+ * 兜底链：devices.display_name → 型号名 → 旧 device_names 表（覆盖本函数旧行为，
+ * 键 = 原入参 serial/udid）。call_recordings.device_name 快照与投影标题共用此口径。
+ * 导出签名与 null 语义保持不变（解析不出 → null，调用方自己退 serial）。
+ */
 export function getDeviceDisplayName(serial: string): string | null {
-  return withDb((db) => {
-    const row = db.prepare('SELECT display_name FROM device_names WHERE serial = ?').get(serial) as
-      | { display_name: string | null }
-      | undefined;
-    return row?.display_name ?? null;
-  });
+  return resolveDeviceLabel(serial);
 }
 
 /**

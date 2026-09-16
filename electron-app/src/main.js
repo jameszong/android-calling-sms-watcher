@@ -27,6 +27,8 @@ import {
 // 不再需要也不应被回收），monitoredSerialsForCanonical 随之退役。
 import { staleMonitoredSerials } from './deviceIdentity/monitorBinding';
 import * as deviceRepository from './deviceIdentity/deviceRepository';
+// T11-D：推送/toast 展示文本的别名单一出处（null ⇒ 调用方退 serial）。
+import { resolveDeviceLabel } from './deviceIdentity/deviceLabels';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
@@ -39,7 +41,10 @@ import {
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
 const callAudioHost = {
-  deviceName: (serial) => getDeviceName(serial),
+  // T11-D：resolveDeviceLabel 的兜底链第三级就是旧 device_names 表（与 getDeviceName
+  // 同表同 SQL），再叠加 display_name/型号两级；null 语义与原 getDeviceName 一致
+  // （bootstrap.ts 调用方对 null 已有退 serial 兜底），故无需再串 getDeviceName。
+  deviceName: (serial) => resolveDeviceLabel(serial),
   ownNumber: (serial) => getDevicePhoneNumber(serial),
 };
 
@@ -610,10 +615,12 @@ monitorManager.on('callStateChanged', (state, serial, callData) => {
 
   // Desktop notification when a new call record is saved
   if (state === 0 && isNew) {
+    // T11-D\uff1atoast \u5c55\u793a\u6587\u672c\u8d70\u522b\u540d\uff08null \u9000 serial\uff09\uff1b\u4e8b\u4ef6 payload \u7684 serial \u952e\u4e0d\u52a8
+    const label = resolveDeviceLabel(serial) || serial;
     const title = '\ud83d\udcde \u65b0\u7684\u901a\u8bdd\u8bb0\u5f55';
     const body = callData
       ? `${callData.direction} ${callData.number} (${callData.duration})`
-      : `\u8bbe\u5907 ${serial} \u901a\u8bdd\u7ed3\u675f`;
+      : `\u8bbe\u5907 ${label} \u901a\u8bdd\u7ed3\u675f`;
 
     // Show local Windows toast notification
     showLocalNotification(title, body, () => {
@@ -636,10 +643,12 @@ monitorManager.on('smsArrived', (serial, smsData) => {
 
   // Desktop notification only for new SMS
   if (isNew) {
+    // T11-D\uff1atoast \u5c55\u793a\u6587\u672c\u8d70\u522b\u540d\uff08null \u9000 serial\uff09
+    const label = resolveDeviceLabel(serial) || serial;
     const title = '\u2709\ufe0f \u65b0\u7684\u77ed\u4fe1';
     const body = smsData
       ? `${smsData.number}: ${(smsData.content || '').substring(0, 100)}`
-      : `\u8bbe\u5907 ${serial} \u6536\u5230\u65b0\u77ed\u4fe1`;
+      : `\u8bbe\u5907 ${label} \u6536\u5230\u65b0\u77ed\u4fe1`;
 
     // Show local Windows toast notification
     showLocalNotification(title, body, () => {
@@ -658,10 +667,11 @@ monitorManager.on('mmsArrived', (serial, data) => {
     window.webContents.send('mms-arrived', { serial, ...data });
   });
 
-  // Show local notification for new MMS
+  // Show local notification for new MMS（T11-D：toast 展示文本走别名，null 退 serial）
+  const label = resolveDeviceLabel(serial) || serial;
   const body = data?.number
     ? `${data.number}: ${(data.content || data.subject || '(图片彩信)').substring(0, 100)}`
-    : `设备 ${serial} 收到新彩信`;
+    : `设备 ${label} 收到新彩信`;
   showLocalNotification('📷 彩信消息', body, () => {
     if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
   });
@@ -680,7 +690,9 @@ monitorManager.on('courtDocsArrived', (serial, data) => {
 
   // Show local notification for court document downloads
   if (data?.count > 0) {
-    let body = `设备 ${serial} 下载了 ${data.count} 份法院文书`;
+    // T11-D：toast 展示文本走别名（null 退 serial）
+    const label = resolveDeviceLabel(serial) || serial;
+    let body = `设备 ${label} 下载了 ${data.count} 份法院文书`;
     if (data?.hasSubpoena) {
       body += '（含传票）';
     }

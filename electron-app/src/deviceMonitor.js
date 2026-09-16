@@ -10,6 +10,7 @@ import { pushNotification, forwardSmsViaRules, sendTelegramDocument, sendWecomWe
 import { checkAndProcessCourtLinks, extractCaseNumber } from './courtPdfDownloader.js';
 import { SyncManager } from './syncManager.js';
 import { isCanonicalId } from './deviceIdentity/identity';
+import { resolveDeviceLabel } from './deviceIdentity/deviceLabels';
 import * as deviceRepository from './deviceIdentity/deviceRepository';
 import {
   missingSyncTypes,
@@ -783,7 +784,8 @@ class DeviceMonitor extends EventEmitter {
       // T5c-0b P2-7：展示口径与 addMms.device_id / forwardSmsViaRules 同源（本轮 serial），
       // 不再用构造期 this.serial（保活/切换后是死通道，日志会指向错误的 transport）。
       const pushDict = {
-        '设备': writeSerial,
+        // T11-D：展示文本走别名（resolveDeviceLabel null 时退 serial）；落库/匹配仍用 writeSerial。
+        '设备': resolveDeviceLabel(writeSerial) || writeSerial,
         '方向': direction,
         '号码': number || '(未知)',
         '时间': header.date || new Date().toLocaleString(),
@@ -1159,9 +1161,10 @@ class DeviceMonitor extends EventEmitter {
       if (result.isNew) {
         console.log(`[${this.serial}] Call log saved (id=${result.id})`);
 
-        // Push notification for call（T5c-0b P2-7：设备标识与 addCall.device_id 同源）
+        // Push notification for call（T5c-0b P2-7：设备标识与 addCall.device_id 同源；
+        // T11-D：展示文本走别名，resolveDeviceLabel 返回 null 时退回 serial）
         pushNotification('📞 通话记录', {
-          '设备': serial,
+          '设备': resolveDeviceLabel(serial) || serial,
           '方向': logData.direction || '未知',
           '号码': logData.number || '未知',
           '时长': logData.formatted_duration || '0:00:00',
@@ -1224,8 +1227,9 @@ class DeviceMonitor extends EventEmitter {
 
             // Push notification for SMS
             // T5c-0b P2-7：设备标识与 addSms.device_id / forwardSmsViaRules 同源
+            // T11-D：仅展示文本走别名；转发规则匹配键仍是 serial（forwardSmsViaRules 入参不动）
             pushNotification('💬 短信消息', {
-              '设备': serial,
+              '设备': resolveDeviceLabel(serial) || serial,
               '方向': logData.direction || '未知',
               '号码': logData.number || '未知',
               '短信内容': logData.body || '',

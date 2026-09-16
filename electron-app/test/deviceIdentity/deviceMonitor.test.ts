@@ -97,12 +97,24 @@ const dbSpy = vi.hoisted(() => ({
 
 vi.mock('../../src/database.js', () => ({ ...dbSpy }));
 
-vi.mock('../../src/pusher.js', () => ({
-  pushNotification: vi.fn(async () => undefined),
+const pushSpy = vi.hoisted(() => ({
+  // 入参标 unknown[]：mock.calls 默认推成 [] 会让下方"设备"字段断言报 TS2493
+  pushNotification: vi.fn(async (..._args: unknown[]) => undefined),
   forwardSmsViaRules: vi.fn(async () => []),
   sendTelegramDocument: vi.fn(async () => undefined),
   sendWecomWebhook: vi.fn(async () => undefined),
 }));
+
+vi.mock('../../src/pusher.js', () => ({ ...pushSpy }));
+
+// T11-D：deviceLabels 注入假 resolveDeviceLabel（默认 null ⇒ 展示退 serial，
+// 既有用例行为不变）；推送文本"设备"字段的别名断言见下方专节。
+// 必须 mock：真实现会打开 SQLite（本套件无 DB 夹具）。
+const labelSpy = vi.hoisted(() => ({
+  resolveDeviceLabel: vi.fn((_s: string) => null as string | null),
+}));
+
+vi.mock('../../src/deviceIdentity/deviceLabels', () => ({ ...labelSpy }));
 
 const courtSpy = vi.hoisted(() => ({
   checkAndProcessCourtLinks: vi.fn(),
@@ -292,6 +304,9 @@ beforeEach(() => {
   syncState.constructedArgs.length = 0;
   syncState.resolvedSerials.length = 0;
   syncState.ranTypes.length = 0;
+  // T11-D：afterEach 只做 clearAllMocks（不清实现），这里显式复位默认 null 实现，
+  // 防止别名用例的 mockReturnValue 泄漏到后续用例。
+  labelSpy.resolveDeviceLabel.mockImplementation(() => null);
 });
 
 afterEach(() => {
@@ -1403,5 +1418,40 @@ describe('serial 透传链与 fire-and-forget 兜底（T5c-0b 缺口）', () => 
     expect(errors).toEqual(['同步已在进行中', '设备当前无可用通道，请在通道恢复后重试']);
     // 两条早退都不写任何水位
     expect(ctx.store.rows.size).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T11-D：推送文本"设备"字段统一走 resolveDeviceLabel 别名（null 退 serial）。
+// 只钉展示口径；落库 device_id / 转发规则匹配键的同源断言在上方既有用例。
+// ---------------------------------------------------------------------------
+describe('T11-D 推送"设备"字段走别名', () => {
+  const ALIAS = '会议室的 Galaxy S20';
+
+  async function pushForAllThree(serial: string) {
+    adbState.rowsByUri.set('content://call_log/calls', CALL_ROW);
+    adbState.rowsByUri.set('content://sms', SMS_PROBE_ROW);
+    adbState.rowsByUri.set('content://mms/55/addr', MMS_ADDR_ROW);
+    adbState.rowsByUri.set('content://mms/part', MMS_PARTS_ROW);
+    adbState.rowsByUri.set('content://mms', MMS_HEADER_ROW);
+    const ctx = makeCanonicalMonitor();
+    ctx.setActive(serial);
+    await ctx.monitor.fetchAndSaveCallLog();
+    await ctx.monitor.fetchAndSaveSmsLog();
+    await ctx.monitor.fetchAndSaveMmsLog('55');
+    return pushSpy.pushNotification.mock.calls.map((c) => (c[1] as Record<string, unknown>)['设备']);
+  }
+
+  it('别名命中：call/sms/mms 三条推送的"设备"都是别名，且按本轮 serial 解析', async () => {
+    labelSpy.resolveDeviceLabel.mockImplementation((s: string) => (s === WIFI ? ALIAS : null));
+    const devices = await pushForAllThree(WIFI);
+    expect(devices).toEqual([ALIAS, ALIAS, ALIAS]);
+    expect(labelSpy.resolveDeviceLabel).toHaveBeenCalledWith(WIFI);
+  });
+
+  it('别名解析为 null：三处退回 serial 本身（展示不许空）', async () => {
+    const devices = await pushForAllThree(WIFI);
+    expect(devices).toEqual([WIFI, WIFI, WIFI]);
+    expect(labelSpy.resolveDeviceLabel).toHaveBeenCalledTimes(3);
   });
 });
