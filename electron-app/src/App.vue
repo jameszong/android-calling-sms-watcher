@@ -2990,8 +2990,16 @@ const startSyncDevice = async (serial) => {
   try {
     const res = await window.electronAPI.startSync(serial)
     if (res.success) {
-      // Initialize progress tracking
-      syncProgress.value[serial] = { phase: 'starting', calls: { current: 0, total: 0 }, sms: { current: 0, total: 0 }, mms: { current: 0, total: 0 } }
+      // T5c-1r1（P1-1 修法 A）：startSync IPC 现在等同步完成后才 resolve，而
+      // syncManager 在返回前就已 emit syncCompleted/syncError —— 此刻该 serial
+      // 多半已是终态。只有无记录/进行中才初始化进度，否则会把 completed/error
+      // 覆写成 'starting'，syncingDevices 永判 in-progress（按钮 :loading 卡死、
+      // 完成统计被抹）。终态统计以事件写入为准，res.summary 不反向覆盖。
+      const cur = syncProgress.value[serial]
+      if (!cur || (cur.phase !== 'completed' && cur.phase !== 'error')) {
+        syncProgress.value[serial] = { phase: 'starting', calls: { current: 0, total: 0 }, sms: { current: 0, total: 0 }, mms: { current: 0, total: 0 } }
+      }
+      // 两种情况都要打开对话框：快速同步已完成时用户应看到完成态，而非无反馈。
       currentSyncSerial.value = serial
       showSyncDialog.value = true
     } else {

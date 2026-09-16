@@ -54,6 +54,14 @@ interface ElectronAPI {
   onDeviceChange: (callback: (devices: Record<string, string>) => void) => void;
   onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => () => void;
   onWindowShown: (callback: () => void) => void;
+  /**
+   * 启动（并等待）一轮历史同步。T5c-1 起 promise 在同步**完成后**才 resolve，
+   * 返回 `{ success, summary }`；实时进度/终态仍走 onSyncProgress /
+   * onSyncCompleted / onSyncError 事件，且这些事件在 promise resolve **之前**
+   * 就已发出（syncManager 在 syncAll 返回前 emit）。消费端（App.vue
+   * startSyncDevice）因此不得用 promise 结果覆写 syncProgress 里事件已写入的
+   * completed/error 终态，只能对无记录/进行中的 serial 条件初始化进度。
+   */
   startSync: (target: string) => Promise<{
     success: boolean;
     message?: string;
