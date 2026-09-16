@@ -8,7 +8,7 @@ import { DeviceMonitorManager } from './deviceMonitor.js';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
 import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, setDeviceName, getDeviceName, getAllDeviceNames, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { decorateDocRow } from './db/documentService';
-import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom } from './pusher.js';
+import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
 import {
@@ -1178,6 +1178,11 @@ ipcMain.handle('pushCourtHearingToWecom', async (_event, hearingData) => {
 });
 
 ipcMain.handle('pushAllHearingsToWecom', async (_event) => {
+  // T7c：配置缺失一次性拦截 —— 不再循环 N 条开庭逐条撞「未配置」失败、
+  // 最后渲染层弹出误导性的「成功 0 条，失败 N 条」（本次报障路径）。
+  if (!isSmartSheetConfigured()) {
+    return { success: false, total: 0, succeeded: 0, failed: 0, message: '未配置企微智能表格 webhook，未执行推送' };
+  }
   const hearings = getCourtHearings(10000, 0);
   const results = [];
   for (const hearing of hearings) {

@@ -199,10 +199,13 @@ describe('dispatchIncrementTasks', () => {
       ],
     });
     await dispatchIncrementTasks(planSmsIncrementTasks([{ id: 1, number: 'A', content: 'b' }]), deps);
-    expect(logs).toHaveLength(2);
-    expect(logs[0]).toContain('转发规则 #2 失败');
-    expect(logs[0]).toContain(JSON.stringify({ err: 'boom' }));
-    expect(logs[1]).toContain('转发规则 #3 失败: net down');
+    // T7c 注：规则失败会额外触发**一条**单轮汇总（见下方新 describe），且汇总行会
+    // 复用失败原因子串 ⇒ 逐规则日志按「含转发规则且非汇总行」过滤，原三条语义不变。
+    const ruleLogs = logs.filter((l) => l.includes('转发规则') && !l.includes('增量后处理完成'));
+    expect(ruleLogs).toHaveLength(2);
+    expect(ruleLogs[0]).toContain('转发规则 #2 失败');
+    expect(ruleLogs[0]).toContain(JSON.stringify({ err: 'boom' }));
+    expect(ruleLogs[1]).toContain('转发规则 #3 失败: net down');
   });
 
   it('court 到达事件经 deps.onCourtDocsArrived 转发（pdfCount 落账与事件链的源头）', async () => {
@@ -230,5 +233,94 @@ describe('dispatchIncrementTasks', () => {
     );
     expect(forward).toHaveBeenCalledWith('R5CN90784DH', 'A', '[彩信转发]\n发件人: A\n内容: t\n附件: 1 个');
     expect(court).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. T7c-push-limit：单轮汇总（有失败→恰一条；全成功/空列表→不打扰）
+// ---------------------------------------------------------------------------
+describe('dispatchIncrementTasks 单轮汇总（T7c）', () => {
+  /** 手工构造 N 条 sms-forward 任务：body='bad*' ⇒ forward 抛（可测截断） */
+  function forwardTasks(bodies: string[]): IncrementTask[] {
+    return bodies.map((body, i) => ({ kind: 'sms-forward', smsId: i + 1, number: 'A', body }));
+  }
+
+  it('5 任务 2 失败 → 恰一条汇总（共 5/失败 2/首因按任务序）；逐任务异常日志保留', async () => {
+    const longMsg = 'x'.repeat(150);
+    const { deps, logs } = makeDeps({
+      forwardSmsViaRules: async (_s, _n, body) => {
+        if (body === 'bad-long') throw new Error(longMsg);
+        if (body === 'bad-short') throw new Error('other');
+        return [];
+      },
+    });
+    await expect(
+      dispatchIncrementTasks(forwardTasks(['ok', 'bad-long', 'ok', 'bad-short', 'ok']), deps),
+    ).resolves.toBeUndefined();
+    const summaries = logs.filter((l) => l.includes('增量后处理完成'));
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]).toContain('共 5 条');
+    expect(summaries[0]).toContain('失败 2 条');
+    const m = summaries[0].match(/（首因：([\s\S]*)）$/);
+    expect(m).not.toBeNull();
+    // 首因 = 任务提交序里第一条失败（id=2 的异常），截断到 120 字符
+    const raw = `增量任务 sms-forward（id=2）异常: ${longMsg}`;
+    expect(m![1]).toBe(raw.slice(0, 120));
+    expect(m![1]).toHaveLength(120);
+    // 逐任务日志仍在（细节诊断靠它们，汇总不替代）；排除汇总行自身（首因含同型子串）
+    expect(logs.filter((l) => l.includes('异常:') && !l.includes('增量后处理完成'))).toHaveLength(2);
+  });
+
+  it('首因不足 120 字符时原样带上（不截不 padding）', async () => {
+    const { deps, logs } = makeDeps({
+      forwardSmsViaRules: async () => {
+        throw new Error('短原因');
+      },
+    });
+    await dispatchIncrementTasks(forwardTasks(['boom']), deps);
+    const m = logs.filter((l) => l.includes('增量后处理完成'))[0].match(/（首因：([\s\S]*)）$/);
+    expect(m![1]).toBe('增量任务 sms-forward（id=1）异常: 短原因');
+  });
+
+  it('0 失败 → 无汇总行（成功路径不打扰）', async () => {
+    const { deps, logs } = makeDeps();
+    await dispatchIncrementTasks(planSmsIncrementTasks([{ id: 1, number: 'A', content: 'b' }]), deps);
+    expect(logs).toHaveLength(0);
+  });
+
+  it('规则级失败（不抛异常）同样计数：M 按失败任务数、首因 = 首个失败规则', async () => {
+    const { deps, logs } = makeDeps({
+      forwardSmsViaRules: async (_s, _n, body) =>
+        body === 'bad'
+          ? [
+              { ruleId: 9, success: false, message: 'net down' },
+              { ruleId: 10, success: false, message: 'rate limited' },
+            ]
+          : [],
+    });
+    await dispatchIncrementTasks(forwardTasks(['ok', 'bad', 'ok']), deps);
+    const summaries = logs.filter((l) => l.includes('增量后处理完成'));
+    expect(summaries).toHaveLength(1);
+    // 一个任务两条规则失败 ⇒ M=1（任务口径），不是 2
+    expect(summaries[0]).toContain('共 3 条，失败 1 条');
+    expect(summaries[0]).toContain('（首因：转发规则 #9 失败: net down）');
+    // 两条逐规则日志保留（排除汇总行自身）
+    expect(logs.filter((l) => l.includes('转发规则') && !l.includes('增量后处理完成'))).toHaveLength(2);
+  });
+
+  it('空任务列表 → resolve 且无汇总', async () => {
+    const { deps, logs } = makeDeps();
+    await expect(dispatchIncrementTasks([], deps)).resolves.toBeUndefined();
+    expect(logs).toHaveLength(0);
+  });
+
+  it('MMS 任务失败也计入同一汇总（多类型共用单轮口径）', async () => {
+    const { deps, logs } = makeDeps();
+    (deps.forwardSmsViaRules as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('mms boom'));
+    await dispatchIncrementTasks(planMmsIncrementTasks([{ id: 9, number: 'A', textContent: 't' }]), deps);
+    const summaries = logs.filter((l) => l.includes('增量后处理完成'));
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]).toContain('共 1 条，失败 1 条');
+    expect(summaries[0]).toContain('mms-forward');
   });
 });

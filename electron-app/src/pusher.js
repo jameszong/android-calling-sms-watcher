@@ -6,6 +6,17 @@ import { Notification, app } from 'electron';
 import { getSetting, getRulesByDevice } from './database.js';
 import { toEpochMs } from './db/caseService';
 import { runAdbCommand } from './adb.js';
+import { createChannelQueue, PUSH_CHANNEL_INTERVALS } from './pushRateLimit';
+
+/**
+ * T7c：每渠道一只串行限流队列（间隔唯一出处 = pushRateLimit.ts 的 PUSH_CHANNEL_INTERVALS）。
+ * 只把「网络体」包进队列；缺配置早退留在队列外（不占队列、不占间隔）。
+ * 注意：sendTelegramMessage 与 sendTelegramDocument 共用 telegram 渠道（同一端点/同一 chat）。
+ */
+const wecomApiQueue = createChannelQueue({ minIntervalMs: PUSH_CHANNEL_INTERVALS.wecomApi });
+const wecomWebhookQueue = createChannelQueue({ minIntervalMs: PUSH_CHANNEL_INTERVALS.wecomWebhook });
+const telegramQueue = createChannelQueue({ minIntervalMs: PUSH_CHANNEL_INTERVALS.telegram });
+const smartSheetQueue = createChannelQueue({ minIntervalMs: PUSH_CHANNEL_INTERVALS.smartSheet });
 
 /**
  * Send HTTP JSON request
@@ -64,15 +75,17 @@ async function sendWecomWebhook(webhookUrl, title, contentDict) {
   }
 
   const data = { msgtype: 'markdown', markdown: { content: mdLines.join('\n') } };
-  try {
-    const res = await httpPost(webhookUrl, data, 5000);
-    if (res.success && (res.data.errcode === 0)) {
-      return { success: true, message: '发送成功' };
+  return wecomWebhookQueue.enqueue(async () => {
+    try {
+      const res = await httpPost(webhookUrl, data, 5000);
+      if (res.success && (res.data.errcode === 0)) {
+        return { success: true, message: '发送成功' };
+      }
+      return { success: false, message: `发送失败: ${res.data.errmsg || JSON.stringify(res.data)}` };
+    } catch (e) {
+      return { success: false, message: e.message };
     }
-    return { success: false, message: `发送失败: ${res.data.errmsg || JSON.stringify(res.data)}` };
-  } catch (e) {
-    return { success: false, message: e.message };
-  }
+  });
 }
 
 /**
@@ -91,18 +104,20 @@ async function sendWecomApi(agentid, secret, name, corpid, message, users) {
 
   console.log(`[WeCom API] Sending to ${url}:`, JSON.stringify({ ...data, secret: '***' }).slice(0, 500));
 
-  try {
-    const res = await httpPost(url, data);
-    const resultStr = res.success ? JSON.stringify(res.data).slice(0, 300) : 'HTTP failure';
-    console.log(`[WeCom API] Response: ${resultStr}`);
-    if (res.success && (res.data.code === 200 || res.data.errcode === 0)) {
-      return { success: true, data: res.data };
+  return wecomApiQueue.enqueue(async () => {
+    try {
+      const res = await httpPost(url, data);
+      const resultStr = res.success ? JSON.stringify(res.data).slice(0, 300) : 'HTTP failure';
+      console.log(`[WeCom API] Response: ${resultStr}`);
+      if (res.success && (res.data.code === 200 || res.data.errcode === 0)) {
+        return { success: true, data: res.data };
+      }
+      return { success: false, data: res.data };
+    } catch (e) {
+      console.error(`[WeCom API] Error:`, e.message);
+      return { success: false, data: e.message };
     }
-    return { success: false, data: res.data };
-  } catch (e) {
-    console.error(`[WeCom API] Error:`, e.message);
-    return { success: false, data: e.message };
-  }
+  });
 }
 
 /**
@@ -123,15 +138,17 @@ async function sendTelegramMessage(botToken, chatId, title, contentDict) {
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
   const data = { chat_id: chatId, text: lines.join('\n'), parse_mode: 'Markdown' };
 
-  try {
-    const res = await httpPost(url, data);
-    if (res.success && res.data.ok) {
-      return { success: true, message: '发送成功' };
+  return telegramQueue.enqueue(async () => {
+    try {
+      const res = await httpPost(url, data);
+      if (res.success && res.data.ok) {
+        return { success: true, message: '发送成功' };
+      }
+      return { success: false, message: `发送失败: ${res.data.description || JSON.stringify(res.data)}` };
+    } catch (e) {
+      return { success: false, message: e.message };
     }
-    return { success: false, message: `发送失败: ${res.data.description || JSON.stringify(res.data)}` };
-  } catch (e) {
-    return { success: false, message: e.message };
-  }
+  });
 }
 
 /**
@@ -150,24 +167,26 @@ async function sendTelegramDocument(botToken, chatId, filePath) {
   const fileBuffer = fs.readFileSync(filePath);
   const fileSize = fileBuffer.length;
 
-  try {
-    // Use native fetch with FormData for multipart upload
-    const formData = new FormData();
-    formData.append('chat_id', chatId);
-    formData.append('document', new Blob([fileBuffer], { type: 'application/pdf' }), filename);
+  return telegramQueue.enqueue(async () => {
+    try {
+      // Use native fetch with FormData for multipart upload
+      const formData = new FormData();
+      formData.append('chat_id', chatId);
+      formData.append('document', new Blob([fileBuffer], { type: 'application/pdf' }), filename);
 
-    const response = await fetch(url, { method: 'POST', body: formData });
-    const result = await response.json();
+      const response = await fetch(url, { method: 'POST', body: formData });
+      const result = await response.json();
 
-    if (result.ok) {
-      console.log(`[Telegram] PDF sent: ${filename} (${fileSize} bytes)`);
-      return { success: true, message: '发送成功' };
+      if (result.ok) {
+        console.log(`[Telegram] PDF sent: ${filename} (${fileSize} bytes)`);
+        return { success: true, message: '发送成功' };
+      }
+      return { success: false, message: `发送失败: ${result.description || JSON.stringify(result)}` };
+    } catch (e) {
+      console.error(`[Telegram] Send PDF error:`, e.message);
+      return { success: false, message: e.message };
     }
-    return { success: false, message: `发送失败: ${result.description || JSON.stringify(result)}` };
-  } catch (e) {
-    console.error(`[Telegram] Send PDF error:`, e.message);
-    return { success: false, message: e.message };
-  }
+  });
 }
 
 /**
@@ -377,13 +396,24 @@ const WECOM_SMARTSHEET_FIELDS = {
  * @param {Object} hearingData - Court hearing record from DB
  * @returns {Promise<{success: boolean, message: string}>}
  */
+/**
+ * 是否已配置企微智能表格 webhook —— 配置判定的唯一出处
+ * （sendWecomSmartSheet 早退与 main.js pushAllHearingsToWecom 一次性拦截共用，禁止两处各写一遍）。
+ * 判定口径 = settings 值为非空字符串（与原 `if (!smartSheetWebhook)` 真值语义一致，不做 trim）。
+ * @returns {boolean}
+ */
+function isSmartSheetConfigured() {
+  return Boolean(getSetting('wecom_smartsheet_webhook', ''));
+}
+
 async function sendWecomSmartSheet(hearingData) {
   if (!hearingData) return { success: false, message: '数据为空' };
 
-  const smartSheetWebhook = getSetting('wecom_smartsheet_webhook', '');
-  if (!smartSheetWebhook) {
+  // 缺配置早退：不进队列、不占间隔（批量推送时绝不因早退拖延后续任务）
+  if (!isSmartSheetConfigured()) {
     return { success: false, message: '未配置企微智能表格 webhook' };
   }
+  const smartSheetWebhook = getSetting('wecom_smartsheet_webhook', '');
 
   // hearing_time 是东八区 naive 串，必须用 toEpochMs 归一；
   // 直接 new Date(naive) 会按操作系统时区解释，非 UTC+8 机器上推送的开庭日期会整体偏移。
@@ -421,18 +451,20 @@ async function sendWecomSmartSheet(hearingData) {
     ],
   };
 
-  try {
-    const res = await httpPost(smartSheetWebhook, payload, 10000);
-    if (res.success && res.data && res.data.errcode === 0) {
-      return { success: true, message: '推送成功' };
+  return smartSheetQueue.enqueue(async () => {
+    try {
+      const res = await httpPost(smartSheetWebhook, payload, 10000);
+      if (res.success && res.data && res.data.errcode === 0) {
+        return { success: true, message: '推送成功' };
+      }
+      return {
+        success: false,
+        message: `推送失败: ${(res.data && res.data.errmsg) || JSON.stringify(res.data)}`,
+      };
+    } catch (e) {
+      return { success: false, message: e.message };
     }
-    return {
-      success: false,
-      message: `推送失败: ${(res.data && res.data.errmsg) || JSON.stringify(res.data)}`,
-    };
-  } catch (e) {
-    return { success: false, message: e.message };
-  }
+  });
 }
 
 /**
@@ -453,4 +485,5 @@ export {
   markCallAsRead,
   markSmsAsRead,
   pushHearingToWecom,
+  isSmartSheetConfigured,
 };

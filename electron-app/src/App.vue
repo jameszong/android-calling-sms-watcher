@@ -2527,7 +2527,10 @@ const pushAllHearings = async () => {
   pushingAll.value = true
   try {
     const res = await window.electronAPI.pushAllHearingsToWecom()
-    if (res.success) {
+    if (res.message) {
+      // 主进程一次性说明（如配置缺失未执行推送）：如实告知，不弹误导性的计数汇总
+      ElMessage.warning(res.message)
+    } else if (res.success) {
       ElMessage.success(`全部推送成功（${res.succeeded} 条）`)
     } else {
       ElMessage.warning(`推送完成：成功 ${res.succeeded} 条，失败 ${res.failed} 条`)

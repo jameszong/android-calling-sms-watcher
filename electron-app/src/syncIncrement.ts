@@ -167,38 +167,72 @@ function forwardFailureMessage(r: ForwardRuleResult): string {
   return typeof r.data === 'object' ? JSON.stringify(r.data) : (r.message || String(r.data));
 }
 
-async function runOneTask(task: IncrementTask, deps: IncrementTaskDeps): Promise<void> {
+/** 单轮汇总里的首因截断长度（防止长报文/堆栈刷屏，细节已有逐任务日志兜底）。 */
+const SUMMARY_REASON_MAX_LEN = 120;
+
+function truncateReason(reason: string): string {
+  return reason.length > SUMMARY_REASON_MAX_LEN ? reason.slice(0, SUMMARY_REASON_MAX_LEN) : reason;
+}
+
+/**
+ * 跑单个任务：失败只 log 不抛（fire-and-forget 口径不变）。
+ * 返回值 = 本任务的首条失败原因（无失败为 null），供 dispatchIncrementTasks 做单轮汇总（T7c）。
+ */
+async function runOneTask(task: IncrementTask, deps: IncrementTaskDeps): Promise<string | null> {
   const logError = deps.logError ?? ((msg: string) => console.error(`[SyncIncrement] ${msg}`));
   try {
     if (task.kind === 'sms-forward' || task.kind === 'mms-forward') {
       const body = task.kind === 'sms-forward' ? task.body : task.message;
       const results = await deps.forwardSmsViaRules(deps.serial, task.number, body);
       // 与实时路径同口径：逐规则检查结果，失败只 log，不抛出（不中断其余任务）
+      let firstFailure: string | null = null;
       for (const r of results ?? []) {
         if (!r.success) {
-          logError(`转发规则 #${String(r.ruleId)} 失败: ${forwardFailureMessage(r)}`);
+          const reason = `转发规则 #${String(r.ruleId)} 失败: ${forwardFailureMessage(r)}`;
+          logError(reason);
+          if (firstFailure === null) firstFailure = reason;
         }
       }
-    } else {
-      await deps.processSmsCourtLinks(
-        task.smsId,
-        task.body,
-        deps.serial,
-        (evt) => deps.onCourtDocsArrived?.(evt),
-      );
+      return firstFailure;
     }
+    await deps.processSmsCourtLinks(
+      task.smsId,
+      task.body,
+      deps.serial,
+      (evt) => deps.onCourtDocsArrived?.(evt),
+    );
+    return null;
   } catch (e) {
-    logError(`增量任务 ${task.kind}（id=${String((task as { smsId?: unknown; mmsId?: unknown }).smsId ?? (task as { mmsId?: unknown }).mmsId)}）异常: ${String((e as Error)?.message ?? e)}`);
+    const reason = `增量任务 ${task.kind}（id=${String((task as { smsId?: unknown; mmsId?: unknown }).smsId ?? (task as { mmsId?: unknown }).mmsId)}）异常: ${String((e as Error)?.message ?? e)}`;
+    logError(reason);
+    return reason;
   }
 }
 
 /**
  * 逐任务派发（并发、互不阻塞、单条失败只 log）。返回的 Promise 在**全部结束**后
  * resolve —— 生产调用方 fire-and-forget（`void`），单测 await 它做确定性断言。
+ *
+ * T7c：全部落定后若有失败任务 → 追加**一条**单轮汇总（共 N 条 / 失败 M 条 / 首因），
+ * 逐任务日志保留（细节诊断靠它）；全部成功不打扰。对外签名与返回语义不变。
  */
 export function dispatchIncrementTasks(
   tasks: readonly IncrementTask[],
   deps: IncrementTaskDeps,
 ): Promise<void> {
-  return Promise.all(tasks.map((task) => runOneTask(task, deps))).then(() => undefined);
+  const logError = deps.logError ?? ((msg: string) => console.error(`[SyncIncrement] ${msg}`));
+  return Promise.allSettled(tasks.map((task) => runOneTask(task, deps))).then((settled) => {
+    // 按任务提交序收集失败原因（确定性；runOneTask 自身已 catch-all，rejected 分支只是防御兜底）
+    const failures: string[] = [];
+    for (const s of settled) {
+      if (s.status === 'fulfilled') {
+        if (s.value !== null) failures.push(s.value);
+      } else {
+        failures.push(String((s.reason as Error | undefined)?.message ?? s.reason));
+      }
+    }
+    if (failures.length > 0) {
+      logError(`增量后处理完成：共 ${tasks.length} 条，失败 ${failures.length} 条（首因：${truncateReason(failures[0])}）`);
+    }
+  });
 }
