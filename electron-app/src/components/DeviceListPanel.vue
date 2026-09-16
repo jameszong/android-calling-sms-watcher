@@ -20,6 +20,32 @@
       style="margin-bottom: 8px;"
     />
 
+    <!-- T2-adb-rescan：ADB 服务诊断提示条（原因文案唯一出处 display.ts）。
+         自动 rescan（连续 6 tick 全空）在后台跑；这里给用户一个显式出口。 -->
+    <el-alert
+      v-if="store.adbStatus"
+      :title="adbDiagnosticTitle(store.adbStatus.reason)"
+      :type="store.adbStatus.level === 'error' ? 'error' : 'warning'"
+      show-icon
+      :closable="false"
+      style="margin-bottom: 8px;"
+    >
+      <template #default>
+        <div class="adb-diag-row">
+          <span v-if="store.adbStatus.detail" class="muted adb-diag-detail">{{ store.adbStatus.detail }}</span>
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :loading="store.adbRescanning"
+            @click="rescanAdbServer"
+          >
+            重启 ADB 服务
+          </el-button>
+        </div>
+      </template>
+    </el-alert>
+
     <el-empty v-if="!store.loading && store.devices.length === 0 && store.pending.length === 0"
       description="未发现设备：请用 USB 连接手机并在手机上允许调试，或使用“添加设备”通过无线调试接入" />
 
@@ -154,6 +180,8 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { useDevicesStore } from '../stores/devices';
 import {
   ROUTE_PREFERENCE_OPTIONS,
+  adbDiagnosticTitle,
+  adbRescanResultLabel,
   confidenceLabel,
   confidenceTagType,
   formatRelativeSeenAt,
@@ -269,11 +297,33 @@ async function toggleMonitor(row: PhysicalDeviceView, enabled: string | number |
   }
 }
 
+/**
+ * T2-adb-rescan：「重启 ADB 服务」按钮。结果提示文案走 display.ts
+ * （adbRescanResultLabel，唯一出处）；失败不弹 error 打断，用 warning
+ * 更贴合“稍后可重试”的守卫阻止语义。
+ */
+async function rescanAdbServer(): Promise<void> {
+  const r = await store.rescanAdb();
+  ElMessage({ type: r.ok ? 'success' : 'warning', message: adbRescanResultLabel(r) });
+}
+
+// ADB 诊断轮询：设备事件只在状态**变化**时推送，「首连被错过」恰好全程无事件，
+// 提示条必须靠低频轮询才能出现；面板卸载即停，不做全局定时器。
+let adbPollTimer: ReturnType<typeof setInterval> | null = null;
+
 onMounted(() => {
   store.init();
+  void store.fetchAdbStatus();
+  adbPollTimer = setInterval(() => {
+    void store.fetchAdbStatus();
+  }, 10_000);
 });
 
 onBeforeUnmount(() => {
+  if (adbPollTimer !== null) {
+    clearInterval(adbPollTimer);
+    adbPollTimer = null;
+  }
   store.release();
 });
 </script>
@@ -323,6 +373,19 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 3px 0;
+}
+.adb-diag-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+.adb-diag-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .pending-zone {
   margin-top: 10px;

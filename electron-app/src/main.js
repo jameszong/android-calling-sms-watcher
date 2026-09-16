@@ -21,6 +21,10 @@ import {
   resolveActiveTransport,
   isKnownCanonicalId,
   onRegistryEvent,
+  // T2-adb-rescan：ADB server 治理（启动接管/rescan 原语/UI 诊断）
+  manualRescanAdb,
+  getAdbDiagnostic,
+  ADB_SERVER_OWNED_SETTING_KEY,
 } from './deviceIdentity/registryHost';
 // T4 r2：僵尸监控回收判定（零依赖纯函数，.js 接线只转发）。
 // T5b2：reconcile 只喂 legacy 裸 serial 监控（canonical 实例无通道时自暂停保活，
@@ -203,8 +207,24 @@ async function getNtpTime() {
 
 app.whenReady().then(() => {
   initDb();
-  // T4（D6）：app ready 后启动身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring
-  initRegistryHost();
+  // T4（D6）：app ready 后启动身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring。
+  // T2-adb-rescan：注入 ADB server 治理适配器——
+  //  · persistOwnership：「server 由本应用拉起」归属落盘（T4 退出受控 kill-server 读）；
+  //  · guards：rescan 禁止触发守卫——callAudio 录音活跃（scrcpy 走 adb 通道）
+  //    或任一设备 syncAllHistory 进行中（重启 server 会打断同步）。
+  initRegistryHost(undefined, {
+    persistOwnership: (owned) => setSetting(ADB_SERVER_OWNED_SETTING_KEY, owned ? '1' : '0'),
+    guards: () => {
+      let recordingActive = false;
+      try {
+        const active = callAudioState(callAudioHost).active;
+        recordingActive = Array.isArray(active) && active.length > 0;
+      } catch {
+        // 守卫读取失败按无守卫降级（registryHost 同口径），不阻塞自愈路径
+      }
+      return { recordingActive, syncActive: monitorManager.isAnySyncRunning() };
+    },
+  });
   // T4 r2：设备离线 / 上线 / 故障切换后回收旧 serial 上的僵尸监控（不做热迁移）。
   // device-pending（未授权/冲突中）不触发：设备可能本来就在线，误停监控。
   onRegistryEvent((event) => {
@@ -367,6 +387,17 @@ ipcMain.handle('device:setRoutePreference', async (_event, canonicalId, preferen
     return { ok: false, error: `非法选路偏好: ${String(preference)}` };
   }
   return setDeviceRoutePreference(canonicalId, preference);
+});
+
+// T2-adb-rescan：ADB 服务诊断与「重启 ADB 服务」出口。
+// 诊断是结构化事实（文案在渲染层 display.ts）；rescan 含 kill-server+start-server，
+// 守卫（录音/同步进行中）由 registryHost 统一判定，这里只转发。
+ipcMain.handle('device:adbStatus', async () => {
+  return { ok: true, diagnostic: getAdbDiagnostic() };
+});
+
+ipcMain.handle('device:adbRescan', async () => {
+  return await manualRescanAdb();
 });
 
 // T11-B1：别名唯一真源 = devices.display_name（显式 UPDATE 路径，upsertDevice 的

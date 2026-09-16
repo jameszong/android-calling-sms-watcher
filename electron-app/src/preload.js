@@ -23,6 +23,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // T11-B1：设置/清空设备别名（displayName=null 恢复型号兜底）
   deviceSetDisplayName: (canonicalId, displayName) =>
     ipcRenderer.invoke('device:setDisplayName', canonicalId, displayName),
+  // T2-adb-rescan：ADB 服务诊断快照（null=正常）与手动「重启 ADB 服务」
+  deviceAdbStatus: () => ipcRenderer.invoke('device:adbStatus'),
+  deviceAdbRescan: () => ipcRenderer.invoke('device:adbRescan'),
   // registry 全事件一条通道（载荷自带 type 自分发）；返回反订阅函数
   onDeviceEvent: (callback) => {
     const listener = (_event, data) => callback(data);

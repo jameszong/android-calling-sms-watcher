@@ -17,6 +17,9 @@ import {
   buildDeviceLabelMap,
   labelForDevice,
   CANONICAL_ID_SHAPE_RE,
+  adbFailureReasonLabel,
+  adbDiagnosticTitle,
+  adbRescanResultLabel,
 } from '../../src/deviceIdentity/display';
 import { CANONICAL_ID_RE } from '../../src/deviceIdentity/identity';
 import type { PhysicalDeviceView } from '../../src/deviceIdentity/transportRegistry';
@@ -292,5 +295,48 @@ describe('labelForDevice 未命中兜底', () => {
     ['   ', ''],
   ])('%j → %j', (input, expected) => {
     expect(labelForDevice(map, input)).toBe(expected);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T2-adb-rescan：ADB 诊断文案（唯一事实源表驱动）
+// ---------------------------------------------------------------------------
+
+describe('adbFailureReasonLabel 表驱动', () => {
+  const cases: Array<[string, string]> = [
+    ['no-adb', '未找到 adb 命令（请安装 Android platform-tools 并加入 PATH）'],
+    ['timeout', 'ADB 服务响应超时'],
+    ['exec-failed', 'ADB 命令执行失败'],
+    ['not-ready', 'ADB 服务尚未就绪'],
+    ['unsupported', '当前 adb 版本不支持 mDNS 发现（建议升级 platform-tools）'],
+    ['version-mismatch', 'ADB 客户端与服务端版本不一致'],
+    ['empty', '设备列表为空（可能错过了 USB 枚举，可尝试重启 ADB 服务）'],
+  ];
+  it.each(cases)('%s → %s', (reason, expected) => {
+    expect(adbFailureReasonLabel(reason as never)).toBe(expected);
+  });
+  it('未知原因兜底原样返回（不吞诊断）', () => {
+    expect(adbFailureReasonLabel('weird')).toBe('weird');
+  });
+});
+
+describe('adbDiagnosticTitle 提示条句式', () => {
+  it('固定前缀「ADB 服务异常: 」+ 原因文案', () => {
+    expect(adbDiagnosticTitle('timeout')).toBe('ADB 服务异常: ADB 服务响应超时');
+    expect(adbDiagnosticTitle('empty').startsWith('ADB 服务异常: 设备列表为空')).toBe(true);
+  });
+});
+
+describe('adbRescanResultLabel 结果提示', () => {
+  it.each([
+    [{ ok: true, blocked: false, blockedBy: null }, 'ADB 服务已重启，正在重新识别设备'],
+    [{ ok: false, blocked: true, blockedBy: 'recording' }, '通话录音进行中，暂不能重启 ADB 服务'],
+    [{ ok: false, blocked: true, blockedBy: 'sync' }, '历史同步进行中，暂不能重启 ADB 服务'],
+    [{ ok: false, blocked: true, blockedBy: 'both' }, '通话录音与历史同步进行中，暂不能重启 ADB 服务'],
+    [{ ok: false, blocked: true, blockedBy: null }, '通话录音与历史同步进行中，暂不能重启 ADB 服务'],
+    [{ ok: false, blocked: false, blockedBy: null, error: 'Command timeout' }, 'ADB 服务重启失败：Command timeout'],
+    [{ ok: false, blocked: false, blockedBy: null }, 'ADB 服务重启失败：未知原因'],
+  ])('%j → %s', (outcome, expected) => {
+    expect(adbRescanResultLabel(outcome)).toBe(expected);
   });
 });

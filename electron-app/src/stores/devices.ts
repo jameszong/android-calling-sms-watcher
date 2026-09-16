@@ -11,6 +11,7 @@ import type {
   PhysicalDeviceView,
 } from '../deviceIdentity/transportRegistry';
 import type { RoutePreference } from '../deviceIdentity/deviceRepository';
+import type { AdbDiagnostic } from '../deviceIdentity/registryHost';
 import { buildDeviceLabelMap, labelForDevice } from '../deviceIdentity/display';
 import {
   buildCompletedEntry,
@@ -38,6 +39,42 @@ export const useDevicesStore = defineStore('devices', () => {
    * 监听（与 T4 前同一位置，只改写入目标），本 store 持有状态 + 动作。
    */
   const syncProgress = ref<Record<string, SyncProgressEntry>>({});
+
+  // T2-adb-rescan：ADB 服务诊断态（null=正常）。store 只持有 IPC 回读的结构化
+  // 事实与转发按钮结果，文案判定在 display.ts（adbDiagnosticTitle 等）。
+  const adbStatus = ref<AdbDiagnostic | null>(null);
+  const adbRescanning = ref(false);
+
+  async function fetchAdbStatus(): Promise<void> {
+    try {
+      const r = await window.electronAPI.deviceAdbStatus();
+      adbStatus.value = r && r.ok ? r.diagnostic : null;
+    } catch {
+      // 诊断是旁路：读不到按“无诊断”处理，不打扰主流程
+      adbStatus.value = null;
+    }
+  }
+
+  /**
+   * 手动「重启 ADB 服务」：成功后主进程已补打过一次 tick，回读列表+诊断
+   * 让面板立即反映结果。返回值供组件弹结果提示（文案走 display.ts）。
+   */
+  async function rescanAdb(): Promise<{
+    ok: boolean;
+    blocked: boolean;
+    blockedBy: string | null;
+    error?: string;
+  }> {
+    if (adbRescanning.value) return { ok: false, blocked: false, blockedBy: null, error: '已在重启中' };
+    adbRescanning.value = true;
+    try {
+      const r = await window.electronAPI.deviceAdbRescan();
+      await Promise.all([refreshList(), fetchAdbStatus()]);
+      return r;
+    } finally {
+      adbRescanning.value = false;
+    }
+  }
 
   /** 进行中的同步目标：target 键 + 事件裸 serial 键并存（新面板/旧裸表各自命中） */
   const syncingDevices = computed(() => {
@@ -219,6 +256,10 @@ export const useDevicesStore = defineStore('devices', () => {
     syncingDevices,
     syncHistory,
     cancelSync,
+    adbStatus,
+    adbRescanning,
+    fetchAdbStatus,
+    rescanAdb,
     init,
     release,
   };

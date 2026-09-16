@@ -223,6 +223,71 @@ export function labelForDevice(map: Map<string, string>, serialOrCanonicalId: st
   return CANONICAL_ID_SHAPE_RE.test(key) ? shortCanonicalLabel(key) : key;
 }
 
+// ---------------------------------------------------------------------------
+// T2-adb-rescan：ADB server 诊断文案（唯一事实源，组件/store 只转发）
+// ---------------------------------------------------------------------------
+
+/**
+ * 诊断原因联合 = 发现层 DiscoveryFailureReason ∪ 控制层新增
+ * （version-mismatch 版本失配接管、empty 空表）。
+ * 结构镜像 adbServerControl.AdbServerFailureReason；本模块零值依赖，
+ * type import 会被打包器擦除，渲染层不引入 adb/node IO。
+ */
+export type AdbDiagnosticReason =
+  | 'not-ready'
+  | 'timeout'
+  | 'no-adb'
+  | 'unsupported'
+  | 'exec-failed'
+  | 'version-mismatch'
+  | 'empty';
+
+/**
+ * 诊断原因 → 中文短文案（提示条「ADB 服务异常: <原因>」的 <原因> 部分）。
+ * 每条都带下一步动作线索；未知原因兜底原文展示，不吞诊断。
+ */
+export function adbFailureReasonLabel(reason: AdbDiagnosticReason | string): string {
+  switch (reason) {
+    case 'no-adb':
+      return '未找到 adb 命令（请安装 Android platform-tools 并加入 PATH）';
+    case 'timeout':
+      return 'ADB 服务响应超时';
+    case 'exec-failed':
+      return 'ADB 命令执行失败';
+    case 'not-ready':
+      return 'ADB 服务尚未就绪';
+    case 'unsupported':
+      return '当前 adb 版本不支持 mDNS 发现（建议升级 platform-tools）';
+    case 'version-mismatch':
+      return 'ADB 客户端与服务端版本不一致';
+    case 'empty':
+      return '设备列表为空（可能错过了 USB 枚举，可尝试重启 ADB 服务）';
+    default:
+      return String(reason);
+  }
+}
+
+/** 提示条标题：「ADB 服务异常: <原因>」（任务书 T2-4 原句式） */
+export function adbDiagnosticTitle(reason: AdbDiagnosticReason | string): string {
+  return `ADB 服务异常: ${adbFailureReasonLabel(reason)}`;
+}
+
+/**
+ * rescan 结果 → 用户提示文案（成功/守卫阻止/失败三分支；
+ * blockedBy 取 manualRescanAdb 的 'recording' | 'sync' | 'both' | null）。
+ */
+export function adbRescanResultLabel(
+  outcome: { ok: boolean; blocked: boolean; blockedBy: string | null; error?: string },
+): string {
+  if (outcome.ok) return 'ADB 服务已重启，正在重新识别设备';
+  if (outcome.blocked) {
+    if (outcome.blockedBy === 'recording') return '通话录音进行中，暂不能重启 ADB 服务';
+    if (outcome.blockedBy === 'sync') return '历史同步进行中，暂不能重启 ADB 服务';
+    return '通话录音与历史同步进行中，暂不能重启 ADB 服务';
+  }
+  return `ADB 服务重启失败：${outcome.error ?? '未知原因'}`;
+}
+
 /**
  * ISO 时间串 → 中文相对时间（last_seen 展示用，纯函数、可注入 now 测试）。
  * 无法解析/空值返回 ''（组件显示 “-”）。

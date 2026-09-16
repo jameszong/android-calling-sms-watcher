@@ -19,11 +19,29 @@ import {
   type PendingTransportView,
   type PhysicalDeviceView,
   type RegistryEvent,
+  type TickObservation,
   type TickResult,
 } from './transportRegistry';
-import { createAdbDiscovery } from './adbDiscovery';
+import {
+  createAdbDiscovery,
+  type AdbDiscovery,
+  type DiscoveryFailureReason,
+} from './adbDiscovery';
+import {
+  createAdbServerControl,
+  createAutoRescanTracker,
+  ADB_SERVER_OWNED_SETTING_KEY,
+  EMPTY_DIAG_THRESHOLD,
+  FIRST_TICK_DISCOVERY_TIMEOUT_MS,
+  VERSION_MISMATCH_REASON,
+  type AdbServerControl,
+  type AdbServerControlDeps,
+  type AdbServerFailureReason,
+  type AutoRescanTracker,
+} from './adbServerControl';
 import * as deviceRepository from './deviceRepository';
 import type { RoutePreference } from './deviceRepository';
+import type { RegistryRepository } from './transportRegistry';
 
 /** 渲染层订阅通道（preload onDeviceEvent），全事件一条通道，载荷带 type 自分发 */
 export const DEVICE_EVENT_CHANNEL = 'device:event';
@@ -37,9 +55,67 @@ export interface PhysicalDevicesResult {
 
 export type EmitToRenderer = (channel: string, payload: unknown) => void;
 
+/**
+ * T2：宿主适配器。registryHost 保持零 electron/零 database 依赖（CLAUDE.md
+ * 单向接线纪律），ADB server 治理所需的外围能力全部由 main.js 从这里注入：
+ *  - persistOwnership：归属落盘（setSetting 转发，键见
+ *    ADB_SERVER_OWNED_SETTING_KEY；T4 退出清理读它决定是否 kill-server）；
+ *  - guards：禁止触发 rescan 的现场守卫（callAudio 录音活跃 / 任一设备
+ *    syncAllHistory 进行中）。每次触发判定时现取；抛错按无守卫降级。
+ * 测试可用 discovery/repository/serverControl/timers 全注入，不碰真 adb。
+ */
+export interface RegistryHostAdapters {
+  persistOwnership?: (owned: boolean) => void;
+  guards?: () => { recordingActive: boolean; syncActive: boolean };
+  /** 注入 adb 执行器/端口探测等（缺省用真实 runAdbCommand + net 探测） */
+  serverControl?: Partial<AdbServerControlDeps>;
+  /** 测试注入：替换发现层/仓储（生产不传） */
+  discovery?: AdbDiscovery;
+  repository?: RegistryRepository;
+}
+
+/** UI 诊断快照（device:adbStatus；文案口径在 display.ts，这里只给结构化事实） */
+export interface AdbDiagnostic {
+  level: 'error' | 'warn';
+  reason: AdbServerFailureReason;
+  detail: string | null;
+  /** server 是否由本应用拉起（内存态） */
+  ownedByApp: boolean;
+  /** 距上次 rescan 是否仍在冷却（UI 可提示稍后再试；手动按钮不受限） */
+  autoRescanCooling: boolean;
+}
+
+export interface AdbRescanOutcome {
+  ok: boolean;
+  /** 被守卫阻止（录音/同步进行中） */
+  blocked: boolean;
+  /** 守卫阻止项：recording / sync / both；未阻止为 null */
+  blockedBy: 'recording' | 'sync' | 'both' | null;
+  reason: AdbServerFailureReason | null;
+  error?: string;
+}
+
 let registry: TransportRegistry | null = null;
 let emit: EmitToRenderer | null = null;
 let detachListeners: (() => void) | null = null;
+let serverControl: AdbServerControl | null = null;
+let autoRescan: AutoRescanTracker | null = null;
+let adapters: RegistryHostAdapters = {};
+/** 启动接管失败（降级轮询中）；任一次 devicesOk tick 即清除 */
+let startupFailure: { reason: AdbServerFailureReason; detail: string | null } | null = null;
+/** 最近一次 tick 的 devices 路失败（null=可信）；跨 tick 保留给 UI 轮询 */
+let lastTickFailure: { reason: DiscoveryFailureReason | null; detail: string | null } | null = null;
+/** 连续全空 tick 数（诊断阈值用；与 tracker 冷却计数独立） */
+let emptyStreakForDiag = 0;
+let lastRescanAt: number | null = null;
+let rescanInFlight: Promise<AdbRescanOutcome> | null = null;
+/** registry 是否已 start（接管 promise 仅供测试 await，main 不感知） */
+let hostStartedPromise: Promise<void> | null = null;
+
+/** 仅供单测：等待启动接管完成（含 registry.start 首帧发起） */
+export function whenRegistryHostStarted(): Promise<void> {
+  return hostStartedPromise ?? Promise.resolve();
+}
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -57,21 +133,54 @@ export function resetRegistryHostForTest(): void {
   registry?.stop();
   registry = null;
   emit = null;
+  serverControl = null;
+  autoRescan?.reset();
+  autoRescan = null;
+  adapters = {};
+  startupFailure = null;
+  lastTickFailure = null;
+  emptyStreakForDiag = 0;
+  lastRescanAt = null;
+  rescanInFlight = null;
+  hostStartedPromise = null;
 }
 
 /**
- * 创建（仅一次）并启动 registry，挂上事件转发。
- * 必须在 initDb() 之后调用：tick 会立刻写 devices/device_transports。
+ * 创建（仅一次）registry 并挂上事件转发；**T2 起轮询启动前先做启动接管**：
+ * 探测 5037 → `adb start-server`（10s 预算）→ 记录归属（内存 + persistOwnership
+ * 落盘）→ registry.start()（内部立即打首帧 tick，首发发现预算放宽 10s）。
+ * 接管失败/超时不阻塞：降级为现状继续轮询，失败原因进 getAdbDiagnostic() 透出 UI。
+ * 必须在 initDb() 之后调用：tick 会立刻写 devices/device_transports，
+ * persistOwnership 落盘走 setSetting（main.js 注入）。
+ * 本函数同步返回 registry（IPC 立即可用），接管与轮询在后台异步推进。
  */
-export function initRegistryHost(emitToRenderer?: EmitToRenderer): TransportRegistry {
+export function initRegistryHost(
+  emitToRenderer?: EmitToRenderer,
+  hostAdapters?: RegistryHostAdapters,
+): TransportRegistry {
   if (registry) {
     if (emitToRenderer) emit = emitToRenderer;
     return registry;
   }
   emit = emitToRenderer ?? null;
+  adapters = hostAdapters ?? {};
+  const observeTick = (observation: TickObservation): void => {
+    handleTickObservation(observation);
+  };
   registry = new TransportRegistry({
-    discovery: createAdbDiscovery(),
-    repository: deviceRepository,
+    discovery: adapters.discovery ?? createAdbDiscovery(),
+    repository: adapters.repository ?? deviceRepository,
+    observeTick,
+  });
+  serverControl = createAdbServerControl({
+    ...adapters.serverControl,
+    persistOwnership: adapters.persistOwnership
+      ? (owned) => adapters.persistOwnership?.(owned)
+      : undefined,
+  });
+  autoRescan = createAutoRescanTracker({
+    guards: adapters.guards,
+    trigger: () => performRescan(),
   });
   const forward = (event: RegistryEvent): void => {
     try {
@@ -82,8 +191,164 @@ export function initRegistryHost(emitToRenderer?: EmitToRenderer): TransportRegi
   };
   const off = registry.on(forward);
   detachListeners = off;
-  registry.start(DEFAULT_TICK_INTERVAL_MS);
+  hostStartedPromise = (async () => {
+    const takeover = await serverControl!.ensureOnStartup();
+    if (!takeover.ok) {
+      startupFailure = { reason: takeover.reason ?? 'exec-failed', detail: takeover.detail ?? null };
+    }
+    // 接管完成（或降级）后才启动轮询：start() 立即打首帧 tick，
+    // 冷启动余量已给足（首发 10s 预算），后续 tick 回落发现层 5s 常态。
+    registry!.start(DEFAULT_TICK_INTERVAL_MS, FIRST_TICK_DISCOVERY_TIMEOUT_MS);
+  })();
   return registry;
+}
+
+// ---------------------------------------------------------------------------
+// T2：ADB server 治理（接管 / rescan / 诊断）
+// ---------------------------------------------------------------------------
+
+/** tick 观测旁路：更新诊断态并喂自动 rescan tracker（永不抛） */
+function handleTickObservation(observation: TickObservation): void {
+  if (observation.devicesOk) {
+    lastTickFailure = null;
+    startupFailure = null; // 任何一次可信 devices 读数都说明 server 活着
+    const fullyEmpty =
+      observation.deviceCount === 0
+      && observation.mdnsCount === 0
+      && observation.onlineCount === 0;
+    emptyStreakForDiag = fullyEmpty ? emptyStreakForDiag + 1 : 0;
+  } else {
+    lastTickFailure = { reason: observation.devicesFailReason, detail: null };
+    emptyStreakForDiag = 0;
+  }
+  try {
+    autoRescan?.observe(observation);
+  } catch {
+    /* tracker 内部已兜底，这里再保一层 */
+  }
+}
+
+/** server 归属内存标记（T4 退出清理判定用；未接管过时为 false） */
+export function isAdbServerOwnedByApp(): boolean {
+  return serverControl?.isOwnedByApp() ?? false;
+}
+
+/** 归属落盘键（main.js 侧如需直接读 settings 用同一键名，防漂移） */
+export { ADB_SERVER_OWNED_SETTING_KEY };
+
+/**
+ * 当前 ADB 诊断快照；一切正常返回 null（UI 不显示提示条）。
+ * 优先级：启动接管失败 > 最近一次 tick devices 路失败 > 连续全空（warn）。
+ */
+export function getAdbDiagnostic(): AdbDiagnostic | null {
+  const nowMs = Date.now();
+  const base = {
+    ownedByApp: serverControl?.isOwnedByApp() ?? false,
+    autoRescanCooling:
+      lastRescanAt !== null && nowMs - lastRescanAt < 10 * 60_000,
+  };
+  if (startupFailure) {
+    return { level: 'error', reason: startupFailure.reason, detail: startupFailure.detail, ...base };
+  }
+  if (lastTickFailure) {
+    return { level: 'error', reason: lastTickFailure.reason ?? 'exec-failed', detail: lastTickFailure.detail, ...base };
+  }
+  if (emptyStreakForDiag >= EMPTY_DIAG_THRESHOLD) {
+    return { level: 'warn', reason: 'empty', detail: null, ...base };
+  }
+  return null;
+}
+
+/**
+ * 手动/自动共用的 rescan 编排：守卫检查 → kill-server+start-server →
+ * 立即补一次 tick（10s 发现预算，覆盖重扫后的冷启动）。并发合流：rescan 在途
+ * 时重复调用返回同一个 Promise（手动按钮连点/自动与手动交叠都不起第二路）。
+ * 守卫在两条路径都统一过一遍（tracker 的判定是旁路快速路径，这里双保险）。
+ */
+function performRescan(): Promise<AdbRescanOutcome> {
+  if (rescanInFlight) return rescanInFlight;
+  const guard = checkRescanGuards();
+  if (guard.blockedBy) {
+    return Promise.resolve({
+      ok: false,
+      blocked: true,
+      blockedBy: guard.blockedBy,
+      reason: null,
+      error: guard.message,
+    });
+  }
+  // let + 赋值分离：async IIFE 的 finally 闭包引用 inFlight 时同步段早已完成赋值
+  let inFlight: Promise<AdbRescanOutcome> | null = null;
+  inFlight = (async (): Promise<AdbRescanOutcome> => {
+    try {
+      const result = await serverControl!.rescan();
+      lastRescanAt = Date.now();
+      autoRescan?.notifyManualTriggered();
+      // 立即补一次识别 tick（任务书：rescan 原语含"立即 tick() 一次"）
+      await registry?.tick({ discoveryTimeoutMs: FIRST_TICK_DISCOVERY_TIMEOUT_MS });
+      return {
+        ok: result.ok,
+        blocked: false,
+        blockedBy: null,
+        reason: result.reason,
+        error: result.ok ? undefined : (result.detail ?? 'ADB 服务重启失败'),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        blocked: false,
+        blockedBy: null,
+        reason: 'exec-failed',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      if (rescanInFlight === inFlight) rescanInFlight = null;
+    }
+  })();
+  rescanInFlight = inFlight;
+  return inFlight;
+}
+
+interface GuardCheck {
+  blockedBy: 'recording' | 'sync' | 'both' | null;
+  message?: string;
+}
+
+function checkRescanGuards(): GuardCheck {
+  if (!adapters.guards) return { blockedBy: null };
+  let g: { recordingActive: boolean; syncActive: boolean };
+  try {
+    g = adapters.guards();
+  } catch {
+    return { blockedBy: null }; // 守卫读取失败按无守卫降级（tracker 同口径）
+  }
+  if (g.recordingActive && g.syncActive) {
+    return { blockedBy: 'both', message: '通话录音与历史同步进行中，暂不能重启 ADB 服务' };
+  }
+  if (g.recordingActive) {
+    return { blockedBy: 'recording', message: '通话录音进行中，暂不能重启 ADB 服务（录音依赖 adb 通道）' };
+  }
+  if (g.syncActive) {
+    return { blockedBy: 'sync', message: '历史同步进行中，暂不能重启 ADB 服务（会中断同步）' };
+  }
+  return { blockedBy: null };
+}
+
+/**
+ * 手动 rescan（IPC device:adbRescan）。与自动路径共用守卫/冷却回灌，
+ * 但**不受自动冷却限制**——用户点按钮是显式请求，永远执行（守卫仍拦）。
+ */
+export function manualRescanAdb(): Promise<AdbRescanOutcome> {
+  if (!registry || !serverControl) {
+    return Promise.resolve({
+      ok: false,
+      blocked: false,
+      blockedBy: null,
+      reason: null,
+      error: 'registry 尚未初始化',
+    });
+  }
+  return performRescan();
 }
 
 export function isRegistryRunning(): boolean {

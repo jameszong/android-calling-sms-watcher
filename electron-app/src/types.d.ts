@@ -9,6 +9,10 @@ import type {
 } from './deviceIdentity/transportRegistry';
 import type { RoutePreference as DiRoutePreference } from './deviceIdentity/deviceRepository';
 import type {
+  AdbDiagnostic as DiAdbDiagnostic,
+  AdbRescanOutcome as DiAdbRescanOutcome,
+} from './deviceIdentity/registryHost';
+import type {
   CallRecordingRow as DbCallRecordingRow,
   CallRecordingStats as DbCallRecordingStats,
   StorageStats as DbStorageStats,
@@ -354,6 +358,10 @@ interface ElectronAPI {
   ) => Promise<{ ok: boolean; error?: string }>;
   /** registry 全事件（载荷自带 type 自分发）；返回反订阅函数 */
   onDeviceEvent: (callback: (event: DiRegistryEvent) => void) => () => void;
+  /** T2-adb-rescan：ADB 服务诊断快照（diagnostic=null 表示一切正常） */
+  deviceAdbStatus: () => Promise<{ ok: boolean; diagnostic: DiAdbDiagnostic | null }>;
+  /** T2-adb-rescan：手动「重启 ADB 服务」（kill-server → start-server → 立即 tick） */
+  deviceAdbRescan: () => Promise<DiAdbRescanOutcome>;
 }
 
 
