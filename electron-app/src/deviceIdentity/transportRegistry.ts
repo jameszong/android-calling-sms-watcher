@@ -40,6 +40,7 @@ import type {
   TransportState,
   UpsertDeviceInput,
 } from './deviceRepository';
+import { displayNameFromRow } from './deviceLabels';
 
 // ---------------------------------------------------------------------------
 // 注入依赖
@@ -246,21 +247,12 @@ const HEALTH_DEATH_THRESHOLD = 3;
 /** 默认轮询间隔（任务书 §5.2：5s） */
 export const DEFAULT_TICK_INTERVAL_MS = 5000;
 
+/**
+ * T11-B1：兜底链抽到 deviceLabels.displayNameFromRow（单一出处），
+ * 与推送/通知文本侧 resolveDeviceLabel 永远同口径；此处仅保留薄转发。
+ */
 function displayNameOf(row: DeviceRow): string | null {
-  if (sentinelToNull(row.display_name)) return row.display_name;
-  // 没有用户命名时，T4 展示层另有 display.ts 口径；这里先给 fingerprint 里
-  // 的 manufacturer/model 兜底，保证折叠视图不出现裸 ip:port。
-  try {
-    if (row.fingerprint_json) {
-      const fp = JSON.parse(row.fingerprint_json) as { manufacturer?: string; model?: string };
-      const model = sentinelToNull(fp.model ?? null);
-      const maker = sentinelToNull(fp.manufacturer ?? null);
-      if (model) return maker ? `${maker} ${model}` : model;
-    }
-  } catch {
-    // 脏 fingerprint_json 不阻断展示
-  }
-  return null;
+  return displayNameFromRow(row);
 }
 
 // ---------------------------------------------------------------------------

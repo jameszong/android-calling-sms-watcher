@@ -439,6 +439,39 @@ function initDb() {
   }
 
   // ==========================================================================
+  // 2026-09-16 T11-B1：device_names 存量名字种子回填 devices.display_name
+  //（用户拍板：别名唯一真源 = devices.display_name，默认兜底 = 型号名；
+  // 旧表保留只读 + 旧 setDeviceName 双写过渡，读侧统一 T9 收敛）。
+  // 关联路径：device_names.serial → device_transports.transport_serial →
+  // canonical_id → devices。幂等守卫：仅 display_name IS NULL 才回填，
+  // 绝不覆盖用户已显式设置的别名；纯空白名不算名。不删旧表不改旧表结构。
+  // ==========================================================================
+  {
+    const t11b1 = db.transaction(() => {
+      db.prepare(
+        `UPDATE devices
+         SET display_name = (
+           SELECT TRIM(dn.display_name)
+           FROM device_names dn
+           JOIN device_transports dt ON dt.transport_serial = dn.serial
+           WHERE dt.canonical_id = devices.canonical_id
+             AND dn.display_name IS NOT NULL AND TRIM(dn.display_name) <> ''
+           LIMIT 1
+         ),
+         updated_at = ?
+         WHERE display_name IS NULL
+           AND EXISTS (
+             SELECT 1 FROM device_names dn
+             JOIN device_transports dt ON dt.transport_serial = dn.serial
+             WHERE dt.canonical_id = devices.canonical_id
+               AND dn.display_name IS NOT NULL AND TRIM(dn.display_name) <> ''
+           )`
+      ).run(new Date().toISOString());
+    });
+    t11b1();
+  }
+
+  // ==========================================================================
   // 2026-09-15 物理设备身份归一 T5a（任务书 T5 / 设计方案 §4.2 / P2 架构拍板）：
   // 业务表加列 + 部分唯一索引。只追加 schema，本轮**不**改任何写入路径
   // （deviceMonitor/syncManager/database 的 add* 函数仍写旧列，新列靠

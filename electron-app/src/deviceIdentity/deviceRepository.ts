@@ -17,6 +17,7 @@ import { openDb, type DB } from '../db/connection';
 // IdentitySource / IdentityConfidence / TransportKind 复用 identity.ts 的定义，
 // 不在此重复声明，避免 barrel（index.ts 双 export *）出口名称冲突。
 import {
+  isCanonicalId,
   sentinelToNull,
   type IdentitySource,
   type IdentityConfidence,
@@ -324,6 +325,33 @@ export function setRoutePreference(
       .run(preference, nowIso(), id);
     if (res.changes === 0) throw new Error(`setRoutePreference: 设备行不存在：${id}`);
     return getDeviceOrThrow(db, id);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 设置/清空设备别名（T11-B1：别名唯一真源 = devices.display_name）。
+ * upsertDevice 的 COALESCE 语义无法清空字段（T2 评审遗留），故显式 UPDATE：
+ *  - displayName=null（或纯空白/哨兵值，经 cleanText 归 null）→ 清空，
+ *    展示回落到型号兜底链（deviceLabels.displayNameFromRow，与
+ *    transportRegistry.displayNameOf 同一出处）；
+ *  - 非法 canonical id 直接拒绝（false），绝不写入；
+ *  - 返回是否命中设备行（false = 未命中或拒绝，调用方决定报错文案）。
+ */
+export function setDisplayName(
+  canonicalId: string,
+  displayName: string | null,
+  dbPath?: string,
+): boolean {
+  const id = cleanText(canonicalId);
+  if (!id || !isCanonicalId(id)) return false;
+  const name = cleanText(displayName);
+  const db = openDb(dbPath);
+  try {
+    return db
+      .prepare('UPDATE devices SET display_name = ?, updated_at = ? WHERE canonical_id = ?')
+      .run(name, nowIso(), id).changes > 0;
   } finally {
     db.close();
   }

@@ -20,6 +20,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   deviceRefresh: () => ipcRenderer.invoke('device:refresh'),
   deviceSetRoutePreference: (canonicalId, preference) =>
     ipcRenderer.invoke('device:setRoutePreference', canonicalId, preference),
+  // T11-B1：设置/清空设备别名（displayName=null 恢复型号兜底）
+  deviceSetDisplayName: (canonicalId, displayName) =>
+    ipcRenderer.invoke('device:setDisplayName', canonicalId, displayName),
   // registry 全事件一条通道（载荷自带 type 自分发）；返回反订阅函数
   onDeviceEvent: (callback) => {
     const listener = (_event, data) => callback(data);

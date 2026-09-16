@@ -332,6 +332,11 @@ interface ElectronAPI {
     canonicalId: string,
     preference: DiRoutePreference,
   ) => Promise<{ ok: boolean; error?: string }>;
+  /** T11-B1 别名唯一真源 devices.display_name；displayName=null 清空恢复型号兜底 */
+  deviceSetDisplayName: (
+    canonicalId: string,
+    displayName: string | null,
+  ) => Promise<{ ok: boolean; error?: string }>;
   /** registry 全事件（载荷自带 type 自分发）；返回反订阅函数 */
   onDeviceEvent: (callback: (event: DiRegistryEvent) => void) => () => void;
 }

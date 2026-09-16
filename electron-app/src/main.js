@@ -364,6 +364,30 @@ ipcMain.handle('device:setRoutePreference', async (_event, canonicalId, preferen
   return setDeviceRoutePreference(canonicalId, preference);
 });
 
+// T11-B1：别名唯一真源 = devices.display_name（显式 UPDATE 路径，upsertDevice 的
+// COALESCE 清不掉字段）。displayName=null 或 trim 后空串 → 清空恢复型号兜底。
+ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName) => {
+  try {
+    if (!canonicalId || typeof canonicalId !== 'string') {
+      return { ok: false, error: 'canonicalId 不能为空' };
+    }
+    let name = null;
+    if (displayName !== null && displayName !== undefined) {
+      if (typeof displayName !== 'string') {
+        return { ok: false, error: 'displayName 必须是字符串或 null' };
+      }
+      const trimmed = displayName.trim();
+      name = trimmed === '' ? null : trimmed;
+    }
+    const hit = deviceRepository.setDisplayName(canonicalId, name);
+    return hit
+      ? { ok: true }
+      : { ok: false, error: `设备行不存在或 canonical id 非法: ${String(canonicalId)}` };
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) };
+  }
+});
+
 // IPC Handlers for device monitoring
 ipcMain.handle('startMonitoring', async (_event, target) => {
   // T5b2：新 UI 传 canonical id → 启动物理设备监控（同机永远一个实例，
@@ -765,7 +789,25 @@ ipcMain.handle('getRules', async () => {
 });
 
 ipcMain.handle('setDeviceName', async (_event, serial, displayName) => {
+  // T11-B1 双写过渡期：旧表照写（iOS udid 与尚未映射进新体系的 serial 只认它），
+  // serial 能经 device_transports 映射到 canonical 时同步写别名唯一真源
+  // devices.display_name。读侧统一走 deviceLabels.resolveDeviceLabel；
+  // T9 收敛：旧表停写、getDeviceName 变纯转发后删除本双写。
   setDeviceName(serial, displayName);
+  try {
+    if (typeof serial === 'string' && serial.trim()) {
+      const mapped = deviceRepository.getCanonicalByTransport(serial.trim());
+      if (mapped) {
+        deviceRepository.setDisplayName(
+          mapped.canonicalId,
+          typeof displayName === 'string' && displayName.trim() ? displayName.trim() : null,
+        );
+      }
+    }
+  } catch (error) {
+    // 新表读失败绝不阻断旧命名路径（旧 UI 行为优先保持）
+    console.warn('[identity] setDeviceName 双写 display_name 失败:', error?.message ?? error);
+  }
   return { success: true };
 });
 
