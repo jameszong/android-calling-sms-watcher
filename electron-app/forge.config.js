@@ -171,7 +171,10 @@ module.exports = {
       console.log('[postPackage] Wrote THIRD-PARTY-NOTICES');
 
       // 3. Copy native modules (Vite bundles JS deps but skips node_modules for native modules)
-      const nativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', 'bindings', 'file-uri-to-path', 'mupdf'];
+      // bindings/file-uri-to-path 已于 2026-09-16 移除：better-sqlite3-multiple-ciphers
+      // 的 binding.js 直接相对路径 require prebuilds/<target>.node，不走 bindings 加载器；
+      // 两者已非顶层依赖，保留在清单里只会每次打包打 WARN 噪音。
+      const nativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', 'mupdf'];
       const nodeModulesDest = path.join(appDir, 'resources', 'app', 'node_modules');
       fs.ensureDirSync(nodeModulesDest);
       for (const mod of nativeModules) {
