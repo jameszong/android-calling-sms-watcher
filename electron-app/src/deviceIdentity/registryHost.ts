@@ -31,9 +31,9 @@ import {
   createAdbServerControl,
   createAutoRescanTracker,
   ADB_SERVER_OWNED_SETTING_KEY,
+  AUTO_RESCAN_COOLDOWN_MS,
   EMPTY_DIAG_THRESHOLD,
   FIRST_TICK_DISCOVERY_TIMEOUT_MS,
-  VERSION_MISMATCH_REASON,
   type AdbServerControl,
   type AdbServerControlDeps,
   type AdbServerFailureReason,
@@ -245,7 +245,7 @@ export function getAdbDiagnostic(): AdbDiagnostic | null {
   const base = {
     ownedByApp: serverControl?.isOwnedByApp() ?? false,
     autoRescanCooling:
-      lastRescanAt !== null && nowMs - lastRescanAt < 10 * 60_000,
+      lastRescanAt !== null && nowMs - lastRescanAt < AUTO_RESCAN_COOLDOWN_MS,
   };
   if (startupFailure) {
     return { level: 'error', reason: startupFailure.reason, detail: startupFailure.detail, ...base };
