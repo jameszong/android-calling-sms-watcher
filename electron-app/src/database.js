@@ -543,6 +543,22 @@ function getDb() {
 // ============================================================================
 
 /**
+ * android_id 入库/查重绑定的唯一口径（T5c-1 深评 P1-3）：与
+ * writeCanonical.dedupeKey 完全同判据——null/undefined/空串/纯空白 → NULL
+ * （视为取不到 _id），否则一律 String(v)（数字 0 是合法 _id，'0' 不被吞）。
+ * 旧写法 `android_id || null` 会把数字 0 吞成 NULL，与 dedupeKey 按 '0' 查
+ * 活行的口径分叉 ⇒ findCanonicalLiveRow 查不到、插入落 NULL、脱离
+ * idx_*_phys_dedup 折叠约束，重复静默累积。
+ * @param {unknown} v
+ * @returns {string | null}
+ */
+function normalizeAndroidId(v) {
+  if (v === null || v === undefined) return null;
+  const s = String(v);
+  return s.trim() === '' ? null : s;
+}
+
+/**
  * 从一行待入库数据提取 canonical 两列并做 fail-closed 校验。
  * @returns {{ canonicalId: string, epoch: number } | null}
  *   null = 未归一（旧调用），调用方必须走旧逻辑；
@@ -673,7 +689,7 @@ function addCall(callData) {
         callData.duration,
         callData.device_id,
         callData.recording_file || null,
-        callData.android_id || null,
+        normalizeAndroidId(callData.android_id),
         canonical.canonicalId,
         canonical.epoch
       );
@@ -681,10 +697,11 @@ function addCall(callData) {
     }
 
     // Dedup: prefer android_id + device_id unique index
-    if (callData.android_id) {
+    const androidId = normalizeAndroidId(callData.android_id);
+    if (androidId) {
       const byAndroid = db.prepare(
         'SELECT id, recording_file FROM calls WHERE android_id = ? AND device_id = ?'
-      ).get(callData.android_id, callData.device_id);
+      ).get(androidId, callData.device_id);
       if (byAndroid) {
         if (!byAndroid.recording_file && callData.recording_file) {
           db.prepare('UPDATE calls SET recording_file = ? WHERE id = ?').run(callData.recording_file, byAndroid.id);
@@ -715,7 +732,7 @@ function addCall(callData) {
       callData.duration,
       callData.device_id,
       callData.recording_file || null,
-      callData.android_id || null
+      androidId
     );
     return { id: result.lastInsertRowid, isNew: true };
   } finally {
@@ -787,7 +804,7 @@ function addSms(smsData) {
         smsData.number,
         smsData.content,
         smsData.device_id,
-        smsData.android_id || null,
+        normalizeAndroidId(smsData.android_id),
         canonical.canonicalId,
         canonical.epoch
       );
@@ -795,10 +812,11 @@ function addSms(smsData) {
     }
 
     // Dedup: prefer android_id + device_id unique index
-    if (smsData.android_id) {
+    const androidId = normalizeAndroidId(smsData.android_id);
+    if (androidId) {
       const byAndroid = db.prepare(
         'SELECT id FROM sms WHERE android_id = ? AND device_id = ?'
-      ).get(smsData.android_id, smsData.device_id);
+      ).get(androidId, smsData.device_id);
       if (byAndroid) {
         return { id: byAndroid.id, isNew: false };
       }
@@ -822,7 +840,7 @@ function addSms(smsData) {
       smsData.number,
       smsData.content,
       smsData.device_id,
-      smsData.android_id || null
+      androidId
     );
     return { id: result.lastInsertRowid, isNew: true };
   } finally {
@@ -947,7 +965,8 @@ function addMms(mmsData) {
 
     if (canonical) {
       // T5b1 canonical 路径：同物理设备跨 transport 只活一行。
-      // 注意 android_id 与旧逻辑一致按真值判定（0 会落空，历史行为不动）。
+      // android_id 统一走 normalizeAndroidId 口径（P1-3 修复：数字 0 是合法
+      // _id，与 findCanonicalLiveRow 内部 dedupeKey 的 '0' 判定不再分叉）。
       const live = findCanonicalLiveRow(db, 'mms', mmsData, canonical);
       if (live) {
         return { id: live.id, isNew: false };
@@ -965,7 +984,7 @@ function addMms(mmsData) {
         mmsData.content || '',
         mmsData.attachment_count || 0,
         mmsData.device_id || '',
-        mmsData.android_id || null,
+        normalizeAndroidId(mmsData.android_id),
         canonical.canonicalId,
         canonical.epoch
       );
@@ -973,10 +992,11 @@ function addMms(mmsData) {
     }
 
     // Dedup: prefer android_id + device_id unique index
-    if (mmsData.android_id) {
+    const androidId = normalizeAndroidId(mmsData.android_id);
+    if (androidId) {
       const byAndroid = db.prepare(
         'SELECT id FROM mms WHERE android_id = ? AND device_id = ?'
-      ).get(mmsData.android_id, mmsData.device_id || '');
+      ).get(androidId, mmsData.device_id || '');
       if (byAndroid) {
         return { id: byAndroid.id, isNew: false };
       }
@@ -1002,7 +1022,7 @@ function addMms(mmsData) {
       mmsData.content || '',
       mmsData.attachment_count || 0,
       mmsData.device_id || '',
-      mmsData.android_id || null
+      androidId
     );
     return { id: result.lastInsertRowid, isNew: true };
   } finally {
@@ -1811,7 +1831,7 @@ function addCallsBatch(callsArray) {
           call.duration || '0:00:00',
           call.device_id || '',
           call.recording_file || null,
-          call.android_id || null,
+          normalizeAndroidId(call.android_id),
           canonical ? canonical.canonicalId : null,
           canonical ? canonical.epoch : 0
         );
@@ -1860,7 +1880,7 @@ function addSmsBatch(smsArray) {
           sms.number || '未知',
           sms.content || '',
           sms.device_id || '',
-          sms.android_id || null,
+          normalizeAndroidId(sms.android_id),
           canonical ? canonical.canonicalId : null,
           canonical ? canonical.epoch : 0
         );
@@ -1884,7 +1904,7 @@ function addSmsBatch(smsArray) {
  * Batch insert MMS records with dedup.
  * Uses a single transaction for performance.
  * @param {Array} mmsArray - Array of MMS record objects
- * @returns {{ inserted: number, skipped: number, newRecords: Array<{id: number, androidId: string}> }}
+ * @returns {{ inserted: number, skipped: number, newRecords: Array<{id: number, androidId: string | null}> }}
  */
 function addMmsBatch(mmsArray) {
   if (!mmsArray || mmsArray.length === 0) return { inserted: 0, skipped: 0, newRecords: [] };
@@ -1903,6 +1923,7 @@ function addMmsBatch(mmsArray) {
     const transaction = db.transaction((records) => {
       for (const mms of records) {
         const canonical = resolveCanonicalRow(mms);
+        const androidId = normalizeAndroidId(mms.android_id);
         const result = insertStmt.run(
           mms.time || '',
           mms.direction || '未知',
@@ -1911,13 +1932,13 @@ function addMmsBatch(mmsArray) {
           mms.content || '',
           mms.attachment_count || 0,
           mms.device_id || '',
-          mms.android_id || null,
+          androidId,
           canonical ? canonical.canonicalId : null,
           canonical ? canonical.epoch : 0
         );
         if (result.changes > 0) {
           inserted++;
-          newRecords.push({ id: result.lastInsertRowid, androidId: mms.android_id || null });
+          newRecords.push({ id: result.lastInsertRowid, androidId });
         } else {
           skipped++;
         }
@@ -1934,6 +1955,7 @@ function addMmsBatch(mmsArray) {
 export {
   initDb,
   runPostSchemaMigrations,
+  normalizeAndroidId,
   getSetting,
   setSetting,
   getAllSettings,

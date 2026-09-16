@@ -40,6 +40,7 @@ interface DatabaseApi {
   addCallsBatch: (a: Array<Record<string, unknown>>) => BatchResult;
   addSmsBatch: (a: Array<Record<string, unknown>>) => BatchResult;
   addMmsBatch: (a: Array<Record<string, unknown>>) => BatchResult;
+  normalizeAndroidId: (v: unknown) => string | null;
 }
 
 // @ts-expect-error TS7016 database.js 无类型声明
@@ -421,5 +422,117 @@ describe('T5b1 非法 canonical 输入 fail-closed', () => {
       ]),
     ).toThrow();
     expect(countRows('sms')).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7) T5c-1 深评 P1-3：android_id 绑定口径与 dedupeKey 统一（数字 0 不被吞成 NULL）
+// ---------------------------------------------------------------------------
+
+describe('P1-3 android_id 六态绑定口径（canonical 单行 + batch）', () => {
+  type Kind = 'calls' | 'sms' | 'mms';
+  const KINDS: Kind[] = ['calls', 'sms', 'mms'];
+
+  /** [label, 入参, 期望落库值]——与 writeCanonical.dedupeKey 完全同判据 */
+  const SIX_STATES: Array<[string, unknown, string | null]> = [
+    ['数字 0', 0, '0'],
+    ["字符串 '0'", '0', '0'],
+    ["''", '', null],
+    ['null', null, null],
+    ["纯空白 '   '", '   ', null],
+    ['数字 123', 123, '123'],
+  ];
+
+  const addSingle = (kind: Kind, row: Record<string, unknown>): WriteResult =>
+    kind === 'calls' ? dbMod.addCall(row) : kind === 'sms' ? dbMod.addSms(row) : dbMod.addMms(row);
+  const addBatch = (kind: Kind, rows: Array<Record<string, unknown>>): BatchResult =>
+    kind === 'calls' ? dbMod.addCallsBatch(rows) : kind === 'sms' ? dbMod.addSmsBatch(rows) : dbMod.addMmsBatch(rows);
+
+  /** n 保证每行内容互不相同：空 android_id 行不被内容级 fallback 误折叠，折叠只能来自 android 键 */
+  function rowFor(kind: Kind, n: number, transport: string, androidId: unknown): Record<string, unknown> {
+    const base: Record<string, unknown> = {
+      time: `2026-09-16 09:${String(n).padStart(2, '0')}:00`,
+      direction: '来电',
+      number: `1371${String(n).padStart(4, '0')}`,
+      duration: '0:00:01',
+      content: `正文-${n}`,
+      subject: `主题-${n}`,
+      device_id: transport,
+      physical_device_id: CANON_A,
+      android_id: androidId,
+    };
+    return base;
+  }
+
+  it('normalizeAndroidId 纯函数六态（与 dedupeKey 同判据）', () => {
+    for (const [label, input, expected] of SIX_STATES) {
+      expect(dbMod.normalizeAndroidId(input), label).toBe(expected);
+    }
+  });
+
+  for (const kind of KINDS) {
+    it(`${kind} canonical 单行：数字 0 与 '0' 折叠同一行（第二次写不新增行）`, () => {
+      const r1 = addSingle(kind, rowFor(kind, 11, USB, 0));
+      const r2 = addSingle(kind, rowFor(kind, 12, WIFI, '0')); // 内容不同 ⇒ 折叠只能来自 (physical, epoch, '0') 键
+      expect(r1.isNew).toBe(true);
+      expect(r2.isNew).toBe(false);
+      expect(Number(r2.id)).toBe(Number(r1.id));
+      expect(countRows(kind)).toBe(1);
+      expect(selectAll(kind)[0].android_id).toBe('0');
+    });
+
+    it(`${kind} canonical 单行：数字 123 与 '123' 折叠同一行`, () => {
+      const r1 = addSingle(kind, rowFor(kind, 13, USB, 123));
+      const r2 = addSingle(kind, rowFor(kind, 14, WIFI, '123'));
+      expect(r2.isNew).toBe(false);
+      expect(Number(r2.id)).toBe(Number(r1.id));
+      expect(countRows(kind)).toBe(1);
+      expect(selectAll(kind)[0].android_id).toBe('123');
+    });
+
+    it(`${kind} canonical 单行：''/null/纯空白落 NULL（与既有口径一致，不参与折叠）`, () => {
+      for (const n of [15, 16, 17]) {
+        expect(addSingle(kind, rowFor(kind, n, USB, n === 15 ? '' : n === 16 ? null : '   ')).isNew).toBe(true);
+      }
+      expect(countRows(kind)).toBe(3);
+      expect(selectAll(kind).every((r) => r.android_id === null)).toBe(true);
+    });
+
+    it(`${kind} batch 六态：0/'0' 与 123/'123' 各折叠 1 行，''/null/空白落 NULL 不受索引约束`, () => {
+      const res = addBatch(kind, [
+        rowFor(kind, 21, USB, 0),
+        rowFor(kind, 22, WIFI, '0'),
+        rowFor(kind, 23, USB, 123),
+        rowFor(kind, 24, WIFI, '123'),
+        rowFor(kind, 25, USB, ''),
+        rowFor(kind, 26, WIFI, null),
+        rowFor(kind, 27, USB, '   '),
+      ]);
+      expect(res.inserted).toBe(5);
+      expect(res.skipped).toBe(2);
+      const rows = selectAll(kind);
+      expect(rows).toHaveLength(5);
+      expect(rows.filter((r) => r.android_id === '0')).toHaveLength(1);
+      expect(rows.filter((r) => r.android_id === '123')).toHaveLength(1);
+      expect(rows.filter((r) => r.android_id === null)).toHaveLength(3);
+      expect(rows.every((r) => r.physical_device_id === CANON_A)).toBe(true);
+    });
+  }
+
+  it('addMmsBatch newRecords.androidId 同口径（数字 0 → "0"，取不到 → null）', () => {
+    const res = dbMod.addMmsBatch([rowFor('mms', 31, USB, 0), rowFor('mms', 32, USB, null)]);
+    expect(res.newRecords).toHaveLength(2);
+    expect(res.newRecords![0].androidId).toBe('0');
+    expect(res.newRecords![1].androidId).toBeNull();
+  });
+
+  it('旧单行路径（不传 canonical）：数字 0 与字符串 "0" 同判据走旧 (android_id,device_id) 去重', () => {
+    const r1 = dbMod.addCall({ time: 'a1', direction: '来电', number: '13720000001', device_id: USB, android_id: 0 });
+    const r2 = dbMod.addCall({ time: 'a2', direction: '来电', number: '13720000002', device_id: USB, android_id: '0' });
+    expect(r1.isNew).toBe(true);
+    expect(r2.isNew).toBe(false); // 修复前：r1 落 NULL ⇒ r2 查不到、内容键又不同 ⇒ 静默第二行
+    expect(Number(r2.id)).toBe(Number(r1.id));
+    expect(countRows('calls')).toBe(1);
+    expect(selectAll('calls')[0].android_id).toBe('0');
   });
 });
