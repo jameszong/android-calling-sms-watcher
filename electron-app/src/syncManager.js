@@ -16,7 +16,7 @@ import { forwardSmsViaRules } from './pusher.js';
 import { planSmsIncrementTasks, planMmsIncrementTasks, dispatchIncrementTasks } from './syncIncrement';
 import { runAdbExecOut } from './adb.js';
 import { isCanonicalId } from './deviceIdentity/identity';
-import { SYNC_DATA_TYPES } from './deviceIdentity/syncWatermark';
+import { SYNC_DATA_TYPES, SYNC_CURSOR_OVERLAP_MS } from './deviceIdentity/syncWatermark';
 
 const execAsync = promisify(exec);
 
@@ -34,9 +34,16 @@ const execAsync = promisify(exec);
  *     `types`（'calls'|'sms'|'mms' 子集）只跑缺失的阶段，summary 里**只登记
  *     实际跑过的阶段**（未跑的阶段没有键 ⇒ 上层不会误写水位）。
  *
+ * T7a-sync-cursor：构造 options 新增 `cursors?: { calls?, sms?, mms? }`——各类
+ * **date 水位**（device_sync_state.last_max_date，epoch ms）。某类为 ≥0 整数 ⇒
+ * 该类查询加 `--where 'date > 游标-SYNC_CURSOR_OVERLAP_MS'` 增量拉取；
+ * null/缺省/非法 ⇒ 该类全量（首次 bootstrap，即旧行为）。legacy 形态不传 ⇒ 全量不变。
+ *
  * 阶段结果除既有 {inserted,skipped}（+sms 的 pdfCount）外**新增 queryFailed 布尔**：
  * 无可用通道 / adb 失败 / 空响应 / 解析异常 ⇒ true（该类本轮不写水位，下次补）；
  * 「查到 0 行」⇒ false（设备确实没有该类历史）。
+ * 并新增 `maxDate`：本阶段设备原始 date 的最大值（提取唯一出处
+ * syncWatermark.phaseMaxDate；失败/0 行/全部缺 date ⇒ null）。
  *
  * 通道缺失时**绝不发不带 -s 的裸 adb**（旧代码的三元式裸 adb 分支已删除，
  * legacy 传空 serial 的旧行为一并收紧为“拒绝 + queryFailed”）。
@@ -57,6 +64,11 @@ class SyncManager extends EventEmitter {
     this._epochInput = null;
     /** 本轮要跑的阶段（null = 三类全跑） */
     this.types = null;
+    /**
+     * T7a-sync-cursor：各类 date 水位（last_max_date，epoch ms；缺省 {} = 全量）。
+     * 值的合法性归一在 _queryExtra（非 ≥0 整数一律按无游标全量，fail-open 到旧行为）。
+     */
+    this.cursors = {};
     if (options) {
       const id = options.canonicalId == null ? null : String(options.canonicalId);
       // 与 DeviceMonitor 同口径：只认真合法形态，非法值退回 legacy 写入（fail-closed，
@@ -70,6 +82,9 @@ class SyncManager extends EventEmitter {
       if (Array.isArray(options.types)) {
         // 空数组也照实保留：含义是「本轮没有需要跑的阶段」，绝不能退回“全跑”。
         this.types = options.types.filter((type) => SYNC_DATA_TYPES.includes(type));
+      }
+      if (options.cursors && typeof options.cursors === 'object' && !Array.isArray(options.cursors)) {
+        this.cursors = options.cursors;
       }
     }
     this.cancelled = false;
@@ -141,6 +156,32 @@ class SyncManager extends EventEmitter {
   }
 
   /**
+   * 三阶段 content query 的 extra 片段**唯一出口**（T7a-sync-cursor）：
+   * 该类游标为 ≥0 整数 ⇒ `--where 'date > 游标 - SYNC_CURSOR_OVERLAP_MS'`（增量）；
+   * null / 缺省 / 非法 ⇒ 现状全量 `--sort 'date ASC'`（首次 bootstrap，旧行为不变）。
+   * 重叠窗常量与游标语义的唯一出处在 syncWatermark；命令字符串拼装仍统一走
+   * _contentQueryCommand（serial 同源与裸 adb 守卫不变）。
+   */
+  _queryExtra(type) {
+    const cursor = this.cursors?.[type];
+    if (!Number.isInteger(cursor) || cursor < 0) return "--sort 'date ASC'";
+    return `--where 'date > ${cursor - SYNC_CURSOR_OVERLAP_MS}' --sort 'date ASC'`;
+  }
+
+  /**
+   * 本阶段记录里非 null `_rawDate` 的最大值；0 行 / 全部缺 date ⇒ null。
+   * （从阶段结果反向提取 maxDate 的出口是 syncWatermark.phaseMaxDate，各司其职不分叉）
+   */
+  _maxRawDate(items) {
+    let max = null;
+    for (const item of items || []) {
+      const value = item ? item._rawDate : null;
+      if (Number.isInteger(value) && (max === null || value > max)) max = value;
+    }
+    return max;
+  }
+
+  /**
    * Cancel an in-progress sync
    */
   cancel() {
@@ -209,7 +250,7 @@ class SyncManager extends EventEmitter {
 
   /**
    * Sync all call logs from the device
-   * @returns {Promise<{inserted:number,skipped:number,queryFailed:boolean}>}
+   * @returns {Promise<{inserted:number,skipped:number,queryFailed:boolean,maxDate:number|null}>}
    */
   async syncCalls() {
     // 阶段开始时解析一次（同阶段命令与写入 device_id 同源）
@@ -217,7 +258,7 @@ class SyncManager extends EventEmitter {
     this.emit('progress', { phase: 'calls', current: 0, total: 0 });
     if (!serial) {
       console.log(`[Sync:${this.label}] calls 阶段无可用通道，跳过（不发裸 adb）`);
-      return { inserted: 0, skipped: 0, queryFailed: true };
+      return { inserted: 0, skipped: 0, queryFailed: true, maxDate: null };
     }
     const columns = this._canonicalColumns();
 
@@ -225,7 +266,7 @@ class SyncManager extends EventEmitter {
       serial,
       'content://call_log/calls',
       '_id:date:type:number:duration',
-      "--sort 'date ASC'",
+      this._queryExtra('calls'),
     );
 
     const { success, output } = await this.runShellCommand(cmd);
@@ -233,7 +274,7 @@ class SyncManager extends EventEmitter {
       // adb 失败 / 空响应：分不清“真没数据”还是“没读到”，一律保守判失败（下次补）。
       console.log(`[Sync:${this.label}] Call query failed or empty response`);
       this.emit('progress', { phase: 'calls', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0, queryFailed: true };
+      return { inserted: 0, skipped: 0, queryFailed: true, maxDate: null };
     }
 
     let records;
@@ -241,12 +282,12 @@ class SyncManager extends EventEmitter {
       records = this.parseCallLogs(output, serial, columns);
     } catch (e) {
       console.error(`[Sync:${this.label}] Call parse error:`, e.message);
-      return { inserted: 0, skipped: 0, queryFailed: true };
+      return { inserted: 0, skipped: 0, queryFailed: true, maxDate: null };
     }
     if (records.length === 0) {
       // 设备回包但无 Row: 行 ⇒ 确实没有话单历史（queryFailed=false ⇒ 可以写位）
       this.emit('progress', { phase: 'calls', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0, queryFailed: false };
+      return { inserted: 0, skipped: 0, queryFailed: false, maxDate: null };
     }
 
     this.emit('progress', { phase: 'calls', current: 0, total: records.length });
@@ -266,19 +307,19 @@ class SyncManager extends EventEmitter {
     }
 
     console.log(`[Sync:${this.label}] Calls: ${totalInserted} inserted, ${totalSkipped} skipped`);
-    return { inserted: totalInserted, skipped: totalSkipped, queryFailed: false };
+    return { inserted: totalInserted, skipped: totalSkipped, queryFailed: false, maxDate: this._maxRawDate(records) };
   }
 
   /**
    * Sync all SMS records from the device
-   * @returns {Promise<{inserted:number,skipped:number,pdfCount:number,queryFailed:boolean}>}
+   * @returns {Promise<{inserted:number,skipped:number,pdfCount:number,queryFailed:boolean,maxDate:number|null}>}
    */
   async syncSms() {
     const serial = this._resolveSerial();
     this.emit('progress', { phase: 'sms', current: 0, total: 0 });
     if (!serial) {
       console.log(`[Sync:${this.label}] sms 阶段无可用通道，跳过（不发裸 adb）`);
-      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true };
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true, maxDate: null };
     }
     const columns = this._canonicalColumns();
 
@@ -286,14 +327,14 @@ class SyncManager extends EventEmitter {
       serial,
       'content://sms',
       '_id:date:type:address:body',
-      "--sort 'date ASC'",
+      this._queryExtra('sms'),
     );
 
     const { success, output } = await this.runShellCommand(cmd);
     if (!success || !output || !output.trim()) {
       console.log(`[Sync:${this.label}] SMS query failed or empty response`);
       this.emit('progress', { phase: 'sms', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true };
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true, maxDate: null };
     }
 
     let records;
@@ -301,11 +342,11 @@ class SyncManager extends EventEmitter {
       records = this.parseSmsLogs(output, serial, columns);
     } catch (e) {
       console.error(`[Sync:${this.label}] SMS parse error:`, e.message);
-      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true };
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true, maxDate: null };
     }
     if (records.length === 0) {
       this.emit('progress', { phase: 'sms', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: false };
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: false, maxDate: null };
     }
 
     this.emit('progress', { phase: 'sms', current: 0, total: records.length });
@@ -351,7 +392,7 @@ class SyncManager extends EventEmitter {
     }
 
     console.log(`[Sync:${this.label}] SMS: ${totalInserted} inserted, ${totalSkipped} skipped, ${totalPdfCount} PDFs`);
-    return { inserted: totalInserted, skipped: totalSkipped, pdfCount: totalPdfCount, queryFailed: false };
+    return { inserted: totalInserted, skipped: totalSkipped, pdfCount: totalPdfCount, queryFailed: false, maxDate: this._maxRawDate(records) };
   }
 
   /**
@@ -361,14 +402,14 @@ class SyncManager extends EventEmitter {
    *
    * 整个方法（含 Phase 2 与附件下载）**只用入口解析出的这一个 serial**（与
    * 写入 device_id 同源），中途通道切换也不会把 header 与 addr 拆到两台机上。
-   * @returns {Promise<{inserted:number,skipped:number,queryFailed:boolean}>}
+   * @returns {Promise<{inserted:number,skipped:number,queryFailed:boolean,maxDate:number|null}>}
    */
   async syncMms() {
     const serial = this._resolveSerial();
     this.emit('progress', { phase: 'mms', current: 0, total: 0 });
     if (!serial) {
       console.log(`[Sync:${this.label}] mms 阶段无可用通道，跳过（不发裸 adb）`);
-      return { inserted: 0, skipped: 0, queryFailed: true };
+      return { inserted: 0, skipped: 0, queryFailed: true, maxDate: null };
     }
     const columns = this._canonicalColumns();
 
@@ -376,14 +417,14 @@ class SyncManager extends EventEmitter {
       serial,
       'content://mms',
       '_id:sub:date:msg_box',
-      "--sort 'date ASC'",
+      this._queryExtra('mms'),
     );
 
     const { success, output } = await this.runShellCommand(cmd);
     if (!success || !output || !output.trim()) {
       console.log(`[Sync:${this.label}] MMS query failed or empty response`);
       this.emit('progress', { phase: 'mms', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0, queryFailed: true };
+      return { inserted: 0, skipped: 0, queryFailed: true, maxDate: null };
     }
 
     // Phase 1: Parse all headers and batch insert
@@ -392,11 +433,11 @@ class SyncManager extends EventEmitter {
       headers = this.parseMmsLogs(output);
     } catch (e) {
       console.error(`[Sync:${this.label}] MMS parse error:`, e.message);
-      return { inserted: 0, skipped: 0, queryFailed: true };
+      return { inserted: 0, skipped: 0, queryFailed: true, maxDate: null };
     }
     if (headers.length === 0) {
       this.emit('progress', { phase: 'mms', current: 0, total: 0 });
-      return { inserted: 0, skipped: 0, queryFailed: false };
+      return { inserted: 0, skipped: 0, queryFailed: false, maxDate: null };
     }
 
     this.emit('progress', { phase: 'mms', current: 0, total: headers.length });
@@ -450,7 +491,7 @@ class SyncManager extends EventEmitter {
     }
 
     this.emit('progress', { phase: 'mms', current: headers.length, total: headers.length });
-    return { inserted: batchResult.inserted, skipped: batchResult.skipped, queryFailed: false };
+    return { inserted: batchResult.inserted, skipped: batchResult.skipped, queryFailed: false, maxDate: this._maxRawDate(headers) };
   }
 
   /**
@@ -719,7 +760,8 @@ class SyncManager extends EventEmitter {
    * @param {{physical_device_id:string,identity_epoch:number}|null} [canonical]
    *   canonical 两列（T5c-1：batch 走 idx_calls_phys_dedup 跨 transport 折叠）；
    *   legacy 传 null ⇒ 行内不带这两列，database.js 走旧逻辑。
-   * @returns {Array<object>} 记录对象
+   * @returns {Array<object>} 记录对象；含内部字段 `_rawDate`（设备原始 date epoch
+   *   ms 整数，缺/非数字 ⇒ null）：仅供阶段 maxDate 计算，batch 显式列绑定不会入库。
    */
   parseCallLogs(output, serial = this._resolveSerial(), canonical = this._canonicalColumns()) {
     if (!output) return [];
@@ -739,11 +781,14 @@ class SyncManager extends EventEmitter {
         }
       }
 
-      // Format time
+      // Format time（T7a-sync-cursor：rawDate = 设备原始 date epoch ms，供阶段
+      // maxDate 计算；内部字段 `_rawDate` 不入库——database.js 各 batch 显式列绑定）
       let formattedTime = '';
+      let rawDate = null;
       if (logData.date) {
         const timestamp = parseInt(logData.date, 10);
         if (!isNaN(timestamp)) {
+          rawDate = timestamp;
           formattedTime = new Date(timestamp).toISOString();
         }
       }
@@ -777,6 +822,7 @@ class SyncManager extends EventEmitter {
         device_id: serial,
         recording_file: null,
         android_id: logData._id || null,
+        _rawDate: rawDate,
       });
     }
 
@@ -809,10 +855,12 @@ class SyncManager extends EventEmitter {
         const idMatch = dataStr.match(/_id=(\d+)/);
         logData._id = idMatch ? idMatch[1] : null;
 
-        // Format time
+        // Format time（_rawDate 语义同 parseCallLogs：内部字段，供阶段 maxDate）
         let formattedTime = '';
+        let rawDate = null;
         const timestamp = parseInt(logData.date, 10);
         if (!isNaN(timestamp)) {
+          rawDate = timestamp;
           formattedTime = new Date(timestamp).toISOString();
         }
 
@@ -828,6 +876,7 @@ class SyncManager extends EventEmitter {
           content: logData.body || '',
           device_id: serial,
           android_id: logData._id || null,
+          _rawDate: rawDate,
         });
       } else {
         // Fallback: try to parse key=value pairs generically
@@ -842,8 +891,10 @@ class SyncManager extends EventEmitter {
 
         if (data.date && data.address) {
           let formattedTime = '';
+          let rawDate = null;
           const timestamp = parseInt(data.date, 10);
           if (!isNaN(timestamp)) {
+            rawDate = timestamp;
             formattedTime = new Date(timestamp).toISOString();
           }
 
@@ -858,6 +909,7 @@ class SyncManager extends EventEmitter {
             content: data.body || '',
             device_id: serial,
             android_id: data._id || null,
+            _rawDate: rawDate,
           });
         }
       }
@@ -887,10 +939,14 @@ class SyncManager extends EventEmitter {
         }
       }
 
+      // _rawDate 语义同 parseCallLogs（内部字段，供 syncMms 的阶段 maxDate；
+      // 下游 mmsRecords 显式取 h.date 构造，_rawDate 不会进入 addMmsBatch）
       let formattedTime = '';
+      let rawDate = null;
       if (data.date) {
         const ts = parseInt(data.date, 10);
         if (!isNaN(ts)) {
+          rawDate = ts;
           formattedTime = new Date(ts).toISOString();
         }
       }
@@ -900,6 +956,7 @@ class SyncManager extends EventEmitter {
         date: formattedTime,
         subject: data.sub || '',
         msg_box: parseInt(data.msg_box, 10) || 1,
+        _rawDate: rawDate,
       });
     }
 

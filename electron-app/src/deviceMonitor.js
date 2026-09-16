@@ -17,6 +17,7 @@ import {
   recordSyncCompletion,
   syncSummaryCompleted,
   legacySyncKey,
+  SYNC_DATA_TYPES,
 } from './deviceIdentity/syncWatermark';
 // T5-sync-relax：彩信转发文案唯一出处（实时与历史同步增量共用，防两处各写一遍分叉）
 import { buildMmsForwardMessage } from './syncIncrement';
@@ -937,6 +938,31 @@ class DeviceMonitor extends EventEmitter {
   }
 
   /**
+   * T7a-sync-cursor：为 syncAllHistory 逐类读 date 水位（last_max_date）组装**只读**
+   * cursors。「只进不退」合并语义的唯一出处是 deviceRepository.upsertSyncState，
+   * 本方法只读不写；任一读异常 ⇒ 返回 undefined = SyncManager 全量兜底（= 本卡
+   * 之前的旧行为，fail-open），绝不因水位读取失败阻断同步启动。
+   * 游标的消费（≥0 整数才生效、重叠窗）同样不在这里，见 SyncManager._queryExtra。
+   * @param {string[]} types 本轮要跑的 data_type
+   * @returns {{[type: string]: number|null}|undefined}
+   */
+  _cursorsForSync(types) {
+    if (!this.canonicalId) return undefined;
+    const cursors = {};
+    try {
+      const store = this._syncStore();
+      for (const type of types) {
+        const value = store.getSyncState(this.canonicalId, type)?.last_max_date;
+        cursors[type] = typeof value === 'number' ? value : null;
+      }
+    } catch (e) {
+      console.error(`[${this.label}] 读 date 水位失败，本轮退回全量同步:`, e && e.message);
+      return undefined;
+    }
+    return cursors;
+  }
+
+  /**
    * 本轮 summary → **逐 data_type 写 canonical 水位**（唯一写位出口）。
    * 自动路径（_maybeAutoSync）与手动路径（main.js 的 startSync）都调本方法，
    * 判定规则本体在 deviceIdentity/syncWatermark.ts（一处出处）。
@@ -994,16 +1020,23 @@ class DeviceMonitor extends EventEmitter {
       return null;
     }
 
-    this.syncManager = this.canonicalId
-      ? new SyncManager({
-          // 阶段开始时现取 active serial（通道切换后不会打到死 serial）
-          getSerial: () => this.currentSerial,
-          canonicalId: this.canonicalId,
-          // epoch 取值走 canonicalWriteColumns（与实时写入同一口径/同一容错）
-          epoch: () => this.canonicalWriteColumns()?.identity_epoch ?? 0,
-          types: Array.isArray(options.types) ? options.types : null,
-        })
-      : new SyncManager(serial);
+    if (this.canonicalId) {
+      // T7a-sync-cursor：逐类读 date 水位组装 cursors（undefined = 全量，旧行为不变）；
+      // _maybeAutoSync 走同一入口，补跑失败类时天然享受游标。
+      const wantedTypes = Array.isArray(options.types) ? options.types : [...SYNC_DATA_TYPES];
+      this.syncManager = new SyncManager({
+        // 阶段开始时现取 active serial（通道切换后不会打到死 serial）
+        getSerial: () => this.currentSerial,
+        canonicalId: this.canonicalId,
+        // epoch 取值走 canonicalWriteColumns（与实时写入同一口径/同一容错）
+        epoch: () => this.canonicalWriteColumns()?.identity_epoch ?? 0,
+        types: Array.isArray(options.types) ? options.types : null,
+        cursors: this._cursorsForSync(wantedTypes),
+      });
+    } else {
+      // legacy：裸 serial 冻结构造、无 canonical 水位 ⇒ 永远全量（旧行为不变）
+      this.syncManager = new SyncManager(serial);
+    }
 
     this.syncManager.on('progress', (data) => {
       this.emit('syncProgress', data);

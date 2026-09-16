@@ -28,6 +28,11 @@ export interface SyncPhaseSummary {
    * true ⇒ 该 data_type 不写 device_sync_state 水位，下次恢复/重启只补该类。
    */
   queryFailed?: boolean;
+  /**
+   * T7a-sync-cursor：本阶段设备原始 date（epoch ms）最大值；失败/0 行/全部缺 date
+   * ⇒ null。写位与合并口径见 deviceIdentity/syncWatermark.ts（recordSyncCompletion）。
+   */
+  maxDate?: number | null;
 }
 
 export interface SyncSummary {

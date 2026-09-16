@@ -30,6 +30,15 @@ export const SYNC_DATA_TYPES = ['calls', 'sms', 'mms'] as const;
 
 export type SyncDataType = (typeof SYNC_DATA_TYPES)[number];
 
+/**
+ * T7a-sync-cursor：增量拉取的重叠窗（ms）。查询条件为
+ * `date > 游标 - 本常量`，宁可重复拉一点也不漏：设备时钟抖动、落库延迟
+ * （date 早于上一游标但晚到）都靠这扇窗兜住，重复行由入库层
+ * INSERT OR IGNORE 去重（android_id / phys_dedup 索引）保证无害。
+ * 单一出处：SyncManager 拼 --where 与任何想解释游标语义的代码都引这里。
+ */
+export const SYNC_CURSOR_OVERLAP_MS = 10 * 60 * 1000;
+
 /** 单个阶段的汇总（SyncManager.syncXxx() 的返回形状） */
 export interface SyncPhaseResult {
   inserted?: number;
@@ -40,6 +49,13 @@ export interface SyncPhaseResult {
    * 「查到 0 行」是 **false**（设备确实没有该类历史）。
    */
   queryFailed?: boolean;
+  /**
+   * T7a-sync-cursor：本阶段**设备原始 date 字段**（epoch ms）的最大值；
+   * 0 行 / 全部缺 date / queryFailed 等失败分支 ⇒ null（本轮给不出新水位，
+   * 写位时不得用 null 覆盖存量，合并口径见 deviceRepository.upsertSyncState）。
+   * 提取一律走 phaseMaxDate，不在调用方各写一遍。
+   */
+  maxDate?: number | null;
 }
 
 /** SyncManager.syncAll() 的 summary：只登记**实际跑过**的阶段 */
@@ -53,15 +69,20 @@ export interface SyncSummary {
   error?: string;
 }
 
-/** device_sync_state 读端口（返回行只需 completed_at 一个字段有意义） */
+/** device_sync_state 读端口（completed_at 判位；T7a 起 last_max_date 供游标读取） */
 export interface SyncStateRowLike {
   completed_at?: string | null;
+  last_max_date?: number | null;
 }
 
 /** device_sync_state / device_transports 读写端口（生产实现＝deviceRepository 的三个函数） */
 export interface SyncStateStore {
   getSyncState(canonicalId: string, dataType: string): SyncStateRowLike | null;
-  upsertSyncState(canonicalId: string, dataType: string, input: { completed?: boolean }): unknown;
+  upsertSyncState(
+    canonicalId: string,
+    dataType: string,
+    input: { completed?: boolean; lastMaxDate?: number | null },
+  ): unknown;
   /** endpoint 列可选：桥接旁路探测用（deviceRepository.listTransports 的 SELECT * 本就返回） */
   listTransports(canonicalId: string): Array<{ transport_serial: string; endpoint?: string | null }>;
 }
@@ -93,6 +114,17 @@ function usableSummary(summary: unknown): Record<string, unknown> | null {
 function phaseObject(value: unknown): SyncPhaseResult | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   return value as SyncPhaseResult;
+}
+
+/**
+ * 从阶段结果提取 date 水位（maxDate 的**唯一提取口**，T7a-sync-cursor）：
+ * 只认对象上的 `maxDate` 字段为非负整数（epoch ms）；缺省 / null / 负数 /
+ * 非整数 / 非对象一律 null（= 本轮无新水位，调用方合并时**不得**用 null 覆盖存量）。
+ */
+export function phaseMaxDate(phase: unknown): number | null {
+  const value = phaseObject(phase);
+  const max = value ? value.maxDate : null;
+  return typeof max === 'number' && Number.isInteger(max) && max >= 0 ? max : null;
 }
 
 /**
@@ -201,9 +233,18 @@ export function recordSyncCompletion(
   types: readonly string[] = SYNC_DATA_TYPES,
 ): SyncDataType[] {
   const written: SyncDataType[] = [];
-  for (const type of completedDataTypes(summary, types)) {
-    store.upsertSyncState(canonicalId, type, { completed: true });
-    written.push(type);
+  const value = usableSummary(summary);
+  if (!value) return written;
+  for (const type of types) {
+    // 判定仍走唯一谓词（isDataTypeCompleted 与 completedDataTypes 同一出处）
+    if (!isDataTypeCompleted(value, type)) continue;
+    // T7a-sync-cursor：completed 与 date 水位一并写；maxDate 缺失 ⇒ 传 null，
+    // 「只进不退」合并由 deviceRepository.upsertSyncState 的 CASE 保证。
+    store.upsertSyncState(canonicalId, type, {
+      completed: true,
+      lastMaxDate: phaseMaxDate(value[type]),
+    });
+    written.push(type as SyncDataType);
   }
   return written;
 }

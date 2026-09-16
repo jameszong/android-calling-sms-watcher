@@ -390,6 +390,15 @@ function initDb() {
       PRIMARY KEY (canonical_id, data_type)
     )
   `);
+  // T7a-sync-cursor：date 水位列（epoch ms）——手动「同步历史」按
+  // date > 游标-重叠窗 增量拉取；写位与「只进不退」合并语义的唯一出处在
+  // deviceRepository.upsertSyncState / syncWatermark.recordSyncCompletion。
+  // 幂等 ALTER（只吞 duplicate column，真错误照抛），与 T5A_ADD_COLUMNS 同模式。
+  try {
+    db.exec('ALTER TABLE device_sync_state ADD COLUMN last_max_date INTEGER');
+  } catch (e) {
+    if (!/duplicate column name|already exists/i.test(e.message || '')) throw e;
+  }
 
   // ==========================================================================
   // 2026-09-16 T11-A：mDNS FQDN 尾点存量清理（真机 SM-G9880 实证：部分 adb 把

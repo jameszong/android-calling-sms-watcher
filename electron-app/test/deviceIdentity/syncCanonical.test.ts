@@ -189,10 +189,11 @@ describe('SyncManager provider 化与裸 adb 收紧', () => {
 
     for (const type of SYNC_DATA_TYPES) {
       // sms 阶段无论成败都带 pdfCount（真实现两个早退分支都是 {inserted,skipped,pdfCount,queryFailed}）
+      // T7a-sync-cursor 契约变更：每阶段另带 maxDate（失败分支 ⇒ null）。
       expect(summary[type]).toEqual(
         type === 'sms'
-          ? { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true }
-          : { inserted: 0, skipped: 0, queryFailed: true },
+          ? { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true, maxDate: null }
+          : { inserted: 0, skipped: 0, queryFailed: true, maxDate: null },
       );
     }
     expect(adbState.commands).toEqual([]);
@@ -203,7 +204,8 @@ describe('SyncManager provider 化与裸 adb 收紧', () => {
     setRows([['content://call_log/calls', CALL_ROW]]);
     const legacy = new syncMod.SyncManager(USB);
     const summary = await legacy.syncCalls();
-    expect(summary).toEqual({ inserted: 1, skipped: 0, queryFailed: false });
+    // T7a-sync-cursor：CALL_ROW date=1767323045000 ⇒ maxDate 即该值
+    expect(summary).toEqual({ inserted: 1, skipped: 0, queryFailed: false, maxDate: 1767323045000 });
     expect(adbState.commands.every((c) => c.includes(`adb -s ${USB} shell`))).toBe(true);
     const call = rows('calls')[0];
     expect(call.device_id).toBe(USB);
@@ -212,7 +214,7 @@ describe('SyncManager provider 化与裸 adb 收紧', () => {
     adbState.commands.length = 0;
     const naked = new syncMod.SyncManager('');
     const second = await naked.syncCalls();
-    expect(second).toEqual({ inserted: 0, skipped: 0, queryFailed: true });
+    expect(second).toEqual({ inserted: 0, skipped: 0, queryFailed: true, maxDate: null });
     // 改前这里会拼出 `adb shell "content query ..."`（多设备时打到别人机器）
     expect(adbState.commands).toEqual([]);
   });
@@ -242,7 +244,7 @@ describe('SyncManager provider 化与裸 adb 收紧', () => {
     const { manager } = canonicalManager({ serials: [USB], types: ['sms'] });
     const summary = await manager.syncAll();
     expect(Object.keys(summary).sort()).toEqual(['sms']);
-    expect(summary.sms).toEqual({ inserted: 1, skipped: 0, pdfCount: 0, queryFailed: false });
+    expect(summary.sms).toEqual({ inserted: 1, skipped: 0, pdfCount: 0, queryFailed: false, maxDate: 1767323045000 });
     expect(adbState.commands.some((c) => c.includes('call_log'))).toBe(false);
   });
 
@@ -316,7 +318,7 @@ describe('canonical batch 两列与跨通道去重', () => {
     const second = canonicalManager({ serials: [WIFI] }).manager;
     const summary = await second.syncCalls();
 
-    expect(summary).toEqual({ inserted: 0, skipped: 1, queryFailed: false });
+    expect(summary).toEqual({ inserted: 0, skipped: 1, queryFailed: false, maxDate: 1767323045000 });
     expect(rows('calls')).toHaveLength(1);
     expect(adbState.commands.some((c) => c.includes(`adb -s ${WIFI}`))).toBe(true);
   });
@@ -578,7 +580,7 @@ describe('T5-sync-relax 同步增量后处理管线', () => {
     pusherMod.forwardSmsViaRules.mockClear();
     courtMod.processSmsCourtLinks.mockClear();
     const summary = await canonicalManager({ serials: [USB], types: ['sms'] }).manager.syncAll();
-    expect(summary.sms).toEqual({ inserted: 0, skipped: 1, pdfCount: 0, queryFailed: false });
+    expect(summary.sms).toEqual({ inserted: 0, skipped: 1, pdfCount: 0, queryFailed: false, maxDate: 1767323045000 });
     expect(pusherMod.forwardSmsViaRules).not.toHaveBeenCalled();
     expect(courtMod.processSmsCourtLinks).not.toHaveBeenCalled();
   });

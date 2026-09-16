@@ -77,6 +77,8 @@ export interface SyncStateRow {
   last_android_id: number | null;
   last_tick_at: string | null;
   completed_at: string | null;
+  /** T7a-sync-cursor：本类已采到的设备原始 date 最大值（epoch ms）；NULL = 尚无水位 */
+  last_max_date: number | null;
 }
 
 export interface UpsertDeviceInput {
@@ -95,6 +97,12 @@ export interface UpsertSyncStateInput {
   tick?: boolean;
   /** true 记完成时间；false 清空完成时间（重新全量场景，当前阶段不会用到） */
   completed?: boolean;
+  /**
+   * T7a-sync-cursor：设备原始 date 水位（epoch ms）。非负整数才入库，其余归一 null；
+   * 与存量合并**只进不退**（incoming null 保留存量、存量 null 取 incoming、都非空取大者），
+   * 见 upsertSyncState 的 last_max_date CASE（不能用标量 MAX，NULL 会吞整行）。
+   */
+  lastMaxDate?: number | null;
 }
 
 export interface MergeDevicesResult {
@@ -561,7 +569,10 @@ export function getSyncState(
  *  - last_android_id 与存量取 MAX（游标只进不退；恢复出厂由 epoch 隔离，
  *    不在此处做回退）；
  *  - tick=true 刷新 last_tick_at；completed=true 落 completed_at、
- *    completed=false 清空；不传则保持原值。
+ *    completed=false 清空；不传则保持原值；
+ *  - last_max_date（T7a date 水位）只进不退：incoming NULL 保留存量、存量 NULL
+ *    取 incoming、都非 NULL 取大者（CASE 分支显式判 NULL——SQLite 标量
+ *    MAX(a,b) 任一 NULL 即整体 NULL，不可用于本列）。
  */
 export function upsertSyncState(
   canonicalId: string,
@@ -578,6 +589,13 @@ export function upsertSyncState(
       : Number.isInteger(input.lastAndroidId) && input.lastAndroidId >= 0
         ? input.lastAndroidId
         : null;
+  // T7a-sync-cursor：last_max_date 输入归一与 lastAndroidId 同式
+  const incomingMaxDate =
+    input.lastMaxDate === undefined || input.lastMaxDate === null
+      ? null
+      : Number.isInteger(input.lastMaxDate) && input.lastMaxDate >= 0
+        ? input.lastMaxDate
+        : null;
   const tickAt = input.tick ? nowIso() : null;
   let completedAt: string | null;
   if (input.completed === true) completedAt = nowIso();
@@ -588,14 +606,19 @@ export function upsertSyncState(
   try {
     db.prepare(
       `INSERT INTO device_sync_state
-         (canonical_id, data_type, last_android_id, last_tick_at, completed_at)
-       VALUES (@canonical, @type, @last_id, @tick_at, @completed_at)
+         (canonical_id, data_type, last_android_id, last_tick_at, completed_at, last_max_date)
+       VALUES (@canonical, @type, @last_id, @tick_at, @completed_at, @max_date)
        ON CONFLICT(canonical_id, data_type) DO UPDATE SET
          last_android_id = MAX(device_sync_state.last_android_id, excluded.last_android_id),
          last_tick_at    = COALESCE(excluded.last_tick_at, device_sync_state.last_tick_at),
          completed_at    = CASE excluded.completed_at
                              WHEN '' THEN NULL
                              ELSE COALESCE(excluded.completed_at, device_sync_state.completed_at)
+                           END,
+         last_max_date   = CASE
+                             WHEN excluded.last_max_date IS NULL THEN device_sync_state.last_max_date
+                             WHEN device_sync_state.last_max_date IS NULL THEN excluded.last_max_date
+                             ELSE MAX(device_sync_state.last_max_date, excluded.last_max_date)
                            END`,
     ).run({
       canonical,
@@ -603,6 +626,7 @@ export function upsertSyncState(
       last_id: incomingId,
       tick_at: tickAt,
       completed_at: completedAt,
+      max_date: incomingMaxDate,
     });
     return getSyncStateOrThrow(db, canonical, type);
   } finally {
