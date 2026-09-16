@@ -10,8 +10,10 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { app } from 'electron';
 import { EventEmitter } from 'events';
-import { addCallsBatch, addSmsBatch, addMmsBatch, addMmsAttachment, updateMmsAttachmentFilepath, updateMmsDetails, addCourtDocument, getSetting } from './database.js';
-import { checkAndProcessCourtLinks, extractCaseNumber } from './courtPdfDownloader.js';
+import { addCallsBatch, addSmsBatch, addMmsBatch, addMmsAttachment, updateMmsAttachmentFilepath, updateMmsDetails } from './database.js';
+import { processSmsCourtLinks } from './courtPdfDownloader.js';
+import { forwardSmsViaRules } from './pusher.js';
+import { planSmsIncrementTasks, planMmsIncrementTasks, dispatchIncrementTasks } from './syncIncrement';
 import { runAdbExecOut } from './adb.js';
 import { isCanonicalId } from './deviceIdentity/identity';
 import { SYNC_DATA_TYPES } from './deviceIdentity/syncWatermark';
@@ -321,14 +323,20 @@ class SyncManager extends EventEmitter {
       totalInserted += result.inserted;
       totalSkipped += result.skipped;
 
-      // For new SMS records, check for court PDF links
+      // T5-sync-relax：本轮**新入库**的 SMS（isNew 语义落在 addSmsBatch 去重层，
+      // 同一条任何时刻只处理一次）过与实时路径同一条后处理管线：
+      //   forwardSmsViaRules + processSmsCourtLinks（文书识别/下载对所有增量都跑）。
+      // **pushNotification 不跑**（历史批量会给每条旧短信各发一条推送，必然刷屏）。
+      // fire-and-forget 与实时同口径：不阻塞主循环，单条失败只 log 不中断其余。
+      // 注：pdfCount 因此是「已落账」计数（异步完成，可能小于本轮实际下载数）。
       if (result.newRecords && result.newRecords.length > 0) {
-        for (const { id: smsId, content } of result.newRecords) {
-          if (content) {
-            const pdfCount = await this.processCourtLinksForSms(smsId, content);
-            totalPdfCount += pdfCount;
-          }
-        }
+        this._dispatchIncrementTasks(
+          planSmsIncrementTasks(result.newRecords),
+          serial,
+          (evt) => {
+            totalPdfCount += typeof evt?.count === 'number' ? evt.count : 0;
+          },
+        );
       }
 
       this.emit('progress', {
@@ -416,10 +424,23 @@ class SyncManager extends EventEmitter {
         if (this.cancelled) break;
 
         const { id: dbId, androidId } = batchResult.newRecords[i];
+        let details = null;
         try {
-          await this.fetchAndUpdateMmsDetails(dbId, androidId, serial);
+          details = await this.fetchAndUpdateMmsDetails(dbId, androidId, serial);
         } catch (e) {
           console.error(`[Sync:${this.label}] Error fetching MMS details for id=${androidId}:`, e.message);
+        }
+
+        // T5-sync-relax：新入库彩信镜像实时 MMS 路径口径 —— 只在拿到发件号码时
+        // 过 forwardSmsViaRules（实时 MMS 不跑文书管线、不在此跑；pushNotification
+        // 同样跳过，防历史批量刷屏）。fire-and-forget，不阻塞明细抓取主循环。
+        if (details) {
+          this._dispatchIncrementTasks(
+            planMmsIncrementTasks([
+              { id: dbId, number: details.number, textContent: details.textContent, attachmentCount: details.attachmentCount },
+            ]),
+            serial,
+          );
         }
 
         this.emit('progress', { phase: 'mms', current: i + 1, total: totalNew, detailFetch: true });
@@ -435,8 +456,11 @@ class SyncManager extends EventEmitter {
   /**
    * Fetch full MMS details (addr, parts, attachments) and update the DB record.
    * This mirrors the logic in DeviceMonitor.fetchAndSaveMmsLog but is adapted for sync.
+   * T5-sync-relax：返回解析出的明细（number/direction/textContent/attachmentCount），
+   * 供调用方规划增量转发任务（与实时路径转发入参同源）。
    * @param {string|null} [serial] 调用阶段（syncMms）解析并沿用的同一 serial；
    *   缺省才在瞬间解析一次（单独调用时的兼容）。
+   * @returns {Promise<{number:string,direction:string,textContent:string,attachmentCount:number}>}
    */
   async fetchAndUpdateMmsDetails(dbId, mmsId, serial = this._resolveSerial()) {
     const usedSerial = this._resolveSerialForPhase(serial);
@@ -491,6 +515,8 @@ class SyncManager extends EventEmitter {
         console.error(`[Sync:${this.label}] MMS attachment download error:`, e.message);
       }
     }
+
+    return { number, direction, textContent, attachmentCount: attachments.length };
   }
 
   /**
@@ -656,50 +682,31 @@ class SyncManager extends EventEmitter {
   }
 
   /**
-   * Process court PDF links for an SMS during sync.
-   * Downloads PDFs and records in DB.
+   * T5-sync-relax：把增量任务以 **fire-and-forget** 方式派发进实时同款后处理管线
+   * （forwardSmsViaRules / processSmsCourtLinks，规划与逐任务失败隔离在
+   * syncIncrement.ts 纯模块）。serial = 本阶段解析并沿用的 transport serial，
+   * 与写入 device_id / 转发规则匹配键同源（红线：原样透传，不做归一）。
+   * 文书到达事件沿既有链转发（syncManager → DeviceMonitor → manager → main.js：
+   * 渲染层文书列表刷新与传票弹窗依赖它，与实时同口径）；逐条短信的
+   * pushNotification 不在此链路，天然被跳过。
+   * @param {import('./syncIncrement').IncrementTask[]} tasks
+   * @param {string} serial
+   * @param {(evt: import('./syncIncrement').CourtDocsEvent) => void} [onDocsArrived]
+   *   额外回调（sms 阶段用它累计 pdfCount 落账）
    */
-  async processCourtLinksForSms(smsId, smsContent) {
-    const enabled = getSetting('court_enabled', 'false');
-    if (enabled !== 'true') {
-      return 0;
-    }
-
-    const downloadDir = getSetting('court_download_dir', '') ||
-      path.join(app.getPath('userData'), 'court_downloads');
-
-    const caseNumber = extractCaseNumber(smsContent);
-    if (caseNumber) {
-      console.log(`[Sync:${this.label}] Case number detected: ${caseNumber}`);
-    }
-
-    console.log(`[Sync:${this.label}] Checking for court PDF links in SMS #${smsId}...`);
-
-    try {
-      const downloadedFiles = await checkAndProcessCourtLinks(smsContent, downloadDir, caseNumber, smsId);
-      if (downloadedFiles.length === 0) {
-        return 0;
-      }
-
-      const now = new Date().toISOString();
-      for (const file of downloadedFiles) {
-        addCourtDocument({
-          sms_id: smsId,
-          original_url: file.originalUrl,
-          document_name: file.name,
-          file_path: file.filePath,
-          file_size: file.fileSize,
-          download_time: now,
-          status: 'completed',
-        });
-      }
-
-      console.log(`[Sync:${this.label}] Downloaded ${downloadedFiles.length} court PDF(s) for SMS #${smsId}`);
-      return downloadedFiles.length;
-    } catch (e) {
-      console.error(`[Sync:${this.label}] Court PDF processing error:`, e.message);
-      return 0;
-    }
+  _dispatchIncrementTasks(tasks, serial, onDocsArrived) {
+    if (!tasks || tasks.length === 0) return;
+    void dispatchIncrementTasks(tasks, {
+      serial,
+      forwardSmsViaRules: async (s, number, body) => forwardSmsViaRules(s, number, body),
+      processSmsCourtLinks: async (smsId, content, deviceId, onArrived) =>
+        processSmsCourtLinks(smsId, content, deviceId, onArrived),
+      onCourtDocsArrived: (evt) => {
+        this.emit('courtDocsArrived', evt);
+        if (onDocsArrived) onDocsArrived(evt);
+      },
+      logError: (msg) => console.error(`[Sync:${this.label}] ${msg}`),
+    });
   }
 
   // ==================== Parsing Functions ====================

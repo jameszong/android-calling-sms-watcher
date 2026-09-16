@@ -66,6 +66,14 @@ vi.mock('../../src/adb.js', () => ({
 vi.mock('../../src/courtPdfDownloader.js', () => ({
   checkAndProcessCourtLinks: vi.fn(async () => []),
   extractCaseNumber: vi.fn(() => null),
+  // T5-sync-relax：同步增量改走共享管线（processSmsCourtLinks），假件不下载
+  processSmsCourtLinks: vi.fn(async () => undefined),
+}));
+
+// T5-sync-relax：增量转发管线假件（真 pusher 会在无 mock 的 electron 下加载，
+// 且转发本身不属于本卡断言范围——规则命中由 pusher 自己的测试钉）
+vi.mock('../../src/pusher.js', () => ({
+  forwardSmsViaRules: vi.fn(async () => []),
 }));
 
 import { setTestDbPath, openDb } from '../../src/db/connection.js';
@@ -535,6 +543,65 @@ function validOk() {
   return {
     calls: { inserted: 1, skipped: 0, queryFailed: false },
     sms: { inserted: 1, skipped: 0, pdfCount: 0, queryFailed: false },
-    mms: { inserted: 1, skipped: 0, queryFailed: false },
+    mms: { inserted: 1, skipped: 0, pdfCount: 0, queryFailed: false },
   };
 }
+
+// ---------------------------------------------------------------------------
+// 5. T5-sync-relax：同步增量过与实时同一条后处理管线（去重闸门 + SMS/MMS 各自口径）
+//    管线假件见文件头 vi.mock（pusher.js / courtPdfDownloader.js），零真实网络。
+// ---------------------------------------------------------------------------
+// @ts-expect-error TS7016 pusher.js 已被 vi.mock 换成假件
+const pusherMod: { forwardSmsViaRules: ReturnType<typeof vi.fn> } = await import('../../src/pusher.js');
+// @ts-expect-error TS7016 courtPdfDownloader.js 已被 vi.mock 换成假件
+const courtMod: { processSmsCourtLinks: ReturnType<typeof vi.fn> } = await import('../../src/courtPdfDownloader.js');
+
+describe('T5-sync-relax 同步增量后处理管线', () => {
+  beforeEach(() => {
+    pusherMod.forwardSmsViaRules.mockReset();
+    pusherMod.forwardSmsViaRules.mockResolvedValue([]);
+    courtMod.processSmsCourtLinks.mockReset();
+    courtMod.processSmsCourtLinks.mockResolvedValue(undefined);
+  });
+
+  it('新入库 SMS 各跑一次 forward+court；重跑整批全部 skipped ⇒ 一条都不再跑（增量判定落在去重层）', async () => {
+    setRows([['content://sms ', SMS_ROW]]);
+    await canonicalManager({ serials: [USB], types: ['sms'] }).manager.syncAll();
+    // 转发匹配键 = 本阶段解析的 transport serial（红线：原样，不归一 canonical）
+    expect(pusherMod.forwardSmsViaRules).toHaveBeenCalledTimes(1);
+    expect(pusherMod.forwardSmsViaRules).toHaveBeenCalledWith(USB, '13800000000', '开庭通知');
+    expect(courtMod.processSmsCourtLinks).toHaveBeenCalledTimes(1);
+    expect(courtMod.processSmsCourtLinks.mock.calls[0][1]).toBe('开庭通知');
+    expect(courtMod.processSmsCourtLinks.mock.calls[0][2]).toBe(USB);
+
+    // 第二轮（模拟水位丢失重灌）：行已在库 ⇒ addSmsBatch skipped ⇒ 无增量任务 ⇒ 不重复推送
+    pusherMod.forwardSmsViaRules.mockClear();
+    courtMod.processSmsCourtLinks.mockClear();
+    const summary = await canonicalManager({ serials: [USB], types: ['sms'] }).manager.syncAll();
+    expect(summary.sms).toEqual({ inserted: 0, skipped: 1, pdfCount: 0, queryFailed: false });
+    expect(pusherMod.forwardSmsViaRules).not.toHaveBeenCalled();
+    expect(courtMod.processSmsCourtLinks).not.toHaveBeenCalled();
+  });
+
+  it('MMS 有发件号码才镜像实时转发（文案与实时逐字同构）；无号码静默；两类都不跑 court', async () => {
+    setRows([
+      ['--projection _id:sub', MMS_HEADER_ROW],
+      ['content://mms/55/addr', MMS_ADDR_ROW],
+      ['content://mms/part', MMS_PARTS_ROW],
+    ]);
+    await canonicalManager({ serials: [USB], types: ['mms'] }).manager.syncAll();
+    expect(pusherMod.forwardSmsViaRules).toHaveBeenCalledTimes(1);
+    expect(pusherMod.forwardSmsViaRules).toHaveBeenCalledWith(
+      USB,
+      '13800000000',
+      '[彩信转发]\n发件人: 13800000000\n内容: 正文',
+    );
+    expect(courtMod.processSmsCourtLinks).not.toHaveBeenCalled();
+
+    // 无 addr 行 ⇒ number 为空 ⇒ 实时口径：不转发
+    pusherMod.forwardSmsViaRules.mockClear();
+    setRows([['--projection _id:sub', 'Row: 0 _id=56, sub=, date=1767323046000, msg_box=1']]);
+    await canonicalManager({ serials: [USB], types: ['mms'] }).manager.syncAll();
+    expect(pusherMod.forwardSmsViaRules).not.toHaveBeenCalled();
+  });
+});

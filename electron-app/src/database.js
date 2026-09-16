@@ -1938,7 +1938,7 @@ function addCallsBatch(callsArray) {
  * Batch insert SMS records with dedup.
  * Uses a single transaction for performance.
  * @param {Array} smsArray - Array of SMS record objects
- * @returns {{ inserted: number, skipped: number, newRecords: Array<{id: number, content: string}> }}
+ * @returns {{ inserted: number, skipped: number, newRecords: Array<{id: number, content: string, number: string}> }}
  */
 function addSmsBatch(smsArray) {
   if (!smsArray || smsArray.length === 0) return { inserted: 0, skipped: 0, newRecords: [] };
@@ -1970,7 +1970,10 @@ function addSmsBatch(smsArray) {
         );
         if (result.changes > 0) {
           inserted++;
-          newRecords.push({ id: result.lastInsertRowid, content: sms.content || '' });
+          // T5-sync-relax：newRecords 携带 number，供同步增量转发（与实时路径
+          // forwardSmsViaRules(serial, number, body) 同源）；既有消费方只解构
+          // {id, content}，多一个字段无影响。
+          newRecords.push({ id: result.lastInsertRowid, content: sms.content || '', number: sms.number || '' });
         } else {
           skipped++;
         }

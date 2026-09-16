@@ -18,6 +18,8 @@ import {
   syncSummaryCompleted,
   legacySyncKey,
 } from './deviceIdentity/syncWatermark';
+// T5-sync-relax：彩信转发文案唯一出处（实时与历史同步增量共用，防两处各写一遍分叉）
+import { buildMmsForwardMessage } from './syncIncrement';
 
 /**
  * 生产环境的 device_sync_state 端口（短连接，与 deviceRepository 其余函数一致）。
@@ -804,8 +806,10 @@ class DeviceMonitor extends EventEmitter {
         .catch(e => console.error(`[${this.serial}] Push MMS notification error:`, e.message));
 
       // Step 7: Forward via rules — only if we have a sender number
+      // T5-sync-relax：文案构造收编到 syncIncrement.buildMmsForwardMessage（字符串逐字不变），
+      // 历史同步的 MMS 增量走同一出口。
       if (number) {
-        const fwdMsg = `[彩信转发]\n发件人: ${number}\n${textContent ? '内容: ' + textContent : '(图片彩信)'}${attachments.length > 0 ? '\n附件: ' + attachments.length + ' 个' : ''}`;
+        const fwdMsg = buildMmsForwardMessage({ number, textContent, attachmentCount: attachments.length });
         forwardSmsViaRules(writeSerial, number, fwdMsg)
           .then(results => {
             for (const r of results) {
@@ -1017,6 +1021,12 @@ class DeviceMonitor extends EventEmitter {
     this.syncManager.on('error', (message) => {
       console.error(`[${this.label}] Historical sync error:`, message);
       this.emit('syncError', message);
+    });
+
+    // T5-sync-relax：同步增量管线的文书到达事件并入实时同款链
+    // （wireMonitorEvents 统一插 serial/canonicalId → 渲染层文书列表刷新/传票弹窗）。
+    this.syncManager.on('courtDocsArrived', (data) => {
+      this.emit('courtDocsArrived', data);
     });
 
     try {

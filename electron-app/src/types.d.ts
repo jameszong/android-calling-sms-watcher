@@ -71,6 +71,11 @@ interface ElectronAPI {
    */
   startSync: (target: string) => Promise<{
     success: boolean;
+    /**
+     * 失败原因（可直接展示）。T5-sync-relax：目标无监控实例时不再一律拒绝——
+     * 设备在线 ⇒ 自动代开监控并等通道（~10s 预算，超时给具体原因，代开的监控
+     * 保持运行）；完全离线（无 transport）维持原「设备未处于监控状态」拒绝。
+     */
     message?: string;
     /** T5c-1：canonical 目标早退（无可用通道 / 同步已在进行）时的原因 */
     error?: string;

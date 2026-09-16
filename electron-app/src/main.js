@@ -34,6 +34,8 @@ import { createQuitAdbCleanup } from './deviceIdentity/quitCleanup';
 // T5b2：reconcile 只喂 legacy 裸 serial 监控（canonical 实例无通道时自暂停保活，
 // 不再需要也不应被回收），monitoredSerialsForCanonical 随之退役。
 import { staleMonitoredSerials } from './deviceIdentity/monitorBinding';
+// T5-sync-relax：startSync 决策流纯函数（无监控自动代开 + 通道等待预算，假件可测）。
+import { runManualSync } from './syncStartFlow';
 import * as deviceRepository from './deviceIdentity/deviceRepository';
 // T11-D：推送/toast 展示文本的别名单一出处（null ⇒ 调用方退 serial）。
 import { resolveDeviceLabel } from './deviceIdentity/deviceLabels';
@@ -461,7 +463,9 @@ ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName)
 });
 
 // IPC Handlers for device monitoring
-ipcMain.handle('startMonitoring', async (_event, target) => {
+// T5-sync-relax：开监控的**唯一内部流程**——startMonitoring IPC 与 startSync
+// 的「无监控自动代开」分支共用本体（禁止两处各复制一份逻辑）。
+function startMonitoringInternal(target) {
   // T5b2：新 UI 传 canonical id → 启动物理设备监控（同机永远一个实例，
   // adb serial 在执行瞬间由 provider 解析 active transport；全离线时实例自暂停
   // 保活而非刷红字）。旧 UI 传裸 serial 维持 legacy 行为。
@@ -514,7 +518,9 @@ ipcMain.handle('startMonitoring', async (_event, target) => {
     console.error('[CallAudio] trackDevice failed:', e && e.message);
   }
   return { success: true };
-});
+}
+
+ipcMain.handle('startMonitoring', async (_event, target) => startMonitoringInternal(target));
 
 ipcMain.handle('stopMonitoring', async (_event, target) => {
   // T5b2：新 UI 传 canonical id → 停物理设备实例（同机唯一一个，含保活态）。
@@ -624,32 +630,46 @@ monitorManager.on('callStateChanged', (state, serial, callData) => {
 //（legacy 原始表格）。canonical 分支等 syncAllHistory 返完成后拿 summary，并**逐
 // data_type 写 device_sync_state 水位**（与自动路径共用 DeviceMonitor.recordSyncWatermark
 // 单一出口）；早退（无通道/已在进行）返 success:false，调用方可提示原因。
+// T5-sync-relax：无监控实例不再直接拒绝——设备在线时自动代开监控（同一内部流程
+// startMonitoringInternal）并等通道（~10s 预算）再同步，同步后监控保持运行；
+// 完全离线（无 transport）维持原拒绝语义。决策流本体在 syncStartFlow.ts。
 function resolveSyncMonitor(target) {
   return isKnownCanonicalId(target)
     ? monitorManager.getPhysicalMonitor(target)
     : monitorManager.getMonitor(target);
 }
 
-ipcMain.handle('startSync', async (_event, target) => {
+// T5-sync-relax：target 此刻是否有可用 transport（「设备完全离线」的唯一判据）。
+// canonical：registry 选路出的 active；legacy 裸 serial：任一在线设备的 transport 行。
+function syncTargetHasTransport(target) {
+  if (isKnownCanonicalId(target)) return resolveActiveTransport(target) !== null;
+  const views = getPhysicalDevices();
+  if (!views.ok) return false;
+  return views.devices.some(
+    (d) => d.online && (d.activeTransportSerial === target
+      || d.transports.some((t) => t.serial === target)),
+  );
+}
+
+// 等待循环的就绪判定：监控实例存在且当前能起同步（canonical 看 active 通道；
+// legacy 实例吃死 serial，有实例即有通道）。
+function syncChannelReady(target) {
   const monitor = resolveSyncMonitor(target);
-  if (!monitor) return { success: false, message: '设备未处于监控状态，请先开启监控' };
-  try {
-    // T5c-1：不再 fire-and-forget——必须等 summary 才能逐类写水位（否则部分失败
-    // 会被当成“已完成”永久丢补）。进度仍走 syncProgress/syncCompleted 事件通道，
-    // 渲染层的弹框体验不变。
-    const summary = await monitor.syncAllHistory();
-    if (!summary) {
-      // null = 无可用通道 / 已有同步在跑 / 内部异常（syncAllHistory 已 emit syncError）
-      const msg = '设备当前无可用通道或同步已在进行';
-      return { success: false, error: msg, message: msg };
-    }
-    // canonical 实例：有效完成的类才写位；legacy 实例返回 []（旧行为不变）
-    monitor.recordSyncWatermark(summary);
-    return { success: true, summary };
-  } catch (e) {
-    return { success: false, message: e.message };
-  }
-});
+  if (!monitor) return false;
+  if (isKnownCanonicalId(target)) return resolveActiveTransport(target) !== null;
+  return Boolean(monitor.currentSerial);
+}
+
+// T5-sync-relax：决策流本体在 syncStartFlow.ts（纯函数、假件可测），这里只做接线。
+// 无监控实例不再直接拒绝：设备在线 ⇒ 自动代开监控（同一内部流程）→ 等通道（~10s）
+// → 照常同步；完全离线维持原拒绝语义。同步完成后监控保持运行（不自动 stop）。
+ipcMain.handle('startSync', async (_event, target) => runManualSync({
+  getMonitor: resolveSyncMonitor,
+  hasTransport: syncTargetHasTransport,
+  startMonitoring: startMonitoringInternal,
+  channelReady: syncChannelReady,
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+}, target));
 
 ipcMain.handle('cancelSync', async (_event, target) => {
   const monitor = resolveSyncMonitor(target);
