@@ -21,6 +21,14 @@ import { SYNC_DATA_TYPES, SYNC_CURSOR_OVERLAP_MS } from './deviceIdentity/syncWa
 const execAsync = promisify(exec);
 
 /**
+ * T7b-sync-yield：progress 事件限频窗口（ms，**单一出处**，只被 _emitThrottledProgress 引用）。
+ * 大批量同步时逐批发射会把上千条 progress IPC 洪泛到渲染层；批/明细循环内的帧
+ * 只在距上次发射 ≥ 该值时发。两类例外必发（force）：阶段首帧（total 首次已知，
+ * UI 总进度依赖）与终帧（current=total 精确值，UI 进度到 100% 与完成判定依赖）。
+ */
+const PROGRESS_THROTTLE_MS = 250;
+
+/**
  * SyncManager - 历史数据同步引擎（单台设备一轮全量）
  *
  * T5c-1：构造支持两种形态（与 DeviceMonitor 的 provider 风格一致）：
@@ -47,6 +55,14 @@ const execAsync = promisify(exec);
  *
  * 通道缺失时**绝不发不带 -s 的裸 adb**（旧代码的三元式裸 adb 分支已删除，
  * legacy 传空 serial 的旧行为一并收紧为“拒绝 + queryFailed”）。
+ *
+ * T7b-sync-yield：构造 options 新增 `now?: () => number`（progress 限频时间源，
+ * 缺省 Date.now；测试注入假时钟以确定性走限频分支，不影响 _sleep）。循环行为：
+ * calls/sms 批间 `_yieldToEventLoop()`（同步 SQLite 写之间让出事件循环，渲染层
+ * 不假死；sms 的旧 `_sleep(100)` 因此移除），批/明细循环内的 progress 帧经
+ * `_emitThrottledProgress` 限频（首帧/终帧 force 必发）；mms Phase 2 的
+ * `_sleep(200)` **原样保留**（每轮 addr/parts/附件下载是真实设备 IO，全文件唯一
+ * 保护设备的 sleep）。
  */
 class SyncManager extends EventEmitter {
   constructor(serialOrOptions) {
@@ -69,6 +85,13 @@ class SyncManager extends EventEmitter {
      * 值的合法性归一在 _queryExtra（非 ≥0 整数一律按无游标全量，fail-open 到旧行为）。
      */
     this.cursors = {};
+    /**
+     * T7b：progress 限频的时间源（options.now 可注入假时钟，缺省 Date.now）。
+     * 只被 _emitThrottledProgress 使用，不影响 _sleep（那是真实设备 IO 节流）。
+     */
+    this._now = Date.now;
+    /** T7b：批/明细循环内上次 progress 发射时刻；每阶段开始重置（各阶段窗口互不串扰） */
+    this._progressLastEmit = null;
     if (options) {
       const id = options.canonicalId == null ? null : String(options.canonicalId);
       // 与 DeviceMonitor 同口径：只认真合法形态，非法值退回 legacy 写入（fail-closed，
@@ -85,6 +108,9 @@ class SyncManager extends EventEmitter {
       }
       if (options.cursors && typeof options.cursors === 'object' && !Array.isArray(options.cursors)) {
         this.cursors = options.cursors;
+      }
+      if (typeof options.now === 'function') {
+        this._now = options.now;
       }
     }
     this.cancelled = false;
@@ -253,6 +279,7 @@ class SyncManager extends EventEmitter {
    * @returns {Promise<{inserted:number,skipped:number,queryFailed:boolean,maxDate:number|null}>}
    */
   async syncCalls() {
+    this._progressLastEmit = null; // T7b：阶段开始重置限频窗口
     // 阶段开始时解析一次（同阶段命令与写入 device_id 同源）
     const serial = this._resolveSerial();
     this.emit('progress', { phase: 'calls', current: 0, total: 0 });
@@ -303,7 +330,14 @@ class SyncManager extends EventEmitter {
       const result = addCallsBatch(batch);
       totalInserted += result.inserted;
       totalSkipped += result.skipped;
-      this.emit('progress', { phase: 'calls', current: Math.min(i + BATCH_SIZE, records.length), total: records.length });
+      // 终帧必发（force）：current=total 的精确值，UI 进度到 100% 依赖它
+      const isLastBatch = i + BATCH_SIZE >= records.length;
+      this._emitThrottledProgress(
+        { phase: 'calls', current: Math.min(i + BATCH_SIZE, records.length), total: records.length },
+        isLastBatch,
+      );
+      // T7b：批间让出事件循环——10 万条连续同步插入会把主进程堵死数秒（假死主因）
+      await this._yieldToEventLoop();
     }
 
     console.log(`[Sync:${this.label}] Calls: ${totalInserted} inserted, ${totalSkipped} skipped`);
@@ -315,6 +349,7 @@ class SyncManager extends EventEmitter {
    * @returns {Promise<{inserted:number,skipped:number,pdfCount:number,queryFailed:boolean,maxDate:number|null}>}
    */
   async syncSms() {
+    this._progressLastEmit = null; // T7b：阶段开始重置限频窗口
     const serial = this._resolveSerial();
     this.emit('progress', { phase: 'sms', current: 0, total: 0 });
     if (!serial) {
@@ -380,15 +415,24 @@ class SyncManager extends EventEmitter {
         );
       }
 
-      this.emit('progress', {
-        phase: 'sms',
-        current: Math.min(i + BATCH_SIZE, records.length),
-        total: records.length,
-        pdfCount: totalPdfCount,
-      });
+      // 终帧必发（force）：current=total 精确值；pdfCount 为「已落账」口径，
+      // 被限频吞掉的批次顺延到下一帧/终帧体现
+      const isLastBatch = i + BATCH_SIZE >= records.length;
+      this._emitThrottledProgress(
+        {
+          phase: 'sms',
+          current: Math.min(i + BATCH_SIZE, records.length),
+          total: records.length,
+          pdfCount: totalPdfCount,
+        },
+        isLastBatch,
+      );
 
-      // Small delay between batches to avoid hammering the device
-      await this._sleep(100);
+      // T7b：原 `_sleep(100)`（注释声称“避免 hammering the device”）已移除——设备数据在
+      // 本阶段开头一次性 content query 就全部取回，批插入是纯本地 SQLite 写，这个 sleep
+      // 不保护任何设备，100% 是纯延迟（5 万条 = 100 批 = 白等 10 秒）。改为让出事件循环：
+      // 渲染层 IPC 照常得到处理，且不再多花一秒。
+      await this._yieldToEventLoop();
     }
 
     console.log(`[Sync:${this.label}] SMS: ${totalInserted} inserted, ${totalSkipped} skipped, ${totalPdfCount} PDFs`);
@@ -405,6 +449,7 @@ class SyncManager extends EventEmitter {
    * @returns {Promise<{inserted:number,skipped:number,queryFailed:boolean,maxDate:number|null}>}
    */
   async syncMms() {
+    this._progressLastEmit = null; // T7b：阶段开始重置限频窗口
     const serial = this._resolveSerial();
     this.emit('progress', { phase: 'mms', current: 0, total: 0 });
     if (!serial) {
@@ -484,13 +529,21 @@ class SyncManager extends EventEmitter {
           );
         }
 
-        this.emit('progress', { phase: 'mms', current: i + 1, total: totalNew, detailFetch: true });
+        // T7b：明细帧同样限频（大量新彩信时每轮一条会洪泛渲染层）；最后一条 force 必发
+        const isLastDetail = i === totalNew - 1;
+        this._emitThrottledProgress(
+          { phase: 'mms', current: i + 1, total: totalNew, detailFetch: true },
+          isLastDetail,
+        );
         // Rate limit: delay between MMS detail fetches
+        // T7b 明确保留：每轮 addr+parts+附件下载都是**真实设备 IO**（各一次 adb），
+        // 这是全文件唯一保护设备的 sleep，不能换成零延时的 _yieldToEventLoop。
         await this._sleep(200);
       }
     }
 
-    this.emit('progress', { phase: 'mms', current: headers.length, total: headers.length });
+    // 终帧必发（force）：current=total 精确值，UI 进度到 100% 与完成判定依赖
+    this._emitThrottledProgress({ phase: 'mms', current: headers.length, total: headers.length }, true);
     return { inserted: batchResult.inserted, skipped: batchResult.skipped, queryFailed: false, maxDate: this._maxRawDate(headers) };
   }
 
@@ -968,6 +1021,34 @@ class SyncManager extends EventEmitter {
    */
   _sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * T7b-sync-yield：批间让出（**让出语义唯一出处**）。better-sqlite3 是同步 API，
+   * 连续批插入之间让事件循环跨一个宏任务（setImmediate），IPC / 定时器得以处理——
+   * 渲染层不再假死。纯让出，不引入任何额外延时。
+   */
+  _yieldToEventLoop() {
+    return new Promise((resolve) => setImmediate(resolve));
+  }
+
+  /**
+   * T7b-sync-yield：批 / 明细循环内 progress 发射的**唯一出口**（限频口径见
+   * PROGRESS_THROTTLE_MS 常量，阶段开始处重置 _progressLastEmit）。
+   * @param {object} payload 既有字段一个都不能少（phase/current/total/pdfCount/detailFetch）；
+   *   被限频吞掉的批次，其 pdfCount 推进顺延到下一帧 / 终帧体现（本就是「已落账」口径）。
+   * @param {boolean} [force] true 时无视窗口必发——阶段首帧（total 首次已知）与
+   *   终帧（current=total 精确值）：UI 总进度、100% 与完成判定依赖它们。
+   * @returns {boolean} 是否真的发出
+   */
+  _emitThrottledProgress(payload, force = false) {
+    const now = this._now();
+    if (!force && this._progressLastEmit !== null && now - this._progressLastEmit < PROGRESS_THROTTLE_MS) {
+      return false;
+    }
+    this._progressLastEmit = now;
+    this.emit('progress', payload);
+    return true;
   }
 }
 
