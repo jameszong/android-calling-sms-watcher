@@ -43,6 +43,14 @@ vi.mock('../../src/adb.js', () => ({
     adbState.serialsSeen.push(serial);
     return { success: false, data: null };
   }),
+  // T6：healthCheck 收编到 pingAdbDevice（同 echo ping 口径）。deviceMonitor 测试
+  // 沿旧 runAdbCommand-ping 分支断言 serialsSeen / pingFail，这里等价转发；
+  // 空 serial 与真实实现一致：直接 false，不记录（旧 healthCheck 的 !serial 早返回）。
+  pingAdbDevice: vi.fn(async (serial: string) => {
+    if (!serial) return false;
+    adbState.serialsSeen.push(serial);
+    return !adbState.pingFail;
+  }),
 }));
 
 // runShellCommand = promisify(exec)。真实 child_process.exec 带 util.promisify.custom：

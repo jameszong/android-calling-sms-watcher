@@ -41,7 +41,8 @@ import {
 } from './adbServerControl';
 import * as deviceRepository from './deviceRepository';
 import type { RoutePreference } from './deviceRepository';
-import type { RegistryRepository } from './transportRegistry';
+import type { HealthChecker, RegistryRepository } from './transportRegistry';
+import { pingAdbDevice } from '../adb.js';
 
 /** 渲染层订阅通道（preload onDeviceEvent），全事件一条通道，载荷带 type 自分发 */
 export const DEVICE_EVENT_CHANNEL = 'device:event';
@@ -69,6 +70,12 @@ export interface RegistryHostAdapters {
   guards?: () => { recordingActive: boolean; syncActive: boolean };
   /** 注入 adb 执行器/端口探测等（缺省用真实 runAdbCommand + net 探测） */
   serverControl?: Partial<AdbServerControlDeps>;
+  /**
+   * T6：registry health 探活注入（判死换路）。缺省用 adb.pingAdbDevice
+   * （echo ping、1s 预算，与 deviceMonitor.healthCheck 同口径单一出处）；
+   * 测试可传假 health 全注入，显式传 null 则回到「在线即健康」的旧语义。
+   */
+  health?: HealthChecker | null;
   /** 测试注入：替换发现层/仓储（生产不传） */
   discovery?: AdbDiscovery;
   repository?: RegistryRepository;
@@ -170,6 +177,10 @@ export function initRegistryHost(
   registry = new TransportRegistry({
     discovery: adapters.discovery ?? createAdbDiscovery(),
     repository: adapters.repository ?? deviceRepository,
+    // T6（交接 §7「health×3 判死空转」技术债）：生产注入探活，坏 transport
+    // 连续 3 个 tick 判死 → 自动换次优路；不注入时 registry 按「在线即健康」
+    // 永不换路（旧行为，adapters.health 显式 null 可回到该语义）。
+    health: adapters.health === undefined ? pingAdbDevice : adapters.health,
     observeTick,
   });
   serverControl = createAdbServerControl({

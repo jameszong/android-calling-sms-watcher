@@ -153,6 +153,21 @@ export function routePreferenceLabel(preference: RoutePreference): string {
 }
 
 /**
+ * T6：选路控件旁的一行说明文案（health 判死自动换路的用户口径）。
+ * 事实基线：探活 1s 预算、连续 3 次失败判死（registry tick 5s ⇒ 约 15s）、
+ * 无热备不切（不违反选路偏好）、冻结期（通话中）不切。文案只讲用户
+ * 需要知道的结论，阈值细节不进 UI。
+ */
+export function routeAutoSwitchHint(): string {
+  return '通道无响应时约十几秒自动换到可用通道（无可用热备或通话冻结期不切换），以「通道」列的“当前”为准';
+}
+
+/** 选路列内联短标签（完整口径见 routeAutoSwitchHint 的 tooltip） */
+export function routeAutoSwitchHintShort(): string {
+  return '无响应自动换路';
+}
+
+/**
  * 没有 display_name 时的 canonical 短显（任务书 T4）：
  *  - android:<serial> → serial（硬件序列号本身已可读，不再带前缀噪声）；
  *  - anon:<hash>     → 未识别设备 <hash 前 8 位>；

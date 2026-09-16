@@ -12,6 +12,8 @@ import {
   physicalChannelSummary,
   ROUTE_PREFERENCE_OPTIONS,
   routePreferenceLabel,
+  routeAutoSwitchHint,
+  routeAutoSwitchHintShort,
   shortCanonicalLabel,
   formatRelativeSeenAt,
   buildDeviceLabelMap,
@@ -338,5 +340,27 @@ describe('adbRescanResultLabel 结果提示', () => {
     [{ ok: false, blocked: false, blockedBy: null }, 'ADB 服务重启失败：未知原因'],
   ])('%j → %s', (outcome, expected) => {
     expect(adbRescanResultLabel(outcome)).toBe(expected);
+  });
+});
+
+describe('T6 选路自动换路说明文案（唯一出口）', () => {
+  const cases: Array<[string, (t: string) => boolean]> = [
+    ['完整口径含“自动换”动作承诺', (t) => t.includes('自动换')],
+    ['指向「通道」列的“当前”作视图口径', (t) => t.includes('当前')],
+    ['点出“无可用热备”不切的边界', (t) => t.includes('热备')],
+    ['非空', (t) => t.trim().length > 0],
+  ];
+  it.each(cases)('routeAutoSwitchHint()：%s', (_name, pred) => {
+    expect(pred(routeAutoSwitchHint())).toBe(true);
+  });
+  it('短标签 ≤10 字且可放进 140px 列', () => {
+    const s = routeAutoSwitchHintShort();
+    expect(s.length).toBeGreaterThan(0);
+    expect(s.length).toBeLessThanOrEqual(10);
+    expect(s).toContain('换路');
+  });
+  it('两函数返回引用不稳定风险：同输入恒等（纯函数）', () => {
+    expect(routeAutoSwitchHint()).toBe(routeAutoSwitchHint());
+    expect(routeAutoSwitchHintShort()).toBe(routeAutoSwitchHintShort());
   });
 });

@@ -42,3 +42,11 @@ export function runAdbExecOut(
   cmdArgs: string[],
   options?: { timeout?: number },
 ): Promise<{ success: boolean; data: Buffer | null }>;
+
+/**
+ * T6：transport 探活唯一口径（`shell echo ping`，1s 预算）。
+ * deviceMonitor.healthCheck 与 TransportRegistry 的 health 依赖共用，
+ * 保证「设备响不响应」在实时错误判定与选路判死两处完全一致。
+ * 空 serial 直接 false；任何失败/超时/异常都 resolve false，绝不 reject。
+ */
+export function pingAdbDevice(serial: string | null | undefined): Promise<boolean>;

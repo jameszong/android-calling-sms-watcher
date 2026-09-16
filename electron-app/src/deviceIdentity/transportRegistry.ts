@@ -539,14 +539,21 @@ export class TransportRegistry {
 
     // 步骤 f+g：选路 / health 判死 / 冻结（仅对本 tick 在线的 canonical）。
     // 一台设备选路失败不影响其他设备（P1-1）。
-    for (const [canonicalId, onlineGroups] of onlineByDevice) {
-      try {
-        await this.evaluateActive(canonicalId, onlineGroups, result);
-      } catch (err) {
-        result.ok = false;
-        result.errors.push(`选路 ${canonicalId} 失败：${errorMessage(err)}`);
-      }
-    }
+    // T6：health 接线后每设备每 tick 至多 1 次 echo ping（1s 预算），串行 await
+    // 会让多设备常态 tick 追加 N×ping（>2s）⇒ 同一 tick 内跨设备并行；
+    // 每台设备的判死/换路/冻结记账仍在其 selectActive 内完成，语义不变。
+    // 安全性：selectActive 的首个 await 之前已完成 rank（含 currentGroups 读取），
+    // 各设备只读写自己 canonical/serial 键的 Map，互不交叉。
+    await Promise.all(
+      [...onlineByDevice].map(async ([canonicalId, onlineGroups]) => {
+        try {
+          await this.evaluateActive(canonicalId, onlineGroups, result);
+        } catch (err) {
+          result.ok = false;
+          result.errors.push(`选路 ${canonicalId} 失败：${errorMessage(err)}`);
+        }
+      }),
+    );
 
     // 步骤 h：发射事件（状态去重）。持久化后的库表是 transport 摘要唯一来源。
     // 事件阶段的仓储读取整体容错：读库失败时跳过设备在线/离线/切换事件
@@ -1232,17 +1239,22 @@ export class TransportRegistry {
         }
       }
     } else if (currentEligible && current !== preferred) {
-      // 更优通道出现（USB 插上 / 同级更新者）。D1 抢占，但有两条护栏：
-      //  1. 当前 active 是被 health 判死过的路（failures≥3）：它已被本类
-      //     判不可用，不因为排名更高就抢占回去，直到下轮探测恢复才清零；
-      //  2. 高优路是第一次见到的新 active：注入了 health 就探一次，
-      //     当场 false 不抢（连续 3 次判死仍只对在任 active 计数）。
-      const currentDead = (this.healthFailures.get(current) ?? 0) >= HEALTH_DEATH_THRESHOLD;
+      // 更优通道出现（USB 插上 / 同级更新者）。D1 抢占，护栏一条：
+      // 高优路是第一次见到的新 active：注入了 health 就探一次，
+      // 当场 false 不抢（连续计数，防止对抖动新路的反复横跳）。
+      //
+      // T6 最小修正（删去原护栏 1「current 被 health 判死过 ⇒ 不抢占」）：
+      // 生产接线 health 后该护栏把真机报障（无线优先→坏 Wi-Fi 判死→换回
+      // USB 优先）钉死成永久死锁——唯一能攒出 current failures≥3 的路径是
+      // branch1 无热备累积，而本分支只探 preferred、永不探 current，
+      // 「直到下轮探测恢复清零」的前提不成立，active 永远留在已判死的路。
+      // 该护栏在旧代码中为死代码（无 health 注入时 failures 恒 0），
+      // 未被任何单测钉死；删除后判死/换热备/冻结语义（branch1/2 其余）不变。
       const preferredHealthy = await checkHealth(preferred);
       if (!preferredHealthy) {
         this.healthFailures.set(preferred, (this.healthFailures.get(preferred) ?? 0) + 1);
       }
-      if (currentDead || !preferredHealthy) {
+      if (!preferredHealthy) {
         desired = current;
       }
     }

@@ -136,6 +136,9 @@
               :value="opt.value"
             />
           </el-select>
+          <el-tooltip :content="routeAutoSwitchHint()" placement="top">
+            <div class="route-hint">{{ routeAutoSwitchHintShort() }}</div>
+          </el-tooltip>
         </template>
       </el-table-column>
 
@@ -186,6 +189,8 @@ import {
   confidenceTagType,
   formatRelativeSeenAt,
   pendingReasonLabel,
+  routeAutoSwitchHint,
+  routeAutoSwitchHintShort,
   routePreferenceLabel,
   shortCanonicalLabel,
   transportKindLabel,
@@ -406,5 +411,15 @@ onBeforeUnmount(() => {
 }
 .muted {
   color: var(--el-text-color-secondary);
+}
+.route-hint {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--el-text-color-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: default;
 }
 </style>

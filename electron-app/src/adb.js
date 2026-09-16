@@ -130,6 +130,30 @@ async function runAdbCommand(cmdArgs, options = {}) {
 }
 
 /**
+ * T6：transport 探活唯一口径（echo ping，1s 预算）。
+ *
+ * deviceMonitor.healthCheck（实时轮询的错误判定）与 TransportRegistry 的
+ * health 依赖（选路判死）共用同一实现，保证两侧对「这条 transport 到底响不响」
+ * 的判定完全一致：同命令、同超时、任何失败/超时/异常一律 resolve false，
+ * **绝不 reject**（轮询与判死都不允许被探活炸断）。
+ *
+ * @param {string} serial - transport serial（USB 序列号 / ip:port / mDNS 名均可）
+ * @returns {Promise<boolean>} 设备是否响应
+ */
+async function pingAdbDevice(serial) {
+  if (!serial) return false;
+  try {
+    const { success } = await runAdbCommand(['shell', 'echo', 'ping'], {
+      serial,
+      timeout: 1,
+    });
+    return success;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Get list of connected ADB devices
  * @returns {Promise<Object>} - Object mapping serial to state
  */
@@ -257,6 +281,7 @@ async function getDevicePhoneNumber(serial) {
 export {
   runAdbCommand,
   runAdbExecOut,
+  pingAdbDevice,
   getAdbDevices,
   pairDevice,
   connectDevice,
