@@ -31,7 +31,7 @@ import {
   type IdentitySource,
   type TransportKind,
 } from './identity';
-import type { AdbDiscovery } from './adbDiscovery';
+import type { AdbDiscovery, DiscoveryFailureReason } from './adbDiscovery';
 import type { RawMdnsService, RawTransport, RawTransportState } from './adbParsers';
 import type {
   DeviceRow,
@@ -94,12 +94,41 @@ export interface RegistryRepository {
   setRoutePreference(canonicalId: string, preference: RoutePreference): DeviceRow;
 }
 
+/**
+ * T2-adb-rescan：每 tick 结束后向宿主回灌的「发现层观测」（纯数据、零 IO）。
+ * registryHost 据此做 UI 诊断（空表/失败原因）与自动 rescan 计数；
+ * 观测回调抛错绝不影响 tick 本体。
+ */
+export interface TickObservation {
+  /** adb devices 这一路是否可信（false = 命令失败/超时，不是「空表」） */
+  devicesOk: boolean;
+  /** devices 路的结构化失败原因（成功或 reject 兜底时为 null/'exec-failed' 由调用方分类） */
+  devicesFailReason: DiscoveryFailureReason | null;
+  /** devices 成功时的 raw transport 行数 */
+  deviceCount: number;
+  /** mdns 服务数（失败/不支持按 0 计） */
+  mdnsCount: number;
+  /** 本 tick 在线 canonical 数（persist 拒绝/失败已剔除后的口径） */
+  onlineCount: number;
+}
+
+/** tick() 的可选参数（在途合流时后来者沿用已在途那轮的参数） */
+export interface TickOptions {
+  /**
+   * 发现命令（devices/mdns）超时毫秒。缺省不传 = 发现层常态 5s；
+   * 首发/重扫后的 tick 传 10s（可能含 server 冷启动，T2 要求参数化）。
+   */
+  discoveryTimeoutMs?: number;
+}
+
 export interface TransportRegistryDeps {
   discovery: AdbDiscovery;
   repository: RegistryRepository;
   now?: () => number;
   health?: HealthChecker | null;
   timers?: Partial<RegistryTimers>;
+  /** T2：tick 观测回灌（诊断/自动 rescan）；每 tick 恰好一次，异常被吞 */
+  observeTick?: (observation: TickObservation) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +294,7 @@ export class TransportRegistry {
   private readonly now: () => number;
   private readonly health: HealthChecker | null;
   private readonly timers: RegistryTimers;
+  private readonly observeTick: ((observation: TickObservation) => void) | null;
 
   private readonly listeners = new Set<RegistryListener>();
   private timerHandle: ReturnType<typeof setInterval> | null = null;
@@ -301,6 +331,7 @@ export class TransportRegistry {
       setInterval: deps.timers?.setInterval ?? ((h, ms) => setInterval(h, ms)),
       clearInterval: deps.timers?.clearInterval ?? ((h) => clearInterval(h)),
     };
+    this.observeTick = deps.observeTick ?? null;
   }
 
   // -- 订阅 ----------------------------------------------------------------
@@ -323,9 +354,21 @@ export class TransportRegistry {
 
   // -- 定时薄封装（tick 才是本体） -----------------------------------------
 
-  start(intervalMs: number = DEFAULT_TICK_INTERVAL_MS): void {
+  /**
+   * 定时轮询启动。**T2 起先立即打一次 tick**（首帧不等 5s，USB 首连更快可见；
+   * 首发可能含 server 冷启动，发现预算放宽到 firstTickDiscoveryTimeoutMs，
+   * 常态 tick 仍是 5s 口径——发现层缺省值未动）。
+   * 立即 tick 复用 tickInFlight 合流闩：外部（如 device:refresh）几乎同时手动
+   * tick 时两轮自动合一，不产生并发发现。
+   */
+  start(intervalMs: number = DEFAULT_TICK_INTERVAL_MS, firstTickDiscoveryTimeoutMs?: number): void {
     if (this.timerHandle !== null) return;
     const ms = Number.isInteger(intervalMs) && intervalMs > 0 ? intervalMs : DEFAULT_TICK_INTERVAL_MS;
+    void this
+      .tick(firstTickDiscoveryTimeoutMs ? { discoveryTimeoutMs: firstTickDiscoveryTimeoutMs } : undefined)
+      .catch(() => {
+        /* 同上：首帧失败已记在 TickResult.errors，这里只防 unhandledRejection */
+      });
     this.timerHandle = this.timers.setInterval(() => {
       void this.tick().catch(() => {
         /* tick 内部已兜底，这里只为不让 rejection 冒泡成 unhandledRejection */
@@ -371,9 +414,9 @@ export class TransportRegistry {
    * 否则置位启动一轮，落定后 finally 清位（runTick 设计上不抛，
    * 但抛错也必须清位，否则闩会永久锁死）。
    */
-  tick(): Promise<TickResult> {
+  tick(options?: TickOptions): Promise<TickResult> {
     if (this.tickInFlight !== null) return this.tickInFlight;
-    const inFlight = this.runTick().finally(() => {
+    const inFlight = this.runTick(options).finally(() => {
       // 只清自己这轮的登记（正常情况下登记不会指向别的 Promise）。
       if (this.tickInFlight === inFlight) this.tickInFlight = null;
     });
@@ -381,7 +424,7 @@ export class TransportRegistry {
     return inFlight;
   }
 
-  private async runTick(): Promise<TickResult> {
+  private async runTick(options?: TickOptions): Promise<TickResult> {
     const result: TickResult = {
       ok: true,
       devicesOk: true,
@@ -392,13 +435,17 @@ export class TransportRegistry {
       errors: [],
     };
 
-    // 步骤 a：发现（两路独立容错；devices 失败时不得把缺失误判成全离线）
+    // 步骤 a：发现（两路独立容错；devices 失败时不得把缺失误判成全离线）。
+    // options.discoveryTimeoutMs：首发/重扫后的 tick 放宽发现预算（T2，含 server
+    // 冷启动）；常态 tick 不传，发现层保持自己的 5s 缺省值。
+    const discoveryTimeoutMs = options?.discoveryTimeoutMs;
     const [devicesResult, mdnsResult] = await Promise.allSettled([
-      this.discovery.listRawTransports(),
-      this.discovery.listMdnsServices(),
+      this.discovery.listRawTransports(discoveryTimeoutMs),
+      this.discovery.listMdnsServices(discoveryTimeoutMs),
     ]);
 
     let rawTransports: RawTransport[] = [];
+    let devicesFailReason: DiscoveryFailureReason | null = null;
     if (devicesResult.status === 'fulfilled') {
       const r = devicesResult.value;
       if (r.ok) {
@@ -406,11 +453,13 @@ export class TransportRegistry {
       } else {
         result.devicesOk = false;
         result.ok = false;
+        devicesFailReason = r.reason ?? 'exec-failed';
         result.errors.push(`listRawTransports 失败：${r.reason ?? 'unknown'}`);
       }
     } else {
       result.devicesOk = false;
       result.ok = false;
+      devicesFailReason = 'exec-failed';
       result.errors.push(`listRawTransports reject：${errorMessage(devicesResult.reason)}`);
     }
 
@@ -634,6 +683,21 @@ export class TransportRegistry {
     result.onlineCanonicalIds = [...onlineByDevice.keys()].sort();
     this.prevGroups.clear();
     for (const group of groups) this.prevGroups.set(group.canonicalSerial, group);
+
+    // T2：tick 观测回灌（诊断 + 自动 rescan 计数）。宿主异常绝不影响轮询。
+    if (this.observeTick) {
+      try {
+        this.observeTick({
+          devicesOk: result.devicesOk,
+          devicesFailReason,
+          deviceCount: rawTransports.length,
+          mdnsCount: mdnsServices.length,
+          onlineCount: onlineByDevice.size,
+        });
+      } catch {
+        /* 吞：观测是旁路，轮询本体优先 */
+      }
+    }
     return result;
   }
 

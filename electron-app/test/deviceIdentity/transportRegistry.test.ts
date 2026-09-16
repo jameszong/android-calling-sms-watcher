@@ -36,6 +36,7 @@ import type {
   HealthChecker,
   RegistryEvent,
   RegistryRepository,
+  TickObservation,
   TickResult,
 } from '../../src/deviceIdentity/transportRegistry.js';
 
@@ -1142,5 +1143,124 @@ describe('T3b TransportRegistry', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T2-adb-rescan：start() 立即首帧 tick / 首发发现预算 10s 后续 5s / tick 观测回灌
+// ---------------------------------------------------------------------------
+
+describe('T2 start 首帧与发现预算、tick 观测', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function makeTimerStub() {
+    const handlers: Array<() => void> = [];
+    return {
+      handlers,
+      setInterval: (handler: () => void, _ms: number) => {
+        handlers.push(handler);
+        return handlers.length as unknown as ReturnType<typeof setInterval>;
+      },
+      clearInterval: (_handle: ReturnType<typeof setInterval>) => {
+        /* 假表不需真清理 */
+      },
+    };
+  }
+
+  /** 起一个带假计时器的 registry；返回观测记录 */
+  function makeStartHarness() {
+    const fake = makeDiscovery();
+    const timers = makeTimerStub();
+    const observations: TickObservation[] = [];
+    const registry = new TransportRegistry({
+      discovery: fake.discovery,
+      repository,
+      now: () => 1_000,
+      timers,
+      observeTick: (o) => observations.push(o),
+    });
+    return { fake, timers, observations, registry };
+  }
+
+  it('start() 同步发起首帧 tick（不等 5s 定时器），且首发发现预算=10s', async () => {
+    const h = makeStartHarness();
+    h.fake.setTransports([raw(USB_A)]);
+    h.fake.setFingerprints({ [USB_A]: FP_A });
+    const listRaw = h.fake.discovery.listRawTransports as unknown as ReturnType<typeof vi.fn>;
+    const listMdns = h.fake.discovery.listMdnsServices as unknown as ReturnType<typeof vi.fn>;
+
+    h.registry.start(5000, 10_000);
+    // 首帧在 start() 同步路径上就已发起（setInterval 前）：桩计时器未被调用前也已发起
+    expect(listRaw).toHaveBeenCalledTimes(1);
+    expect(listRaw.mock.calls[0][0]).toBe(10_000);
+    expect(listMdns.mock.calls[0][0]).toBe(10_000);
+    // 定时器照常挂上（常态 5s）
+    expect(h.timers.handlers.length).toBe(1);
+    // 落定后定时器 tick：常态路径不传预算（发现层保持 5s 缺省值，未被改坏）
+    await h.registry.tick(); // 等首帧落定（合流复用，不新增发现）
+    expect(listRaw).toHaveBeenCalledTimes(1);
+    h.timers.handlers[0]();
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(listRaw).toHaveBeenCalledTimes(2);
+    expect(listRaw.mock.calls[1][0]).toBeUndefined();
+    expect(listMdns.mock.calls[1][0]).toBeUndefined();
+  });
+
+  it('start() 重入保护：已启动再 start() 不重复挂定时器也不立即重 tick', async () => {
+    const h = makeStartHarness();
+    const listRaw = h.fake.discovery.listRawTransports as unknown as ReturnType<typeof vi.fn>;
+    h.registry.start(5000, 10_000);
+    await h.registry.tick();
+    expect(listRaw).toHaveBeenCalledTimes(1);
+    h.registry.start(5000, 10_000);
+    expect(h.timers.handlers.length).toBe(1);
+    expect(listRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it('runTick 落定回灌观测：devicesOk/mdnsCount/onlineCount 与库表口径一致；观测抛错不炸 tick', async () => {
+    const fake = makeDiscovery();
+    fake.setTransports([raw(USB_A)]);
+    fake.setFingerprints({ [USB_A]: FP_A });
+    const thrower = new TransportRegistry({
+      discovery: fake.discovery,
+      repository,
+      now: () => 1_000,
+      observeTick: () => {
+        throw new Error('observer boom');
+      },
+    });
+    // 观测抛错被 registryHost 纪律性吞掉：tick 正常返回
+    const r = await thrower.tick();
+    expect(r.ok).toBe(true);
+    expect(r.onlineCanonicalIds).toEqual([`android:${USB_A}`]);
+
+    const obs: TickObservation[] = [];
+    const ok = new TransportRegistry({
+      discovery: fake.discovery,
+      repository,
+      now: () => 1_000,
+      observeTick: (o) => obs.push(o),
+    });
+    await ok.tick();
+    expect(obs[0]).toEqual({
+      devicesOk: true,
+      devicesFailReason: null,
+      deviceCount: 1,
+      mdnsCount: 0,
+      onlineCount: 1,
+    });
+    // devices 路失败：结构化原因回灌（供 UI 诊断），不是「空表」
+    fake.listThrow = true;
+    await ok.tick();
+    expect(obs[1]).toMatchObject({ devicesOk: false, devicesFailReason: 'exec-failed', deviceCount: 0, onlineCount: 0 });
+    // devices 成功但全空：空表观测（自动 rescan 计数输入）
+    fake.listThrow = false;
+    fake.setTransports([]);
+    await ok.tick();
+    expect(obs[2]).toMatchObject({ devicesOk: true, deviceCount: 0, mdnsCount: 0, onlineCount: 0 });
   });
 });

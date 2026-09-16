@@ -86,15 +86,16 @@ export const FINGERPRINT_SHELL_COMMAND =
 
 /** 指纹默认 5s 超时（任务书：USB 默认 5000ms，无线可配 8000） */
 export const DEFAULT_FINGERPRINT_TIMEOUT_MS = 5000;
-/** 发现命令（devices/mdns）超时 */
-const DISCOVERY_TIMEOUT_SEC = 5;
+/** 发现命令（devices/mdns）常态超时（毫秒）。首发/重扫后 tick 由调用方放宽（T2） */
+export const DEFAULT_DISCOVERY_TIMEOUT_MS = 5000;
 
 /**
  * runAdbCommand 的失败输出 → 降级原因。它的超时返回固定串 'Command timeout'
  * （src/adb.js runAdbCommand timedOut 分支）；adb 不存在时 spawn 抛
  * ENOENT，错误消息通常是 'spawn adb ENOENT'。
+ * T2 起导出给 adbServerControl 复用（失败分类单一出处，不得两处各写一份）。
  */
-function classifyExecFailure(output: string): DiscoveryFailureReason {
+export function classifyExecFailure(output: string): DiscoveryFailureReason {
   const text = output.toLowerCase();
   if (text.includes('command timeout') || text.includes('etimedout')) return 'timeout';
   if (text.includes('enoent') || text.includes('not found') || text.includes('cannot find')) {
@@ -114,10 +115,13 @@ function looksLikeMdnsUnsupported(output: string): boolean {
 }
 
 export interface AdbDiscovery {
-  /** `adb devices -l` → 结构化 transport；命令失败/adb 不存在 → ok:false + [] */
-  listRawTransports(): Promise<ListTransportsResult>;
+  /**
+   * `adb devices -l` → 结构化 transport；命令失败/adb 不存在 → ok:false + []。
+   * timeoutMs 可选放宽（T2：首发/重扫后 tick 含 server 冷启动给 10s，常态 5s 不变）。
+   */
+  listRawTransports(timeoutMs?: number): Promise<ListTransportsResult>;
   /** `adb mdns services`；旧版 adb 不支持 → ok:false,reason:'unsupported' */
-  listMdnsServices(): Promise<ListMdnsResult>;
+  listMdnsServices(timeoutMs?: number): Promise<ListMdnsResult>;
   /**
    * 合并 shell 取指纹。state 非 'device'（unauthorized/offline/…）直接
    * not-ready 跳过，不执行 shell；输出交 T1 的 parseFingerprintShellOutput。
@@ -136,10 +140,15 @@ export interface AdbDiscovery {
 export function createAdbDiscovery(deps?: Partial<AdbDiscoveryDeps>): AdbDiscovery {
   const exec: AdbRunner = deps?.exec ?? (runAdbCommand as AdbRunner);
 
-  async function listRawTransports(): Promise<ListTransportsResult> {
+  /** 毫秒 → runAdbCommand 的秒（向上取整，最少 1s，不把 8s 级预算截成 5s） */
+  function toExecTimeoutSec(timeoutMs: number): number {
+    return Math.max(1, Math.ceil(timeoutMs / 1000));
+  }
+
+  async function listRawTransports(timeoutMs: number = DEFAULT_DISCOVERY_TIMEOUT_MS): Promise<ListTransportsResult> {
     try {
       const { success, output } = await exec(['devices', '-l'], {
-        timeout: DISCOVERY_TIMEOUT_SEC,
+        timeout: toExecTimeoutSec(timeoutMs),
       });
       if (!success) {
         return { ok: false, transports: [], reason: classifyExecFailure(output), detail: output };
@@ -152,10 +161,10 @@ export function createAdbDiscovery(deps?: Partial<AdbDiscoveryDeps>): AdbDiscove
     }
   }
 
-  async function listMdnsServices(): Promise<ListMdnsResult> {
+  async function listMdnsServices(timeoutMs: number = DEFAULT_DISCOVERY_TIMEOUT_MS): Promise<ListMdnsResult> {
     try {
       const { success, output } = await exec(['mdns', 'services'], {
-        timeout: DISCOVERY_TIMEOUT_SEC,
+        timeout: toExecTimeoutSec(timeoutMs),
       });
       if (!success) {
         if (looksLikeMdnsUnsupported(output)) {

@@ -1628,6 +1628,21 @@ class DeviceMonitorManager extends EventEmitter {
     }
     return false;
   }
+
+  /**
+   * T2-adb-rescan 守卫：任一设备（legacy 或 canonical 实例）的 syncAllHistory
+   * 是否进行中。口径 = deviceMonitor.d.ts 约定「主进程只读 syncManager.running」；
+   * 历史同步重启 adb server 会打断 Content Provider 游标，rescan 前必须问过它。
+   */
+  isAnySyncRunning() {
+    for (const monitor of this.monitors.values()) {
+      if (monitor.syncManager && monitor.syncManager.running) return true;
+    }
+    for (const monitor of this.physicalMonitors.values()) {
+      if (monitor.syncManager && monitor.syncManager.running) return true;
+    }
+    return false;
+  }
 }
 
 export { DeviceMonitor, DeviceMonitorManager };
