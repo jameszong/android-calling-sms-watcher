@@ -1,0 +1,1212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>低保真原型 · 以「案件」为中心的信息架构重设计（2026-09-17）</title>
+<style>
+  /* ============ 低保真线框基调：黑白灰，不做视觉设计 ============ */
+  :root{
+    --ink:#111; --line:#222; --thin:#9a9a9a; --fill:#f4f4f4; --fill2:#e9e9e9;
+    --dash:#b5b5b5; --paper:#fff; --note:#666;
+  }
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;background:#e7e7e7;color:var(--ink);padding:28px 20px 80px;font-size:13px;line-height:1.55;}
+  .doc{max-width:1360px;margin:0 auto;}
+  h1{font-size:24px;margin-bottom:6px;}
+  h2{font-size:19px;margin:0 0 4px;}
+  h3{font-size:15px;margin:0 0 8px;}
+  h4{font-size:13px;margin:12px 0 6px;}
+  .sub{color:var(--note);font-size:13px;margin-bottom:18px;}
+  .cover{background:var(--paper);border:2px solid var(--line);padding:26px 30px;margin-bottom:22px;}
+  .cover ul{margin:8px 0 0 20px;}
+  .cover li{margin:3px 0;}
+
+  /* ====== 画板（每个屏一张纸） ====== */
+  .board{background:var(--paper);border:2px solid var(--line);margin:26px 0 8px;}
+  .board-head{border-bottom:2px solid var(--line);padding:10px 16px;display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;}
+  .board-head .no{border:2px solid var(--ink);padding:1px 9px;font-weight:700;margin-right:8px;}
+  .board-head .meta{color:var(--note);font-size:12px;}
+
+  /* ====== 应用框架 ====== */
+  .app{display:grid;grid-template-columns:208px 1fr;min-height:760px;}
+  .side{border-right:2px solid var(--line);padding:14px 0;background:var(--fill);}
+  .logo{font-weight:700;font-size:15px;padding:0 16px 12px;border-bottom:1px dashed var(--thin);margin-bottom:10px;}
+  .nav-group{font-size:11px;color:var(--note);padding:10px 16px 3px;letter-spacing:1px;}
+  .nav-item{padding:7px 16px 7px 22px;display:flex;gap:8px;align-items:center;border-left:3px solid transparent;cursor:default;}
+  .nav-item.sub{padding-left:40px;font-size:12px;}
+  .nav-item.active{background:#dedede;border-left-color:var(--ink);font-weight:700;}
+  .nav-item .ic{width:14px;text-align:center;}
+  .nav-badge{margin-left:auto;border:1px solid var(--ink);border-radius:9px;padding:0 6px;font-size:10px;line-height:15px;}
+  .main{padding:0;}
+  .topbar{border-bottom:1px solid var(--thin);padding:8px 18px;display:flex;align-items:center;gap:14px;background:var(--paper);}
+  .crumb{color:var(--note);font-size:12px;}
+  .crumb b{color:var(--ink);}
+  .topbar .spacer{flex:1;}
+  .global-search{border:1px solid var(--thin);border-radius:3px;padding:4px 10px;width:280px;color:var(--note);font-size:12px;background:var(--fill);}
+  .top-dot{border:1px solid var(--ink);border-radius:50%;width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;}
+  .content{padding:18px;}
+
+  /* ====== 通用元件 ====== */
+  .ph{border:1px dashed var(--dash);background:var(--fill);color:var(--note);display:flex;align-items:center;justify-content:center;text-align:center;}
+  .btn{display:inline-block;border:1.5px solid var(--ink);padding:3px 12px;font-size:12px;background:#fff;white-space:nowrap;}
+  .btn.primary{background:var(--ink);color:#fff;}
+  .btn.ghost{border-style:dashed;border-color:var(--thin);color:var(--note);}
+  .btn.sm{padding:1px 8px;font-size:11px;}
+  .tag{display:inline-block;border:1px solid var(--ink);padding:0 7px;font-size:11px;line-height:17px;background:#fff;}
+  .tag.gray{border-color:var(--thin);color:var(--note);background:var(--fill);}
+  .tag.fill{background:var(--ink);color:#fff;}
+  .tag.warn{border-style:dashed;}
+  .input{border:1px solid var(--thin);padding:4px 10px;font-size:12px;color:var(--note);background:#fff;}
+  .switch{display:inline-block;width:34px;height:17px;border:1.5px solid var(--ink);border-radius:10px;position:relative;vertical-align:middle;}
+  .switch::after{content:"";position:absolute;top:1px;left:1px;width:12px;height:12px;background:var(--ink);border-radius:50%;}
+  .switch.off::after{left:auto;right:1px;background:#fff;border:1px solid var(--thin);}
+  .switch.off{border-color:var(--thin);}
+  .card{border:1.5px solid var(--line);background:#fff;}
+  .card-h{border-bottom:1px solid var(--thin);padding:8px 12px;display:flex;justify-content:space-between;align-items:center;font-weight:700;font-size:12.5px;}
+  .card-b{padding:12px;}
+  /* 工作台统计条 */
+  .stats{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-bottom:14px;}
+  .stat{border:1.5px solid var(--line);background:#fff;padding:10px 12px;cursor:default;}
+  .stat .v{font-size:22px;font-weight:700;line-height:1.2;}
+  .stat .l{font-size:11px;color:var(--note);margin-top:2px;}
+  .stat .d{font-size:10px;margin-top:4px;border-top:1px dashed var(--thin);padding-top:4px;color:var(--note);}
+  .stat .d b{color:var(--ink);font-weight:700;}
+  .stat.alert{border-style:dashed;border-width:2px;}
+  .grid{display:grid;gap:14px;}
+  .g2{grid-template-columns:1fr 1fr;}
+  .g3{grid-template-columns:repeat(3,1fr);}
+  .g21{grid-template-columns:1.7fr 1fr;}
+  .g12{grid-template-columns:1fr 1.7fr;}
+  table.t{width:100%;border-collapse:collapse;font-size:12px;}
+  table.t th{border-bottom:2px solid var(--ink);text-align:left;padding:6px 8px;font-weight:700;background:var(--fill);}
+  table.t td{border-bottom:1px solid var(--thin);padding:6px 8px;vertical-align:top;}
+  table.t tr.child td{background:#fafafa;}
+  .linkx{text-decoration:underline;cursor:pointer;}
+  .muted{color:var(--note);}
+  .strike-d{border-bottom:1px dashed var(--thin);}
+  .rowline{padding:7px 2px;border-bottom:1px dashed var(--thin);display:flex;gap:10px;align-items:flex-start;}
+  .rowline:last-child{border-bottom:none;}
+  .pager{display:flex;gap:6px;justify-content:flex-end;margin-top:10px;color:var(--note);font-size:11px;}
+  .pager span{border:1px solid var(--thin);padding:1px 7px;}
+  .pager span.on{background:var(--ink);color:#fff;border-color:var(--ink);}
+  .tabs{display:flex;border-bottom:2px solid var(--line);gap:2px;}
+  .tab{padding:7px 16px;font-size:12.5px;border:1px solid var(--line);border-bottom:none;background:var(--fill);margin-bottom:-2px;}
+  .tab.on{background:#fff;font-weight:700;border-width:2px;position:relative;}
+  .tab .n{border:1px solid var(--ink);font-size:10px;padding:0 5px;border-radius:8px;margin-left:4px;}
+
+  /* 标注 */
+  .ann{display:inline-flex;width:19px;height:19px;border:2px solid var(--ink);border-radius:50%;align-items:center;justify-content:center;font-size:11px;font-weight:700;background:#fff;flex:none;}
+  .ann.big{width:22px;height:22px;}
+  .notes{background:var(--fill);border:2px solid var(--line);border-top:none;padding:12px 18px;}
+  .notes ol{margin:0 0 0 22px;columns:2;column-gap:34px;}
+  .notes li{margin:4px 0;font-size:12px;break-inside:avoid;}
+  .notes li b{font-weight:700;}
+  .notes.single ol{columns:1;}
+
+  /* 时间线 */
+  .tl{position:relative;margin-left:8px;padding-left:22px;border-left:2px solid var(--line);}
+  .tl-i{position:relative;margin-bottom:14px;}
+  .tl-i::before{content:"";position:absolute;left:-28px;top:3px;width:10px;height:10px;border:2px solid var(--ink);background:#fff;border-radius:50%;}
+  .tl-i .when{font-size:11px;color:var(--note);}
+  .tl-i .what{font-size:12.5px;}
+  .kico{display:inline-block;border:1.5px solid var(--ink);width:20px;text-align:center;font-size:11px;margin-right:4px;background:var(--fill);}
+
+  /* 日历 */
+  .cal{border:2px solid var(--line);border-collapse:collapse;width:100%;table-layout:fixed;}
+  .cal th{border:1px solid var(--thin);background:var(--fill);font-size:11px;padding:3px;}
+  .cal td{border:1px solid var(--thin);height:74px;vertical-align:top;padding:3px 4px;font-size:11px;}
+  .cal td.off{color:#ccc;background:#fafafa;}
+  .cal .ev{border:1px solid var(--ink);padding:0 3px;margin-top:2px;background:#fff;font-size:10px;line-height:15px;}
+  .cal .ev.deadline{border-style:dashed;}
+  .cal .today{background:#dedede;}
+
+  /* 对话气泡 */
+  .bubble{border:1.5px solid var(--line);padding:7px 10px;font-size:12px;max-width:78%;background:#fff;}
+  .bubble.me{margin-left:auto;background:var(--fill);}
+  .bubble .bt{font-size:10px;color:var(--note);margin-bottom:3px;}
+
+  .flow{background:#fff;border:2px solid var(--line);padding:14px 20px;margin:10px 0;}
+  .flow ol{margin:6px 0 0 22px;}
+  .flow li{margin:5px 0;}
+  .flow .tag,.flow .ann{margin-right:4px;}
+  .ia-old,.ia-new{border:1.5px solid var(--line);padding:12px 16px;font-size:12.5px;background:#fff;}
+  .ia-old{background:var(--fill);}
+  .arrow{text-align:center;font-size:20px;margin:6px 0;}
+  .principle{border-left:4px solid var(--ink);background:var(--fill);padding:10px 14px;margin:8px 0;font-size:12.5px;}
+  .legend{font-size:11px;color:var(--note);margin-top:6px;}
+  .divider{border:none;border-top:1px solid var(--thin);margin:12px 0;}
+  .kv{font-size:12px;}
+  .kv td{padding:3px 8px 3px 0;vertical-align:top;}
+  .todo{display:flex;gap:10px;align-items:flex-start;border:1.5px solid var(--line);padding:9px 12px;margin-bottom:8px;background:#fff;}
+  .todo .chk{width:14px;height:14px;border:2px solid var(--ink);margin-top:2px;flex:none;}
+  .mini{font-size:11px;color:var(--note);}
+  .future{border:1.5px dashed var(--ink);background:#fafafa;padding:10px 14px;margin-top:10px;}
+  /* 智能体：燕尾夹浮标 + 可拖拽浮窗（全站唯一彩色：夹子黄） */
+  :root{--clip:#f5c400;}
+  .agent-stage{position:relative;min-height:780px;background:#fafafa;overflow:hidden;}
+  .clip{width:52px;height:52px;cursor:grab;filter:drop-shadow(1px 2px 1px rgba(0,0,0,.35));}
+  .clip.mini{width:22px;height:22px;vertical-align:middle;}
+  .agent-float{position:absolute;right:24px;bottom:20px;width:400px;height:600px;border:2px solid var(--ink);background:#fff;display:flex;flex-direction:column;box-shadow:3px 4px 0 rgba(0,0,0,.18);z-index:6;}
+  .agent-h{border-bottom:2px solid var(--line);padding:7px 10px;font-weight:700;font-size:13px;display:flex;align-items:center;gap:7px;cursor:grab;background:#fff;}
+  .agent-h .grip{color:var(--note);letter-spacing:-1px;}
+  .agent-h .sp{flex:1;}
+  .agent-h .wbtn{border:1px solid var(--thin);width:22px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;line-height:1;background:#fff;}
+  .agent-msgs{flex:1;overflow:hidden;padding:10px 12px;}
+  .ghost-pos{position:absolute;border:2px dashed var(--dash);width:52px;height:52px;display:flex;align-items:flex-start;justify-content:center;}
+  .dragpath{position:absolute;border-top:2px dashed var(--dash);z-index:1;}
+  .a-msg{border:1.5px solid var(--line);padding:8px 11px;font-size:12px;margin-bottom:9px;background:#fff;}
+  .a-msg.user{background:var(--fill);}
+  .a-msg .bt{font-size:10px;color:var(--note);margin-bottom:3px;}
+  .toolcall{border:1px dashed var(--ink);padding:7px 10px;margin:6px 0;font-size:11.5px;background:#fcfcfc;}
+  .approve{border:1.5px solid var(--line);padding:8px 10px;margin:6px 0;font-size:11.5px;background:#fff;}
+  .approve .diff{font-family:monospace;font-size:10.5px;background:var(--fill);padding:5px 7px;margin:5px 0;white-space:pre-wrap;}
+  .agent-input{border-top:2px solid var(--line);padding:10px 14px;}
+  .ctxchip{display:inline-block;border:1px solid var(--ink);font-size:10px;padding:1px 7px;margin:0 4px 4px 0;background:#fff;}
+  .future::before{content:"规划预留（现版本无数据/功能，先占位设计）";font-size:10px;letter-spacing:1px;color:var(--ink);font-weight:700;display:block;margin-bottom:6px;}
+</style>
+</head>
+<body>
+<div class="doc">
+
+<!-- ================= 封面 ================= -->
+<div class="cover">
+  <h1>Android Phone Monitor · 低保真线框原型</h1>
+  <div class="sub">主题：以「案件」为中心重组功能模块 &nbsp;|&nbsp; 2026-09-17（已按 PRD v0.4 修订：程序案号术语、三组当事人、法院主数据、智能关联、燕尾夹浮标智能体、工作台统计）&nbsp;|&nbsp; 黑白线框，仅表达结构与交互，不表达视觉风格</div>
+
+  <h3>一、产品主旨在界面上的翻译</h3>
+  <div class="principle">
+    工作链条：<b>案件 → 当事人 → 法院 → 案情 → 法律文书</b>。<br>
+    信息流向：手机采集到的<b>点状信息</b>（一通电话、一条短信、一份 PDF、一段录音）
+    → 经「案号 / 当事人号码」两条关联键汇入<b>块状的案件</b>
+    → 在案件内把各对象<b>平铺为一条线性时间轴</b>。<br>
+    界面职责因此只有三层：<b>① 采集与配置（系统层）　② 收件箱与待办（信息流）　③ 案件工作区（工作对象）</b>。
+  </div>
+
+  <h3 style="margin-top:14px;">二、现状信息架构（14 个扁平入口，按数据来源分类）</h3>
+  <div class="grid g3">
+    <div class="ia-old">
+      首页（仪表盘=5 个统计数字）<br>
+      通话记录　通话录音<br>
+      短信记录　彩信记录<br>
+      法院文书（上传+下载记录+未识别）<br>
+      案件（列表+抽屉详情）<br>
+      批量下载　开庭日历<br>
+      设置▸设备/转发规则/推送/AI/录音
+    </div>
+    <div class="ia-old" style="grid-column: span 2;">
+      <b>审计中已证实的体验问题（见《架构审计-前端重构前置》）：</b>
+      <ul style="margin:6px 0 0 20px;">
+        <li><b>同一数据两副面孔</b>：法院文书页按案号分组 ↔ 案件抽屉文书列表 ↔ 卷宗对话框，三处消费同一张 court_documents 表；开庭数据被仪表盘与日历页双写。</li>
+        <li><b>低频工具占顶级入口</b>：「批量下载」是短信链接失效时的补救手段，不是日常工作流。</li>
+        <li><b>高频对象藏得深</b>：当事人只是案件抽屉里一个逗号分隔文本框；录音要在独立顶级页靠号码人工归案。</li>
+        <li><b>首页答非所问</b>：律师早上打开软件想知道「今天几点哪个庭、有什么没处理」，看到的却是「累计通话 N 条」。</li>
+        <li><b>配置碎片化</b>：下载目录在推送设置页、智能表格 webhook 在 AI 配置页却由推送页保存、录音设置独立成页。</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="arrow">▼ 重组原则 ▼</div>
+
+  <h3>三、目标信息架构（按工作对象分类，顶级入口 9 → 6 组）</h3>
+  <div class="grid g2">
+    <div class="ia-new">
+      <b>① 工作台</b> —— 汇总统计（在办案件/本周开庭/待办/文书/录音/设备）、今日开庭、待办与 AI 建议、采集状态、新到材料<br>
+      <b>② 案件</b> <span class="tag">核心</span> —— 案件列表 + 案件工作区（概览/时间线/文书/通信/开庭）<br>
+      <b>③ 日程</b> —— 开庭日历（未来再容纳举证期限、上诉期等待办期限）<br>
+      <b>④ 通信记录 ▸</b> 通话 / 短信 / 彩信 / 通话录音（现 4 个顶级入口折叠为一组「原始流」）<br>
+      <b>⑤ 文书库</b> —— 全部文书的唯一检索入口；手动上传、未识别收件箱、批量下载工具收归此页<br>
+      <b>⑥ 设备与设置 ▸</b> 设备（含 iPhone 导入）/ 通知推送 / 转发规则 / 模型与智能体 / 录音采集 / <b>法院库</b><br>
+      <b>✦ 智能体（全局浮层，不在侧栏）</b> —— 任意页面的<b>黄色燕尾夹</b>浮标（可拖拽）/ ⌘J 召唤；读数据/文件进沙箱，直接汇报或经审批调用原子能力（PRD §8，D9–D12）
+    </div>
+    <div class="ia-new">
+      <b>四条贯穿全应用的一致性规则：</b>
+      <ol style="margin:6px 0 0 20px;">
+        <li><b>案件是唯一的块状视图，案号是案件下的编号</b>：任何页面出现的案号都跳进同一个「案件工作区」；一个案件可有多个程序案号，法院随阶段移转并留历史。</li>
+        <li><b>未归案对象统一动作</b>：文书、录音、彩信、短信会话上只有一种收容动作——「归入案件」，弹窗同一形态。</li>
+        <li><b>列表页同一骨架</b>：搜索筛选条 → 批量操作条 → 列表 → 分页（现状各页自行其是）。</li>
+        <li><b>一个事实只维护一处</b>：设备别名只在设备页改；文书归类只在案件「文书」标签页改；推送测试只在通知设置页——对应审计 T9/T11/T17 的 UI 侧落地。</li>
+      </ol>
+    </div>
+  </div>
+
+  <h3 style="margin-top:14px;">四、为「案件」模块深化预埋的数据模型（线框先行，倒逼后续设计）</h3>
+  <div class="grid g2">
+    <div class="ia-new">
+      <b>当事人 / 法院主数据</b>（现 parties_json 仅有 name/role 占位，法院仅是文本字段）：<br>
+      当事人按 原告/被告/第三人+代理人 结构化（身份证/信用代码唯一）；<b>法院独立成表、可维护、随程序阶段 A 法院→B 法院</b>。<br>
+      <b>当事人结构化（旧）</b>（现 parties_json 仅有 name/role 占位）：<br>
+      原告 / 被告 / 第三人 + 称谓 + <b>联系电话</b>。<br>
+      电话成为「点状信息 → 案件」的<b>第二条关联键</b>：
+      通话/短信/录音可按号码自动提示归属案件，不再只靠案号。
+    </div>
+    <div class="ia-new">
+      <b>行动提示（下一版本功能，本原型先留位）</b>：<br>
+      规则驱动，非 AI 必需——开庭前 N 天提醒、传票已到未排期、卷宗清单缺项、
+      录音待确认/待转写、文书未识别案号、举证期限届满。<br>
+      统一出现在「工作台 · 待办」与「案件概览 · 下一步」两处，<b>同一口径两个投影</b>。
+    </div>
+  </div>
+  <div class="legend">线框约定：实线框=现有功能重新归位；虚线/灰底=图片或内容占位；<span class="future" style="display:inline-block;padding:2px 8px;margin:0;">虚线粗框=规划预留</span>；圆圈数字 = 页下注记。</div>
+</div>
+
+<!-- ================= 屏 1：工作台 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 1</span><h2 style="display:inline;">工作台（原「首页/仪表盘」）</h2></div>
+    <div class="meta">入口：应用默认页　|　回答的问题：<b>「今天我要处理什么？」</b> 而不是「库里有多少条数据」</div></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">■ Phone Monitor</div>
+      <div class="nav-item active"><span class="ic">▣</span>工作台</div>
+      <div class="nav-item"><span class="ic">▤</span>案件</div>
+      <div class="nav-item"><span class="ic">▦</span>日程</div>
+      <div class="nav-group">通信记录</div>
+      <div class="nav-item sub">通话记录</div>
+      <div class="nav-item sub">短信</div>
+      <div class="nav-item sub">彩信</div>
+      <div class="nav-item sub">通话录音<span class="nav-badge">3</span></div>
+      <div class="nav-item"><span class="ic">▥</span>文书库<span class="nav-badge">5</span></div>
+      <div class="nav-group">系统</div>
+      <div class="nav-item sub">设备</div>
+      <div class="nav-item sub">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar">
+        <div class="crumb">工作台</div><div class="spacer"></div>
+        <div class="global-search">🔍 全局搜索：案号 / 当事人 / 电话号码 / 文书名　⌘K</div>
+        <span class="top-dot">●</span><span class="mini">采集运行中</span>
+      </div>
+      <div class="content">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px;">
+          <h2>早上好，今天是 2026年9月17日 星期四</h2><span class="muted">NTP 授时正常 · 设备时间偏差 0.4s　|　统计口径：
+            <span class="tag gray">本周 ▾</span></span><span class="ann">1</span>
+        </div>
+
+        <!-- 汇总统计条：工作口径优先，数字均可点进对应筛选页（同一数据一个出处） -->
+        <div class="stats">
+          <div class="stat"><div class="v">12</div><div class="l">在办案件</div><div class="d">诉前准备 <b>2</b> · 一审 <b>7</b> · 二审 <b>1</b> · 执行 <b>2</b></div></div>
+          <div class="stat"><div class="v">3</div><div class="l">本周开庭</div><div class="d">今天 <b>1</b> · 09-19 <b>1</b> · 09-25 <b>1</b></div></div>
+          <div class="stat alert"><div class="v">9</div><div class="l">待办事项</div><div class="d">AI 建议待确认 <b>4</b> · 规则待办 <b>5</b></div></div>
+          <div class="stat"><div class="v">187</div><div class="l">文书总量</div><div class="d">本周新增 <b>+14</b> · 未识别 <b>5</b></div></div>
+          <div class="stat"><div class="v">126</div><div class="l">录音（段）</div><div class="d">待确认 <b>3</b> · 待转写 <b>1</b> · 412 MB</div></div>
+          <div class="stat"><div class="v">2</div><div class="l">采集设备在线</div><div class="d">Android <b>1</b> · iPhone备份 <b>1</b> · 同步正常</div></div>
+        </div>
+        <div class="mini" style="margin:-6px 0 14px 2px;">库存口径（累计通话 1,284 / 短信 3,962 / 彩信 87）收进「设备与采集」页与通信列表页脚，工作台只回答“本周要处理什么”。<span class="ann">1</span></div>
+
+        <!-- 今日日程 -->
+        <div class="grid g21" style="margin-bottom:14px;">
+          <div class="card">
+            <div class="card-h">🕐 今日与近期开庭 <span><span class="btn sm">全部日程 →</span></span></div>
+            <div class="card-b">
+              <div class="rowline">
+                <div class="ph" style="width:52px;height:52px;">09-17<br>今日</div>
+                <div style="flex:1">
+                  <b>10:00　昆明市官渡区人民法院 · 第七法庭</b><br>
+                  <span class="linkx">（2026）云0111民初2841号</span> · 张某 诉 李某 民间借贷纠纷
+                  <div class="mini">📍 官渡区雨龙路　|　材料齐备度 8/10　|　<span class="tag warn">缺：答辩状</span></div>
+                </div>
+                <span class="tag fill">1 小时后</span>
+              </div>
+              <div class="rowline">
+                <div class="ph" style="width:52px;height:52px;">09-19<br>周五</div>
+                <div style="flex:1">
+                  <b>14:30　福贡县人民法院 · 在线庭审</b><br>
+                  <span class="linkx">（2026）云3323民初1928号</span> · 追偿权纠纷
+                  <div class="mini">传票 2026-09-10 自动下载　|　<span class="tag gray">已设转发提醒</span></div>
+                </div>
+                <span class="tag">2 天后</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 采集状态 -->
+          <div class="card">
+            <div class="card-h">📱 采集状态 <span class="btn sm">设备管理 →</span></div>
+            <div class="card-b">
+              <div class="rowline"><span class="ann">1</span>
+                <div style="flex:1"><b>工作机（SM-G9880）</b><div class="mini">Wi-Fi 192.168.1.23 · 监控中 · 录音待命 · 上次全量同步 08:02</div></div>
+                <span class="switch"></span>
+              </div>
+              <div class="rowline">
+                <div style="flex:1"><b>iPhone 13</b><div class="mini">上次备份导入 09-12，仅历史数据</div></div>
+                <span class="tag gray">离线</span>
+              </div>
+              <div class="rowline">
+                <div style="flex:1" class="muted">事件流：09:41 收到法院短信并自动下载 2 份文书　<span class="linkx">查看日志</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 待办 -->
+        <div class="grid g21">
+          <div class="card">
+            <div class="card-h">✅ 待办与下一步行动 <span class="mini">规则自动生成，处理后消失</span></div>
+            <div class="card-b">
+              <div class="todo"><div class="chk"></div><div style="flex:1">
+                <b>5 份文书未识别案号</b>，其中 2 份文件名疑似传票 <span class="ann">2</span><br>
+                <span class="mini">来源：短信自动下载 3 / 手动上传 2</span></div>
+                <span class="btn sm primary">去处理</span></div>
+              <div class="todo"><div class="chk"></div><div style="flex:1">
+                <b>3 段通话录音待确认</b>（含今日 09:12 与 189****2211 的 6 分 42 秒通话，疑似 云0111民初2841 号对方当事人）
+                </div><span class="btn sm primary">去复核</span></div>
+              <div class="todo"><div class="chk"></div><div style="flex:1">
+                <b>（2026）云0111民初2841号 卷宗缺 2 项</b>：答辩状、证据材料 <span class="ann">3</span>
+                </div><span class="btn sm">查看案件</span></div>
+              <div class="todo"><div class="chk"></div><div style="flex:1">
+                <span class="tag warn">AI 建议</span> <b>陌生号码 189****2211 疑似被告李某家属</b>，4 条通信建议归入云0111民初2841
+                <div class="mini">理由：来电人自述“李某爱人”，且通话时间在本案开庭日前夕 <span class="linkx">查看证据</span></div>
+                </div><span class="btn sm primary">批量采纳</span><span class="btn sm">忽略</span></div>
+              <div class="future" style="margin-top:4px;">
+                开庭前 3 日材料核查提醒（09-19 庭，将于 09-16 生成）· 举证期限届满提醒 · 判决书生效后执行申请期限提醒
+                —— 期限类待办先在数据结构上预留 <code>reminders</code> 概念，UI 与开庭共用同一卡片形态。
+              </div>
+            </div>
+          </div>
+
+          <!-- 新到材料 -->
+          <div class="card">
+            <div class="card-h">📥 新到材料（近 24 小时）</div>
+            <div class="card-b">
+              <div class="rowline"><span class="kico">函</span><div style="flex:1"><b>应诉通知书</b><br><span class="mini">案号 <span class="linkx">民初1928</span> · 09:41 短信链接自动下载</span></div><span class="tag fill">已归案</span></div>
+              <div class="rowline"><span class="kico">票</span><div style="flex:1"><b>开庭传票.pdf</b><br><span class="mini">09:41 自动下载 · 开庭信息已入日历</span></div><span class="tag fill">已归案</span></div>
+              <div class="rowline"><span class="kico">录</span><div style="flex:1"><b>通话录音 09:12</b><br><span class="mini">6分42秒 · 待转写</span></div><span class="tag warn">待处理</span></div>
+              <div class="rowline"><span class="kico">信</span><div style="flex:1"><b>彩信 ×1</b>（含 2 个附件）<br><span class="mini">1069xxxx 下发</span></div><span class="tag warn">待处理</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes"><ol>
+  <li><span class="ann">1</span><b>统计条按“工作口径”而非“库存口径”</b>：在办案件（按程序阶段拆分）、本周开庭、待办（区分 AI 建议/规则）、文书与录音的待处理数、设备在线。所有数字都是各域查询的投影（可点击带筛选跳转），不另起统计接口，杜绝现状仪表盘 loadDashboard/loadHearings 双写；累计通话/短信数降为次级。时间窗可切本周/本月/全部。</li>
+  <li><span class="ann">2</span><b>所有「未归案 / 待处理」事项汇成一个待办流</b>：未识别文书、待确认录音、缺卷宗项，以及 <b>AI 智能关联建议</b>（带理由与「批量采纳/忽略」，对应 PRD §3 link_suggestion）——现状这些状态分别埋在文书页 tab、录音页筛选里。</li>
+  <li><span class="ann">3</span><b>卷宗完整度成为案件健康度指标</b>：清单口径仍由主进程 checklist 单一出口（p01–p10），前端不复制规则。</li>
+</ol></div>
+
+<!-- ================= 屏 2：案件列表 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 2</span><h2 style="display:inline;">案件列表</h2></div>
+    <div class="meta">块状视图的入口　|　案号是业务主键；列表同时承担「在办/已结」案卷柜职能</div></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">■ Phone Monitor</div>
+      <div class="nav-item"><span class="ic">▣</span>工作台</div>
+      <div class="nav-item active"><span class="ic">▤</span>案件</div>
+      <div class="nav-item"><span class="ic">▦</span>日程</div>
+      <div class="nav-group">通信记录</div>
+      <div class="nav-item sub">通话记录</div>
+      <div class="nav-item sub">短信</div>
+      <div class="nav-item sub">彩信</div>
+      <div class="nav-item sub">通话录音</div>
+      <div class="nav-item"><span class="ic">▥</span>文书库</div>
+      <div class="nav-group">系统</div>
+      <div class="nav-item sub">设备</div><div class="nav-item sub">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar"><div class="crumb">案件</div><div class="spacer"></div><div class="global-search">🔍 案号 / 案由 / 法院 / 当事人</div></div>
+      <div class="content">
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;">
+          <div class="input" style="width:240px;">🔍 搜索案号 / 案由 / 法院 / 当事人</div>
+          <span class="btn sm">全部</span><span class="btn sm primary">在办 12</span><span class="btn sm">已结 38</span>
+          <span class="muted">|</span>
+          <span class="btn sm">类型：全部 ▾</span><span class="btn sm">阶段：全部 ▾</span><span class="btn sm">法院：全部 ▾</span>
+          <div style="flex:1"></div>
+          <span class="btn sm ghost">＋ 手动建档（无文书也可先建案件）</span><span class="ann">1</span>
+        </div>
+        <table class="t">
+          <tr><th style="width:30px"></th><th>案件 / 程序案号</th><th>当事人</th><th>主审法院</th><th>当前阶段</th><th>下次开庭</th><th>材料</th><th>动态 <span class="ann">2</span></th><th style="width:70px">状态</th></tr>
+          <tr>
+            <td>▸</td>
+            <td><b class="linkx">张某 诉 李某 · 民间借贷纠纷</b><br>
+              <span class="mini">程序案号：<span class="tag fill" style="font-size:10px">民初2841</span> <span class="tag gray" style="font-size:10px">执保77</span> <span class="ann">1</span></span></td>
+            <td>张某 → 李某<br><span class="mini">原告 1 · 被告 1 · 代理人 2</span></td>
+            <td>官渡区法院</td>
+            <td><span class="tag">民事</span> <span class="tag gray">一审中</span></td>
+            <td><b>今天 10:00</b></td>
+            <td><span class="tag warn">8/10 项</span></td>
+            <td class="mini">09:41 新文书<br>09:12 新录音</td>
+            <td><span class="tag fill">在办</span></td>
+          </tr>
+          <tr class="child"><td colspan="9" style="padding:0;">
+            <!-- 展开行：快捷预览，替代现在“点行只开抽屉”的单一操作 -->
+            <div style="padding:10px 14px;background:#fafafa;display:flex;gap:24px;align-items:center;">
+              <span class="mini">最近动态：09-12 收到短信「向宗昕发送了…案件相关文书」→ 下载 3 份；09-10 传票已排期</span>
+              <div style="flex:1"></div>
+              <span class="btn sm">打开工作区</span><span class="btn sm">时间线</span><span class="btn sm">生成卷宗</span><span class="btn sm">打开文件夹</span>
+            </div>
+          </td></tr>
+          <tr>
+            <td>▸</td>
+            <td><b class="linkx">某资产公司 诉 向某 · 追偿权纠纷</b><br>
+              <span class="mini">程序案号：<span class="tag fill" style="font-size:10px">民初1928</span></span></td>
+            <td>某资产公司 → 向某</td>
+            <td>福贡县法院</td>
+            <td><span class="tag">民事</span> <span class="tag gray">一审中</span></td>
+            <td>09-19 14:30</td>
+            <td><span class="tag">10/10 项</span></td>
+            <td class="mini">09-10 传票</td>
+            <td><span class="tag fill">在办</span></td>
+          </tr>
+          <tr>
+            <td>▸</td>
+            <td><b class="linkx">某融担公司 诉 王某 · 金融借款追偿</b><br>
+              <span class="mini">程序案号：<span class="tag gray" style="font-size:10px">诉前案件·暂无案号</span> <span class="tag fill" style="font-size:10px">执保77</span> <span class="ann">3</span></span></td>
+            <td>某融担公司 → 王某</td>
+            <td>五华区法院</td>
+            <td><span class="tag">民事</span> <span class="tag gray">保全并行</span></td>
+            <td class="muted">—</td>
+            <td><span class="tag gray">3/10 项</span></td>
+            <td class="mini">09-08 手动上传</td>
+            <td><span class="tag fill">在办</span></td>
+          </tr>
+          <tr>
+            <td>▸</td>
+            <td><b class="linkx">某银行 诉 某公司 · 金融借款合同纠纷</b><br>
+              <span class="mini">程序案号：<span class="tag gray" style="font-size:10px">民初5520</span> <span class="tag gray" style="font-size:10px">民终1207</span> <span class="tag gray" style="font-size:10px">执330</span></span></td>
+            <td>—</td>
+            <td>昆明中院</td>
+            <td><span class="tag">民事</span> <span class="tag gray">执行中</span></td>
+            <td class="muted">—</td>
+            <td><span class="tag">10/10 项</span></td>
+            <td class="mini">已归档 2026-08-20</td>
+            <td><span class="tag gray">已结</span></td>
+          </tr>
+        </table>
+        <div class="pager">共 50 件 · 在办 12 · 已结 38 <span class="on">1</span><span>2</span><span>3</span><span>下一页</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes"><ol>
+  <li><span class="ann">1</span><b>列表行主体是「案件」不是案号</b>：标题＝案件名（当事人+案由）；下面一排<b>程序案号标记</b>（民初/执保/民终/执…），点标记进工作区并按该案号筛选；主案号实心。</li>
+  <li><span class="ann">2</span><b>「材料齐备度 + 最新动态」进列表</b>：不用进详情就知道哪个案子在等你；齐备度口径复用 checklist，动态来自统一时间线的最近 2 条。</li>
+  <li><span class="ann">3</span><b>诉前案件可以没有任何案号</b>：显示「暂无案号」；保全案号与一审案号同属一个案件，纠正现状把执保案件误当独立案件的问题（PRD §1/§5）。</li>
+</ol></div>
+
+<!-- ================= 屏 3：案件工作区 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 3</span><h2 style="display:inline;">案件工作区（核心屏，替代现 60% 宽抽屉）</h2></div>
+    <div class="meta">进入方式：任何页面点案号　|　把「当事人、时间线、文书、通信、开庭、卷宗」六件事收在同一个块状视图内</div></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">■ Phone Monitor</div>
+      <div class="nav-item"><span class="ic">▣</span>工作台</div>
+      <div class="nav-item active"><span class="ic">▤</span>案件</div>
+      <div class="nav-item"><span class="ic">▦</span>日程</div>
+      <div class="nav-group">通信记录</div>
+      <div class="nav-item sub">通话记录</div><div class="nav-item sub">短信</div><div class="nav-item sub">彩信</div><div class="nav-item sub">通话录音</div>
+      <div class="nav-item"><span class="ic">▥</span>文书库</div>
+      <div class="nav-group">系统</div>
+      <div class="nav-item sub">设备</div><div class="nav-item sub">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar"><div class="crumb">案件 / <b>张某 诉 李某 · 民间借贷纠纷</b></div><div class="spacer"></div><span class="btn sm">← 返回列表</span></div>
+      <div class="content">
+        <!-- 案件头：案件名 + 程序案号管理 + 审理法院（随阶段移转，留历史） -->
+        <div class="card" style="margin-bottom:14px;">
+          <div class="card-b" style="display:flex;gap:18px;align-items:flex-start;">
+            <div class="ph" style="width:54px;height:54px;">案件<br>一审</div>
+            <div style="flex:1">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <h2>张某 诉 李某 · 民间借贷纠纷</h2><span class="tag fill">在办</span><span class="tag">民事</span><span class="tag gray">一审中</span><span class="ann">1</span>
+              </div>
+              <div class="kv" style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="muted">程序案号：</span>
+                <span class="tag fill">民初2841（主）</span><span class="tag">执保77</span>
+                <span class="btn sm ghost">＋ 添加案号</span><span class="btn sm ghost">案号归属调整</span><span class="ann">2</span>
+              </div>
+              <div class="kv" style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="muted">当前审理法院：</span><span class="tag fill">昆明市官渡区人民法院（一审）</span>
+                <span class="mini">历史法院：五华区法院（执保阶段）</span><span class="btn sm ghost">＋ 新建/关联法院</span><span class="ann">3</span>
+              </div>
+              <div class="kv" style="margin-top:6px;">
+                <span class="muted">案由：</span><input class="input" value="民间借贷纠纷" style="width:170px">
+                <span class="muted">　我方：</span><span class="tag">被告代理人</span>
+                <span class="muted">　标的：</span><input class="input" value="￥86,000" style="width:110px">
+              </div>
+            </div>
+            <div style="text-align:right;display:flex;flex-direction:column;gap:6px;align-items:flex-end;">
+              <span class="btn primary sm">📦 按案号生成卷宗</span><span class="ann">2</span>
+              <div style="display:flex;gap:6px;"><span class="btn sm">打开案件文件夹</span><span class="btn sm">结案</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid g12">
+          <!-- 左列：当事人（三组） + 下一步 -->
+          <div>
+            <div class="card" style="margin-bottom:14px;">
+              <div class="card-h">⚖ 当事人 <span class="mini">证件号唯一 · 跨案复用</span><span class="btn sm">主体库</span></div>
+              <div class="card-b">
+                <div class="rowline"><span class="tag fill" style="width:58px;text-align:center">原告一</span>
+                  <div style="flex:1"><b>张某</b> <span class="tag gray" style="font-size:10px">自然人 · 已验证</span>
+                    <div class="mini">☎ 138****0011（2024–至今）· 137****6688（2023 旧号，已失效）<span class="linkx"> 号码通信</span></div>
+                    <div class="mini">代理人：王律师（本所）137****8899 · 特别授权</div></div>
+                  <span class="btn sm ghost">编辑</span></div>
+                <div class="rowline"><span class="tag" style="width:58px;text-align:center">被告一</span>
+                  <div style="flex:1"><b>李某</b> <span class="tag gray" style="font-size:10px">自然人 · <span class="linkx">补证件号</span></span>
+                    <div class="mini">☎ 189****2211 <span class="tag warn" style="font-size:10px">AI 建议绑定 · 待确认</span></div>
+                    <div class="mini">代理人：周律师 135****0002</div></div>
+                  <span class="btn sm ghost">编辑</span></div>
+                <div class="rowline"><span class="tag" style="width:58px;text-align:center">被告二</span>
+                  <div style="flex:1"><b>某消费金融公司</b> <span class="tag gray" style="font-size:10px">法人 · 已验证</span>
+                    <div class="mini">法定代表人 陈某 · 统一社会信用代码 9153****</div>
+                    <div class="mini"><span class="tag gray" style="font-size:10px">2026-09-05 追加锁定</span> · 代理人：—</div></div>
+                  <span class="btn sm ghost">编辑</span></div>
+                <div class="rowline"><span class="tag warn" style="width:58px;text-align:center">无独三</span>
+                  <div style="flex:1"><b>某担保公司</b> <span class="tag gray" style="font-size:10px">法人</span>
+                    <div class="mini">无独立请求权第三人 · 辅助被告方</div></div>
+                  <span class="btn sm ghost">编辑</span></div>
+                <div style="display:flex;gap:6px;margin-top:8px;">
+                  <span class="btn sm ghost">＋ 原告</span><span class="btn sm ghost">＋ 追加被告</span><span class="btn sm ghost">＋ 有独三/无独三</span><span class="ann">3</span>
+                </div>
+              </div>
+            </div>
+            <div class="card" style="margin-bottom:14px;">
+              <div class="card-h">📌 本案下一步</div>
+              <div class="card-b">
+                <div class="todo"><div class="chk"></div><div><b>今天 10:00 开庭</b>，材料缺答辩状</div></div>
+                <div class="todo"><div class="chk"></div><div><b>09-12 通话录音待确认</b>，AI 判为被告一李某（置信度 86%）</div></div>
+                <div class="todo"><div class="chk"></div><div><span class="tag warn" style="font-size:10px">AI</span> 189****2211 的 4 条通信建议绑定被告一并归本案</div></div>
+                <div class="todo"><div class="chk"></div><div>判决书收到后 15 日内决定是否上诉 <span class="mini">（期限类，占位）</span></div></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-h">📑 卷宗清单（民初2841 · p01–p10）<span class="ann">4</span></div>
+              <div class="card-b" style="font-size:12px;">
+                <div class="rowline"><span>✓</span><span style="flex:1">起诉状</span><span class="mini">1 份</span></div>
+                <div class="rowline"><span>✓</span><span style="flex:1">身份证明</span><span class="mini">2 份</span></div>
+                <div class="rowline"><span>✓</span><span style="flex:1">应诉通知书 / 传票</span><span class="mini">2 份</span></div>
+                <div class="rowline" style="color:var(--ink)"><span>○</span><span style="flex:1"><b>答辩状</b></span><span class="tag warn">缺</span></div>
+                <div class="rowline"><span>○</span><span style="flex:1"><b>证据材料</b></span><span class="tag warn">缺</span></div>
+                <div class="mini" style="margin-top:6px;">清单内容由主进程 archive:checklist 单一供给，前端不复制；缺项点击 → 上传文书并自动归项。</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右列：标签页 -->
+          <div class="card">
+            <div class="tabs" style="padding:0 10px;">
+              <div class="tab on">时间线 <span class="n">38</span></div>
+              <div class="tab">文书 <span class="n">12</span></div>
+              <div class="tab">通信 <span class="n">21</span></div>
+              <div class="tab">开庭 <span class="n">2</span></div>
+            </div>
+            <div class="card-b">
+              <!-- 时间线 filter：对象类型 × 程序案号 两个维度 -->
+              <div style="display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap;align-items:center;">
+                <span class="mini" style="line-height:22px">对象：</span>
+                <span class="tag fill">全部</span><span class="tag gray">📞 通话</span><span class="tag gray">🎙 录音</span><span class="tag gray">💬 短信</span><span class="tag gray">📷 彩信</span><span class="tag gray">📄 文书</span><span class="tag gray">🕐 开庭</span>
+              </div>
+              <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap;align-items:center;">
+                <span class="mini" style="line-height:22px">程序案号：</span>
+                <span class="tag fill">全部</span><span class="tag gray">民初2841</span><span class="tag gray">执保77</span><span class="tag gray">诉前材料（无案号）</span>
+                <span class="ann">4</span>
+              </div>
+              <div class="tl">
+                <div class="tl-i"><div class="when">2026-09-17 09:41　短信 → 文书　<span class="tag gray" style="font-size:10px">民初2841</span></div>
+                  <div class="what"><span class="kico">信</span>1068**** 下发法院文书链接，自动下载 <b>应诉通知书</b>、<b>开庭传票</b>
+                    <span class="tag fill">已归案</span><div class="mini">传票识别开庭：今天 10:00 · 第七法庭 → 已入日程</div></div></div>
+                <div class="tl-i"><div class="when">2026-09-17 09:12　通话录音　<span class="tag gray" style="font-size:10px">按号码关联</span> <span class="ann">5</span></div>
+                  <div class="what"><span class="kico">录</span>与 189****2211（AI 识别：被告一李某，置信 86%）通话 6′42″　<span class="tag warn">建议待确认</span>
+                    <span class="btn sm">▶ 播放</span><span class="btn sm">转写文本</span><span class="btn sm primary">采纳建议</span><span class="btn sm">改判</span></div></div>
+                <div class="tl-i"><div class="when">2026-09-12 15:22　短信　<span class="tag gray" style="font-size:10px">民初2841</span></div>
+                  <div class="what"><span class="kico">信</span>【官渡区法院】…（2026）云0111民初2841号案件相关文书… <span class="tag gray">3 个链接</span>
+                    <span class="btn sm">下载文书</span></div></div>
+                <div class="tl-i"><div class="when">2026-09-10 10:03　开庭　<span class="tag gray" style="font-size:10px">民初2841</span></div>
+                  <div class="what"><span class="kico">庭</span>第一次开庭 · 第七法庭 · 承办法官周某</div></div>
+                <div class="tl-i"><div class="when">2026-09-08 14:00　手动上传　<span class="tag gray" style="font-size:10px">诉前材料</span></div>
+                  <div class="what"><span class="kico">书</span><b>借条扫描件.pdf</b> → 归入「证据材料」 <span class="tag fill">已学习规则</span></div></div>
+                <div class="tl-i"><div class="when">2026-09-05 09:30　通话　<span class="tag gray" style="font-size:10px">按号码关联</span></div>
+                  <div class="what"><span class="kico">话</span>去电 138****0011（原告一 张某） 3′10″</div></div>
+              </div>
+              <hr class="divider">
+              <div class="mini"><b>时间线跨全部程序案号 + 诉前材料平铺一条轴</b>（PRD §5.4），每条事件标注所属程序案号与法院；可按程序案号、按对象类型双维筛选。<b>「文书」</b>标签按归档项折叠（p01–p10 + 下拉改判即学习）；<b>「通信」</b>为本案当事人号码的通话/短信/彩信/录音；<b>「开庭」</b>为历次开庭卡片。所有标签是同一 case_id 聚合的投影，<b>不再有第二套取数口</b>。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes"><ol>
+  <li><span class="ann">1</span><b>案件与案号分离</b>：头部是案件名（当事人+案由），不再是案号；程序案号单独管理（添加案号/设为主案号/归属调整），案由、标的额、我方代理身份同栏编辑（PRD §2.1/§2.2/§5）。</li>
+  <li><span class="ann">2</span><b>卷宗按程序案号分别生成</b>：法院按案号立卷，故生成前先选案号；清单标题随当前案号切换（D4）。</li>
+  <li><span class="ann">3</span><b>法院是独立主数据</b>：随程序进展可 A 法院→B 法院（如一审基层法院、执行另一法院），历史法院保留留痕；可就地新建/关联法院，统一在设置「法院库」维护（PRD §2.6，D8）。</li>
+  <li><span class="ann">4</span><b>时间线双维筛选</b>：对象类型 × 程序案号；诉前材料（无案号）照样上时间线。</li>
+  <li><span class="ann">5</span><b>统一智能关联组件</b>：录音/通信条目显示 AI 建议+置信度+理由，动作只有「采纳 / 改判 / 忽略」，多处页面同一形态（PRD §3）；人工改判回写为学习样本。</li>
+</ol></div>
+
+<!-- ================= 屏 4：日程 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 4</span><h2 style="display:inline;">日程（原「开庭日历」升级）</h2></div>
+    <div class="meta">跨案件的时间视图　|　现状的月历+列表面板保留；新增期限类事件的位置（虚线占位）</div></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">■ Phone Monitor</div>
+      <div class="nav-item"><span class="ic">▣</span>工作台</div>
+      <div class="nav-item"><span class="ic">▤</span>案件</div>
+      <div class="nav-item active"><span class="ic">▦</span>日程</div>
+      <div class="nav-group">通信记录</div>
+      <div class="nav-item sub">通话记录</div><div class="nav-item sub">短信</div><div class="nav-item sub">彩信</div><div class="nav-item sub">通话录音</div>
+      <div class="nav-item"><span class="ic">▥</span>文书库</div>
+      <div class="nav-group">系统</div>
+      <div class="nav-item sub">设备</div><div class="nav-item sub">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar"><div class="crumb">日程 / 2026 年 9 月</div><div class="spacer"></div>
+        <span class="btn sm">从 PDF 导入</span><span class="btn sm">同步到企业微信</span><span class="btn sm primary">＋ 新建开庭</span></div>
+      <div class="content" style="display:grid;grid-template-columns:1.5fr 1fr;gap:16px;">
+        <div>
+          <table class="cal">
+            <tr><th>一</th><th>二</th><th>三</th><th>四</th><th>五</th><th>六</th><th>日</th></tr>
+            <tr><td class="off">31</td><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>6</td></tr>
+            <tr><td>7</td><td>8</td><td>9</td><td>10<div class="ev">10:03 官渡·第一次庭</div></td><td>11</td><td>12</td><td>13</td></tr>
+            <tr><td>14</td><td>15</td><td>16</td><td class="today"><b>17</b><div class="ev">10:00 官渡·开庭</div></td><td>18</td><td>19<div class="ev">14:30 福贡·在线庭</div></td><td>20</td></tr>
+            <tr><td>21</td><td>22<div class="ev deadline">举证期限 云0102执保77</div></td><td>23</td><td>24</td><td>25<div class="ev">09:30 昆明中院·询问</div></td><td>26</td><td>27</td></tr>
+            <tr><td>28</td><td>29</td><td>30</td><td class="off">1</td><td class="off">2</td><td class="off">3</td><td class="off">4</td></tr>
+          </table>
+          <div class="mini" style="margin-top:8px;">图例：<span class="ev" style="display:inline-block;padding:0 6px;">开庭</span> <span class="ev deadline" style="display:inline-block;padding:0 6px;">期限/提醒（规划预留）</span>　点击任意日期 → 右侧列当日事项；点事件 → 进对应案件。</div>
+        </div>
+        <div>
+          <div style="display:flex;gap:6px;margin-bottom:8px;"><span class="btn sm primary">即将开庭</span><span class="btn sm">全部</span><span class="btn sm">已结案件的历史开庭</span></div>
+          <div class="card" style="margin-bottom:10px;">
+            <div class="card-b">
+              <b>今天 10:00　官渡区人民法院 · 第七法庭</b><br>
+              <span class="linkx">（2026）云0111民初2841号</span> · 民间借贷纠纷
+              <div class="mini">📎 传票.pdf（点击预览）　|　来源：短信自动下载 · AI 提取</div>
+              <div style="margin-top:6px;display:flex;gap:6px;"><span class="btn sm">查看案件</span><span class="btn sm">编辑</span><span class="btn sm">推送企微</span></div>
+            </div>
+          </div>
+          <div class="card" style="margin-bottom:10px;">
+            <div class="card-b">
+              <b>09-19 14:30　福贡县人民法院 · 在线庭审</b><br>
+              <span class="linkx">（2026）云2504民初1928号</span> · 追偿权纠纷
+              <div class="mini">📎 传票.pdf　|　已设开庭当日 08:30 企微提醒</div>
+              <div style="margin-top:6px;display:flex;gap:6px;"><span class="btn sm">查看案件</span><span class="btn sm">编辑</span></div>
+            </div>
+          </div>
+          <div class="future">新建/编辑开庭弹窗中增加「所属案件（必选，可现场输入新案号自动建档）」「提醒规则」字段；开庭不再是脱离案件的孤立记录。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes single"><ol>
+  <li>开庭数据<b>只读一处</b>：工作台「近期开庭」与本页均为 hearing 域的投影（修复现状 loadDashboard/loadHearings 双写问题）；传票附件、AI 提取、企微推送入口全部保留。</li>
+</ol></div>
+
+<!-- ================= 屏 5：通信 · 短信会话 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 5</span><h2 style="display:inline;">通信记录 · 短信（会话视图）</h2></div>
+    <div class="meta">左号码列表 + 右气泡对话（现状保留）；新增：号码身份卡、「归入案件」、文书就地下载</div></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">■ Phone Monitor</div>
+      <div class="nav-item"><span class="ic">▣</span>工作台</div>
+      <div class="nav-item"><span class="ic">▤</span>案件</div>
+      <div class="nav-item"><span class="ic">▦</span>日程</div>
+      <div class="nav-group">通信记录</div>
+      <div class="nav-item sub">通话记录</div>
+      <div class="nav-item sub active">短信</div>
+      <div class="nav-item sub">彩信</div>
+      <div class="nav-item sub">通话录音</div>
+      <div class="nav-item"><span class="ic">▥</span>文书库</div>
+      <div class="nav-group">系统</div>
+      <div class="nav-item sub">设备</div><div class="nav-item sub">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar"><div class="crumb">通信记录 / 短信</div><div class="spacer"></div>
+        <div class="global-search">🔍 号码 / 内容 / 案号（搜索结果为全局表格视图）</div></div>
+      <div class="content" style="padding:0;">
+        <div style="display:grid;grid-template-columns:300px 1fr;min-height:640px;">
+          <div style="border-right:1px solid var(--thin);padding:10px;">
+            <div class="input" style="width:100%;margin-bottom:8px;">🔍 筛选号码</div>
+            <div style="border:1.5px solid var(--ink);padding:8px;margin-bottom:6px;background:#fff;">
+              <div style="display:flex;justify-content:space-between;"><b>1068****2940</b><span class="mini">09:41</span></div>
+              <div class="mini">📌 收：【官渡区法院】…请点击链接查阅…</div>
+              <div style="margin-top:4px;"><span class="tag fill">云0111民初2841</span></div>
+            </div>
+            <div style="border:1px solid var(--thin);padding:8px;margin-bottom:6px;">
+              <div style="display:flex;justify-content:space-between;"><b>189****2211</b><span class="mini">09-12</span></div>
+              <div class="mini">收：那我们周四法院见</div>
+              <div style="margin-top:4px;"><span class="tag gray">疑似：李某（被告·云0111民初2841）</span> <span class="ann">1</span></div>
+            </div>
+            <div style="border:1px solid var(--thin);padding:8px;margin-bottom:6px;">
+              <div style="display:flex;justify-content:space-between;"><b>1069****0012</b><span class="mini">09-10</span></div>
+              <div class="mini">收：【福贡县人民法院】向宗昕…</div>
+              <div><span class="tag fill">云2504民初1928</span></div>
+            </div>
+            <div style="border:1px dashed var(--thin);padding:8px;color:var(--note);">1065****（银行通知 · 已置顶）…</div>
+          </div>
+          <div style="padding:14px 18px;background:#fbfbfb;">
+            <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--thin);padding-bottom:8px;margin-bottom:12px;">
+              <div><b>1068****2940</b> <span class="tag fill">已归：云0111民初2841号</span>
+                <span class="mini">设备：工作机</span></div>
+              <div style="display:flex;gap:6px;"><span class="btn sm">查看案件 →</span><span class="btn sm">改归案件</span><span class="ann">2</span></div>
+            </div>
+            <div class="bubble" style="margin-bottom:10px;">
+              <div class="bt">收 · 2026-09-12 15:22</div>
+              【官渡区人民法院】宗昕，（2026）云0111民初2841号案件相关文书已送达，请点击链接查阅：https://zxfw.court.gov.cn/…
+              <div style="margin-top:6px;"><span class="btn sm primary">📄 已下载 3 份文书</span> <span class="btn sm">重新下载</span></div>
+            </div>
+            <div class="bubble" style="margin-bottom:10px;">
+              <div class="bt">收 · 2026-09-17 09:41</div>
+              【官渡区人民法院】…应诉通知书、开庭传票…
+              <div style="margin-top:6px;"><span class="btn sm primary">📄 已下载 2 份 · 传票已入日历</span></div>
+            </div>
+            <div class="future" style="margin-top:18px;">
+              会话级操作归并：① 号码置顶（现状保留）；② 号码→当事人/案件绑定（新）；
+              ③ 链接失效时就地出现「复制内容去批量下载」入口，把现顶级页「批量下载」收编为<b>短信场景内的补救动作</b>。
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes"><ol>
+  <li><span class="ann">1</span><b>号码身份卡</b>：当事人绑定号码后，会话列表直接显示「是谁、哪个案子」；未绑定时显示「疑似」并给一键绑定——这是点→块的关键钩子。</li>
+  <li><span class="ann">2</span><b>统一「归入案件」动作</b>：短信会话、通话、录音、彩信、未识别文书五处使用同一弹窗（选已有案号 / 输入新案号建档），杜绝现状每页各写一套归案逻辑。</li>
+</ol></div>
+
+<!-- ================= 屏 6：通话录音 + 复核弹窗 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 6</span><h2 style="display:inline;">通信记录 · 通话录音（含复核弹窗）</h2></div>
+    <div class="meta">功能基本保留现状（筛选/统计/批量条/展开行）；变化：归案弹窗与案件模块打通、身份提示前置</div></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">■ Phone Monitor</div>
+      <div class="nav-item"><span class="ic">▣</span>工作台</div>
+      <div class="nav-item"><span class="ic">▤</span>案件</div>
+      <div class="nav-item"><span class="ic">▦</span>日程</div>
+      <div class="nav-group">通信记录</div>
+      <div class="nav-item sub">通话记录</div><div class="nav-item sub">短信</div><div class="nav-item sub">彩信</div>
+      <div class="nav-item sub active">通话录音<span class="nav-badge">3</span></div>
+      <div class="nav-item"><span class="ic">▥</span>文书库</div>
+      <div class="nav-group">系统</div>
+      <div class="nav-item sub">设备</div><div class="nav-item sub">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar"><div class="crumb">通信记录 / 通话录音</div><div class="spacer"></div><span class="btn sm">▣ 投影模式</span><span class="switch" style="margin:0 6px"></span><span class="mini">录音总开关</span></div>
+      <div class="content">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <div class="input" style="width:150px">设备 ▾</div><div class="input" style="width:110px">决策 ▾</div>
+          <div class="input" style="width:120px">转写状态 ▾</div><div class="input" style="width:200px">日期范围</div>
+          <div class="input" style="width:180px">🔍 号码 / 转写文本</div>
+          <div style="flex:1"></div><span class="btn sm">刷新</span>
+        </div>
+        <div class="card" style="margin-bottom:10px;"><div class="card-b" style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;">
+          总计 <b>126</b> ｜ 今日 <b>2</b> ｜ 待确认 <b>3</b> ｜ 已保存 108 ｜ 转写中 1 ｜ 失败 0 ｜ 占用 412 MB
+          <span class="mini">（原始件 1.1 GB / 126 个，到期自动清理）</span></div></div>
+        <div style="border:1.5px solid var(--line);padding:6px 12px;margin-bottom:10px;background:var(--fill);font-size:12px;">
+          已选 3 条：<span class="btn sm">批量转写</span><span class="btn sm">确认保存</span><span class="btn sm">丢弃</span>
+          <div class="input" style="display:inline-block;width:240px;margin-left:8px">批量归入案件 ▾（含“＋输入新案号”）</div></div>
+        <table class="t">
+          <tr><th style="width:24px">☑</th><th>时间</th><th>号码 / 身份</th><th>时长/覆盖</th><th>转写</th><th>所属案件</th><th>决策</th><th>操作</th></tr>
+          <tr><td>☑</td><td>09-17 09:12</td><td>189****2211<br><span class="tag gray">疑似李某·被告</span></td><td>6′42″<br><span class="tag warn">仅对方声道清晰</span></td><td><span class="tag warn">待转写</span></td><td class="muted">未归入</td><td><span class="tag warn">待确认</span></td><td><span class="btn sm primary">复核</span></td></tr>
+          <tr><td>☐</td><td>09-12 11:02</td><td>138****0011<br><span class="tag fill">张某·原告</span></td><td>2′05″<br><span class="tag">双方</span></td><td><span class="tag">已完成</span></td><td><b class="linkx">云0111民初2841</b></td><td><span class="tag fill">已保存</span></td><td><span class="btn sm">播放</span></td></tr>
+          <tr><td>☐</td><td>09-10 16:40</td><td>未知号码</td><td>0′08″<br><span class="tag gray">无有声内容</span></td><td>—</td><td class="muted">—</td><td><span class="tag gray">已丢弃</span></td><td>—</td></tr>
+        </table>
+
+        <!-- 复核弹窗 -->
+        <div style="margin-top:16px;border:2px solid var(--ink);background:#fff;max-width:760px;">
+          <div class="card-h">录音复核 · 09-17 09:12 · 189****2211 <span style="font-weight:400" class="mini">（弹窗）</span></div>
+          <div class="card-b">
+            <div class="ph" style="height:64px;margin-bottom:8px;">波形 + 播放控件（覆盖徽标：仅对方声道清晰 · 串音未检出 · 墙钟 6′42″/有声 4′58″）</div>
+            <div style="border:1px dashed var(--thin);padding:8px;margin-bottom:10px;">
+              <b>对话式转写</b>（按声道×发声片段逐句）<span class="ann">1</span>
+              <div class="bubble" style="max-width:100%;margin-top:6px;"><span class="bt">对方 09:12:40</span>王律师你好，那个借条的事，我们这边想调解…</div>
+              <div class="bubble me" style="max-width:100%;margin-top:6px;"><span class="bt">我方 09:13:02</span>可以，你先说一下你们能接受的方案…</div>
+            </div>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <b>归入案件：</b>
+              <div class="input" style="width:300px;">（2026）云0111民初2841号 · 民间借贷纠纷（按号码「李某/被告」推荐） <span class="ann">2</span></div>
+              <span class="btn sm">＋ 新案号建档</span>
+              <div style="flex:1"></div>
+              <span class="btn sm">丢弃</span><span class="btn sm">仅保存</span><span class="btn sm primary">确认并归本案</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes"><ol>
+  <li><span class="ann">1</span><b>覆盖情况与对话气泡沿用现状纯函数文案口径</b>（coverageDisplay/dialogue 单一出口），页面只转发；复核弹窗不重写判定。</li>
+  <li><span class="ann">2</span><b>归案推荐从「号码→当事人→案件」自动给出</b>：现状要在下拉 300 个案号里自己找；确认后录音同时出现在案件时间线与「通信」标签页。</li>
+</ol></div>
+
+<!-- ================= 屏 7：文书库 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 7</span><h2 style="display:inline;">文书库（合并现「法院文书」「法律文书（手动上传）」「批量下载」三处）</h2></div>
+    <div class="meta">court_documents 全表唯一检索出口（对应审计 T17）；按来源只是筛选条件，不再是两族 API、两副 UI</div></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">■ Phone Monitor</div>
+      <div class="nav-item"><span class="ic">▣</span>工作台</div>
+      <div class="nav-item"><span class="ic">▤</span>案件</div>
+      <div class="nav-item"><span class="ic">▦</span>日程</div>
+      <div class="nav-group">通信记录</div>
+      <div class="nav-item sub">通话记录</div><div class="nav-item sub">短信</div><div class="nav-item sub">彩信</div><div class="nav-item sub">通话录音</div>
+      <div class="nav-item active"><span class="ic">▥</span>文书库<span class="nav-badge">5</span></div>
+      <div class="nav-group">系统</div>
+      <div class="nav-item sub">设备</div><div class="nav-item sub">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar"><div class="crumb">文书库</div><div class="spacer"></div>
+        <span class="btn sm">📥 批量下载工具</span><span class="ann">1</span>
+        <span class="btn sm primary">⬆ 上传文书</span></div>
+      <div class="content">
+        <!-- 工具条 -->
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+          <div class="input" style="width:260px">🔍 案号 / 文件名 / 文书标题</div>
+          <div class="input" style="width:120px">来源：全部 ▾<br></div>
+          <div class="input" style="width:130px">文书类型 ▾</div>
+          <div class="input" style="width:140px">归档项 ▾</div>
+          <span class="btn sm primary">全部</span><span class="btn sm">已归案</span><span class="btn sm">未识别案号 5 <span class="ann">2</span></span>
+          <div style="flex:1"></div>
+          <span class="btn sm">校验文件位置</span>
+        </div>
+
+        <table class="t">
+          <tr><th style="width:24px">☑</th><th>文书</th><th>案号</th><th>来源</th><th>类型/归档项</th><th>时间</th><th>大小</th><th>操作</th></tr>
+          <tr><td>☑</td><td><b>应诉通知书.pdf</b></td><td><b class="linkx">云0111民初2841</b></td><td><span class="tag gray">短信自动</span></td><td>应诉通知书 / p03</td><td>09-17 09:41</td><td>212 KB</td><td><span class="btn sm">打开</span><span class="btn sm">定位</span></td></tr>
+          <tr><td>☑</td><td><b>开庭传票.pdf</b></td><td><b class="linkx">云0111民初2841</b></td><td><span class="tag gray">短信自动</span></td><td>传票 / p03</td><td>09-17 09:41</td><td>186 KB</td><td><span class="btn sm">打开</span></td></tr>
+          <tr><td>☑</td><td>借条扫描件.pdf</td><td><b class="linkx">云0111民初2841</b></td><td><span class="tag">手动上传</span></td><td>证据材料 / p05 <span class="tag fill">学习</span></td><td>09-08 14:00</td><td>1.2 MB</td><td><span class="btn sm">打开</span></td></tr>
+          <tr><td>☐</td><td><b>IMG_3392.jpg</b></td><td class="muted">未识别 <span class="ann">3</span></td><td><span class="tag">手动上传</span></td><td class="muted">未归类</td><td>09-16 17:20</td><td>2.8 MB</td><td><span class="btn sm primary">AI 识别</span><span class="btn sm">手动归案</span></td></tr>
+        </table>
+        <div class="pager">共 187 份 · 未识别 5 <span class="on">1</span><span>2</span><span>…</span></div>
+
+        <!-- 上传条（现页首巨型 dropzone 收敛为抽屉，列表不再被挤到下方） -->
+        <div class="card" style="margin-top:16px;">
+          <div class="card-h">⬆ 上传文书（展开后）</div>
+          <div class="card-b">
+            <div class="ph" style="height:90px;">拖拽 PDF / 图片 / Word / Excel 到此处 —— 自动识别案号、自动归类；含“传票”自动提取开庭并入日历</div>
+            <table class="t" style="margin-top:10px;">
+              <tr><th>文件</th><th style="width:180px">识别案号</th><th style="width:260px">归入案件（可改）</th><th style="width:120px">传票？</th><th style="width:70px"></th></tr>
+              <tr><td>应诉材料合集.pdf</td><td><span class="tag fill">云2504民初1928</span></td><td>同左（可下拉改 / 输新案号）</td><td><span class="tag warn">是</span></td><td>✕</td></tr>
+              <tr><td>照片.jpg</td><td class="muted">未识别</td><td><div class="input" style="height:24px;padding:1px 8px">选择或输入案号</div></td><td>—</td><td>✕</td></tr>
+            </table>
+            <div style="text-align:right;margin-top:8px;"><span class="btn primary sm">确认上传（4）</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes"><ol>
+  <li><span class="ann">1</span><b>「批量下载」降级为文书库工具按钮</b>：弹窗仍是粘贴短信文本→提取链接→下载的现有流程；它属于文书补救，不该与案件平级。</li>
+  <li><span class="ann">2</span><b>未识别案号不再是一个藏起来的 tab</b>：作为筛选状态常驻工具条，并在导航徽标/工作台待办双向提示（同一数字一个出处）。</li>
+  <li><span class="ann">3</span><b>AI 识别与手动归案并列</b>：识别后可直接选「新案号建档」；手动改判写入学习规则，规则管理入口收敛到此处（现藏在案件页「学习规则」按钮）。</li>
+</ol></div>
+
+<!-- ================= 屏 8：设备 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 8</span><h2 style="display:inline;">设备与采集（合并现「设备管理」与 iPhone 导入）</h2></div>
+    <div class="meta">采集是系统能力，不是工作对象：连接/配对/监控/同步/备份导入全部一页，别名为全应用唯一可改处</div></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">■ Phone Monitor</div>
+      <div class="nav-item"><span class="ic">▣</span>工作台</div>
+      <div class="nav-item"><span class="ic">▤</span>案件</div>
+      <div class="nav-item"><span class="ic">▦</span>日程</div>
+      <div class="nav-group">通信记录</div>
+      <div class="nav-item sub">通话记录</div><div class="nav-item sub">短信</div><div class="nav-item sub">彩信</div><div class="nav-item sub">通话录音</div>
+      <div class="nav-item"><span class="ic">▥</span>文书库</div>
+      <div class="nav-group">系统</div>
+      <div class="nav-item sub active">设备</div><div class="nav-item sub">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar"><div class="crumb">设备与采集</div><div class="spacer"></div>
+        <span class="btn sm">ADB 诊断</span><span class="btn sm">重新扫描</span><span class="btn sm primary">＋ 无线配对</span></div>
+      <div class="content">
+        <div class="card" style="margin-bottom:14px;">
+          <div class="card-h">📱 Android 工作机</div>
+          <div class="card-b">
+            <table class="t">
+              <tr><th>设备</th><th>连接</th><th>通道</th><th>监控</th><th>历史同步</th><th>操作</th></tr>
+              <tr>
+                <td><input class="input" value="工作机（张律师）" style="width:170px"> <span class="ann">1</span><br><span class="mini">SM-G9880 · R5CRC**** · Android 13</span></td>
+                <td><span class="tag fill">在线</span></td><td>Wi-Fi 192.168.1.23</td>
+                <td><span class="switch"></span> 监控中</td>
+                <td class="mini">已同步至 2026-09-01<br><span class="btn sm">增量同步</span></td>
+                <td><span class="btn sm">投影</span><span class="btn sm">断开</span></td>
+              </tr>
+              <tr>
+                <td>未命名设备<br><span class="mini">Pixel 6 · 序列号 ****8821</span></td>
+                <td><span class="tag warn">待授权</span></td><td>USB</td>
+                <td><span class="switch off"></span></td><td class="muted">—</td><td><span class="btn sm">查看授权指引</span></td>
+              </tr>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid g2">
+          <div class="card">
+            <div class="card-h">📲 iPhone 本地备份导入</div>
+            <div class="card-b">
+              <div class="rowline"><b>iPhone 13</b><span class="tag gray">已登记</span>
+                <div style="flex:1" class="mini">备份 2026-09-12 · 已导入通话/短信/文书</div><span class="btn sm">重新导入</span></div>
+              <div class="rowline"><div style="flex:1" class="muted">选择 iTunes/Finder 备份目录 → 验证 → 输入备份密码（DPAPI 本机加密保存）→ 导入并复用同一套法院文书后处理管线</div></div>
+              <div style="text-align:right;"><span class="btn sm primary">选择备份目录</span></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-h">📜 采集事件日志</div>
+            <div class="card-b" style="font-family:monospace;font-size:11px;line-height:1.8;">
+              09:41:02 [短信] 1068****2940 → 下载 2 份文书<br>
+              09:12:03 [录音] 开始采集 189****2211<br>
+              09:18:44 [录音] finalize 6′42″ 待确认<br>
+              08:02:11 [同步] 增量完成 +38 通话 +126 短信<br>
+              <span class="muted">事件类型字符串统一（不再「短信/SMS」混写）</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes single"><ol>
+  <li><span class="ann">1</span><b>设备别名全应用唯一编辑点</b>：删除旧表 device_names 与 7 条前端 fallback 链（审计 T9）；监控、同步、录音投影、iOS 导入同页管理，去掉现设备页的 legacy 裸 serial 表。</li>
+</ol></div>
+
+<!-- ================= 屏 9：设置 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 9</span><h2 style="display:inline;">设置（按域分仓，每域独立保存）</h2></div>
+    <div class="meta">解决现状：下载目录在推送页、智能表格 webhook 在 AI 页却由推送页保存、整包 settingsForm 跨页耦合（审计 T11d）</div></div>
+  <div class="app">
+    <div class="side">
+      <div class="logo">■ Phone Monitor</div>
+      <div class="nav-item"><span class="ic">▣</span>工作台</div>
+      <div class="nav-item"><span class="ic">▤</span>案件</div>
+      <div class="nav-item"><span class="ic">▦</span>日程</div>
+      <div class="nav-group">通信记录</div>
+      <div class="nav-item sub">通话记录</div><div class="nav-item sub">短信</div><div class="nav-item sub">彩信</div><div class="nav-item sub">通话录音</div>
+      <div class="nav-item"><span class="ic">▥</span>文书库</div>
+      <div class="nav-group">系统</div>
+      <div class="nav-item sub">设备</div><div class="nav-item sub active">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar"><div class="crumb">设置</div></div>
+      <div class="content" style="display:grid;grid-template-columns:210px 1fr;gap:0;">
+        <div style="border-right:1px solid var(--thin);padding-right:12px;">
+          <div class="nav-item active">通知与推送</div>
+          <div class="nav-item">短信转发规则</div>
+          <div class="nav-item">AI 模型与识别</div>
+          <div class="nav-item">通话录音采集</div>
+          <div class="nav-item">文书下载与存储</div>
+          <div class="nav-item">数据与备份</div>
+        </div>
+        <div style="padding-left:20px;">
+          <h3>通知与推送</h3>
+          <div class="card" style="margin-bottom:12px;">
+            <div class="card-b">
+              <div class="rowline"><span style="width:130px">本地桌面通知</span><span class="switch"></span><span class="mini">来电/短信/文书到达</span></div>
+              <div class="rowline"><span style="width:130px">远程推送方式</span>
+                <span class="tag fill">企业微信</span><span class="tag gray">Telegram</span><span class="tag gray">关闭</span></div>
+              <div class="rowline"><span style="width:130px">Webhook / Token</span><div class="input" style="flex:1">************（掩码回读，仅本域可改）</div><span class="btn sm">测试推送</span></div>
+              <div class="rowline"><span style="width:130px">开庭提醒</span><span class="switch"></span><span class="mini">开庭当日 08:30</span><span style="flex:1"></span><span class="btn sm">立即同步全部开庭到企微</span></div>
+            </div>
+          </div>
+          <h4>其余分仓（线框略图）</h4>
+          <div class="grid g2">
+            <div class="card"><div class="card-b"><b>短信转发规则</b><br><span class="mini">设备 × 发件人 → 企微应用/接收人，列表 CRUD（现状页原样迁入）；规则与推送账号在同一处配置但分开保存。</span></div></div>
+            <div class="card"><div class="card-b"><b>AI 模型与识别</b><br><span class="mini">接口地址 / Key（掩码）/ 模型名 / 合规确认；视觉识别（开庭四要素、案号、文书标题）；企微智能表格 webhook 搬到<b>本仓</b>保存，消除跨页保存。</span></div></div>
+            <div class="card"><div class="card-b"><b>通话录音采集</b><br><span class="mini">总开关、合规确认、ASR Key、scrcpy 路径、声道/增益策略、试采集测试——即现独立「录音设置」整页迁入。</span></div></div>
+            <div class="card"><div class="card-b"><b>法院库（主数据）</b><br><span class="mini">法院全称/级别/法院代字/区划/电话/别名，可手工增改；案号代字自动匹配，缺失时进「待确认法院」；A 法院→B 法院的阶段移转在此留痕。</span></div></div>
+            <div class="card"><div class="card-b"><b>模型与智能体</b><br><span class="mini">对话/视觉/embedding/ASR 各 endpoint+key（掩码）；智能体开关、跨案授权默认、写操作策略、会话日志导出/清理、沙箱目录清理。</span></div></div>
+            <div class="card"><div class="card-b"><b>文书下载与存储</b><br><span class="mini">下载/案件根目录（五处内联合一 resolveCourtDownloadDir）、自动下载开关、路径校验与历史修复（从推送设置页搬来）。</span></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes single"><ol>
+  <li>左侧分仓导航 + 右侧表单，<b>每仓一个「保存本仓」按钮</b>；密钥统一掩码回读（settings:get mask 默认），页面不持有原始 KV 大包。</li>
+  <li><b>新增分仓「法院库」与「模型与智能体」</b>：前者维护法院主数据（名称/代字/级别/电话/别名，D8）；后者配置对话/视觉/embedding/ASR 各模型 endpoint+key、智能体开关、跨案授权默认、写操作策略、会话日志与沙箱清理（PRD §8）。</li>
+</ol></div>
+
+<!-- ================= 屏 10：应用内智能体 ================= -->
+<div class="board">
+  <div class="board-head"><div><span class="no">屏 10</span><h2 style="display:inline;">应用内智能体 · 燕尾夹浮标与浮窗（任意页面可召唤）</h2></div>
+    <div class="meta">PRD §8（D9 内嵌 Pi；D10 分级审批；D11 默认当前案件；D12 自动入库可回滚）　|　浮标可拖拽 · 点击展开 · 可缩回</div></div>
+  <div class="agent-stage">
+
+    <!-- 背景：一个半透明的应用页（案件工作区示意） -->
+    <div style="padding:18px 24px;opacity:.5;">
+      <div class="card" style="margin-bottom:12px;"><div class="card-b">
+        <h2>张某 诉 李某 · 民间借贷纠纷</h2>
+        <div class="mini" style="margin-top:6px;">程序案号：民初2841（主） · 执保77　|　当前法院：官渡区人民法院</div>
+      </div></div>
+      <div class="grid g3">
+        <div class="card"><div class="card-h">当事人</div><div class="card-b mini">原告一 张某<br>被告一 李某<br>被告二 某消费金融公司<br>无独三 某担保公司</div></div>
+        <div class="card"><div class="card-h">卷宗清单</div><div class="card-b mini">8/10 项<br><span class="tag warn" style="font-size:10px">缺答辩状</span> <span class="tag warn" style="font-size:10px">缺证据材料</span></div></div>
+        <div class="card"><div class="card-h">时间线（近）</div><div class="card-b mini">09-17 传票/应诉通知<br>09-17 录音 6′42″ 待确认<br>09-12 短信 3 链接<br>09-10 第一次开庭</div></div>
+      </div>
+    </div>
+
+    <!-- ① 收起态：夹在屏幕边缘的燕尾夹（可拖到此位置吸附） -->
+    <div style="position:absolute;left:0;top:120px;display:flex;align-items:flex-start;gap:0;">
+      <img class="clip" src="data:image/png;base64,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" alt="燕尾夹智能体" draggable="true">
+      <div style="border:1.5px solid var(--line);background:#fff;padding:6px 9px;font-size:11px;margin-left:2px;margin-top:6px;">
+        ① <b>收起态</b>：黄色燕尾夹贴边吸附；<b>可拖拽</b>到屏幕任意位置，位置记忆；点击夹子展开浮窗
+      </div>
+    </div>
+
+    <!-- 拖拽轨迹（示意） -->
+    <svg style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1;" preserveAspectRatio="none">
+      <path d="M 60 150 C 260 150, 700 620, 1130 690" fill="none" stroke="#999" stroke-width="1.4" stroke-dasharray="5 5"/>
+      <polygon points="1130,690 1118,684 1120,696" fill="#999"/>
+    </svg>
+
+    <!-- ② 展开态：浮窗（标题栏可拖动；— 缩回夹子；× 关闭本次会话） -->
+    <div class="agent-float" style="right:40px;bottom:40px;">
+      <div class="agent-h">
+        <img class="clip mini" src="data:image/png;base64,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" alt="燕尾夹智能体" draggable="true">
+        <span>智能体</span>
+        <span class="grip">⠿</span>
+        <span class="mini">模型：用户自配 · 仅当前案件</span>
+        <span class="sp"></span>
+        <span class="wbtn" title="缩回燕尾夹">—</span>
+        <span class="wbtn" title="关闭">×</span>
+      </div>
+      <div class="agent-msgs">
+        <div class="a-msg"><div class="bt">上下文已自动携带（只读，默认仅当前案件 <span class="ann">1</span>）</div>
+          <span class="ctxchip">民初2841</span><span class="ctxchip">执保77</span><span class="ctxchip">当事人 4</span><span class="ctxchip">文书 12</span></div>
+        <div class="a-msg user"><div class="bt">我 · 09:52</div>
+          总结案子进展，缺什么材料，这周做什么？</div>
+        <div class="a-msg"><div class="bt">工具调用（只读 · 自动放行）</div>
+          <div class="toolcall">🔧 case.timeline（民初2841＋执保77）</div>
+          <div class="toolcall">🔧 archive.checklist → 8/10　🔧 hearing.upcoming　🔧 todo.list</div></div>
+        <div class="a-msg"><div class="bt">汇报</div>
+          <b>进展</b>：一审已开庭一次，今天 10:00 第二次开庭；执保77 已查封账户。<br>
+          <b>缺材料</b>：答辩状、证据材料。<b>本周</b>：出庭、确认录音归属、09-19 福贡在线庭。</div>
+        <div class="a-msg user"><div class="bt">我 · 09:53</div>
+          把录音确认为被告一李某，再建个明天带答辩状的待办；三份判决的利息判项汇总成表。</div>
+        <div class="approve"><div class="bt">写操作需审批 <span class="ann">2</span></div>
+          ① 确认关联：录音 #2841 → 被告一 李某　② 新建待办 09-18 09:00
+          <div class="diff">link_suggestion #312  open → confirmed（李某 / 189****2211）
+todo create  due=2026-09-18 09:00</div>
+          <div style="text-align:right;margin-top:4px;"><span class="btn sm">拒绝</span> <span class="btn sm">本次允许</span> <span class="btn sm primary">批准</span> <span class="mini">☐ 同类操作始终允许</span></div></div>
+        <div class="a-msg"><div class="bt">已执行 + 产物自动入库 <span class="ann">3</span></div>
+          已确认录音归属、待办已建。汇总表已生成并存入案件文件夹：
+          <div style="border:1px solid var(--line);padding:6px 8px;margin-top:4px;font-size:11px;">📊 利息判项与诉讼费汇总.xlsx → 案件/其他材料/
+            <div style="margin-top:3px;"><span class="btn sm">打开</span> <span class="btn sm">撤销入库（回滚）</span></div></div></div>
+      </div>
+      <div class="agent-input">
+        <div class="input" style="width:100%;min-height:48px;">提问或交代工作…（@ 引用选中的文书/录音，⌘J 随时呼出）</div>
+        <div class="mini" style="margin-top:5px;">运行时为内嵌 Pi；读操作自动放行，写操作审批，删除永远禁止；会话日志仅本地留存。</div>
+      </div>
+    </div>
+
+    <!-- ③ 拖拽说明 -->
+    <div style="position:absolute;left:26px;bottom:20px;border:1.5px solid var(--line);background:#fff;padding:8px 11px;font-size:11px;width:300px;">
+      ③ 浮窗标题栏（⠿ 区域）可拖动；<b>「—」缩回燕尾夹</b>、「×」结束会话；快捷键 <b>⌘J / Ctrl+J</b> 在夹子与浮窗间切换。
+      燕尾夹是全站唯一的彩色元素，任何页面右下角都在。
+    </div>
+  </div>
+</div>
+<div class="notes"><ol>
+  <li><span class="ann">1</span><b>页面级上下文 + 数据域授权（D11）</b>：展开即自动注入当前案件/选中对象；默认仅当前案件，跨案/全库当次授权，敏感案件可禁用。</li>
+  <li><span class="ann">2</span><b>分级闸门（D10，内嵌 Pi 自定义工具）</b>：查询/读文件自动放行；建案、添加案号、确认关联、建待办/开庭、生成卷宗、推送等写/外发动作逐项审批并展示 diff，可授「工具×案件」始终允许、可撤回；删除与读密钥硬禁止。</li>
+  <li><span class="ann">3</span><b>沙箱产物自动入库、可回滚（D12）</b>：xlsx/docx 草稿按归档规则自动落位案件目录，浮窗内列出新增文件并提供一键回滚（恢复覆盖前副本/移除本次新增）；业务写操作仍走审批，自动入库只豁免文件落盘确认。</li>
+</ol></div>
+
+<!-- ================= 典型场景走查 ================= -->
+<div class="cover" style="margin-top:30px;">
+  <h2>五、典型场景操作走查（新 IA 下的逐步路径）</h2>
+  <div class="sub">每个场景给出：触发 → 步骤 → 落点；并标注现状对应路径的改善点。</div>
+
+  <div class="flow"><b>场景 A · 早上上班，应对今天的开庭</b>
+    <ol>
+      <li>打开应用默认落在 <span class="tag">工作台</span>，首屏即见「今日 10:00 官渡法院」开庭卡 + 「卷宗缺答辩状」待办。</li>
+      <li>点待办 → 进入 <span class="tag">案件工作区</span>，左列卷宗清单点「答辩状（缺）」→ 上传文件，自动归项。</li>
+      <li>在同一页「时间线」确认传票、证据均在；点「打开案件文件夹」取材料出门。</li>
+    </ol>
+    <span class="mini">现状对比：要在仪表盘看开庭 → 去文书页找材料 → 去案件抽屉查清单，三个页面来回跳且开庭数据双写。</span>
+  </div>
+
+  <div class="flow"><b>场景 B · 工作机收到法院送达短信（全自动链路）</b>
+    <ol>
+      <li>短信到达：后台监控自动解析 zxfw.court.gov.cn 链接并下载 PDF → 识别案号/传票 → 开庭入日历（现状能力，全部保留）。</li>
+      <li>桌面通知 + 工作台「新到材料」出现两行；侧边栏 <span class="tag">文书库 ②</span> 徽标提示。</li>
+      <li>点新到材料中的文书 → 直接进入 <span class="tag">案件工作区 · 时间线</span>，新文书在最顶端并标「已归档」。</li>
+      <li>若案号未识别：进入工作台待办「未识别文书」→ AI 识别或手动归案（可输新案号当场建档）。</li>
+    </ol>
+    <span class="mini">一致性：文书不管从短信自动下载还是手动上传，都落同一张表、同一个列表、同一套归类动作（T17）。</span>
+  </div>
+
+  <div class="flow"><b>场景 C · 开完庭回听录音、把通话沉淀进案卷</b>
+    <ol>
+      <li>通话结束后录音自动 finalize；工作台出现待办「3 段录音待确认」，或进入 <span class="tag">通信记录/通话录音</span> 用「待确认」筛选。</li>
+      <li>点「复核」：看覆盖徽标（双方/仅对方/无结论）→ 发起转写 → 看对话气泡。</li>
+      <li>归案下拉已按号码推荐「云0111民初2841 · 李某（被告）」→ 一键「确认并归本案」。</li>
+      <li>此后该录音出现在案件时间线（🎙 类型）与「通信」标签页；可在卷宗之外作为案情素材检索。</li>
+    </ol>
+    <span class="mini">深化点：当事人电话结构化后，号码成为第二条自动关联键，结束现状靠人工在案号下拉里找案子的体验。</span>
+  </div>
+
+  <div class="flow"><b>场景 D · 手动整理一批案卷材料（拖拽上传 → 学习归类 → 出卷宗）</b>
+    <ol>
+      <li><span class="tag">文书库</span> → 「上传文书」→ 拖入 10 个文件；待上传表里逐行确认/修正案号。</li>
+      <li>把一份文件的归档项从默认下拉改判为「证据材料」→ 系统学习文件名规则（现有 learned 规则能力）。</li>
+      <li>进入案件工作区，左列清单核对 p01–p10 齐备度 → 右上「一键生成卷宗」→ 进度对话框（现有 ArchiveDialog 范式，含页码/封面/目录 docx）。</li>
+      <li>输出仍到「案件文件夹/归档/日期/」；规则管理在文书库统一入口，不再藏在案件列表页。</li>
+    </ol>
+  </div>
+
+  <div class="flow"><b>场景 E · 换手机/重装后补救：把短信里的旧链接补下载</b>
+    <ol>
+      <li><span class="tag">文书库</span> →「批量下载工具」→ 粘贴短信文本 → 提取案号与链接 → 下载（现顶级「批量下载」页能力原样保留，降一级入口）。</li>
+      <li>也可在 <span class="tag">短信会话</span> 里对已失效链接就地发起，无需切换页面。</li>
+      <li>下载结果走同一入库管线，自动出现在文书库与案件时间线。</li>
+    </ol>
+  </div>
+
+  <div class="flow"><b>场景 F · 从一部 iPhone 备份导入历史数据</b>
+    <ol>
+      <li><span class="tag">设备与采集</span> → iPhone 区 → 选择备份目录 → 验证 → 输入备份密码 → 导入（进度事件进同页日志）。</li>
+      <li>导入产生的法院文书复用 Android 同一后处理（自动下载/案号/开庭），直接出现在既有案件中。</li>
+    </ol>
+  </div>
+
+  <div class="flow"><b>场景 G · 全局反查：一个号码/一个当事人反查全部信息（点 → 块的反向使用）</b>
+    <ol>
+      <li>顶部全局搜索（⌘K）输入号码或当事人姓名 → 结果分组：案件 / 通信 / 文书。</li>
+      <li>或在案件工作区点当事人电话 → 该号码的通话、短信、彩信、录音跨设备混排。</li>
+    </ol>
+    <span class="mini">全局搜索为规划预留位，依赖后端统一 query 契约（sms:query / call:query / documents:query，审计 T13/T17）。</span>
+  </div>
+
+  <div class="flow"><b>场景 H · 任意页面召唤智能体干活（PRD §8，M7–M9）</b>
+    <ol>
+      <li>案件页点右下<b>黄色燕尾夹</b>（或 ⌘J）→ 自动带上当前案件上下文，问：「总结进展、缺什么材料、本周待办」→ 智能体只读调用时间线/清单/开庭 → 直接汇报。</li>
+      <li>继续交代：「把 09-12 录音确认为被告一，并建明天带答辩状的待办」→ 弹出<b>变更审批卡</b>（展示 diff）→ 批准后调用原子能力执行，汇报结果。</li>
+      <li>「把三份判决的利息判项和诉讼费汇总成表」→ 文书只读复制进沙箱 → 生成 xlsx 草稿 → 预览确认后存入案件文件夹。</li>
+    </ol>
+    <span class="mini">读操作自动放行；写/外发逐项审批（可对工具×案件授始终允许）；产物文件自动入库、可一键回滚；删除与密钥读取任何模式都禁止；全部出站仅限用户配置的模型服务商，会话日志仅本地留存。</span>
+  </div>
+
+  <h3 style="margin-top:18px;">六、给后续深化「案件」模块的结构建议（本原型不展开视觉）</h3>
+  <div class="grid g3">
+    <div class="ia-new"><b>1. 当事人</b>：结构化角色+号码+（未来）律所/法官身份；号码自动关联建议；当事人维度聚合页。</div>
+    <div class="ia-new"><b>2. 行动/期限</b>：reminders 数据概念先行，开庭、举证期、上诉期、执行时效共用一套待办与提醒推送。</div>
+    <div class="ia-new"><b>3. 案情笔记</b>：案件工作区内预留用户手记（时间线中的「人工事件」），与自动采集事件同轴展示。</div>
+    <div class="ia-new"><b>4. 多案合并/分立</b>：案号归一已解决重复案；二审/执行/执保不同案号但同一事实，未来支持「关联案件」组。</div>
+    <div class="ia-new"><b>5. 卷宗模板扩展</b>：p01–p10 稳定后，清单可 DB 配置化；UI 只认 archive:checklist 出口。</div>
+    <div class="ia-new"><b>6. 全局搜索</b>：统一 query envelope 后，⌘K 搜索与各页筛选共用同一接口口径。</div>
+  </div>
+
+  <div class="principle" style="margin-top:16px;">
+    <b>与重构计划的衔接</b>：本原型不要求一次落地。建议随审计 T16 页面组件化批次逐页替换——
+    先做工作台（待办聚合）与案件工作区（时间线/当事人/清单），再把文书页合并为文书库（T17），
+    通信四页折叠为一组、设备/设置归并收尾。每一步都遵守「一个事实一个出处、一个动作一种弹窗、列表同一骨架」。
+  </div>
+</div>
+
+</div>
+</body>
+</html>
