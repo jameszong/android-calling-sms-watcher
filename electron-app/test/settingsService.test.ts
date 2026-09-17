@@ -1,0 +1,251 @@
+/**
+ * T10 settings 单一出口 —— settingsService.ts 表驱动单测。
+ * 覆盖：① resolveCourtDownloadDir（口径逐字等价）；② maskSettings/maskSecretValue
+ * （masked 格式与 callAudio 链路 maskKey 等价、白名单透传、空值/非字符串/未知键）；
+ * ③ loadVisionApiConfig（#94/#95 重复段，返回形状逐字不变）；
+ * ④ 白名单常量 ↔ App.vue 设置表单键的对应守卫（漂移即红，逼 T11d 同步复核）。
+ */
+import { describe, it, expect, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  initSettingsService,
+  resolveCourtDownloadDir,
+  defaultCourtDownloadDir,
+  maskSecretValue,
+  maskSettings,
+  readSettingsMasked,
+  loadVisionApiConfig,
+  SETTINGS_PLAIN_WHITELIST,
+} from '../src/settingsService';
+// 既有掩码实现（被逐字照搬的出处），用于等价性对照
+import { maskKey } from '../src/callAudio/mimoAsr';
+
+const USER_DATA = 'C:\\userData';
+
+function wire(opts: {
+  values?: Record<string, string | undefined>;
+  table?: Record<string, unknown>;
+  userDataDir?: () => string;
+}) {
+  initSettingsService({
+    getSetting: (key, def = '') => {
+      const v = opts.values?.[key];
+      return v === undefined ? def : v;
+    },
+    getAllSettings: () => opts.table ?? {},
+    userDataDir: opts.userDataDir ?? (() => USER_DATA),
+  });
+}
+
+beforeEach(() => wire({}));
+
+/* ---------------- ① resolveCourtDownloadDir ---------------- */
+
+describe('resolveCourtDownloadDir', () => {
+  it('设置值为空 → 默认 <userData>/court_downloads（与旧五处内联逐字同口径）', () => {
+    wire({ values: { court_download_dir: '' } });
+    expect(resolveCourtDownloadDir()).toBe(path.join(USER_DATA, 'court_downloads'));
+    expect(defaultCourtDownloadDir()).toBe(path.join(USER_DATA, 'court_downloads'));
+  });
+
+  it('键不存在（getSetting 回退默认参空串）→ 同默认目录', () => {
+    wire({ values: {} });
+    expect(resolveCourtDownloadDir()).toBe(path.join(USER_DATA, 'court_downloads'));
+  });
+
+  it('设置值非空 → 原样返回（不 trim、不改分隔符、不剥尾部反斜杠）', () => {
+    const odd = '  D:\\下载\\法院文书\\  ';
+    wire({ values: { court_download_dir: odd } });
+    expect(resolveCourtDownloadDir()).toBe(odd);
+  });
+
+  it('仅空格设置值 → 真值透传（旧实现 falsy 判断仅拦空串，不得顺手加 trim）', () => {
+    wire({ values: { court_download_dir: ' ' } });
+    expect(resolveCourtDownloadDir()).toBe(' ');
+  });
+});
+
+/* ---------------- ② 掩码 ---------------- */
+
+describe('maskSecretValue（格式逐字 = callAudio/mimoAsr.ts maskKey）', () => {
+  const samples: Array<[string | null | undefined, string]> = [
+    ['', '空串'],
+    ['   ', '仅空白'],
+    [null, 'null'],
+    [undefined, 'undefined'],
+    ['ab', '2位短键'],
+    ['abcd', '恰好4位'],
+    ['abcde', '5位'],
+    ['sk-1234567890abcdef', '长APIKey'],
+    ['https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=deadbeef', 'webhook URL'],
+  ];
+
+  it.each(samples)('与 maskKey 逐字节等价: %s', (v) => {
+    expect(maskSecretValue(v)).toBe(maskKey(v));
+  });
+
+  it('≤4 位分支钉死：3 位/4 位短 key 一律常量掩码，不得整值泄露（T10⑤ 行为锁定）', () => {
+    expect(maskSecretValue('abc')).toBe('••••');
+    expect(maskSecretValue('abcd')).toBe('••••');
+  });
+});
+
+describe('maskSettings（默认 masked + 白名单透传）', () => {
+  const TABLE: Record<string, unknown> = {
+    // 白名单键（表单回显）
+    court_download_dir: 'D:\\法院文书',
+    notification_type: 'WeCom',
+    wecom_webhook: 'https://qyapi.weixin.qq.com/x?key=abc12345',
+    ai_api_key: 'sk-abcdefghijklmnop',
+    // 敏感但不在白名单 → 必 masked
+    'ios_password_4a8c0f': 'gAAAAABj…密文',
+    'callAudio.asrApiKey': 'sk-abcdef1234',
+    'callAudio.dir': 'C:\\userData\\通话录音',
+    doc_backfill_last_run: '2026-09-10T00:00:00Z',
+    // 未知键 → 默认 masked（宁遮勿漏）
+    future_unknown_key: 'value-that-should-hide',
+    // 空值/非字符串
+    empty_secret: '',
+    null_secret: null,
+    number_secret: 1234567890,
+  };
+
+  it('白名单键原值透传，其余键一律掩码', () => {
+    const out = maskSettings(TABLE);
+    expect(out.court_download_dir).toBe('D:\\法院文书');
+    expect(out.notification_type).toBe('WeCom');
+    expect(out.wecom_webhook).toBe(TABLE.wecom_webhook);
+    expect(out.ai_api_key).toBe(TABLE.ai_api_key);
+    expect(out['ios_password_4a8c0f']).toBe(maskSecretValue(TABLE['ios_password_4a8c0f'] as string));
+    expect(out['callAudio.asrApiKey']).toBe('••••1234');
+    expect(out['callAudio.dir']).toBe('••••通话录音');
+    expect(out.future_unknown_key).toBe('••••hide');
+  });
+
+  it('callAudio asr key 的掩码与旧 toSettingsView 内联式（>4 位区间）逐字节一致', () => {
+    // 旧 toSettingsView 内联式（T10⑤ 前已删）的口径：key.trim() ? `••••${key.trim().slice(-4)}` : ''
+    const k = TABLE['callAudio.asrApiKey'] as string;
+    const oldFormat = k.trim() ? `••••${k.trim().slice(-4)}` : '';
+    expect(maskSettings(TABLE)['callAudio.asrApiKey']).toBe(oldFormat);
+  });
+
+  it('空串/null → ""；非字符串脏值 → 常量掩码 "••••"（不强转、不泄形状）', () => {
+    const out = maskSettings(TABLE);
+    expect(out.empty_secret).toBe('');
+    expect(out.null_secret).toBe('');
+    expect(out.number_secret).toBe('••••');
+  });
+
+  it('白名单键的 null 归一为空串（前端 `||` 兜底链不破）', () => {
+    const out = maskSettings({ tg_chat_id: null });
+    expect(out.tg_chat_id).toBe('');
+  });
+
+  it('不修改入参对象', () => {
+    const src = { ai_api_key: 'sk-abcdefgh', wecom_webhook: 'w' };
+    const frozen = JSON.stringify(src);
+    maskSettings(src);
+    expect(JSON.stringify(src)).toBe(frozen);
+  });
+
+  it('键集合保持完整（掩码只换值不删键）', () => {
+    expect(Object.keys(maskSettings(TABLE)).sort()).toEqual(Object.keys(TABLE).sort());
+  });
+
+  it('readSettingsMasked 走注入的 getAllSettings', () => {
+    wire({ table: TABLE });
+    expect(readSettingsMasked()['ios_password_4a8c0f']).toBe(
+      maskSecretValue(TABLE['ios_password_4a8c0f'] as string),
+    );
+    expect(readSettingsMasked().court_download_dir).toBe('D:\\法院文书');
+  });
+});
+
+/* ---------------- ③ apiConfig 组装 ---------------- */
+
+describe('loadVisionApiConfig（#94/#95 重复段收敛）', () => {
+  const VOLCANO_URL = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
+  const VOLCANO_MODEL = 'doubao-vision-pro-32k';
+
+  it('三键全缺省 → 火山默认 + 空 key，形状逐字 {apiUrl, apiKey, model}', () => {
+    wire({ values: {} });
+    const cfg = loadVisionApiConfig();
+    expect(JSON.stringify(cfg)).toBe(
+      JSON.stringify({ apiUrl: VOLCANO_URL, apiKey: '', model: VOLCANO_MODEL }),
+    );
+    expect(Object.keys(cfg)).toEqual(['apiUrl', 'apiKey', 'model']);
+  });
+
+  it('旧 DeepSeek 默认值 → 自动迁移为火山（与两个旧 handler 内联逻辑逐字一致）', () => {
+    wire({
+      values: {
+        ai_api_url: 'https://api.deepseek.com/v1/chat/completions',
+        ai_model: 'deepseek-chat',
+        ai_api_key: 'sk-user-kept',
+      },
+    });
+    expect(loadVisionApiConfig()).toEqual({ apiUrl: VOLCANO_URL, apiKey: 'sk-user-kept', model: VOLCANO_MODEL });
+  });
+
+  it('用户自配的非默认值原样透传（不得被迁移逻辑改写）', () => {
+    wire({
+      values: { ai_api_url: 'https://my.v1/chat', ai_model: 'my-vision', ai_api_key: 'k' },
+    });
+    expect(loadVisionApiConfig()).toEqual({ apiUrl: 'https://my.v1/chat', apiKey: 'k', model: 'my-vision' });
+  });
+
+  it('只迁移命中的那一项（url 已自配、model 还是旧默认）', () => {
+    wire({ values: { ai_api_url: 'https://custom/api', ai_model: 'deepseek-chat' } });
+    const cfg = loadVisionApiConfig();
+    expect(cfg.apiUrl).toBe('https://custom/api');
+    expect(cfg.model).toBe(VOLCANO_MODEL);
+  });
+});
+
+/* ---------------- ④ 白名单 ↔ 设置表单 对应守卫 ---------------- */
+
+describe('SETTINGS_PLAIN_WHITELIST 与 App.vue 设置区表单键一一对应', () => {
+  const appVue = fs.readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8');
+
+  const formKeys = [...appVue.matchAll(/v-model="settingsForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
+  const aiFormKeys = [...appVue.matchAll(/v-model="aiConfigForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
+
+  it('settingsForm 每个输入字段都在白名单（否则迁移后表单回显残缺）', () => {
+    expect(formKeys.length).toBeGreaterThan(0);
+    for (const k of new Set(formKeys)) {
+      expect(SETTINGS_PLAIN_WHITELIST).toContain(k);
+    }
+  });
+
+  it('AI 配置三键在 saveAiConfig 映射后落在白名单', () => {
+    // aiConfigForm.api_url/api_key/model 写回时映射为 ai_api_url/ai_api_key/ai_model（App.vue:2573-2575）
+    expect(aiFormKeys.sort()).toEqual(['api_key', 'api_url', 'model']);
+    expect(appVue).toMatch(/ai_api_url:\s*aiConfigForm\.api_url/);
+    expect(appVue).toMatch(/ai_api_key:\s*aiConfigForm\.api_key/);
+    expect(appVue).toMatch(/ai_model:\s*aiConfigForm\.model/);
+    for (const k of ['ai_api_url', 'ai_api_key', 'ai_model']) {
+      expect(SETTINGS_PLAIN_WHITELIST).toContain(k);
+    }
+  });
+
+  it('白名单恰好 = 表单键集合（新增键必须先补表单来源并复核敏感性）', () => {
+    const derived = new Set([...formKeys, 'ai_api_url', 'ai_api_key', 'ai_model']);
+    expect(new Set(SETTINGS_PLAIN_WHITELIST)).toEqual(derived);
+    expect(SETTINGS_PLAIN_WHITELIST.length).toBe(new Set(SETTINGS_PLAIN_WHITELIST).size);
+  });
+
+  it('敏感键不得静默进入白名单（变更需 James 终审）', () => {
+    // 现状终审清单：这四键敏感但设置表单确需回显原值供编辑
+    const sensitiveExpectedPlain = [
+      'wecom_webhook',
+      'tg_bot_token',
+      'wecom_smartsheet_webhook',
+      'ai_api_key',
+    ];
+    const actual = SETTINGS_PLAIN_WHITELIST.filter((k) =>
+      /webhook|token|api_key|password/.test(k),
+    );
+    expect(actual.sort()).toEqual(sensitiveExpectedPlain.sort());
+  });
+});

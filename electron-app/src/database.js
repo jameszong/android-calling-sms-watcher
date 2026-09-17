@@ -12,8 +12,8 @@ import { ensureCallRecordingSchema } from './db/callRecordingService';
 // （零 IO，.js 直接 import .ts，esbuild 编译）。规则口径见
 // src/deviceIdentity/writeCanonical.ts 与任务书 T5b1。
 import { withCanonical, dedupeKey, sameBusinessRow } from './deviceIdentity/writeCanonical';
-// T9a 设备别名单出处：getDeviceName 委托别名链（旧表唯一读方 = 其第三级兜底）。
-import { resolveDeviceLabel } from './deviceIdentity/deviceLabels';
+// T10 settings 单一出口：court_download_dir 解析收敛到 settingsService（零依赖模块，无循环）。
+import { resolveCourtDownloadDir } from './settingsService';
 
 // Case number pattern (案号), e.g. （2026）云2504民初1928号
 // Used to derive case_number from file paths / document names
@@ -1278,28 +1278,14 @@ function getRulesByDevice(deviceSerial) {
 }
 
 /**
- * Device name operations
- * T9a 起 device_names 旧表已退出读写主路径：
+ * Device name operations —— T10 起本文件不再直接触碰 device_names 旧表：
  *  - 读：唯一出处 deviceLabels.resolveDeviceLabel（其第三级兜底）；
  *  - 写：唯一出口 deviceRepository.setDeviceAlias（仅 iOS udid 未映射键兜底写旧表，
- *    及映射竞态 D1 降级退写）；测试用旧表写暂留本文件 setDeviceName（T10 挪 test helper）；
+ *    及映射竞态 D1 降级退写）；原测试用 setDeviceName/getDeviceName 已删，
+ *    test/ios/database.test.js 相应改走 setDeviceAlias/resolveDeviceLabel 生产函数；
  *  - getAllDeviceNames IPC 读侧改走 deviceLabels.resolveAllDeviceLabels。
  * 新代码不要再接管旧表写入。
  */
-function setDeviceName(serial, displayName) {
-  const db = getDb();
-  const stmt = db.prepare('INSERT OR REPLACE INTO device_names (serial, display_name) VALUES (?, ?)');
-  stmt.run(serial, displayName);
-  db.close();
-}
-
-function getDeviceName(serial) {
-  // T9a 读侧收敛：别名链唯一出处 = deviceLabels.resolveDeviceLabel
-  // （display_name → 型号 → 旧 device_names 三级）；旧表唯一读方是其第三级。
-  // 本函数仅剩一行委托（消费方：test/ios/database.test.js 的 udid 独立性断言，
-  // 未映射键走三级兜底，结果与旧实现等价）；新代码请直接调 resolveDeviceLabel。
-  return resolveDeviceLabel(serial);
-}
 
 /**
  * iOS device registration operations.
@@ -1549,7 +1535,8 @@ function getCourtDocumentsCount() {
  *   2. Fall back to a global fuzzy match by basename (existing behaviour).
  */
 function verifyAndRepairCourtDocumentPaths() {
-  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  // T10：目录解析收敛到 settingsService（口径逐字不变）
+  const downloadDir = resolveCourtDownloadDir();
   const db = getDb();
   const docs = db.prepare('SELECT * FROM court_documents').all();
   const repaired = [];
@@ -2079,8 +2066,6 @@ export {
   deleteRule,
   getRules,
   getRulesByDevice,
-  setDeviceName,
-  getDeviceName,
   getIosDevices,
   getIosDevice,
   upsertIosDevice,

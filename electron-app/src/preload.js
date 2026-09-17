@@ -59,6 +59,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Settings
   saveSettings: (settings) => ipcRenderer.invoke('saveSettings', settings),
+  // T10：masked 设置快照（白名单键保留原值；其余键 ••••+后4位）
+  settingsGet: () => ipcRenderer.invoke('settings:get'),
   addRule: (rule) => ipcRenderer.invoke('addRule', rule),
   updateRule: (id, rule) => ipcRenderer.invoke('updateRule', id, rule),
   deleteRule: (id) => ipcRenderer.invoke('deleteRule', id),

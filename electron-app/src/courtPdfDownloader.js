@@ -469,12 +469,12 @@ export {
 export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtDocsArrived) {
   const { getSetting, addCourtDocument } = await import('./database.js');
   const { sendWecomWebhook, sendTelegramDocument } = await import('./pusher.js');
-  const { app } = await import('electron');
+  // T10：下载目录解析收敛到 settingsService（口径不变：设置值或 <userData>/court_downloads）
+  const { resolveCourtDownloadDir } = await import('./settingsService');
 
   const enabled = getSetting('court_enabled', 'false');
   if (enabled !== 'true') return;
-  const downloadDir = getSetting('court_download_dir', '') ||
-    path.join(app.getPath('userData'), 'court_downloads');
+  const downloadDir = resolveCourtDownloadDir();
   const caseNumber = extractCaseNumber(smsContent);
   if (caseNumber) console.log(`[${deviceId}] Case number detected: ${caseNumber}`);
   console.log(`[${deviceId}] Checking for court PDF links in SMS #${smsId}...`);

@@ -12,6 +12,8 @@
 import fs from 'node:fs';
 import { openDb, type DB } from './connection';
 import { resolveDeviceLabel } from '../deviceIdentity/deviceLabels';
+// T10⑤：掩码口径单一出处（settingsService.maskSecretValue，零依赖纯函数，无循环）。
+import { maskSecretValue } from '../settingsService';
 import {
   CALL_RECORDINGS_ADD_COLUMNS,
   CREATE_CALL_RECORDINGS_INDEXES,
@@ -1065,6 +1067,9 @@ export function writeCallAudioSettings(patch: Partial<CallAudioSettings>): Parti
 /**
  * 对外回显视图：**明文 key 不得穿过 IPC**，只回后 4 位与“是否已配”。
  * 这是架构宪法第 4 条（密钥只来自设置）在展示层的延伸约束。
+ * T10⑤：掩码计算改调 settingsService.maskSecretValue（唯一口径）。
+ * 行为变化（有意，安全修复）：≤4 位的 key 原实现会「••••+整值」明文回显，
+ * 现收敛为常量 '••••'；>4 位区间逐字节不变（test/settingsService.test.ts 有等价断言）。
  */
 export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettingsView {
   const cfg = applySettingsDefaults(s);
@@ -1087,7 +1092,7 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
     warnOnConflict: cfg.warnOnConflict,
     pauseMirrorHint: cfg.pauseMirrorHint,
     uplinkMode: cfg.uplinkMode,
-    asrApiKeyMasked: key ? `••••${key.slice(-4)}` : '',
+    asrApiKeyMasked: maskSecretValue(key),
     asrKeyConfigured: key.length > 0,
   };
 }

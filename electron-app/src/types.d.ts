@@ -39,7 +39,15 @@ interface ElectronAPI {
   getMms: (limit?: number, offset?: number) => Promise<any[]>;
   getMmsCount: () => Promise<number>;
   getMmsAttachments: (mmsId: number) => Promise<any[]>;
+  /** ⚠ 旧通道（返回全表原始 KV 含密钥）：T12 统一标 @deprecated，新代码用 settingsGet */
   getSettings: () => Promise<Record<string, string>>;
+  /**
+   * T10 新通道（domain:action + envelope）：masked 设置快照。
+   * 非白名单键一律掩码（`••••`+后4位，格式同 callAudio 链路 maskKey）；
+   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 11 键，定义与逐键来源见
+   * src/settingsService.ts）保留原值。失败时 ok=false + error，settings 为 {}。
+   */
+  settingsGet: () => Promise<{ ok: boolean; settings: Record<string, string>; error?: string }>;
   getRules: () => Promise<any[]>;
   saveSettings: (settings: Record<string, string>) => Promise<void>;
   addRule: (rule: any) => Promise<{ success: boolean; id: number }>;

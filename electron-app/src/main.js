@@ -40,6 +40,9 @@ import * as deviceRepository from './deviceIdentity/deviceRepository';
 // T11-D：推送/toast 展示文本的别名单一出处（null ⇒ 调用方退 serial）。
 // T9a：getAllDeviceNames IPC 读侧收敛到 resolveAllDeviceLabels（同模块同链条）。
 import { resolveDeviceLabel, resolveAllDeviceLabels } from './deviceIdentity/deviceLabels';
+// T10 settings 单一出口：court_download_dir 解析 / settings:get masked 快照 / 视觉模型
+// apiConfig 组装。实现在 settingsService.ts；本文件只做一次性 DI 接线（同 quitCleanup 口径）。
+import { initSettingsService, resolveCourtDownloadDir, loadVisionApiConfig, readSettingsMasked } from './settingsService';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
@@ -58,6 +61,14 @@ const callAudioHost = {
   deviceName: (serial) => resolveDeviceLabel(serial),
   ownNumber: (serial) => getDevicePhoneNumber(serial),
 };
+
+// T10：settingsService 接线（纯转发，不含逻辑）。各消费函数在调用期才取值，
+// 早于 app.whenReady 也安全；getSetting/getAllSettings 的实现仍在 database.js。
+initSettingsService({
+  getSetting,
+  getAllSettings,
+  userDataDir: () => app.getPath('userData'),
+});
 
 // CRITICAL: Set App User Model ID for Windows notifications
 // Without this, Windows won't know which app the notification belongs to
@@ -811,8 +822,22 @@ monitorManager.on('deviceError', (serial, error) => {
 });
 
 // IPC Handlers for database operations
+// ⚠ 旧通道：返回全表原始 KV（含密钥）。T12 统一标 @deprecated 并迁往 settings:get；
+// 本卡按任务书原样保留（渲染层设置页仍消费）。
 ipcMain.handle('getSettings', async () => {
   return getAllSettings();
+});
+
+// T10 新通道（domain:action + envelope）：masked 设置快照。
+// 默认全部键掩码（••••+后4位，格式同 callAudio 链路），仅 SETTINGS_PLAIN_WHITELIST
+// （设置表单需回显原值的键，出处注释见 settingsService.ts）保持原值。
+// 掩码口径唯一实现 = settingsService.readSettingsMasked，本注册点零逻辑。
+ipcMain.handle('settings:get', async () => {
+  try {
+    return { ok: true, settings: readSettingsMasked() };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e), settings: {} };
+  }
 });
 
 ipcMain.handle('saveSettings', async (_event, settings) => {
@@ -975,7 +1000,7 @@ ipcMain.handle('repairMissingCourtDocuments', async (event) => {
   }
   const { extractCourtUrls, extractCaseNumber, checkAndProcessCourtLinks } = downloader;
 
-  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const downloadDir = resolveCourtDownloadDir();
   const missing = getMissingCourtDocuments();
 
   if (missing.length === 0) {
@@ -1255,49 +1280,16 @@ ipcMain.handle('refreshLegalDocumentCaseNumber', async (_event, id) => {
 // IPC: AI PDF extraction for court hearings
 ipcMain.handle('extractHearingFromPdf', async (_event, pdfPath) => {
   const { extractHearingFromPdf } = await import('./aiPdf');
-
-  // Migrate old DeepSeek defaults to Volcano Engine
-  const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
-  const OLD_DEEPSEEK_MODEL = 'deepseek-chat';
-  const NEW_VOLCANO_URL = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
-  const NEW_VOLCANO_MODEL = 'doubao-vision-pro-32k';
-
-  let apiUrl = getSetting('ai_api_url', NEW_VOLCANO_URL);
-  let model = getSetting('ai_model', NEW_VOLCANO_MODEL);
-
-  // Auto-migrate old defaults
-  if (apiUrl === OLD_DEEPSEEK_URL) apiUrl = NEW_VOLCANO_URL;
-  if (model === OLD_DEEPSEEK_MODEL) model = NEW_VOLCANO_MODEL;
-
-  const apiConfig = {
-    apiUrl,
-    apiKey: getSetting('ai_api_key', ''),
-    model,
-  };
-  return await extractHearingFromPdf(pdfPath, apiConfig);
+  // T10：apiConfig 组装（含 DeepSeek→Volcano 自动迁移）收敛到 settingsService，
+  // 与 autoArchiveCourtDocument 共用同一实现；返回形状逐字不变。
+  return await extractHearingFromPdf(pdfPath, loadVisionApiConfig());
 });
 
 // IPC: Auto-archive an unassigned court document by OCR'ing its case number with LLM
 ipcMain.handle('autoArchiveCourtDocument', async (_event, docId, pdfPath) => {
   const { extractCaseNumberFromPdf } = await import('./aiPdf');
-
-  const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
-  const OLD_DEEPSEEK_MODEL = 'deepseek-chat';
-  const NEW_VOLCANO_URL = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
-  const NEW_VOLCANO_MODEL = 'doubao-vision-pro-32k';
-
-  let apiUrl = getSetting('ai_api_url', NEW_VOLCANO_URL);
-  let model = getSetting('ai_model', NEW_VOLCANO_MODEL);
-  if (apiUrl === OLD_DEEPSEEK_URL) apiUrl = NEW_VOLCANO_URL;
-  if (model === OLD_DEEPSEEK_MODEL) model = NEW_VOLCANO_MODEL;
-
-  const apiConfig = {
-    apiUrl,
-    apiKey: getSetting('ai_api_key', ''),
-    model,
-  };
-
-  const result = await extractCaseNumberFromPdf(pdfPath, apiConfig);
+  // T10：与 extractHearingFromPdf 共用 settingsService 的 apiConfig 组装（重复段归一）。
+  const result = await extractCaseNumberFromPdf(pdfPath, loadVisionApiConfig());
   if (result.success && result.caseNumber) {
     updateCourtDocumentCaseNumber(docId, result.caseNumber);
     return { success: true, caseNumber: result.caseNumber };
@@ -1307,7 +1299,7 @@ ipcMain.handle('autoArchiveCourtDocument', async (_event, docId, pdfPath) => {
 
 ipcMain.handle('openCourtDownloadDir', async () => {
   const { dialog } = require('electron');
-  const currentDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const currentDir = resolveCourtDownloadDir();
   const result = await dialog.showOpenDialog({
     properties: ['openDirectory', 'createDirectory'],
     defaultPath: currentDir,
@@ -1353,7 +1345,7 @@ ipcMain.handle('openFolderPath', async (_event, dirPath) => {
 
 ipcMain.handle('testCourtDownload', async (_event, url) => {
   const { checkAndProcessCourtLinks, findSubpoenaFiles } = await import('./courtPdfDownloader.js');
-  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const downloadDir = resolveCourtDownloadDir();
   try {
     const files = await checkAndProcessCourtLinks(url, downloadDir);
     // Save to DB with sms_id = 0 (test/manual download)
@@ -1386,7 +1378,7 @@ ipcMain.handle('testCourtDownload', async (_event, url) => {
 // IPC: Batch download court PDFs from pasted SMS content
 ipcMain.handle('batchDownloadCourtPdfs', async (_event, textContent) => {
   const { extractCourtUrls, extractCaseNumber, splitIntoSmsMessages, processCourtLink, findSubpoenaFiles } = await import('./courtPdfDownloader.js');
-  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const downloadDir = resolveCourtDownloadDir();
 
   if (!textContent || !textContent.trim()) {
     return { success: false, message: '请输入短信内容' };
@@ -1635,10 +1627,7 @@ function archiveFailure(error) {
 ipcMain.handle('archive:build', async (_e, opts = {}) => {
   const { buildArchive } = await import('./archive/archiveBuilder');
   if (!opts.caseNumber) return archiveFailure('缺少案号');
-  const outRoot =
-    opts.outRoot ||
-    getSetting('court_download_dir', '') ||
-    path.join(app.getPath('userData'), 'court_downloads');
+  const outRoot = opts.outRoot || resolveCourtDownloadDir();
   try {
     return await buildArchive({
       caseNumber: opts.caseNumber,

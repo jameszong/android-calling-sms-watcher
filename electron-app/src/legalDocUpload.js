@@ -19,13 +19,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { app } from 'electron';
 import { extractCaseNumber, isSubpoenaFile } from './courtPdfDownloader.js';
+import { resolveCourtDownloadDir } from './settingsService';
 import { sanitizePathSegment } from './pathUtil';
 import { normalizeCaseNumber } from './db/caseService';
 import { shouldSkipImport } from './classifier/rules';
 import {
-  getSetting,
   addCourtDocument,
   updateCourtDocument,
   getCourtDocument,
@@ -48,10 +47,11 @@ const ALLOWED_EXTENSIONS = new Set([
 
 /**
  * Resolve the active court-document download directory.
- * Falls back to `<userData>/court_downloads` when no setting is stored.
+ * T10：一行转发 settingsService.resolveCourtDownloadDir（单一出口；
+ * 无设置时回退 `<userData>/court_downloads` 的口径也收敛到那边）。
  */
 function getDownloadDir() {
-  return getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  return resolveCourtDownloadDir();
 }
 
 /**

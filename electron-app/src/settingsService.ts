@@ -1,0 +1,183 @@
+/**
+ * settingsService.ts — settings 单一出口（T10，审计 §0.4/§2.3#14、§3.2 T10 卡）。
+ *
+ * 收口的三件事：
+ *  1. `resolveCourtDownloadDir()` —— 法院文书下载目录的读取 + 默认值计算，
+ *     替换原先散在 main.js×5 / database.js×1 / courtPdfDownloader.js×1 /
+ *     legalDocUpload.js×1 的同构内联（口径逐字合并，无分歧：全部为
+ *     getSetting 读 court_download_dir，空则 `path.join(userData, 'court_downloads')`）。
+ *  2. `maskSettings()` / `readSettingsMasked()` —— `settings:get` 新通道的 masked 快照；
+ *     掩码格式与 callAudio 链路既有实现（callAudio/mimoAsr.ts:190 `maskKey`）逐字一致。
+ *  3. `loadVisionApiConfig()` —— #94 extractHearingFromPdf / #95 autoArchiveCourtDocument
+ *     两个 handler 各自的 DeepSeek→Volcano 迁移 + apiConfig 组装重复段。
+ *
+ * 依赖注入（同 quitCleanup/syncStartFlow 既有口径，main.js 启动时接线一次）：
+ * 本模块**不 import database.js / electron**——
+ *  - `database.js` 顶层即执行 `app.getPath`，任何 .ts 反向 import 它都会把 electron
+ *    拖进 vitest（callRecordingService.ts:1006 注释记录了同一决策理由：防循环依赖）；
+ *  - 纯函数（maskSettings / resolveCourtDownloadDir 的读值段）因此可直接表驱动单测。
+ */
+import path from 'node:path';
+
+/** 与 database.js getSetting 同签名的读单键函数 */
+type SettingReader = (key: string, defaultValue?: string) => string;
+/** 与 database.js getAllSettings 同签名的全表读函数 */
+type SettingTableReader = () => Record<string, unknown>;
+
+const NOT_INITIALIZED =
+  'settingsService 未初始化：main.js 需在模块顶层调用 initSettingsService 接线（T10）';
+
+let getSetting: SettingReader = () => {
+  throw new Error(NOT_INITIALIZED);
+};
+let getAllSettings: SettingTableReader = () => {
+  throw new Error(NOT_INITIALIZED);
+};
+let userDataDir: () => string = () => {
+  throw new Error(NOT_INITIALIZED);
+};
+
+export interface SettingsServiceDeps {
+  getSetting: SettingReader;
+  getAllSettings: SettingTableReader;
+  /** electron `app.getPath('userData')` 的注入位（测试给临时目录） */
+  userDataDir: () => string;
+}
+
+/** 启动接线（main.js 模块顶层调用一次；各函数在调用期才取实现，无时序陷阱） */
+export function initSettingsService(deps: SettingsServiceDeps): void {
+  getSetting = deps.getSetting;
+  getAllSettings = deps.getAllSettings;
+  userDataDir = deps.userDataDir;
+}
+
+/* ===================== ① 法院文书下载目录 ===================== */
+
+/** 默认下载目录：`<userData>/court_downloads`（与旧内联五处逐字同口径） */
+export function defaultCourtDownloadDir(): string {
+  return path.join(userDataDir(), 'court_downloads');
+}
+
+/**
+ * 当前生效的法院文书下载目录。空设置值 = 回退默认目录；不做 trim、不改分隔符——
+ * 与旧内联 `getSetting(...) || path.join(...)` 的语义逐字一致（行为字节等价）。
+ */
+export function resolveCourtDownloadDir(): string {
+  return getSetting('court_download_dir', '') || defaultCourtDownloadDir();
+}
+
+/* ===================== ② masked 快照（settings:get 通道） ===================== */
+
+/**
+ * 掩码格式**逐字照搬** callAudio 链路既有实现（src/callAudio/mimoAsr.ts:190 maskKey）：
+ * 空 → `''`；≤4 位 → `'••••'`（整值已被点数覆盖，不泄露原文）；其余 → `'••••' + 后4位`。
+ * T10⑤ 起 db/callRecordingService.ts 的 toSettingsView 已改调本函数，
+ * 原内联版缺 ≤4 位分支的口径分歧（短 key 明文回显）已消除。
+ */
+export function maskSecretValue(value: string | null | undefined): string {
+  const k = (value || '').trim();
+  if (!k) return '';
+  if (k.length <= 4) return '••••';
+  return `••••${k.slice(-4)}`;
+}
+
+/**
+ * `settings:get` 的白名单：**设置页输入框需要回显原值供用户编辑**的键（James 口径）。
+ * 逐键来源（审计行号为 App.vue 现状取证，T11d 表单迁移时必须同步复核本表）：
+ *  - 推送/通知设置区表单 `settingsForm`（声明 App.vue:1747；saveAllSettings App.vue:2565 整包写回）：
+ *      local_notification_enabled（v-model App.vue:917）
+ *      notification_type（v-model App.vue:928）
+ *      wecom_webhook（v-model App.vue:937）⚠敏感
+ *      tg_bot_token（v-model App.vue:947）⚠敏感
+ *      tg_chat_id（v-model App.vue:950）（Telegram chat id，标识符而非凭据，低风险随组保留）
+ *      court_enabled（v-model App.vue:964）
+ *      court_download_dir（v-model App.vue:968）
+ *      wecom_smartsheet_webhook（v-model App.vue:1032）⚠敏感
+ *  - AI 配置区 `aiConfigForm`（声明 App.vue:1748；saveAiConfig App.vue:2573-2575 写
+ *      ai_api_url/ai_api_key/ai_model 三键）：
+ *      ai_api_url / ai_api_key ⚠敏感 / ai_model
+ *
+ * **不在**白名单的已知敏感键（保持 masked）：
+ *  - `ios_password_*`（前缀）——回显走专用通道 ios:getStoredPassword（safeStorage 解密，
+ *    main.js:1502），不经 settings:get；
+ *  - `callAudio.asrApiKey` 等 `callAudio.*` ——录音设置页只消费 callAudio:getSettings 的
+ *    masked 视图（toSettingsView），本卡不动、不进白名单。
+ * 标 ⚠敏感 的四键属「敏感但表单确需回显」，已按 James 口径入白名单，报告中单列待终审。
+ */
+export const SETTINGS_PLAIN_WHITELIST: readonly string[] = [
+  'local_notification_enabled',
+  'notification_type',
+  'wecom_webhook',
+  'tg_bot_token',
+  'tg_chat_id',
+  'court_enabled',
+  'court_download_dir',
+  'wecom_smartsheet_webhook',
+  'ai_api_url',
+  'ai_api_key',
+  'ai_model',
+];
+
+/**
+ * 纯函数：对全表 KV 产出 masked 快照。**默认 masked**——白名单外的键值一律掩码；
+ * 未知键同样掩码（宁遮勿漏）。白名单键原值透传（null/undefined 归一为 ''）。
+ * 非白名单的非字符串值（脏数据/数字）→ 统一 `'••••'`：不 String() 强转，避免从
+ * 长度/形状侧信道泄露，也不产出 '[object Object]' 这类假原值。
+ */
+export function maskSettings(
+  kvs: Record<string, unknown>,
+  whitelist: readonly string[] = SETTINGS_PLAIN_WHITELIST,
+): Record<string, string> {
+  const plain = new Set(whitelist);
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(kvs)) {
+    if (plain.has(key)) {
+      out[key] = value == null ? '' : String(value);
+      continue;
+    }
+    if (value == null || value === '') out[key] = '';
+    else if (typeof value !== 'string') out[key] = '••••';
+    else out[key] = maskSecretValue(value);
+  }
+  return out;
+}
+
+/** settings:get 的数据段：读全表 → masked 快照（IO 都在注入的实现里，本函数零逻辑） */
+export function readSettingsMasked(): Record<string, string> {
+  return maskSettings(getAllSettings());
+}
+
+/* ===================== ③ 视觉模型 apiConfig 组装 ===================== */
+
+// 旧 DeepSeek 默认值 → 火山引擎（与 main.js 原两 handler 内联的迁移常量逐字一致）
+const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
+const OLD_DEEPSEEK_MODEL = 'deepseek-chat';
+const NEW_VOLCANO_URL = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
+const NEW_VOLCANO_MODEL = 'doubao-vision-pro-32k';
+
+/** aiPdf.ts callVisionAPI 消费的配置形状（键序 apiUrl→apiKey→model 与原对象字面量一致） */
+export interface VisionApiConfig {
+  apiUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+/**
+ * #94 / #95 两 handler 的重复段收敛（返回形状逐字不变）：
+ * 读 ai_api_url / ai_model / ai_api_key 三键，并把「仍是旧 DeepSeek 默认值」的
+ * 存量配置自动迁移为火山引擎默认值。
+ */
+export function loadVisionApiConfig(): VisionApiConfig {
+  let apiUrl = getSetting('ai_api_url', NEW_VOLCANO_URL);
+  let model = getSetting('ai_model', NEW_VOLCANO_MODEL);
+
+  // Auto-migrate old defaults
+  if (apiUrl === OLD_DEEPSEEK_URL) apiUrl = NEW_VOLCANO_URL;
+  if (model === OLD_DEEPSEEK_MODEL) model = NEW_VOLCANO_MODEL;
+
+  return {
+    apiUrl,
+    apiKey: getSetting('ai_api_key', ''),
+    model,
+  };
+}

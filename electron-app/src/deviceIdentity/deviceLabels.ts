@@ -61,8 +61,8 @@ export function resolveDeviceLabel(serialOrCanonicalId: string, dbPath?: string)
       const label = displayNameFromRow(row);
       if (label) return label;
     }
-    // 旧 device_names 表兜底（T9a 起 database.js getDeviceName 已委托本函数，
-    // 旧表唯一读方就是这里；键为原入参本身：旧命名写在 serial/udid 形态的键下。
+    // 旧 device_names 表兜底（T10 起 database.js getDeviceName 已删除，
+    // 本函数是旧表唯一读方；键为原入参本身：旧命名写在 serial/udid 形态的键下。
     // udid 兜底写路径仍在（deviceRepository.setDeviceAlias），本读侧兜底必须保留；
     // 待 ios: canonical 族引入、udid 停写旧表后移除）
     const db = openDb(dbPath);
