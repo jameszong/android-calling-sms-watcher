@@ -1267,44 +1267,10 @@ ipcMain.handle('refreshLegalDocumentCaseNumber', async (_event, id) => {
   return refreshCourtDocumentCaseNumber(id);
 });
 
-ipcMain.handle('getLegalDocumentGroups', async (_event, limit = 500) => {
-  const { getCourtDocumentGroupsBySource } = await import('./database.js');
-  return getCourtDocumentGroupsBySource('manual_upload', limit);
-});
-
-ipcMain.handle('getLegalDocumentsByCaseNumber', async (_event, caseNumber, limit = 200) => {
-  // The existing getCourtDocumentsByCaseNumber operates on all rows, so we
-  // post-filter to keep the manual-upload view focused.
-  const { getCourtDocumentsByCaseNumber, getCourtDocumentsBySource } = await import('./database.js');
-  const [byCase, allUploads] = await Promise.all([
-    Promise.resolve(getCourtDocumentsByCaseNumber(caseNumber, limit * 2)),
-    Promise.resolve(getCourtDocumentsBySource('manual_upload', 5000)),
-  ]);
-  const ids = new Set(allUploads.map(d => d.id));
-  return byCase.filter(d => ids.has(d.id)).slice(0, limit);
-});
-
-ipcMain.handle('searchLegalDocuments', async (_event, keyword, limit = 500) => {
-  const { getCourtDocumentsBySource } = await import('./database.js');
-  const docs = getCourtDocumentsBySource('manual_upload', 5000);
-  if (!keyword || !keyword.trim()) return docs.slice(0, limit);
-  const k = String(keyword).toLowerCase();
-  return docs.filter(d =>
-    (d.case_number && d.case_number.toLowerCase().includes(k)) ||
-    (d.document_name && d.document_name.toLowerCase().includes(k)) ||
-    (d.file_path && d.file_path.toLowerCase().includes(k))
-  ).slice(0, limit);
-});
-
-ipcMain.handle('getLegalDocumentDownloadDir', async () => {
-  const { getDownloadDir } = await import('./legalDocUpload.js');
-  return getDownloadDir();
-});
-
-ipcMain.handle('getLegalDocumentsCount', async () => {
-  const { getCourtDocumentsCountBySource } = await import('./database.js');
-  return getCourtDocumentsCountBySource('manual_upload');
-});
+// T8（2026-09-17）：getLegalDocument* 读族五通道（Groups/ByCaseNumber/search/DownloadDir/Count）
+// 渲染层零调用，已随 preload 桥一并摘除；database.js 的 *BySource 查询函数保留
+// （legalDocUpload.js 仍用 getCourtDocumentsBySource / getCourtDocumentGroupsBySource；
+//  getCourtDocumentsCountBySource 本卡后仅剩 database.js 导出，留待后续卡收编）。
 
 // IPC: AI PDF extraction for court hearings
 ipcMain.handle('extractHearingFromPdf', async (_event, pdfPath) => {

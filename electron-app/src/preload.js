@@ -39,7 +39,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getMonitoredDevices: () => ipcRenderer.invoke('getMonitoredDevices'),
   // T5b2：按物理设备查监控态 [{canonicalId, available}]
   getMonitoredPhysicalDevices: () => ipcRenderer.invoke('getMonitoredPhysicalDevices'),
-  isMonitoring: (serial) => ipcRenderer.invoke('isMonitoring', serial),
 
   // Data queries
   getCalls: (limit, offset) => ipcRenderer.invoke('getCalls', limit, offset),
@@ -66,7 +65,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Device names
   setDeviceName: (serial, displayName) => ipcRenderer.invoke('setDeviceName', serial, displayName),
-  getDeviceName: (serial) => ipcRenderer.invoke('getDeviceName', serial),
   getAllDeviceNames: () => ipcRenderer.invoke('getAllDeviceNames'),
 
   // iOS (iPhone) backup import
@@ -81,7 +79,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   iosRemoveDevice: (udid) => ipcRenderer.invoke('ios:removeDevice', udid),
 
   // Push notifications
-  testPush: () => ipcRenderer.invoke('testPush'),
   testLocalNotification: () => ipcRenderer.invoke('testLocalNotification'),
   getNtpTime: () => ipcRenderer.invoke('getNtpTime'),
   testWecomWebhook: (url) => ipcRenderer.invoke('testWecomWebhook', url),
@@ -138,11 +135,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   deleteLegalDocument: (id, removeFile) => ipcRenderer.invoke('deleteLegalDocument', id, removeFile),
   updateLegalDocument: (id, fields) => ipcRenderer.invoke('updateLegalDocument', id, fields),
   refreshLegalDocumentCaseNumber: (id) => ipcRenderer.invoke('refreshLegalDocumentCaseNumber', id),
-  getLegalDocumentGroups: (limit) => ipcRenderer.invoke('getLegalDocumentGroups', limit),
-  getLegalDocumentsByCaseNumber: (caseNumber, limit) => ipcRenderer.invoke('getLegalDocumentsByCaseNumber', caseNumber, limit),
-  searchLegalDocuments: (keyword, limit) => ipcRenderer.invoke('searchLegalDocuments', keyword, limit),
-  getLegalDocumentDownloadDir: () => ipcRenderer.invoke('getLegalDocumentDownloadDir'),
-  getLegalDocumentsCount: () => ipcRenderer.invoke('getLegalDocumentsCount'),
 
   // Event listeners
   onCallStateChanged: (callback) => {
@@ -177,15 +169,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   onSyncError: (callback) => {
     ipcRenderer.on('sync-error', (_event, data) => callback(data));
-  },
-  onNewCall: (callback) => {
-    ipcRenderer.on('new-call', (_event, data) => callback(data));
-  },
-  onNewSms: (callback) => {
-    ipcRenderer.on('new-sms', (_event, data) => callback(data));
-  },
-  onDeviceChange: (callback) => {
-    ipcRenderer.on('device-change', (_event, devices) => callback(devices));
   },
   onSubpoenaDownloaded: (callback) => {
     ipcRenderer.on('subpoena-downloaded', (_event, data) => callback(data));

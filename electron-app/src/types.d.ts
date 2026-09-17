@@ -32,7 +32,6 @@ interface ElectronAPI {
   getMonitoredDevices: () => Promise<string[]>;
   /** T5b2：物理设备监控态（available=false = 无通道保活中） */
   getMonitoredPhysicalDevices: () => Promise<Array<{ canonicalId: string; available: boolean }>>;
-  isMonitoring: (serial: string) => Promise<boolean>;
   getCalls: (limit?: number, offset?: number) => Promise<any[]>;
   getCallsCount: () => Promise<number>;
   getSms: (limit?: number, offset?: number) => Promise<any[]>;
@@ -47,15 +46,11 @@ interface ElectronAPI {
   updateRule: (id: number, rule: any) => Promise<{ success: boolean }>;
   deleteRule: (id: number) => Promise<{ success: boolean }>;
   setDeviceName: (serial: string, displayName: string) => Promise<{ success: boolean }>;
-  getDeviceName: (serial: string) => Promise<string | null>;
   getAllDeviceNames: () => Promise<Record<string, string>>;
   onCallStateChanged: (callback: (data: { state: number; serial: string }) => void) => void;
   onSmsArrived: (callback: (data: { serial: string }) => void) => void;
   onMmsArrived: (callback: (data: { serial: string; data: any }) => void) => void;
   onDeviceError: (callback: (data: { serial: string; error: string }) => void) => void;
-  onNewCall: (callback: (data: any) => void) => void;
-  onNewSms: (callback: (data: any) => void) => void;
-  onDeviceChange: (callback: (devices: Record<string, string>) => void) => void;
   onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => () => void;
   onWindowShown: (callback: () => void) => void;
   /**
@@ -147,11 +142,6 @@ interface ElectronAPI {
   deleteLegalDocument: (id: number, removeFile?: boolean) => Promise<{ id: number; file_path: string | null; removed_file: boolean } | null>;
   updateLegalDocument: (id: number, fields: { document_name?: string; case_number?: string | null; status?: string }) => Promise<{ success: boolean }>;
   refreshLegalDocumentCaseNumber: (id: number) => Promise<{ id: number; case_number: string | null; changed: boolean } | null>;
-  getLegalDocumentGroups: (limit?: number) => Promise<Array<{ case_number: string; count: number; last_download: string }>>;
-  getLegalDocumentsByCaseNumber: (caseNumber: string, limit?: number) => Promise<any[]>;
-  searchLegalDocuments: (keyword: string, limit?: number) => Promise<any[]>;
-  getLegalDocumentDownloadDir: () => Promise<string>;
-  getLegalDocumentsCount: () => Promise<number>;
   onLegalDocsUploaded: (callback: (data: { uploaded: LegalDocRecord[]; subpoenas: LegalDocRecord[] }) => void) => () => void;
 }
 

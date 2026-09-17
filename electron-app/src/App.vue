@@ -1431,7 +1431,6 @@ const phoneNumber = ref('')
 const monitoredDevices = reactive(new Set())
 const events = ref([])
 const calls = ref([])
-const smsList = ref([])
 const smsGroups = ref([])
 const smsGroupsTotal = ref(0)
 const smsGroupsPage = ref(1)
@@ -1448,8 +1447,6 @@ const rules = ref([])
 const PAGE_SIZE = 20
 const callsPage = ref(1)
 const callsTotal = ref(0)
-const smsPage = ref(1)
-const smsTotal = ref(0)
 const mmsPage = ref(1)
 const mmsTotal = ref(0)
 const showAttachmentDialog = ref(false)
@@ -2006,19 +2003,6 @@ const loadCalls = async () => {
   } catch (e) { console.error(e) }
 }
 const loadCallsPage = (page) => { callsPage.value = page; loadCalls() }
-
-const loadSms = async () => {
-  try {
-    const offset = (smsPage.value - 1) * PAGE_SIZE
-    smsList.value = await window.electronAPI.getSms(PAGE_SIZE, offset)
-    smsTotal.value = await window.electronAPI.getSmsCount()
-    const smsIds = smsList.value.map(s => s.id).filter(Boolean)
-    if (smsIds.length > 0) {
-      courtDocCounts.value = await window.electronAPI.getCourtDocCountsBySms(smsIds)
-    }
-  } catch (e) { console.error(e) }
-}
-const loadSmsPage = (page) => { smsPage.value = page; loadSms() }
 
 const loadSmsGroups = async () => {
   try {
