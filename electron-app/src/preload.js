@@ -244,6 +244,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   courtSave: (input) => ipcRenderer.invoke('court:save', input),
   courtAliasAdd: (input) => ipcRenderer.invoke('court:aliasAdd', input),
 
+  // M4 工作台待办中心（五切片②a）：待办流（派生+手动）/ 手动 CRUD / 忽略延后 / 建议采纳忽略
+  todoList: (opts) => ipcRenderer.invoke('todo:list', opts),
+  todoManualAdd: (input) => ipcRenderer.invoke('todo:manualAdd', input),
+  todoManualUpdate: (input) => ipcRenderer.invoke('todo:manualUpdate', input),
+  todoManualDelete: (input) => ipcRenderer.invoke('todo:manualDelete', input),
+  todoSetStatus: (input) => ipcRenderer.invoke('todo:setStatus', input),
+  linkAccept: (input) => ipcRenderer.invoke('link:accept', input),
+  linkDismiss: (input) => ipcRenderer.invoke('link:dismiss', input),
+  documentsSuggestions: (input) => ipcRenderer.invoke('documents:suggestions', input),
+
   // 文书分类与学习规则
   docClassifyAll: () => ipcRenderer.invoke('doc:classifyAll'),
   docReclassify: (docId, itemCode) => ipcRenderer.invoke('doc:reclassify', docId, itemCode),

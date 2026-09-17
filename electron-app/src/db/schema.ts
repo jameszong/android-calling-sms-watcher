@@ -421,6 +421,38 @@ export const DOMAIN_M2_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_court_hearings_cn ON court_hearings(case_number_id)`,
 ];
 
+/* ==========================================================================
+ * M4（五切片② 工作台待办中心，2026-09-18）：todo 物化表。
+ *
+ * D6 不变量：**只承载**派生待办的 ignore/defer 状态覆盖行 + 手动待办实体；
+ * 派生类待办不落库（todo:list 每次实时计算）。
+ * 由 applyDomainSchema()（initDb 接线）幂等执行；读写唯一出处 src/db/caseDomain.ts
+ * （任务书 §5.1 校准 2026-09-18：todoService.ts 撤销，域表 SQL 全部归位 caseDomain，
+ *  纯逻辑在 src/db/todoRules.ts）。
+ * ========================================================================== */
+
+export const CREATE_TODO_TABLE = `
+CREATE TABLE IF NOT EXISTS todo (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  todo_key TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL,            -- doc_unlinked|rec_pending|rec_asr_failed|checklist_missing|hearing_soon|summons_unscheduled|court_pending|new_number_claim|manual
+  case_id INTEGER,               -- 可空（new_number_claim 无案）
+  ref_kind TEXT, ref_id INTEGER, -- 源对象：document|recording|hearing|case_number|number|case（checklist_missing 源对象是案件本体）
+  title TEXT NOT NULL,
+  detail TEXT,
+  due_at TEXT,
+  source TEXT NOT NULL DEFAULT 'derived',   -- derived|manual
+  status TEXT NOT NULL DEFAULT 'open',      -- open|done|dismissed|deferred
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT
+)
+`;
+
+/** idx_todo_status：todo:list 覆盖行检索（status, kind）与 deferred 到期判定 */
+export const TODO_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_todo_status ON todo(status, kind)`,
+];
+
 /** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */
 export function allCreateStatements(): string[] {
   return [

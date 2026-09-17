@@ -8,7 +8,13 @@
  *    行为等价：旧列写入不变，追加 case_number 行幂等确保 + 代字命中则 case_court 移转）；
  *  - 当事人 / 号码 / 法院主数据写：addCaseParty … saveCourt …；
  *  - 双写缓存不变量（§3.1）：cases.case_number = 主案号规范串、cases.court_name = 当前法院名，
- *    唯一同步出处 syncLegacyCachesOnDb；**域表是事实源，旧列是缓存**。
+ *    唯一同步出处 syncLegacyCachesOnDb；**域表是事实源，旧列是缓存**；
+ *  - M4 工作台待办（五切片②a，2026-09-18，任务书《开发任务书-工作台待办中心-M4.md》）：
+ *    listWorkbenchTodos / manualAddTodo / manualUpdateTodo / manualDeleteTodo / setTodoStatus /
+ *    acceptSuggestion / dismissSuggestion / listDocumentSuggestions。
+ *    任务书 §5.1（2026-09-18 校准）：todoService.ts 撤销——todo 物化表与 link_suggestion 的
+ *    全部域表 SQL 归位本文件（白名单不扩）；纯逻辑（派生八类 + A 层两族建议 + 排序/文案模板）
+ *    在 todoRules.ts，本文件只做「SQL 取快照 → 纯函数 → 覆盖读写」装配（任务书 §3.3）。
  *
  * 纪律：
  *  - 纯 SQL + 既有纯函数（caseNumber.ts / partyContact.ts），零网络、零 UI；
@@ -17,7 +23,8 @@
  *    两侧顶层都只声明函数、不求值对方导出，ESM/rollup 环安全）；
  *  - 未跑 T18 迁移的旧形状库（存量测试库）上 ensure 走 **legacy 降级路径**（无域表 = 纯旧行为），
  *    保证 db.test.ts 等既有零修改全绿；
- *  - 本文件是 13 张域表 SQL 的合法出处之一（domainGrepGuard 白名单，任务书 §3.7）。
+ *  - 本文件是 14 张表（13 域表 + M4 todo）SQL 的合法出处之一（domainGrepGuard 白名单，
+ *    任务书 M2 §3.7 / M4 §3.6「13→14」）。
  */
 import path from 'node:path';
 import { openDb, type DB } from './connection';
@@ -39,6 +46,24 @@ import { insertMergeLog } from './domainMigration';
 import { toEpochMs, fromEpochMsCst, getDownloadDir } from './caseService';
 import { getChecklist } from '../classifier/checklist';
 import { sanitizePathSegment } from '../pathUtil';
+import { isSubpoenaFile } from '../courtPdfDownloader.js';
+import {
+  computeDerivedTodos,
+  computeSuggestions,
+  sortTodoRows,
+  DEFER_DEFAULT_DAYS,
+  type DerivedTodoItem,
+  type NumberCaseRow,
+  type RuleCaseNumberRow,
+  type RuleCaseRow,
+  type RuleCommRow,
+  type RuleDocRow,
+  type RuleHearingRow,
+  type RuleRecordingRow,
+  type TodoKind,
+  type TodoRefKind,
+  type TodoRulesInput,
+} from './todoRules';
 import type { CaseRow, CaseType, CaseStage } from './types';
 
 /* ============================ 对外形状（§4） ============================ */
@@ -362,6 +387,8 @@ function loadPartyNames(db: DB, partyIds: number[]): Map<number, string> {
  */
 class SelfAgentError extends Error {}
 class BindTimestampError extends Error {}
+/** M4 link:accept 写后校验失败哨兵（评审 P1-1 同口径：事务内 return=COMMIT，中止必须 throw） */
+class LinkAcceptAbortError extends Error {}
 
 /* ==================== 双写缓存同步（§3.1 唯一出处） ==================== */
 
@@ -2345,6 +2372,947 @@ export function getCaseHearings(
     return rows
       .sort((a, b) => (toEpochMs(String(b.hearing_time ?? '')) ?? -1) - (toEpochMs(String(a.hearing_time ?? '')) ?? -1))
       .map((r) => ({ ...r }));
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== M4 工作台待办（任务书《开发任务书-工作台待办中心-M4.md》§4） ==================== */
+
+/**
+ * 装配纪律（§3.3）：service 只做「SQL 取快照 → todoRules 纯函数 → 覆盖读写」。
+ * D6：todo 物化表只承载派生行的 dismissed/deferred 覆盖 + 手动实体；
+ * 派生八类每次 list 实时计算，无缓存、无双写。
+ */
+
+/** 待办行（§4.2 TodoRow 形状；可空字段显式给 null 而非省略，②b 渲染口径更稳） */
+export interface TodoRow {
+  todoKey: string;
+  kind: TodoKind;
+  caseId: number | null;
+  caseTitle: string | null;
+  /** 该案主案号「民初2841」式短标（§3.9 展示口径复用 caseNumberLabelOf） */
+  numberBrief: string | null;
+  refKind: TodoRefKind;
+  refId: number | null;
+  title: string;
+  detail: string | null;
+  /** 东八区 `YYYY-MM-DD HH:mm:ss` */
+  dueAt: string | null;
+  source: 'derived' | 'manual';
+  status: 'open' | 'done' | 'dismissed' | 'deferred';
+  /** §4.2 排序键（created_at）；派生行无落库时间恒 null。卡文形状未列，实现按超集返回（见回报） */
+  createdAt: string | null;
+}
+
+/** 建议候选案（candidates_json 落库与出参同一形状） */
+export interface SuggestionCandidateRow {
+  caseId: number;
+  title: string | null;
+  numberBrief: string;
+}
+
+/** 建议行（§4.2 SuggestionRow 形状，status='open' 的 link_suggestion 带展示字段） */
+export interface SuggestionRow {
+  id: number;
+  subjectKind: string;
+  subjectId: number;
+  /** 源对象显示名（文书标题 / 案号串） */
+  subjectTitle: string | null;
+  suggestedCaseId: number | null;
+  suggestedCaseTitle: string | null;
+  suggestedCourtId: number | null;
+  reasons: string[];
+  candidates: SuggestionCandidateRow[];
+  confidence: number | null;
+  score: number | null;
+  createdAt: string | null;
+}
+
+export interface WorkbenchTodoListResult {
+  todos: TodoRow[];
+  suggestions: SuggestionRow[];
+}
+
+const M4_DAY_MS = 24 * 60 * 60 * 1000;
+
+function todoTablesReady(db: DB): boolean {
+  try {
+    const r = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table'
+           AND name IN ('todo', 'link_suggestion')`,
+      )
+      .get() as { c: number };
+    return r.c === 2;
+  } catch {
+    return false;
+  }
+}
+
+function parseJsonArray<T>(raw: string | null | undefined): T[] {
+  try {
+    const v = JSON.parse(String(raw ?? '[]')) as unknown;
+    return Array.isArray(v) ? (v as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 快照 + 装配所需映射（一次取数，todos 与 suggestions 共用） */
+interface WorkbenchSnapshot {
+  input: TodoRulesInput;
+  caseTitleById: Map<number, string | null>;
+  /** 案件 → 主案号短标（无主案号缺项） */
+  numberBriefByCase: Map<number, string>;
+  /** case_number 域行 id → 串（建议 subjectTitle 用） */
+  numberStrById: Map<number, string>;
+  /** 窗口内文书 id → 显示名（建议 subjectTitle 用；窗外遗留建议回退 `文书#id`） */
+  docTitleById: Map<number, string | null>;
+}
+
+/**
+ * 采集派生计算快照（§4.3 九类口径的取数侧）。
+ * 时间窗（§4.2 windowDays）只作用于「到达类」kind（文书/录音/新号通信），
+ * 状态类（checklist/court_pending/hearing 未来窗）不随窗过期——§4.3 时机列口径。
+ * download_time/sms.time 是 ISO-Z、hearing_time 是 naive 东八区——**混合格式串
+ * 字典序不可靠**：SQL 只做两形态日期取小者的粗筛下界，精确判定唯一走
+ * toEpochMs（caseService 单一出处，§3.8）。时间为空/不可解析的行按窗内处理
+ * （不静默藏旧数据；见回报实现选择）。windowDays：undefined=7、0/null=不限
+ * （②b「全部」档，卡文只钉默认 7，见回报偏差）。
+ */
+function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined, nowMs: number): WorkbenchSnapshot {
+  const wd = windowDays === undefined ? 7 : Number(windowDays) || 0;
+  const cutoffMs = wd > 0 ? nowMs - wd * M4_DAY_MS : null;
+  const coarseLower =
+    cutoffMs == null
+      ? null
+      : [fromEpochMsCst(cutoffMs).slice(0, 10), new Date(cutoffMs).toISOString().slice(0, 10)].sort()[0];
+  const inWindow = (t: string | null | undefined): boolean => {
+    if (cutoffMs == null) return true;
+    const ms = toEpochMs(t);
+    if (ms == null) return true;
+    return ms >= cutoffMs;
+  };
+
+  // —— 案件 / 案号基础映射 ——
+  const caseRows = db
+    .prepare('SELECT id, title, case_number, status FROM cases')
+    .all() as Array<{ id: number; title: string | null; case_number: string | null; status: string }>;
+  const numberRows = db
+    .prepare('SELECT id, case_id, case_number, is_primary FROM case_number ORDER BY id ASC')
+    .all() as Array<{ id: number; case_id: number; case_number: string; is_primary: number }>;
+  const caseTitleById = new Map<number, string | null>();
+  for (const c of caseRows) caseTitleById.set(c.id, c.title ?? null);
+  const caseIdByNumberId = new Map<number, number>();
+  const numberStrById = new Map<number, string>();
+  const numberRowByCanon = new Map<string, { id: number; caseId: number }>();
+  const numberBriefByCase = new Map<number, string>();
+  const primaryCaseSet = new Set<number>();
+  for (const r of numberRows) {
+    caseIdByNumberId.set(r.id, r.case_id);
+    numberStrById.set(r.id, r.case_number);
+    if (!numberRowByCanon.has(r.case_number)) {
+      numberRowByCanon.set(r.case_number, { id: r.id, caseId: r.case_id });
+    }
+    if (r.is_primary === 1) {
+      primaryCaseSet.add(r.case_id);
+      numberBriefByCase.set(r.case_id, caseNumberLabelOf(parseCaseNumberParts(r.case_number), r.case_number));
+    }
+  }
+  const caseIdByLegacyCanon = new Map<string, number>();
+  for (const c of caseRows) {
+    if (!c.case_number) continue;
+    const k = normalizeCaseNumber(c.case_number);
+    if (k && !caseIdByLegacyCanon.has(k)) caseIdByLegacyCanon.set(k, c.id);
+  }
+
+  // —— 文书（到达类，窗口）——
+  const docRowsRaw = db
+    .prepare(
+      `SELECT id, document_name, doc_title, case_number, case_id, case_number_id, download_time
+         FROM court_documents${coarseLower ? ' WHERE download_time IS NULL OR download_time >= ?' : ''}`,
+    )
+    .all(...(coarseLower ? [coarseLower] : [])) as Array<{
+    id: number;
+    document_name: string | null;
+    doc_title: string | null;
+    case_number: string | null;
+    case_id: number | null;
+    case_number_id: number | null;
+    download_time: string | null;
+  }>;
+  const docs: RuleDocRow[] = [];
+  const docTitleById = new Map<number, string | null>();
+  for (const r of docRowsRaw) {
+    docTitleById.set(r.id, r.doc_title || r.document_name || null);
+    if (!inWindow(r.download_time)) continue;
+    docs.push({
+      id: r.id,
+      documentName: r.document_name,
+      docTitle: r.doc_title,
+      caseNumber: r.case_number,
+      caseId: r.case_id,
+      caseNumberId: r.case_number_id,
+      isSubpoena: isSubpoenaFile(r.document_name),
+    });
+  }
+
+  // —— 开庭（全量小表；归属解析：域行 id → 规范串域行 → 旧缓存串）——
+  const hearingRows = db
+    .prepare('SELECT id, hearing_time, case_number, case_number_id FROM court_hearings')
+    .all() as Array<{
+    id: number;
+    hearing_time: string | null;
+    case_number: string | null;
+    case_number_id: number | null;
+  }>;
+  const hearings: RuleHearingRow[] = [];
+  for (const h of hearingRows) {
+    let numberId = h.case_number_id ?? null;
+    let caseId = numberId != null ? caseIdByNumberId.get(numberId) ?? null : null;
+    const canon = normalizeCaseNumber(h.case_number);
+    if (numberId == null && canon) {
+      const hit = numberRowByCanon.get(canon);
+      if (hit) {
+        numberId = hit.id;
+        caseId = hit.caseId;
+      }
+    }
+    if (caseId == null && canon) caseId = caseIdByLegacyCanon.get(canon) ?? null;
+    hearings.push({ id: h.id, hearingTime: h.hearing_time, caseId, caseNumberId: numberId });
+  }
+
+  // —— 录音（到达类，call_start_ms 数值窗，精确）——
+  const recRows = db
+    .prepare(
+      `SELECT id, keep_decision, status, asr_status, number, contact_name FROM call_recordings
+        WHERE ((keep_decision IS NULL AND status IN ('finalized', 'ready')) OR asr_status = 'failed')
+          ${cutoffMs != null ? 'AND call_start_ms >= ?' : ''}`,
+    )
+    .all(...(cutoffMs != null ? [cutoffMs] : [])) as Array<{
+    id: number;
+    keep_decision: number | null;
+    status: string | null;
+    asr_status: string | null;
+    number: string | null;
+    contact_name: string | null;
+  }>;
+  const recordings: RuleRecordingRow[] = recRows.map((r) => ({
+    id: r.id,
+    keepDecision: r.keep_decision,
+    status: r.status,
+    asrStatus: r.asr_status,
+    number: r.number,
+    contactName: r.contact_name,
+  }));
+
+  // —— 在办案件 + 清单齐备度（口径与 listV2 §3.9 同一：主案号下 distinct archive_item）——
+  const doneByCase = new Map<number, Set<string>>();
+  const doneRows = db
+    .prepare(
+      `SELECT cn.case_id AS case_id, d.archive_item AS archive_item
+         FROM case_number cn JOIN court_documents d ON d.case_number_id = cn.id
+        WHERE cn.is_primary = 1 AND d.archive_item IS NOT NULL`,
+    )
+    .all() as Array<{ case_id: number; archive_item: string }>;
+  for (const r of doneRows) {
+    let set = doneByCase.get(r.case_id);
+    if (!set) {
+      set = new Set<string>();
+      doneByCase.set(r.case_id, set);
+    }
+    set.add(r.archive_item);
+  }
+  const activeCases: RuleCaseRow[] = [];
+  for (const c of caseRows) {
+    if (c.status !== 'active') continue;
+    activeCases.push({
+      id: c.id,
+      title: c.title ?? null,
+      doneItems: [...(doneByCase.get(c.id) ?? [])],
+      hasPrimaryNumber: primaryCaseSet.has(c.id),
+    });
+  }
+
+  // —— 代字法院待确认（numberAdd 未处理；状态类不随窗过期）——
+  const cpRows = db
+    .prepare('SELECT id, case_id, case_number FROM case_number WHERE court_id IS NULL ORDER BY id ASC')
+    .all() as Array<{ id: number; case_id: number; case_number: string }>;
+  const courtPendingNumbers: RuleCaseNumberRow[] = cpRows.map((r) => ({
+    id: r.id,
+    caseId: r.case_id,
+    caseNumber: r.case_number,
+  }));
+
+  // —— 通信计数（到达类，窗口；SQL 粗下界 + JS toEpochMs 精判，按裸串分组，
+  //    归一与 service/绑定判定全在 todoRules——判定口径唯一在 partyContact）——
+  const commsAgg = new Map<string, { calls: number; sms: number; mms: number }>();
+  for (const table of ['calls', 'sms', 'mms'] as const) {
+    const rows = db
+      .prepare(
+        `SELECT number AS raw_number, time FROM ${table}${coarseLower ? ' WHERE time IS NULL OR time >= ?' : ''}`,
+      )
+      .all(...(coarseLower ? [coarseLower] : [])) as Array<{ raw_number: string | null; time: string | null }>;
+    for (const r of rows) {
+      if (!inWindow(r.time)) continue;
+      const raw = r.raw_number == null ? '' : String(r.raw_number);
+      let agg = commsAgg.get(raw);
+      if (!agg) {
+        agg = { calls: 0, sms: 0, mms: 0 };
+        commsAgg.set(raw, agg);
+      }
+      agg[table] += 1;
+    }
+  }
+  const comms: RuleCommRow[] = [];
+  for (const [rawNumber, a] of commsAgg) {
+    comms.push({ rawNumber, calls: a.calls, sms: a.sms, mms: a.mms });
+  }
+
+  // —— 规范案号串 → 案件（候选来源；域行为事实源，旧缓存串只补未迁移行）——
+  const numberCases: NumberCaseRow[] = [];
+  const seenCanon = new Set<string>();
+  for (const r of numberRows) {
+    if (seenCanon.has(r.case_number)) continue;
+    seenCanon.add(r.case_number);
+    numberCases.push({
+      caseNumber: r.case_number,
+      caseId: r.case_id,
+      caseTitle: caseTitleById.get(r.case_id) ?? null,
+      numberBrief: caseNumberLabelOf(parseCaseNumberParts(r.case_number), r.case_number),
+      numberId: r.id,
+    });
+  }
+  for (const c of caseRows) {
+    if (!c.case_number) continue;
+    const canon = normalizeCaseNumber(c.case_number);
+    if (!canon || seenCanon.has(canon)) continue;
+    seenCanon.add(canon);
+    numberCases.push({
+      caseNumber: canon,
+      caseId: c.id,
+      caseTitle: c.title ?? null,
+      numberBrief: caseNumberLabelOf(parseCaseNumberParts(canon), canon),
+      numberId: null,
+    });
+  }
+
+  const courts = db.prepare('SELECT id, standard_code FROM court').all() as Array<{
+    id: number;
+    standard_code: string | null;
+  }>;
+  const serviceNumbers = (
+    db.prepare('SELECT normalized_number FROM contact WHERE is_service = 1').all() as Array<{
+      normalized_number: string;
+    }>
+  ).map((r) => r.normalized_number);
+  const boundNumbers = (
+    db
+      .prepare(
+        `SELECT c.normalized_number AS n FROM party_contacts pc JOIN contact c ON c.id = pc.contact_id
+          WHERE pc.valid_to IS NULL`,
+      )
+      .all() as Array<{ n: string }>
+  ).map((r) => r.n);
+
+  const input: TodoRulesInput = {
+    docs,
+    recordings,
+    hearings,
+    activeCases,
+    courtPendingNumbers,
+    comms,
+    numberCases,
+    courts,
+    serviceNumbers,
+    boundNumbers,
+  };
+  return { input, caseTitleById, numberBriefByCase, numberStrById, docTitleById };
+}
+
+/**
+ * A 层两族建议幂等落库（§4.4）：同 (subject_kind, subject_id) 已有 open 行不重复产；
+ * 采纳/忽略后（status 离开 open）允许重新命中再产新一轮。engine='rule'、零网络。
+ */
+function persistRuleSuggestions(db: DB, input: TodoRulesInput, nowMs: number): void {
+  const open = (
+    db
+      .prepare("SELECT subject_kind, subject_id FROM link_suggestion WHERE status = 'open'")
+      .all() as Array<{ subject_kind: string; subject_id: number }>
+  ).map((r) => ({ subjectKind: r.subject_kind, subjectId: r.subject_id }));
+  const drafts = computeSuggestions(input, open);
+  if (drafts.length === 0) return;
+  const ins = db.prepare(
+    `INSERT INTO link_suggestion
+       (subject_kind, subject_id, suggested_case_id, suggested_case_number_id,
+        suggested_court_id, engine, confidence, score, reasons_json, candidates_json, status, created_at)
+     VALUES (?, ?, ?, ?, ?, 'rule', ?, ?, ?, ?, 'open', ?)`,
+  );
+  const created = fromEpochMsCst(nowMs);
+  const run = db.transaction(() => {
+    for (const d of drafts) {
+      ins.run(
+        d.subjectKind,
+        d.subjectId,
+        d.suggestedCaseId,
+        d.suggestedCaseNumberId,
+        d.suggestedCourtId,
+        d.confidence,
+        d.score,
+        JSON.stringify(d.reasons),
+        JSON.stringify(d.candidates),
+        created,
+      );
+    }
+  });
+  run();
+}
+
+/** open 建议 → SuggestionRow（带展示字段；reasons/candidates 解 JSON，坏 JSON 按空集容错） */
+function readOpenSuggestions(db: DB, snap: WorkbenchSnapshot): SuggestionRow[] {
+  const rows = db
+    .prepare(
+      `SELECT id, subject_kind, subject_id, suggested_case_id, suggested_case_number_id,
+              suggested_court_id, confidence, score, reasons_json, candidates_json, created_at
+         FROM link_suggestion
+        WHERE status = 'open'
+        ORDER BY id ASC`,
+    )
+    .all() as Array<{
+    id: number;
+    subject_kind: string;
+    subject_id: number;
+    suggested_case_id: number | null;
+    suggested_case_number_id: number | null;
+    suggested_court_id: number | null;
+    confidence: number | null;
+    score: number | null;
+    reasons_json: string | null;
+    candidates_json: string | null;
+    created_at: string | null;
+  }>;
+  return rows.map((r) => {
+    let subjectTitle: string | null = null;
+    if (r.subject_kind === 'court_document') {
+      subjectTitle = snap.docTitleById.get(r.subject_id) ?? `文书#${r.subject_id}`;
+    } else if (r.subject_kind === 'case_number') {
+      subjectTitle = snap.numberStrById.get(r.subject_id) ?? `案号#${r.subject_id}`;
+    }
+    return {
+      id: r.id,
+      subjectKind: r.subject_kind,
+      subjectId: r.subject_id,
+      subjectTitle,
+      suggestedCaseId: r.suggested_case_id,
+      suggestedCaseTitle:
+        r.suggested_case_id != null ? snap.caseTitleById.get(r.suggested_case_id) ?? null : null,
+      suggestedCourtId: r.suggested_court_id,
+      reasons: parseJsonArray<string>(r.reasons_json),
+      candidates: parseJsonArray<SuggestionCandidateRow>(r.candidates_json),
+      confidence: r.confidence,
+      score: r.score,
+      createdAt: r.created_at,
+    };
+  });
+}
+
+function derivedToTodoRow(item: DerivedTodoItem, snap: WorkbenchSnapshot): TodoRow {
+  return {
+    todoKey: item.todoKey,
+    kind: item.kind,
+    caseId: item.caseId,
+    caseTitle: item.caseId != null ? snap.caseTitleById.get(item.caseId) ?? null : null,
+    numberBrief: item.caseId != null ? snap.numberBriefByCase.get(item.caseId) ?? null : null,
+    refKind: item.refKind,
+    refId: item.refId,
+    title: item.title,
+    detail: item.detail,
+    dueAt: item.dueAt,
+    source: 'derived',
+    status: 'open',
+    createdAt: null,
+  };
+}
+
+/**
+ * `todo:list`（§4.2）：派生实时计算 − dismissed 覆盖 − 未到期 deferred（到期重现为 open）
+ * ∪ manual open 行，排序 due_at 升序在前、其余 kind 优先级、created_at、todo_key。
+ */
+export function listWorkbenchTodos(
+  opts: { windowDays?: number | null } = {},
+  dbPath?: string,
+): WorkbenchTodoListResult | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    if (!todoTablesReady(db)) return err('待办表未就位（请先完成启动迁移）');
+    const nowMs = Date.now();
+    const snap = collectWorkbenchSnapshot(db, opts?.windowDays, nowMs);
+    persistRuleSuggestions(db, snap.input, nowMs);
+    const suggestions = readOpenSuggestions(db, snap);
+
+    const derived = computeDerivedTodos(snap.input, { nowMs });
+    const coverRows = db
+      .prepare(
+        `SELECT todo_key, status, due_at FROM todo
+          WHERE source = 'derived' AND status IN ('dismissed', 'deferred')`,
+      )
+      .all() as Array<{ todo_key: string; status: string; due_at: string | null }>;
+    const covers = new Map(coverRows.map((r) => [r.todo_key, r]));
+    const todos: TodoRow[] = [];
+    for (const item of derived) {
+      const cover = covers.get(item.todoKey);
+      if (cover && cover.status === 'dismissed') continue;
+      if (cover && cover.status === 'deferred') {
+        const due = toEpochMs(cover.due_at);
+        if (due != null && due > nowMs) continue; // 未到期仍藏；到期重现（open 口径）
+      }
+      todos.push(derivedToTodoRow(item, snap));
+    }
+
+    const manualRows = db
+      .prepare(
+        `SELECT todo_key, kind, case_id, ref_kind, ref_id, title, detail, due_at, status, created_at
+           FROM todo
+          WHERE source = 'manual' AND status = 'open'
+          ORDER BY id ASC`,
+      )
+      .all() as Array<{
+      todo_key: string;
+      kind: string;
+      case_id: number | null;
+      ref_kind: string | null;
+      ref_id: number | null;
+      title: string;
+      detail: string | null;
+      due_at: string | null;
+      status: string;
+      created_at: string | null;
+    }>;
+    for (const m of manualRows) {
+      todos.push({
+        todoKey: m.todo_key,
+        kind: (m.kind || 'manual') as TodoKind,
+        caseId: m.case_id,
+        caseTitle: m.case_id != null ? snap.caseTitleById.get(m.case_id) ?? null : null,
+        numberBrief: m.case_id != null ? snap.numberBriefByCase.get(m.case_id) ?? null : null,
+        refKind: m.ref_kind as TodoRefKind,
+        refId: m.ref_id,
+        title: m.title,
+        detail: m.detail,
+        dueAt: m.due_at,
+        source: 'manual',
+        status: 'open',
+        createdAt: m.created_at,
+      });
+    }
+
+    return { todos: sortTodoRows(todos), suggestions };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * `documents:suggestions`（任务书 §4.2，②a 预建 ③ 文书库屏接手，② 内无消费者）：按 subject 过滤的建议子集，
+ * 返回形状与 todo:list 的 suggestions 字段完全同形（同一装配函数，无第二套投影）。
+ */
+export function listDocumentSuggestions(
+  input: { subjectKind?: string; subjectId?: number | null; windowDays?: number | null } = {},
+  dbPath?: string,
+): SuggestionRow[] | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    if (!todoTablesReady(db)) return err('待办表未就位（请先完成启动迁移）');
+    const nowMs = Date.now();
+    const snap = collectWorkbenchSnapshot(db, input?.windowDays, nowMs);
+    persistRuleSuggestions(db, snap.input, nowMs);
+    let rows = readOpenSuggestions(db, snap);
+    if (input?.subjectKind) {
+      if (input.subjectKind !== 'court_document' && input.subjectKind !== 'case_number') {
+        return err('subjectKind 仅支持 court_document | case_number');
+      }
+      rows = rows.filter((r) => r.subjectKind === input.subjectKind);
+    }
+    if (input?.subjectId != null) {
+      const sid = Number(input.subjectId);
+      rows = rows.filter((r) => r.subjectId === sid);
+    }
+    return rows;
+  } finally {
+    db.close();
+  }
+}
+
+/* -------------------- 手动待办 CRUD（§4.2，仅 source='manual'） -------------------- */
+
+/** dueAt 入参归一哨兵：不可解析时返回该串（调用方先查 'DUE_BAD' 再消费 string 值） */
+const DUE_BAD = 'DUE_BAD';
+/** dueAt 入参归一（任何可解析形态 → 东八区串）；undefined=不动；null/''=清空；不可解析 → DUE_BAD */
+function normDueAtInput(v: unknown): string | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null || String(v).trim() === '') return null;
+  const ms = toEpochMs(String(v));
+  if (ms == null) return DUE_BAD;
+  return fromEpochMsCst(ms);
+}
+
+/** `todo:manualAdd`：插入 + 事务内回填 todo_key='manual:<id>'（§3.2） */
+export function manualAddTodo(
+  input: { title: string; caseId?: number | null; dueAt?: string | null; note?: string | null },
+  dbPath?: string,
+): { todoKey: string } | DomainError {
+  const title = String(input?.title ?? '').trim();
+  if (!title) return err('标题不能为空');
+  const caseId = input?.caseId == null ? null : Number(input.caseId);
+  const dueRaw = normDueAtInput(input?.dueAt);
+  if (dueRaw === DUE_BAD) return err('dueAt 无法解析为时间');
+  const dueAt = typeof dueRaw === 'string' ? dueRaw : null;
+  const detail = input?.note == null ? null : String(input.note);
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    if (!todoTablesReady(db)) return err('待办表未就位（请先完成启动迁移）');
+    if (caseId != null && !caseExists(db, caseId)) return err('案件不存在');
+    const run = db.transaction((): { todoKey: string } => {
+      const info = db
+        .prepare(
+          `INSERT INTO todo (todo_key, kind, case_id, ref_kind, ref_id, title, detail, due_at, source, status)
+           VALUES ('manual:_pending', 'manual', ?, NULL, NULL, ?, ?, ?, 'manual', 'open')`,
+        )
+        .run(caseId, title, detail, dueAt);
+      const id = Number(info.lastInsertRowid);
+      const todoKey = `manual:${id}`;
+      db.prepare("UPDATE todo SET todo_key = ?, updated_at = datetime('now') WHERE id = ?").run(todoKey, id);
+      return { todoKey };
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+/** `todo:manualUpdate`：仅 manual 行；patch 缺省字段不动（显式 null 清空 caseId/dueAt/note） */
+export function manualUpdateTodo(
+  input: {
+    todoKey: string;
+    patch: { title?: string; caseId?: number | null; dueAt?: string | null; note?: string | null };
+  },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const todoKey = String(input?.todoKey ?? '');
+  if (!todoKey) return err('todoKey 不能为空');
+  const patch = input?.patch ?? {};
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  if (patch.title !== undefined) {
+    const t = String(patch.title).trim();
+    if (!t) return err('标题不能为空');
+    sets.push('title = ?');
+    values.push(t);
+  }
+  if (patch.caseId !== undefined) {
+    const cid = patch.caseId == null ? null : Number(patch.caseId);
+    if (cid != null && !Number.isInteger(cid)) return err('caseId 非法');
+    sets.push('case_id = ?');
+    values.push(cid);
+  }
+  if (patch.dueAt !== undefined) {
+    const dueRaw = normDueAtInput(patch.dueAt);
+    if (dueRaw === DUE_BAD) return err('dueAt 无法解析为时间');
+    sets.push('due_at = ?');
+    values.push(typeof dueRaw === 'string' ? dueRaw : null);
+  }
+  if (patch.note !== undefined) {
+    sets.push('detail = ?');
+    values.push(patch.note == null ? null : String(patch.note));
+  }
+  const db = openDb(dbPath);
+  try {
+    if (!todoTablesReady(db)) return err('待办表未就位（请先完成启动迁移）');
+    const row = db.prepare('SELECT source FROM todo WHERE todo_key = ?').get(todoKey) as
+      | { source: string }
+      | undefined;
+    if (!row) return err('待办不存在');
+    if (row.source !== 'manual') return err('仅手动待办可修改（派生行只能忽略/延后）');
+    if (typeof patch.caseId === 'number' && !caseExists(db, patch.caseId)) return err('案件不存在');
+    if (sets.length === 0) return { ok: true };
+    db.prepare(`UPDATE todo SET ${sets.join(', ')}, updated_at = datetime('now') WHERE todo_key = ?`).run(
+      ...values,
+      todoKey,
+    );
+    return { ok: true };
+  } finally {
+    db.close();
+  }
+}
+
+/** `todo:manualDelete`：仅 manual 行可物理删（派生行拒收，§2 裁决表） */
+export function manualDeleteTodo(input: { todoKey: string }, dbPath?: string): { ok: true } | DomainError {
+  const todoKey = String(input?.todoKey ?? '');
+  if (!todoKey) return err('todoKey 不能为空');
+  const db = openDb(dbPath);
+  try {
+    if (!todoTablesReady(db)) return err('待办表未就位（请先完成启动迁移）');
+    const row = db.prepare('SELECT source FROM todo WHERE todo_key = ?').get(todoKey) as
+      | { source: string }
+      | undefined;
+    if (!row) {
+      return err(todoKey.startsWith('manual:') ? '手动待办不存在' : '该待办已不存在');
+    }
+    if (row.source !== 'manual') return err('派生待办不可删除（只能忽略/延后，D6）');
+    db.prepare('DELETE FROM todo WHERE todo_key = ?').run(todoKey);
+    return { ok: true };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * `todo:setStatus`：派生行写/清 dismissed|deferred 覆盖（open=删覆盖）；
+ * manual 行直接改 status（open/done/dismissed；deferred 拒绝——手动行延后无重排需求，②b 只有完成/删除）。
+ * 卡文 §4.2 状态集只有 dismissed|deferred|open；'done' 为②b「手动完成」所需的最小扩展（见回报）。
+ */
+export function setTodoStatus(
+  input: { todoKey: string; status: 'dismissed' | 'deferred' | 'open' | 'done'; days?: number },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const todoKey = String(input?.todoKey ?? '');
+  if (!todoKey) return err('todoKey 不能为空');
+  const status = input?.status;
+  if (status !== 'dismissed' && status !== 'deferred' && status !== 'open' && status !== 'done') {
+    return err("status 仅支持 'dismissed' | 'deferred' | 'open' | 'done'");
+  }
+  const days = Number.isFinite(Number(input?.days)) && Number(input.days) > 0 ? Number(input.days) : DEFER_DEFAULT_DAYS;
+  const nowMs = Date.now();
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    if (!todoTablesReady(db)) return err('待办表未就位（请先完成启动迁移）');
+    const existing = db.prepare('SELECT source FROM todo WHERE todo_key = ?').get(todoKey) as
+      | { source: string }
+      | undefined;
+    if (existing && existing.source === 'manual') {
+      if (status === 'deferred') return err('手动待办不支持延后（只有完成/恢复/忽略）');
+      db.prepare("UPDATE todo SET status = ?, updated_at = datetime('now') WHERE todo_key = ?").run(status, todoKey);
+      return { ok: true };
+    }
+    if (status === 'done') return err('派生待办只能忽略或延后（D6）');
+    if (status === 'open') {
+      // 清覆盖即重现（派生行不存状态，删行=恢复，幂等）
+      db.prepare("DELETE FROM todo WHERE todo_key = ? AND source = 'derived'").run(todoKey);
+      return { ok: true };
+    }
+    // dismissed/deferred：覆盖行必须挂在**当前仍派生存在**的键上（源对象消失则拒写，防孤儿覆盖）
+    const snap = collectWorkbenchSnapshot(db, 0, nowMs); // 不限窗：全量派生集
+    const item = computeDerivedTodos(snap.input, { nowMs }).find((i) => i.todoKey === todoKey);
+    if (!item) return err('该待办已不存在（源对象已处理）');
+    const dueAt = status === 'deferred' ? fromEpochMsCst(nowMs + days * M4_DAY_MS) : null;
+    db.prepare(
+      `INSERT INTO todo
+         (todo_key, kind, case_id, ref_kind, ref_id, title, detail, due_at, source, status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'derived', ?, datetime('now'))
+       ON CONFLICT(todo_key) DO UPDATE SET
+         status = excluded.status,
+         due_at = excluded.due_at,
+         title = excluded.title,
+         detail = excluded.detail,
+         updated_at = datetime('now')`,
+    ).run(
+      item.todoKey,
+      item.kind,
+      item.caseId,
+      item.refKind,
+      item.refId,
+      item.title,
+      item.detail,
+      dueAt,
+      status,
+    );
+    return { ok: true };
+  } finally {
+    db.close();
+  }
+}
+
+/* -------------------- link_suggestion 采纳/忽略（§3.4 状态机 + 单事务效果写） -------------------- */
+
+const ACCEPT_STATUS_SQL = `UPDATE link_suggestion
+      SET status = 'accepted', decided_by = 'user', decided_at = ?
+    WHERE id = ? AND status = 'open'`;
+
+/**
+ * `link:accept`（§3.4 / §4.2）：单事务「效果写 + status=accepted + decided_by/decided_at」。
+ * 效果写全部复用既有域写路径（不写第二套）：
+ *  - 文书归案＝新双列写 case_id + case_number_id（不复用 updateCourtDocumentCaseNumber；
+ *    案号域行缺失走 ensureNumberRowOnDb，含代字 known 的 case_court 移转）；
+ *  - 无案建议＝案号可解析 → ensureCaseFromCaseNumberOnDb 唯一建档入口，否则 {error:'需先建档'}；
+ *  - 法院＝case_number.court_id 直写 + transferCaseCourtOnDb（courtSet 同一移转实现）+ syncLegacyCaches。
+ * 写前校验全量前置（{error} 不触写）；写后竞态用哨兵 throw 回滚（P1-1 先例）。
+ */
+export function acceptSuggestion(
+  input: { suggestionId: number; overrides?: { caseId?: number | null; courtId?: number | null } },
+  dbPath?: string,
+): { ok: true; effectCaseId: number | null } | DomainError {
+  const id = Number(input?.suggestionId);
+  if (!Number.isInteger(id) || id <= 0) return err('suggestionId 非法');
+  const overrides = input?.overrides ?? {};
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    if (!todoTablesReady(db)) return err('待办表未就位（请先完成启动迁移）');
+    const row = db
+      .prepare(
+        `SELECT id, subject_kind, subject_id, suggested_case_id, suggested_court_id, candidates_json, status
+           FROM link_suggestion WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: number;
+          subject_kind: string;
+          subject_id: number;
+          suggested_case_id: number | null;
+          suggested_court_id: number | null;
+          candidates_json: string | null;
+          status: string;
+        }
+      | undefined;
+    if (!row) return err('建议不存在');
+    if (row.status !== 'open') return err('该建议已处理（仅 open 可采纳）');
+    const decidedAt = nowCst();
+
+    if (row.subject_kind === 'court_document') {
+      const doc = db.prepare('SELECT id, case_number, case_id FROM court_documents WHERE id = ?').get(row.subject_id) as
+        | { id: number; case_number: string | null; case_id: number | null }
+        | undefined;
+      if (!doc) return err('建议源文书不存在');
+      // 文书已归案：不重复写，仅关闭建议（幂等）
+      if (doc.case_id != null) {
+        const run0 = db.transaction(() => {
+          const info = db.prepare(ACCEPT_STATUS_SQL).run(decidedAt, row.id);
+          if (info.changes !== 1) throw new LinkAcceptAbortError('该建议已处理');
+          return { ok: true as const, effectCaseId: doc.case_id as number };
+        });
+        try {
+          return run0();
+        } catch (e) {
+          if (e instanceof LinkAcceptAbortError) return err(e.message);
+          throw e;
+        }
+      }
+      // 效果是双列写（case_id + case_number_id）：案号解析不出就没有 number 行可挂，
+      // 无论有无 overrides.caseId 都拒（卡文 §4.2「无案建议→需先建档」的同一 error 口径）。
+      const canon = normalizeCaseNumber(doc.case_number);
+      if (!canon || !parseCaseNumberParts(canon).matched) return err('需先建档');
+      let targetCaseId: number | null =
+        typeof overrides.caseId === 'number' && Number.isInteger(overrides.caseId)
+          ? overrides.caseId
+          : row.suggested_case_id ?? null;
+      if (targetCaseId != null && !caseExists(db, targetCaseId)) return err('目标案件不存在');
+      if (targetCaseId == null) {
+        const cands = parseJsonArray<{ caseId?: number }>(row.candidates_json);
+        const validCands = cands.filter((c) => typeof c?.caseId === 'number');
+        if (validCands.length === 1) {
+          targetCaseId = validCands[0].caseId as number;
+          if (!caseExists(db, targetCaseId)) return err('候选案件已不存在');
+        } else if (validCands.length > 1) {
+          return err('存在多个候选案件，请在 overrides.caseId 指定归案案件');
+        }
+      }
+      // 串已被他案持有 → 拒（写前校验；ensure 语义不会跨案抢号）
+      if (canon) {
+        const holder = db.prepare('SELECT case_id FROM case_number WHERE case_number = ?').get(canon) as
+          | { case_id: number }
+          | undefined;
+        if (holder && targetCaseId != null && holder.case_id !== targetCaseId) {
+          return err('该案号已被其他案件持有，请先改挂或另选案件');
+        }
+      }
+      const run = db.transaction((): { ok: true; effectCaseId: number } => {
+        let caseId: number;
+        if (targetCaseId == null) {
+          // 无案建议：唯一建档入口（内部自嵌套事务=savepoint，与外层同生共死）
+          const created = ensureCaseFromCaseNumberOnDb(db, canon, {});
+          caseId = Number(created.id);
+        } else {
+          caseId = targetCaseId;
+        }
+        const numRes = ensureNumberRowOnDb(db, caseId, canon);
+        // 既有案分支可能新建号行并翻 is_primary/current_stage/法院移转 → 旧列缓存必须同步
+        // （另两调用点 :685/:1165 的成对口径，②a 评审 P1-1）；ensure 新建分支内部已同步，重跑幂等
+        syncLegacyCachesOnDb(db, caseId);
+        const info = db
+          .prepare('UPDATE court_documents SET case_id = ?, case_number_id = ? WHERE id = ? AND case_id IS NULL')
+          .run(caseId, numRes.numberId, doc.id);
+        if (info.changes !== 1) throw new LinkAcceptAbortError('文书归案失败（可能已被其他路径归案）');
+        const st = db.prepare(ACCEPT_STATUS_SQL).run(decidedAt, row.id);
+        if (st.changes !== 1) throw new LinkAcceptAbortError('该建议已处理');
+        return { ok: true, effectCaseId: caseId };
+      });
+      try {
+        return run();
+      } catch (e) {
+        if (e instanceof LinkAcceptAbortError) return err(e.message);
+        throw e;
+      }
+    }
+
+    if (row.subject_kind === 'case_number') {
+      const numRow = db.prepare('SELECT id, case_id, case_number FROM case_number WHERE id = ?').get(row.subject_id) as
+        | { id: number; case_id: number; case_number: string }
+        | undefined;
+      if (!numRow) return err('建议源案号不存在');
+      const courtId =
+        typeof overrides.courtId === 'number' && Number.isInteger(overrides.courtId)
+          ? overrides.courtId
+          : row.suggested_court_id;
+      if (courtId == null) return err('需提供 courtId（先新建或选择法院）');
+      if (!db.prepare('SELECT 1 AS x FROM court WHERE id = ?').get(courtId)) return err('法院不存在');
+      const run = db.transaction((): { ok: true; effectCaseId: number } => {
+        const info = db.prepare('UPDATE case_number SET court_id = ? WHERE id = ?').run(courtId, numRow.id);
+        if (info.changes !== 1) throw new LinkAcceptAbortError('案号法院写入失败');
+        // courtSet 同一实现（transferCaseCourtOnDb + syncLegacyCaches），不另写第二套
+        transferCaseCourtOnDb(db, numRow.case_id, courtId, null, 'link-suggestion');
+        syncLegacyCachesOnDb(db, numRow.case_id);
+        const st = db.prepare(ACCEPT_STATUS_SQL).run(decidedAt, row.id);
+        if (st.changes !== 1) throw new LinkAcceptAbortError('该建议已处理');
+        return { ok: true, effectCaseId: numRow.case_id };
+      });
+      try {
+        return run();
+      } catch (e) {
+        if (e instanceof LinkAcceptAbortError) return err(e.message);
+        throw e;
+      }
+    }
+
+    return err('未知建议主题类型');
+  } finally {
+    db.close();
+  }
+}
+
+/** `link:dismiss`（§4.2）：open→dismissed，负例留痕（decided_by/decided_at 必写，§3.4） */
+export function dismissSuggestion(input: { suggestionId: number }, dbPath?: string): { ok: true } | DomainError {
+  const id = Number(input?.suggestionId);
+  if (!Number.isInteger(id) || id <= 0) return err('suggestionId 非法');
+  const db = openDb(dbPath);
+  try {
+    if (!todoTablesReady(db)) return err('待办表未就位（请先完成启动迁移）');
+    const info = db
+      .prepare(
+        `UPDATE link_suggestion
+            SET status = 'dismissed', decided_by = 'user', decided_at = ?
+          WHERE id = ? AND status = 'open'`,
+      )
+      .run(nowCst(), id);
+    if (info.changes === 1) return { ok: true };
+    const exists = db.prepare('SELECT status FROM link_suggestion WHERE id = ?').get(id) as
+      | { status: string }
+      | undefined;
+    return err(exists ? '该建议已处理' : '建议不存在');
   } finally {
     db.close();
   }

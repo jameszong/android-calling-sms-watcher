@@ -1776,3 +1776,45 @@ ipcMain.handle('archive:checklist', async (_e, template = 'practical') => {
   const { getChecklist } = await import('./archive/archiveTypes');
   return getChecklist(template);
 });
+
+// ==================== M4 工作台待办中心（五切片②a，任务书《开发任务书-工作台待办中心-M4.md》§4.2）====================
+// 薄转发：参数校验与全部逻辑在 db/caseDomain.ts（派生纯逻辑在 db/todoRules.ts），T12 守卫口径。
+ipcMain.handle('todo:list', async (_e, opts = {}) => {
+  const { listWorkbenchTodos } = await import('./db/caseDomain');
+  return listWorkbenchTodos(opts);
+});
+
+ipcMain.handle('todo:manualAdd', async (_e, input = {}) => {
+  const { manualAddTodo } = await import('./db/caseDomain');
+  return manualAddTodo(input);
+});
+
+ipcMain.handle('todo:manualUpdate', async (_e, input = {}) => {
+  const { manualUpdateTodo } = await import('./db/caseDomain');
+  return manualUpdateTodo(input);
+});
+
+ipcMain.handle('todo:manualDelete', async (_e, input = {}) => {
+  const { manualDeleteTodo } = await import('./db/caseDomain');
+  return manualDeleteTodo(input);
+});
+
+ipcMain.handle('todo:setStatus', async (_e, input = {}) => {
+  const { setTodoStatus } = await import('./db/caseDomain');
+  return setTodoStatus(input);
+});
+
+ipcMain.handle('link:accept', async (_e, input = {}) => {
+  const { acceptSuggestion } = await import('./db/caseDomain');
+  return acceptSuggestion(input);
+});
+
+ipcMain.handle('link:dismiss', async (_e, input = {}) => {
+  const { dismissSuggestion } = await import('./db/caseDomain');
+  return dismissSuggestion(input);
+});
+
+ipcMain.handle('documents:suggestions', async (_e, input = {}) => {
+  const { listDocumentSuggestions } = await import('./db/caseDomain');
+  return listDocumentSuggestions(input);
+});

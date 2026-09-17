@@ -1,7 +1,10 @@
 /**
- * T18/M1 grep 守卫（红线 3 / 验收）：13 张新域表名只允许出现在白名单文件——
+ * T18/M1 grep 守卫（红线 3 / 验收）：新表名只允许出现在白名单文件——
  * src/database.js、src/db/schema.ts、src/db/domainMigration.ts，
- * 加 M2（五切片①a）的读写服务 src/db/caseDomain.ts（本卡 3→4）。
+ * 加 M2（五切片①a）的读写服务 src/db/caseDomain.ts（3→4）。
+ * M4（五切片②a）：todo 物化表并入表名清单 13→14（任务书 M4 §3.6）；
+ * todo/link_suggestion 的读写唯一出处仍是 caseDomain.ts（任务书 §5.1 校准：
+ * todoService.ts 撤销，白名单不扩，保持 4 处）。
  * 任何 UI 组件 / IPC 注册 / 其他服务摸到新表 = 有人提前接线，CI 红。
  *
  * 检测 SQL 用法（FROM/INTO/UPDATE/JOIN/TABLE/INDEX ON <表名>）。
@@ -28,8 +31,10 @@ const TABLES = [
   'link_suggestion',
   'merge_log',
   'related_case',
+  // M4（五切片②a）：todo 物化表并入（13→14）；读写唯一出处仍是 caseDomain.ts
+  'todo',
 ];
-/** 白名单 = DDL 三处 + M2 起案件域读写服务（域表 SQL 的合法第四出处） */
+/** 白名单 = DDL 三处 + M2 起案件域读写服务（域表 SQL 的合法第四出处；M4 不扩） */
 const WHITELIST = new Set([
   path.join('database.js'),
   path.join('db', 'schema.ts'),
@@ -97,6 +102,8 @@ describe('新表名 grep 守卫', () => {
     // P2-4 回归：小写关键字绕过路径必须被抓
     expect(refsTable('select id from party where id=1', 'party')).toBe(true);
     expect(refsTable('update case_number set is_primary=0', 'case_number')).toBe(true);
+    // M4 回归：todo 表 SQL 级引用必须被抓（表名并入守卫清单）
+    expect(refsTable("SELECT todo_key FROM todo WHERE status='open'", 'todo')).toBe(true);
     // 不误伤：注释性提及（含英文散文小写 from court…）/ 同前缀词（courts 复数）
     expect(refsTable('// case_number 是旧列', 'case_number')).toBe(false);
     expect(refsTable('const courts = []', 'court')).toBe(false);

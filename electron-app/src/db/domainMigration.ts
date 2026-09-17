@@ -21,6 +21,8 @@ import {
   DOMAIN_M1_ADD_COLUMNS,
   DOMAIN_M2_ADD_COLUMNS,
   DOMAIN_M2_INDEXES,
+  CREATE_TODO_TABLE,
+  TODO_INDEXES,
 } from './schema';
 import {
   normalizeCaseNumber,
@@ -124,6 +126,10 @@ export function applyDomainSchema(db: DB): void {
     }
   }
   for (const sql of DOMAIN_M2_INDEXES) db.exec(sql);
+  // M4（五切片②a）：todo 物化表（D6：只承载派生待办的 ignore/defer 覆盖 + 手动待办；
+  // 派生计算不落缓存）。读写唯一出处 caseDomain.ts（todo:* / link:* / documents:suggestions）。
+  db.exec(CREATE_TODO_TABLE);
+  for (const sql of TODO_INDEXES) db.exec(sql);
 }
 
 /* ========================= 存量迁移 migrateCasesToDomain ========================= */

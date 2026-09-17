@@ -33,6 +33,9 @@ import type {
   TimelineEventV2 as _TimelineEventV2,
   CourtRow as _CourtRow,
   PartyLibraryRow as _PartyLibraryRow,
+  TodoRow as _TodoRow,
+  SuggestionRow as _SuggestionRow,
+  WorkbenchTodoListResult as _WorkbenchTodoListResult,
 } from './db/caseDomain';
 
 interface ElectronAPI {
@@ -412,6 +415,20 @@ interface ElectronAPI {
   caseTimelineV2: (input: { caseId: number; objectType?: 'document' | 'hearing' | 'sms'; caseNumberId?: number }) => Promise<TimelineEventV2[] | CaseDomainError>;
   caseComms: (input: { caseId: number; limit?: number }) => Promise<CaseCommsResult | CaseDomainError>;
   caseHearings: (input: { caseId: number }) => Promise<Record<string, unknown>[] | CaseDomainError>;
+
+  // ---- M4 工作台待办中心（五切片②a；实现在 src/db/caseDomain.ts，纯逻辑 src/db/todoRules.ts）----
+  /** windowDays：缺省=7；0/null=不限（②b「全部」档） */
+  todoList: (opts?: { windowDays?: number | null }) => Promise<WorkbenchTodoListResult | CaseDomainError>;
+  todoManualAdd: (input: { title: string; caseId?: number | null; dueAt?: string | null; note?: string | null }) => Promise<{ todoKey: string } | CaseDomainError>;
+  todoManualUpdate: (input: { todoKey: string; patch: { title?: string; caseId?: number | null; dueAt?: string | null; note?: string | null } }) => Promise<{ ok: true } | CaseDomainError>;
+  todoManualDelete: (input: { todoKey: string }) => Promise<{ ok: true } | CaseDomainError>;
+  /** done 仅手动行（②b「完成」）；派生行 dismissed/deferred/open（open=清覆盖） */
+  todoSetStatus: (input: { todoKey: string; status: 'dismissed' | 'deferred' | 'open' | 'done'; days?: number }) => Promise<{ ok: true } | CaseDomainError>;
+  linkAccept: (input: { suggestionId: number; overrides?: { caseId?: number | null; courtId?: number | null } }) => Promise<{ ok: true; effectCaseId: number | null } | CaseDomainError>;
+  linkDismiss: (input: { suggestionId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  /** 按 subject 过滤的建议子集；返回形状与 todo:list 的 suggestions 字段完全同形 */
+  documentsSuggestions: (input?: { subjectKind?: 'court_document' | 'case_number'; subjectId?: number | null; windowDays?: number | null }) => Promise<SuggestionRow[] | CaseDomainError>;
+
   // 文书分类与学习规则
   docClassifyAll: () => Promise<{ hashed: number; classified: number }>;
   docReclassify: (docId: number, itemCode: string) => Promise<{ success: boolean }>;
@@ -582,6 +599,10 @@ declare global {
   type CourtRow = _CourtRow;
   type PartyLibraryRow = _PartyLibraryRow;
   type CaseNumberParts = DbCaseNumberParts;
+  // ---- M4 渲染层全局形状别名（唯一出处 caseDomain，纯转发）----
+  type TodoRow = _TodoRow;
+  type SuggestionRow = _SuggestionRow;
+  type WorkbenchTodoListResult = _WorkbenchTodoListResult;
 }
 
 export {};
