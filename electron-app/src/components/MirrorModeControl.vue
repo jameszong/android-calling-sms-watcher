@@ -51,11 +51,9 @@ const store = useCallRecordingsStore();
 // T11-C：别名映射单一出处，本组件只转发
 const devicesStore = useDevicesStore();
 
-/** 投影目标显示名：别名优先；m.deviceName 是旧表快照，仅在 labelFor 未命中时兜底 */
-function mirrorDeviceLabel(serial: string | null, snapshotName?: string | null): string {
-  if (!serial) return snapshotName || '';
-  const aliased = devicesStore.labelFor(serial);
-  return aliased !== serial ? aliased : (snapshotName || serial);
+/** 投影目标显示名：T9b 起单一出处 = devices store labelFor（旧表快照 deviceName 兜底级已删；running 态 serial 必非空） */
+function mirrorDeviceLabel(serial: string | null): string {
+  return serial ? devicesStore.labelFor(serial) : '';
 }
 const picked = ref('');
 
@@ -68,7 +66,7 @@ const running = computed(() => store.mirror.status === 'running' || store.mirror
 
 const stateText = computed(() => {
   const m = store.mirror;
-  if (m.status === 'running') return `正在投影 ${mirrorDeviceLabel(m.serial, m.deviceName)}`;
+  if (m.status === 'running') return `正在投影 ${mirrorDeviceLabel(m.serial)}`;
   if (m.status === 'starting') return '正在打开窗口…';
   if (m.status === 'error') return `启动失败：${m.error || '原因见日志'}`;
   // off 也分两种：主动收起 vs 窗口自己没了（看门狗到点 / 被关掉）

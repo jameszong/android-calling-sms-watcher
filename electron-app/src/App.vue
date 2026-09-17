@@ -233,9 +233,10 @@
           </el-table-column>
           <el-table-column label="显示名称" width="150">
             <template #default="{ row }">
-              <!-- 此列语义是"备注/别名"：优先别名（labelFor 未命中会裸返回 serial，
-                   那种情况不该显示 serial —— 回退旧 deviceNames 快照，再无则 '-'） -->
-              <span>{{ physicalDevices.labelFor(row.serial) !== row.serial ? physicalDevices.labelFor(row.serial) : (deviceNames[row.serial] || '-') }}</span>
+              <!-- 此列语义是"备注/别名"：T9b 单一出处 = deviceNames 字典（主进程 resolveAllDeviceLabels
+                   统一解析：display_name → 型号 → 旧 device_names 别名链），字典无值（无任何备注口径）
+                   即显示 '-'，不再回显裸 serial -->
+              <span>{{ deviceNames[row.serial] || '-' }}</span>
             </template>
           </el-table-column>
           <el-table-column label="监控" width="80" align="center">
@@ -1731,7 +1732,7 @@ async function saveIosRename(row) {
 async function removeIosDevice(row) {
   try {
     await ElMessageBox.confirm(
-      `确定移除 iPhone 设备 ${row.device_name || row.udid.slice(0, 12) + '…'}？已导入的通话/短信数据不会被删除。`,
+      `确定移除 iPhone 设备 ${deviceNames.value[row.udid] || row.device_name || row.udid.slice(0, 12) + '…'}？已导入的通话/短信数据不会被删除。`,
       '移除设备', { type: 'warning' })
   } catch { return }
   await window.electronAPI.iosRemoveDevice(row.udid)

@@ -258,6 +258,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useDevicesStore } from '../stores/devices';
 import { coverageDisplay } from '../callAudio/coverageDisplay';
 import type { CallAudioSettingsView } from '../db/types';
 
@@ -270,6 +271,8 @@ import type { CallAudioSettingsView } from '../db/types';
  * 前端的拦截只是把同一件事提前到人能看懂的地方。
  */
 const store = useCallRecordingsStore();
+// T9b：设备显示名单一出处 = devices store labelFor（本组件只转发，不建映射）
+const devicesStore = useDevicesStore();
 
 type BridgeTest = NonNullable<Awaited<ReturnType<typeof window.electronAPI.callAudioTestCapture>>['result']>;
 interface TestRow extends BridgeTest {
@@ -351,7 +354,11 @@ function mb(bytes: number): string {
 const totalBytes = computed(() => (store.storage?.rawBytes ?? 0) + (store.storage?.masterBytes ?? 0));
 
 function deviceLabel(serial: string): string {
-  return store.deviceOptions.find((d) => d.serial === serial)?.label || serial;
+  // T9b：删除「deviceOptions find → 裸 serial」本地链。opt.label 是 store 侧对
+  // labelFor 的统一转发；不在选项里的设备直接走 devices store labelFor（未知键原样返回）
+  const opt = store.deviceOptions.find((d) => d.serial === serial);
+  if (opt) return opt.label;
+  return devicesStore.labelFor(serial);
 }
 
 function applyView(view: CallAudioSettingsView): void {

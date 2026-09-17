@@ -224,10 +224,9 @@ const store = useCallRecordingsStore();
 // T11-C：别名映射单一出处，本组件只转发
 const devicesStore = useDevicesStore();
 
-/** 设备显示名：serial→别名映射优先（历史行 device_name 可能是旧名快照，仅在 labelFor 未命中时兜底） */
+/** T9b：设备显示名单一出处 = devices store labelFor（行内 device_name 旧名快照级已删；未注册 serial 原样返回） */
 function deviceDisplay(r: CallRecordingRow): string {
-  const aliased = devicesStore.labelFor(r.device_serial);
-  return aliased !== r.device_serial ? aliased : (r.device_name || r.device_serial);
+  return devicesStore.labelFor(r.device_serial);
 }
 const audioEl = ref<HTMLAudioElement | null>(null);
 const text = ref('');

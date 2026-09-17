@@ -519,11 +519,9 @@ function audioSrc(row: CallRecordingRow) {
 }
 
 function labelOf(serial: string) {
-  // T11-C：别名优先（devices store labelFor 单一出处）；未命中回退历史行 device_name 快照，再回退裸 serial
-  const aliased = devicesStore.labelFor(serial);
-  if (aliased !== serial) return aliased;
-  const named = store.rows.find((r) => r.device_serial === serial)?.device_name;
-  return named || serial;
+  // T9b：显示名单一出处 = devices store labelFor，纯转发（历史行 device_name 快照级已删；
+  // 未注册键走 display.ts labelForDevice 既有语义：canonical 形态给短显、未知键原样返回）
+  return devicesStore.labelFor(serial);
 }
 
 function caseNoOf(caseId: number | null) {

@@ -162,13 +162,12 @@ const gatingReason = computed(() => {
 });
 
 function deviceLabel(serial: string): string {
-  // opt.label 已由 store 统一走 devicesStore.labelFor（别名 + 离线后缀），此处只转发；
-  // 不在选项里的（如刚开播还没入历史）再按 别名 > recent 快照 device_name > 裸 serial 兜底。
+  // T9b：显示名单一出处 = devices store labelFor。opt.label 是 store 侧对 labelFor 的
+  // 统一转发（附加「离线」状态装饰，不是拼名源）；不在选项里的（刚开播还没入列表）
+  // 直接走 labelFor——未注册键按其既有语义原样返回，不再回退 recent 行快照。
   const opt = store.deviceOptions.find((d) => d.serial === serial);
   if (opt) return opt.label;
-  const aliased = devicesStore.labelFor(serial);
-  if (aliased !== serial) return aliased;
-  return recent.value.find((r) => r.device_serial === serial)?.device_name || serial;
+  return devicesStore.labelFor(serial);
 }
 
 /** 已录时长 mm:ss（多手机逐路各自计时） */
