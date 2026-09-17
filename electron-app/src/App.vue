@@ -1409,6 +1409,7 @@ import CallRecordingsPage from './components/CallRecordingsPage.vue'
 import CallRecordingHomeCard from './components/CallRecordingHomeCard.vue'
 import CallRecordingSettings from './components/CallRecordingSettings.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
+import { useCasesStore } from './stores/cases'
 import { useDevicesStore } from './stores/devices'
 import { useSettingsFormsStore } from './stores/settingsForms'
 import {
@@ -1424,6 +1425,7 @@ import {
 // --- State ---
 const activeTab = ref('dashboard')
 const callRecordings = useCallRecordingsStore()
+const casesStore = useCasesStore()
 // T4 物理设备折叠视图（仪表盘 + DeviceListPanel 共享 store 与同一份事件订阅）
 const physicalDevices = useDevicesStore()
 const devices = ref({})
@@ -3053,15 +3055,28 @@ const repairMissingCourtDocs = async () => {
 }
 
 // --- Event Listeners ---
+// T15a：全部 IPC 事件订阅已结构性收口——同步三事件 + device-error 归 devices
+// store（physicalDevices.attach/detach）；court-docs / legal-docs / cases-changed
+// 归 cases store（casesStore.attach/detach，消除 App+CasesPage 双头）；
+// call-recording-event 归 callRecordings store。以下 6 个频道暂无对应域 store
+// （通话/短信/彩信/批量下载-AI 队列/iOS 导入/窗口生命周期，属后续切片），
+// 暂留 App 但一律经 listenIpc 收口：unsubscribe 存本地数组，onBeforeUnmount
+// 全量调用，结构上可退订。App 对任何频道不再有第二处 `electronAPI.on*` 直调。
+const ipcEventOffs = []
+function listenIpc(onMethod, handler) {
+  const off = window.electronAPI[onMethod]?.(handler)
+  if (typeof off === 'function') ipcEventOffs.push(off)
+}
+
 onMounted(() => {
   // 通话录音：主进程事件走 store 订阅，页面只做展示（卸载时解除）
   callRecordings.attach()
   loadIosDevices()
-  window.electronAPI.onIosImportProgress((data) => onIosImportProgress(data))
+  listenIpc('onIosImportProgress', (data) => onIosImportProgress(data))
   // BrowserWindow.hide()/show() is used by the system tray. Reload the
   // calendar and dashboard on every show so edits made while hidden are
   // reflected immediately.
-  window.electronAPI.onWindowShown(() => {
+  listenIpc('onWindowShown', () => {
     // Re-sync the clock as well: renderer timers may be throttled while the
     // window is hidden, otherwise the day counter could keep an old date.
     syncNtpTime()
@@ -3069,66 +3084,74 @@ onMounted(() => {
     loadDashboard()
   })
 
-  window.electronAPI.onCallStateChanged((data) => {
+  listenIpc('onCallStateChanged', (data) => {
     addEvent('通话状态', data.serial, data.state === 0 ? '挂断' : data.state === 1 ? '通话中' : `状态${data.state}`)
     if (data.state === 0) loadCalls()
   })
 
-  window.electronAPI.onSmsArrived((data) => {
+  listenIpc('onSmsArrived', (data) => {
     addEvent('短信到达', data.serial, '')
     loadSmsGroups()
     if (currentSmsGroup.value) loadSmsMessages(currentSmsGroup.value)
   })
 
-  window.electronAPI.onMmsArrived((data) => {
+  listenIpc('onMmsArrived', (data) => {
     const summary = data.number ? `${data.number}${data.subject ? ' ['+data.subject+']' : ''}` : ''
     addEvent('彩信到达', data.serial, summary || (data.attachmentCount ? `${data.attachmentCount}个附件` : ''))
     loadMms()
   })
 
-  window.electronAPI.onDeviceError((data) => {
-    addEvent('设备错误', data.serial, data.error)
-  })
-
-  window.electronAPI.onCourtDocsArrived((data) => {
-    addEvent('法院文书', data.serial, `下载了 ${data.count} 个PDF`)
-    loadSmsGroups()
-    loadCourtDocs()
-    loadHearingSubpoenas()
-  })
-
   // Sync events — T11a：syncProgress 状态写入唯一入口在 devices store 的
-  // handleSyncEvent（键口径 canonicalId || serial 也在 store 内）；本监听只
-  // 保留 App 自持的 UI 副作用：事件流 / 数据刷新 / 对话框自动打开 / 错误 toast。
-  window.electronAPI.onSyncProgress((data) => {
-    // 键口径单一出处 = handleSyncEvent 返回值（与 completed/error 监听同一写法）
-    const key = physicalDevices.handleSyncEvent('progress', data)
-    // Auto-open dialog when sync starts if not already open
-    if (!showSyncDialog.value && data.phase !== 'completed' && data.phase !== 'error') {
-      currentSyncTarget.value = key
-      showSyncDialog.value = true
-    }
+  // handleSyncEvent；T15a：IPC 注册点也搬进 store（attach 在状态写后同步
+  // 回调），以下回调只剩 App 自持的 UI 副作用：事件流 / 数据刷新 /
+  // 对话框自动打开 / 错误 toast。语义与时序逐字保持 T11a 收口后状态。
+  physicalDevices.attach({
+    onSyncProgress: (data, key) => {
+      // Auto-open dialog when sync starts if not already open
+      if (!showSyncDialog.value && data.phase !== 'completed' && data.phase !== 'error') {
+        currentSyncTarget.value = key
+        showSyncDialog.value = true
+      }
+    },
+    onSyncCompleted: (data, key) => {
+      addEvent('同步完成', key, `通话${data.calls?.inserted || 0} 短信${data.sms?.inserted || 0} 彩信${data.mms?.inserted || 0}`)
+      loadCalls()
+      loadSmsGroups()
+      loadMms()
+      loadCourtDocs()
+      loadHearings()
+      loadDashboard()
+    },
+    onSyncError: (data, key) => {
+      addEvent('同步错误', key, data.error)
+      ElMessage.error(`设备 ${physicalDevices.labelFor(key)} 同步出错: ${data.error}`)
+    },
+    // 设备族：device-error 只做事件流展示（副作用即 addEvent，逐字保留）
+    onDeviceError: (data) => {
+      addEvent('设备错误', data.serial, data.error)
+    },
   })
 
-  window.electronAPI.onSyncCompleted((data) => {
-    const key = physicalDevices.handleSyncEvent('completed', data)
-    addEvent('同步完成', key, `通话${data.calls?.inserted || 0} 短信${data.sms?.inserted || 0} 彩信${data.mms?.inserted || 0}`)
-    loadCalls()
-    loadSmsGroups()
-    loadMms()
-    loadCourtDocs()
-    loadHearings()
-    loadDashboard()
-  })
-
-  window.electronAPI.onSyncError((data) => {
-    const key = physicalDevices.handleSyncEvent('error', data)
-    addEvent('同步错误', key, data.error)
-    ElMessage.error(`设备 ${physicalDevices.labelFor(key)} 同步出错: ${data.error}`)
+  // 文书到达族 + cases-changed：唯一 IPC 注册点在 cases store（双头订阅已消除，
+  // 案件列表刷新 loadList 在 store 内先发起）；以下回调 = 原 App 监听的副作用。
+  casesStore.attach({
+    onCourtDocsArrived: (data) => {
+      addEvent('法院文书', data.serial, `下载了 ${data.count} 个PDF`)
+      loadSmsGroups()
+      loadCourtDocs()
+      loadHearingSubpoenas()
+    },
+    // Manual legal-doc upload completed. Refresh the court-doc page and the
+    // dashboard. Subpoena extraction into the hearing calendar is handled by
+    // `confirmUploadLegalDocs` (renderer side), so here we just refresh data.
+    onLegalDocsUploaded: () => {
+      loadCourtDocs()
+      loadDashboard()
+    },
   })
 
   // Subpoena downloaded event — auto-extract using AI
-  window.electronAPI.onSubpoenaDownloaded(async (data) => {
+  listenIpc('onSubpoenaDownloaded', async (data) => {
     if (data?.files && data.files.length > 0) {
       const names = data.files.map(f => f.name).join('、')
       ElMessage.info(`检测到 ${data.files.length} 个传票文件: ${names}，正在使用 AI 提取...`)
@@ -3137,14 +3160,6 @@ onMounted(() => {
         await doAiExtractAndFill(file.filePath)
       }
     }
-  })
-
-  // Manual legal-doc upload completed. Refresh the court-doc page and the
-  // dashboard. Subpoena extraction into the hearing calendar is handled by
-  // `confirmUploadLegalDocs` (renderer side), so here we just refresh data.
-  window.electronAPI.onLegalDocsUploaded((data) => {
-    loadCourtDocs()
-    loadDashboard()
   })
 
   // T4：首拉物理设备折叠视图 + registry 事件订阅（引用计数，DeviceListPanel 共享同一份）
@@ -3164,8 +3179,14 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  // T15a：全部 IPC 事件订阅在此可退订（store detach 各自清零；本地数组逐项调用）
   callRecordings.detach()
+  physicalDevices.detach()
   physicalDevices.release()
+  casesStore.detach()
+  for (const off of ipcEventOffs.splice(0)) {
+    try { off() } catch { /* 卸载期反订阅异常可忽略（与 store detach 同口径） */ }
+  }
   if (clockTimer) clearInterval(clockTimer)
   if (ntpRefreshTimer) clearInterval(ntpRefreshTimer)
 })

@@ -86,7 +86,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount } from 'vue';
+import { ref, onMounted } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCasesStore } from '../stores/cases';
 import type { CaseRow } from '../db/types';
@@ -146,22 +146,11 @@ async function removeRule(id: number) {
   );
 }
 
-const unsubscribers: (() => void)[] = [];
-
 onMounted(async () => {
   await Promise.all([store.loadList(), store.loadRules(), loadChecklist()]);
-  const api = (window as any).electronAPI;
-  // 启动迁移完成 / 法院文书下载 / 手动上传 —— 三个事件都要刷案件列表，
-  // 以前只在挂载时拉一次，导致新收文书必须重启才出现在案件页。
-  for (const key of ['onCasesChanged', 'onCourtDocsArrived', 'onLegalDocsUploaded']) {
-    const off = api[key]?.(() => store.loadList());
-    if (typeof off === 'function') unsubscribers.push(off);
-  }
-});
-
-onBeforeUnmount(() => {
-  unsubscribers.forEach((fn) => fn());
-  unsubscribers.length = 0;
+  // T15a：cases-changed / court-docs-arrived / legal-docs-uploaded 的监听
+  // 收口到 cases store 的 attach（App.vue 根挂载时注册一次；案件列表刷新
+  // 行为不变：每个事件仍触发 store.loadList()）。本组件不再注册 IPC 监听。
 });
 </script>
 

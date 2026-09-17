@@ -139,20 +139,32 @@ contextBridge.exposeInMainWorld('electronAPI', {
   refreshLegalDocumentCaseNumber: (id) => ipcRenderer.invoke('refreshLegalDocumentCaseNumber', id),
 
   // Event listeners
+  // T15a：全部事件桥统一返回反订阅函数（样板 = onDeviceEvent）。组件/页面
+  // 挂载-卸载/HMR 重挂载时旧监听必须能摘掉，否则叠监听（一处事件多路响应）。
   onCallStateChanged: (callback) => {
-    ipcRenderer.on('call-state-changed', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('call-state-changed', listener);
+    return () => ipcRenderer.removeListener('call-state-changed', listener);
   },
   onIosImportProgress: (callback) => {
-    ipcRenderer.on('ios-import-progress', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('ios-import-progress', listener);
+    return () => ipcRenderer.removeListener('ios-import-progress', listener);
   },
   onSmsArrived: (callback) => {
-    ipcRenderer.on('sms-arrived', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('sms-arrived', listener);
+    return () => ipcRenderer.removeListener('sms-arrived', listener);
   },
   onMmsArrived: (callback) => {
-    ipcRenderer.on('mms-arrived', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('mms-arrived', listener);
+    return () => ipcRenderer.removeListener('mms-arrived', listener);
   },
   onDeviceError: (callback) => {
-    ipcRenderer.on('device-error', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('device-error', listener);
+    return () => ipcRenderer.removeListener('device-error', listener);
   },
   // 返回反订阅函数：组件重挂载/HMR 时旧监听必须能摘掉，否则会叠加
   onCourtDocsArrived: (callback) => {
@@ -161,19 +173,29 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('court-docs-arrived', listener);
   },
   onWindowShown: (callback) => {
-    ipcRenderer.on('window-shown', () => callback());
+    const listener = () => callback();
+    ipcRenderer.on('window-shown', listener);
+    return () => ipcRenderer.removeListener('window-shown', listener);
   },
   onSyncProgress: (callback) => {
-    ipcRenderer.on('sync-progress', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('sync-progress', listener);
+    return () => ipcRenderer.removeListener('sync-progress', listener);
   },
   onSyncCompleted: (callback) => {
-    ipcRenderer.on('sync-completed', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('sync-completed', listener);
+    return () => ipcRenderer.removeListener('sync-completed', listener);
   },
   onSyncError: (callback) => {
-    ipcRenderer.on('sync-error', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('sync-error', listener);
+    return () => ipcRenderer.removeListener('sync-error', listener);
   },
   onSubpoenaDownloaded: (callback) => {
-    ipcRenderer.on('subpoena-downloaded', (_event, data) => callback(data));
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('subpoena-downloaded', listener);
+    return () => ipcRenderer.removeListener('subpoena-downloaded', listener);
   },
   onLegalDocsUploaded: (callback) => {
     const listener = (_event, data) => callback(data);

@@ -85,12 +85,17 @@ interface ElectronAPI {
   setDeviceName: (serial: string, displayName: string) => Promise<{ success: boolean }>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getAllDeviceNames: () => Promise<Record<string, string>>;
-  onCallStateChanged: (callback: (data: { state: number; serial: string }) => void) => void;
-  onSmsArrived: (callback: (data: { serial: string }) => void) => void;
-  onMmsArrived: (callback: (data: { serial: string; data: any }) => void) => void;
-  onDeviceError: (callback: (data: { serial: string; error: string }) => void) => void;
+  /** T15a：返回反订阅函数 */
+  onCallStateChanged: (callback: (data: { state: number; serial: string }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onSmsArrived: (callback: (data: { serial: string }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onMmsArrived: (callback: (data: { serial: string; data: any }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onDeviceError: (callback: (data: { serial: string; error: string }) => void) => () => void;
   onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => () => void;
-  onWindowShown: (callback: () => void) => void;
+  /** T15a：返回反订阅函数 */
+  onWindowShown: (callback: () => void) => () => void;
   /**
    * 启动（并等待）一轮历史同步。target = canonicalId（物理设备，新 UI）|
    * legacy 裸 serial（旧裸表）；主进程 resolveSyncMonitor 双支持。T5c-1 起
@@ -137,9 +142,12 @@ interface ElectronAPI {
    * 物理设备键（legacy 实例为 null）。渲染层进度键统一为 canonicalId || serial
    *（deviceIdentity/syncProgress.ts 单一出处）。
    */
-  onSyncProgress: (callback: (data: { serial: string; canonicalId?: string | null; phase: string; current: number; total: number; pdfCount?: number }) => void) => void;
-  onSyncCompleted: (callback: (data: { serial: string; canonicalId?: string | null; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => void;
-  onSyncError: (callback: (data: { serial: string; canonicalId?: string | null; error: string }) => void) => void;
+  /** T15a：返回反订阅函数 */
+  onSyncProgress: (callback: (data: { serial: string; canonicalId?: string | null; phase: string; current: number; total: number; pdfCount?: number }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onSyncCompleted: (callback: (data: { serial: string; canonicalId?: string | null; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onSyncError: (callback: (data: { serial: string; canonicalId?: string | null; error: string }) => void) => () => void;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtDocuments: (limit?: number) => Promise<any[]>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
@@ -192,7 +200,8 @@ interface ElectronAPI {
   openPdfPicker: () => Promise<string | null>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   extractHearingFromPdf: (pdfPath: string) => Promise<{ success: boolean; data?: CourtHearingInput; error?: string }>;
-  onSubpoenaDownloaded: (callback: (data: SubpoenaDownloadedData) => void) => void;
+  /** T15a：返回反订阅函数 */
+  onSubpoenaDownloaded: (callback: (data: SubpoenaDownloadedData) => void) => () => void;
 
   // Manual legal document upload (法律文书模块)
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */

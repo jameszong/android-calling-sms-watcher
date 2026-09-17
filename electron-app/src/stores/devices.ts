@@ -34,6 +34,21 @@ export type SyncErrorEventData = Parameters<
   Parameters<typeof window.electronAPI.onSyncError>[0]
 >[0];
 
+/** device-error 事件载荷（types.d.ts 唯一出处，这里只取形状） */
+type DeviceErrorEventData = Parameters<Parameters<typeof window.electronAPI.onDeviceError>[0]>[0];
+
+/**
+ * T15a：attach() 的 UI 副作用回调（store 只做状态写 + 事件注册，
+ * App.vue 传入自持副作用：事件流 / 列表刷新 / 对话框自动开 / toast）。
+ * store 在 handleSyncEvent 状态写**之后**同步调用，时序与 T11a 逐字一致。
+ */
+export interface DevicesEventOptions {
+  onSyncProgress?: (data: SyncProgressEventData, key: string) => void;
+  onSyncCompleted?: (data: SyncCompletedEventData, key: string) => void;
+  onSyncError?: (data: SyncErrorEventData, key: string) => void;
+  onDeviceError?: (data: DeviceErrorEventData) => void;
+}
+
 export const useDevicesStore = defineStore('devices', () => {
   const devices = ref<PhysicalDeviceView[]>([]);
   const pending = ref<PendingTransportView[]>([]);
@@ -307,6 +322,70 @@ export const useDevicesStore = defineStore('devices', () => {
     return key;
   }
 
+  /**
+   * T15a：同步三事件 + device-error 的**唯一 IPC 注册点**（原 App.vue
+   * onMounted 里的 4 个监听搬入本 store）。每频道恰好一个监听器，
+   * attach 幂等（重复调用先卸再装，不叠监听）；detach() 全量反订阅。
+   * 状态写仍只走 handleSyncEvent（T11a 唯一入口，语义与时序不变量一字不动）；
+   * App 的 UI 副作用（事件流 / 6 列表刷新 / 对话框自动开 / error toast）
+   * 通过 opts 回调在状态写后**同步**触发——与旧「监听体内先 handleSyncEvent
+   * 再副作用」逐字同序，选回调而非 store 状态 watch 是为了不引入
+   * Vue 异步 flush 造成的时序漂移（T7b 敏感区）。
+   * 模块顶层不注册任何监听器：只能由组件 onMounted 显式调用。
+   * ⚠ **根级 API**：attach/detach 只由 App 根组件调用；页面组件只读 store
+   * 状态、不得调 attach/detach——重复 attach 会先卸再装，悄悄劫走根级注册的
+   * opts 副作用回调（现状仅 App 一个调用方；切片新增页面时守此约定，
+   * 引用计数保护归切片期卡收口）。
+   */
+  const eventUnsubscribers: (() => void)[] = [];
+
+  function attach(opts?: DevicesEventOptions): void {
+    detach();
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api) return;
+    // 逐频道守卫（与 cases store attach 同口径：单桥缺失不牵连其余频道）
+    const reg = (off: (() => void) | undefined | void) => {
+      if (typeof off === 'function') eventUnsubscribers.push(off);
+    };
+    if (typeof api.onSyncProgress === 'function') {
+      reg(
+        api.onSyncProgress((data) => {
+          const key = handleSyncEvent('progress', data);
+          opts?.onSyncProgress?.(data, key);
+        }),
+      );
+    }
+    if (typeof api.onSyncCompleted === 'function') {
+      reg(
+        api.onSyncCompleted((data) => {
+          const key = handleSyncEvent('completed', data);
+          opts?.onSyncCompleted?.(data, key);
+        }),
+      );
+    }
+    if (typeof api.onSyncError === 'function') {
+      reg(
+        api.onSyncError((data) => {
+          const key = handleSyncEvent('error', data);
+          opts?.onSyncError?.(data, key);
+        }),
+      );
+    }
+    if (typeof api.onDeviceError === 'function') {
+      reg(api.onDeviceError((data) => opts?.onDeviceError?.(data)));
+    }
+  }
+
+  /** 配对 attach()：全量反订阅（渲染层卸载期订阅失效可忽略，逐项 try/catch）。 */
+  function detach(): void {
+    for (const off of eventUnsubscribers.splice(0)) {
+      try {
+        off();
+      } catch {
+        /* detach 时的反订阅异常可忽略 */
+      }
+    }
+  }
 
   return {
     devices,
@@ -334,5 +413,7 @@ export const useDevicesStore = defineStore('devices', () => {
     rescanAdb,
     init,
     release,
+    attach,
+    detach,
   };
 });
