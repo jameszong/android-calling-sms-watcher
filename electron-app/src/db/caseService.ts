@@ -5,10 +5,13 @@
  * 时间线按发生时间正序聚合三源。所有函数默认操作 userData 下的生产库，
  * 测试可传入 dbPath 指向临时库。
  */
-import path from 'node:path';
 import { openDb, type DB } from './connection';
-import { sanitizePathSegment } from '../pathUtil';
 import { inferLegacyTypeAndStage, normalizeCaseNumber } from './caseNumber';
+// M2（五切片①a）：建档唯一入口迁至 caseDomain。两个模块互为静态 import
+// （caseDomain 复用本模块的 toEpochMs/fromEpochMsCst/getDownloadDir）——
+// 两侧顶层都只有函数声明、不求值对方导出，ESM 提升保证环安全；
+// 任务书 §3.8「时区函数不得抄第二份」与本卡「唯一建档入口」共同决定的形态。
+import { ensureCaseFromCaseNumber, ensureCaseFromCaseNumberOnDb } from './caseDomain';
 import type {
   CaseRow,
   CaseStatus,
@@ -70,8 +73,8 @@ export function fromEpochMsCst(ms: number | null): string {
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
 }
 
-/** 从 settings 取下载目录（惰性，缺失 electron 时安全回退） */
-function getDownloadDir(db: DB): string {
+/** 从 settings 取下载目录（惰性，缺失 electron 时安全回退）。M2 起导出给 caseDomain 复用（不得抄第二份）。 */
+export function getDownloadDir(db: DB): string {
   try {
     const row = db
       .prepare("SELECT value FROM settings WHERE key = 'court_download_dir'")
@@ -84,78 +87,23 @@ function getDownloadDir(db: DB): string {
 }
 
 /**
- * 按案号 upsert 案件（不存在则建，含类型/阶段推断与默认文件夹）。
- * extras 仅在新建时作为初始覆盖；案号本身以入参为准。
+ * 按案号 upsert 案件 —— M2（五切片①a）起为**薄转发**：
+ * 全仓唯一建档入口是 caseDomain.ensureCaseFromCaseNumber（域表就位时追加
+ * case_number 域行与法院移转；未就位的旧形状库走逐字节等价的 legacy 降级路径）。
+ * 签名、extras 语义与抛错行为不变，既有消费方（database.js / documentService /
+ * 测试 / main.js）import 路径不动。
  */
 export function upsertCaseFromCaseNumber(
   caseNumber: string,
   extras: Partial<CaseRow> = {},
   dbPath?: string,
 ): CaseRow {
-  const db = openDb(dbPath);
-  try {
-    return upsertCaseOnDb(db, caseNumber, extras);
-  } finally {
-    db.close();
-  }
+  return ensureCaseFromCaseNumber(caseNumber, extras, dbPath);
 }
 
-/**
- * 已持有连接时的内部版本：迁移循环复用一个连接，
- * 避免每个案号开/关一次连接（N+1）。
- */
+/** 已持有连接时的内部版本（迁移循环复用连接，避免 N+1 开关） */
 export function upsertCaseOnDb(db: DB, caseNumber: string, extras: Partial<CaseRow> = {}): CaseRow {
-  const num = normalizeCaseNumber(caseNumber);
-  if (!num) throw new Error('caseNumber 不能为空');
-
-  const existing = db
-      .prepare('SELECT * FROM cases WHERE case_number = ?')
-      .get(num) as CaseRow | undefined;
-
-    if (existing) {
-      // 已存在：仅在类型仍为 unknown 时用最新推断补全，不覆盖人工值
-      if (existing.case_type === 'unknown' || existing.stage === 'unknown') {
-        const inf = inferCaseTypeAndStage(num);
-        db.prepare(
-          `UPDATE cases
-             SET case_type = CASE WHEN case_type = 'unknown' THEN ? ELSE case_type END,
-                 stage = CASE WHEN stage = 'unknown' THEN ? ELSE stage END,
-                 updated_at = datetime('now')
-           WHERE id = ?`,
-        ).run(inf.case_type, inf.stage, existing.id);
-        return db.prepare('SELECT * FROM cases WHERE id = ?').get(existing.id) as CaseRow;
-      }
-      return existing;
-    }
-
-    const inf = inferCaseTypeAndStage(num);
-    const folder = getDownloadDir(db);
-    const row: Omit<CaseRow, 'id'> = {
-      case_number: num,
-      court_name: extras.court_name ?? null,
-      case_type: extras.case_type && extras.case_type !== 'unknown' ? extras.case_type : inf.case_type,
-      stage: extras.stage && extras.stage !== 'unknown' ? extras.stage : inf.stage,
-      title: extras.title ?? null,
-      parties_json: extras.parties_json ?? '[]',
-      status: extras.status ?? 'active',
-      folder_path: extras.folder_path ?? (folder ? path.join(folder, sanitizePathSegment(num)) : null),
-      next_hearing_at: extras.next_hearing_at ?? null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-      closed_at: extras.closed_at ?? null,
-    };
-
-    const info = db
-      .prepare(
-        `INSERT INTO cases
-          (case_number, court_name, case_type, stage, title, parties_json, status,
-           folder_path, next_hearing_at, created_at, updated_at, closed_at)
-         VALUES
-          (@case_number, @court_name, @case_type, @stage, @title, @parties_json, @status,
-           @folder_path, @next_hearing_at, @created_at, @updated_at, @closed_at)`,
-      )
-      .run(row as Record<string, unknown>);
-    return db.prepare('SELECT * FROM cases WHERE id = ?').get(info.lastInsertRowid) as CaseRow;
+  return ensureCaseFromCaseNumberOnDb(db, caseNumber, extras);
 }
 
 export function getCaseByNumber(caseNumber: string, dbPath?: string): CaseRow | null {
@@ -216,6 +164,12 @@ const UPDATABLE_FIELDS = [
   'status',
   'folder_path',
   'next_hearing_at',
+  // M2（五切片①a）：案件域新列开放给人工编辑
+  'our_role',
+  'cause',
+  'subject_amount',
+  'current_stage',
+  'close_method',
 ] as const;
 
 export function updateCase(id: number, patch: Partial<CaseRow>, dbPath?: string): void {
@@ -236,13 +190,25 @@ export function updateCase(id: number, patch: Partial<CaseRow>, dbPath?: string)
   }
 }
 
-export function closeCase(id: number, dbPath?: string): void {
+/**
+ * 结案。M2 起带结案方式（判决/调解/撤诉/终本/执结，case:close 的 method 参数）；
+ * 省略/空串 = 不写列（旧调用 closeCase(id) 行为不变）。
+ * reopen **保留** close_method（历史结案方式不抹除，重开仅回 status，见回报口径）。
+ */
+export function closeCase(id: number, method?: string | null, dbPath?: string): void {
   const status: CaseStatus = 'closed';
   const db = openDb(dbPath);
   try {
-    db.prepare(
-      `UPDATE cases SET status = ?, closed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`,
-    ).run(status, id);
+    const m = String(method ?? '').trim();
+    if (m) {
+      db.prepare(
+        `UPDATE cases SET status = ?, closed_at = datetime('now'), close_method = ?, updated_at = datetime('now') WHERE id = ?`,
+      ).run(status, m, id);
+    } else {
+      db.prepare(
+        `UPDATE cases SET status = ?, closed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`,
+      ).run(status, id);
+    }
   } finally {
     db.close();
   }

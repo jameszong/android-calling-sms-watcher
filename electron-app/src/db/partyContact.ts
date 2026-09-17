@@ -64,6 +64,21 @@ export function normalizePhoneNumber(raw: string | null | undefined): string {
   return digits;
 }
 
+/**
+ * 号码列 SQL 预筛变体集（任务书 §4 comms 注释口径：comms 读投影与 contact 查询共用）：
+ * 入参归一号码，出 [主形态, +86形态, 0086形态]，顺序与内容钉死。
+ * 三形态必要的理由：calls/sms/mms/call_recordings 的 number 列由写路径
+ * （deviceMonitor.js 从 content provider/通知栏解析直取、database.js 原样透传）
+ * **零归一**落库，是裸串——历史行可能带 +86/0086 前缀，SQL 预筛窗必须罩住三形态；
+ * 命中后归属判定仍走 JS normalizePhoneNumber（SQL 只做匹配窗，不做判定）。
+ * 空入参 → 空数组（调用方据此跳过号码侧查询）。
+ */
+export function numberRawVariants(norm: string | null | undefined): string[] {
+  const n = String(norm ?? '').trim();
+  if (!n) return [];
+  return [n, `+86${n}`, `0086${n}`];
+}
+
 /* ========================= 公用/服务号码判定（PRD §2.4） ========================= */
 
 /** 法院短信端口与热线：1068/1069 端口段、12368 法院服务热线。 */

@@ -391,6 +391,36 @@ export const DOMAIN_M1_ADD_COLUMNS: string[] = [
   'ALTER TABLE court_hearings ADD COLUMN case_number_id INTEGER',
 ];
 
+/* ==========================================================================
+ * M2（五切片①a 案件工作区后端契约，2026-09-17）追加列与索引。
+ * 仍由 applyDomainSchema()（initDb 接线）幂等执行；写路径唯一出处 src/db/caseDomain.ts。
+ * ========================================================================== */
+
+/**
+ * M2 幂等 ALTER（逐条 try/catch，只吞 duplicate column）：
+ *  - cases.close_method  结案方式（判决/调解/撤诉/终本/执结；case:close method 参数写入）
+ *  - party.merged_into   主体合并指针（from → to；NULL=未并档；party:merge 写入。
+ *    ⚠ 卡文 §2 的 party:merge 要求该列，但 T18 的 party DDL 未含——本卡按
+ *    「新列只能走幂等 ALTER」补齐，已在回报中记录出入。）
+ */
+export const DOMAIN_M2_ADD_COLUMNS: string[] = [
+  'ALTER TABLE cases ADD COLUMN close_method TEXT',
+  'ALTER TABLE party ADD COLUMN merged_into INTEGER',
+];
+
+/**
+ * M2 读投影/聚合所需索引（CREATE IF NOT EXISTS，直跑）。
+ * 已逐一核对既有索引：case_number 只有串唯一 + (case_id) 部分唯一（不覆盖普通
+ * case_id 查询）；court_documents 只有 hash/case_id/archive_item；court_hearings
+ * 无 case_number_id 索引；party_membership 的 UNIQUE(case_id, party_id) 自带
+ * case_id 前缀索引，无需再加。
+ */
+export const DOMAIN_M2_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_case_number_case ON case_number(case_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_documents_cn ON court_documents(case_number_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_hearings_cn ON court_hearings(case_number_id)`,
+];
+
 /** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */
 export function allCreateStatements(): string[] {
   return [

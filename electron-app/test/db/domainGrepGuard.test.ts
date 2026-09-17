@@ -1,10 +1,13 @@
 /**
- * T18/M1 grep 守卫（红线 3 / 验收）：13 张新域表名只允许出现在
- * "initDb DDL 三处"——src/database.js、src/db/schema.ts、src/db/domainMigration.ts
- * （加测试目录）。任何 UI 组件 / IPC 注册 / 其他服务摸到新表 = 有人提前接线，CI 红。
+ * T18/M1 grep 守卫（红线 3 / 验收）：13 张新域表名只允许出现在白名单文件——
+ * src/database.js、src/db/schema.ts、src/db/domainMigration.ts，
+ * 加 M2（五切片①a）的读写服务 src/db/caseDomain.ts（本卡 3→4）。
+ * 任何 UI 组件 / IPC 注册 / 其他服务摸到新表 = 有人提前接线，CI 红。
  *
- * 检测的是 SQL 用法（FROM/INTO/UPDATE/JOIN/TABLE/INDEX ON <表名>），
- * 不误伤注释里的名字提及。
+ * 检测 SQL 用法（FROM/INTO/UPDATE/JOIN/TABLE/INDEX ON <表名>）。
+ * **关键字大小写不敏感**（T18 评审 P2-4：旧实现只认大写，小写 `from court` 绕过守卫），
+ * 散文误伤的代价转移到「先剥注释再匹配」：`/* … *\/` 块与 `//` 行注释整体剥除，
+ * 剥注释用的 `[^:'"]` 前置守卫保证 `https://…` 这类串内 URL 不被当行注释截断。
  */
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
@@ -26,11 +29,12 @@ const TABLES = [
   'merge_log',
   'related_case',
 ];
-/** 白名单 = 卡片说的"initDb DDL 三处"（database.js 接线 + schema.ts DDL + domainMigration.ts 迁移体） */
+/** 白名单 = DDL 三处 + M2 起案件域读写服务（域表 SQL 的合法第四出处） */
 const WHITELIST = new Set([
   path.join('database.js'),
   path.join('db', 'schema.ts'),
   path.join('db', 'domainMigration.ts'),
+  path.join('db', 'caseDomain.ts'),
 ]);
 
 function walk(dir: string): string[] {
@@ -43,17 +47,28 @@ function walk(dir: string): string[] {
   return out;
 }
 
+/** 剥除块注释与行注释（// 前置字符非 : 与引号，避免误伤 URL/串内容） */
+function stripComments(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:'"])\/\/[^\n]*/g, '$1');
+}
+
 /**
- * 表名的 SQL 引用形态：关键字后紧跟裸表名（含 CREATE TABLE IF NOT EXISTS 前缀差异）。
- * **关键字只认大写**（本仓 SQL 全部大写关键字是既有纪律）：
- * 大小写不敏感会把英文注释 "from court electronic service links" 之类
- * 散文误判成 SQL 引用（实测 courtPdfDownloader.js 中招）。
+ * 表名的 SQL 引用形态：关键字后紧跟裸表名（含 CREATE TABLE IF NOT EXISTS 前缀差异），
+ * 大小写不敏感（防 `from party` 小写绕过）；调用方须先过 stripComments。
  */
 function sqlUseRegex(table: string): RegExp {
   const kw = '(?:FROM|INTO|UPDATE|JOIN|TABLE)';
   return new RegExp(
     `\\b${kw}\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${table}\\b|\\bINDEX\\b[^;()\\n]*?\\bON\\s+${table}\\s*\\(`,
+    'i',
   );
+}
+
+/** 组合判定：剥注释后是否含该表的 SQL 级引用 */
+function refsTable(raw: string, table: string): boolean {
+  return sqlUseRegex(table).test(stripComments(raw));
 }
 
 describe('新表名 grep 守卫', () => {
@@ -64,24 +79,30 @@ describe('新表名 grep 守卫', () => {
       if (WHITELIST.has(rel)) continue;
       const text = fs.readFileSync(file, 'utf8');
       for (const t of TABLES) {
-        const re = sqlUseRegex(t);
-        if (re.test(text)) offenders.push(`${rel}: ${t}`);
+        if (refsTable(text, t)) offenders.push(`${rel}: ${t}`);
       }
     }
     expect(offenders).toEqual([]);
   });
 
   it('守卫自身有效（自测：能抓到伪造的越界引用）', () => {
-    // 若下面任一模式不再被 sqlUseRegex 命中，说明守卫退化成了摆设
-    expect(sqlUseRegex('party').test('SELECT * FROM party WHERE id=1')).toBe(true);
-    expect(sqlUseRegex('court').test('INSERT INTO court (name) VALUES (?)')).toBe(true);
-    expect(sqlUseRegex('merge_log').test('UPDATE merge_log SET reverted_at=NULL')).toBe(true);
-    expect(sqlUseRegex('party_membership').test('DELETE FROM party_membership')).toBe(true);
+    // 若下面任一模式不再被命中，说明守卫退化成了摆设
+    expect(refsTable('SELECT * FROM party WHERE id=1', 'party')).toBe(true);
+    expect(refsTable('INSERT INTO court (name) VALUES (?)', 'court')).toBe(true);
+    expect(refsTable('UPDATE merge_log SET reverted_at=NULL', 'merge_log')).toBe(true);
+    expect(refsTable('DELETE FROM party_membership', 'party_membership')).toBe(true);
     expect(
-      sqlUseRegex('case_court').test('CREATE UNIQUE INDEX x ON case_court(case_id) WHERE is_current=1'),
+      refsTable('CREATE UNIQUE INDEX x ON case_court(case_id) WHERE is_current=1', 'case_court'),
     ).toBe(true);
-    // 不误伤：注释性提及 / 同前缀词（case_numbers 列名、courts 复数）
-    expect(sqlUseRegex('case_number').test('// case_number 是旧列')).toBe(false);
-    expect(sqlUseRegex('court').test('const courts = []')).toBe(false);
+    // P2-4 回归：小写关键字绕过路径必须被抓
+    expect(refsTable('select id from party where id=1', 'party')).toBe(true);
+    expect(refsTable('update case_number set is_primary=0', 'case_number')).toBe(true);
+    // 不误伤：注释性提及（含英文散文小写 from court…）/ 同前缀词（courts 复数）
+    expect(refsTable('// case_number 是旧列', 'case_number')).toBe(false);
+    expect(refsTable('const courts = []', 'court')).toBe(false);
+    // 实测过的散文注释（旧实现靠「只认大写」躲开，现靠剥注释躲开）
+    expect(
+      refsTable('/**\n * Downloads PDF documents from court electronic service links\n */', 'court'),
+    ).toBe(false);
   });
 });

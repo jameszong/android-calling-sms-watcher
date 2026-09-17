@@ -277,6 +277,12 @@ interface CaseRow {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+  // T18/M1 重建新列 + M2 close_method（旧形状库行不含 ⇒ 可选；与 src/db/types.ts 同步）
+  our_role?: string | null;
+  cause?: string | null;
+  subject_amount?: number | null;
+  current_stage?: string | null;
+  close_method?: string | null;
 }
 
 interface CaseParty {
@@ -347,6 +353,165 @@ interface ArchiveChecklistItem {
   generated?: boolean;
 }
 
+// ===== M2 案件工作区（五切片①a 后端契约；与 src/db/caseDomain.ts 导出形状一致）=====
+interface CaseDomainError {
+  error: string;
+}
+interface CaseNumberBrief {
+  id: number;
+  case_number: string;
+  type_code: string | null;
+  stage: string | null;
+  is_primary: 0 | 1;
+}
+interface PartySummary {
+  plaintiff: number;
+  defendant: number;
+  third_party: number;
+  agents: number;
+  label: string;
+}
+interface CaseListRowV2 {
+  id: number;
+  title: string | null;
+  status: string;
+  close_method: string | null;
+  our_role: string | null;
+  cause: string | null;
+  subject_amount: number | null;
+  current_stage: string | null;
+  case_type: string;
+  case_numbers: CaseNumberBrief[];
+  party_summary: PartySummary;
+  current_court_name: string | null;
+  next_hearing_at: string | null;
+  checklist: { total: number; done: number } | null;
+  latest_events: { at: string; kind: 'document' | 'hearing' | 'sms'; text: string }[];
+  folder_path: string | null;
+}
+interface CasePartyBrief {
+  id: number;
+  name: string;
+  kind: string | null;
+  verified: boolean;
+  legal_representative: string | null;
+  org_name: string | null;
+}
+interface PartyMembershipRow {
+  membership_id: number;
+  side: string;
+  third_party_kind: string | null;
+  side_index: number | null;
+  joined_via: string | null;
+  exit_status: string | null;
+  sealed: number;
+  party: CasePartyBrief;
+  agents: { party_id: number; name: string; scope: string | null; phone: string | null }[];
+  contacts: {
+    contact_id: number;
+    number: string;
+    label: string | null;
+    valid_from: string | null;
+    valid_to: string | null;
+    source: string | null;
+  }[];
+}
+interface CaseWorkspaceDetail {
+  case: {
+    id: number;
+    title: string | null;
+    status: string;
+    close_method: string | null;
+    our_role: string | null;
+    cause: string | null;
+    subject_amount: number | null;
+    current_stage: string | null;
+    folder_path: string | null;
+    created_at: string;
+  };
+  case_numbers: {
+    id: number;
+    case_number: string;
+    year: number | null;
+    court_code: string | null;
+    type_code: string | null;
+    seq_no: string | null;
+    stage: string | null;
+    is_primary: number;
+    court_id: number | null;
+    court_name: string | null;
+    opened_at: string | null;
+    closed_at: string | null;
+  }[];
+  parties: {
+    plaintiff: PartyMembershipRow[];
+    defendant: PartyMembershipRow[];
+    third_party: PartyMembershipRow[];
+  };
+  case_courts: {
+    case_court_id: number;
+    court_id: number;
+    court_name: string | null;
+    court_level: string | null;
+    proceeding: string | null;
+    is_current: number;
+    valid_from: string | null;
+    valid_to: string | null;
+  }[];
+}
+interface TimelineEventV2 {
+  at: string;
+  epoch_ms: number | null;
+  kind: 'document' | 'hearing' | 'sms';
+  case_number_id: number | null;
+  case_number_label: string;
+  court_name: string | null;
+  text: string;
+  ref_kind: string;
+  ref_id: number;
+}
+interface CaseCommsResult {
+  calls: Record<string, unknown>[];
+  sms: Record<string, unknown>[];
+  mms: Record<string, unknown>[];
+  recordings: Record<string, unknown>[];
+}
+interface CourtRow {
+  id: number;
+  name: string;
+  level: string | null;
+  standard_code: string | null;
+  region: string | null;
+  phone: string | null;
+  address: string | null;
+  note: string | null;
+  created_source: string;
+  aliases: string[];
+}
+interface PartyLibraryRow {
+  id: number;
+  kind: string | null;
+  name: string;
+  id_kind: string | null;
+  id_number: string | null;
+  verified: boolean;
+  gender: string | null;
+  address: string | null;
+  note: string | null;
+  legal_representative: string | null;
+  org_name: string | null;
+  case_count: number;
+  merged_into: number | null;
+  numbers: {
+    contact_id: number;
+    number: string;
+    label: string | null;
+    valid_from: string | null;
+    valid_to: string | null;
+    source: string | null;
+  }[];
+}
+
 interface ElectronAPI {
   // 案件数据变化事件；返回反订阅函数
   onCasesChanged: (callback: (data?: unknown) => void) => () => void;
@@ -365,7 +530,8 @@ interface ElectronAPI {
   /** 取已有案件，不存在则按案号建（失败时返回 { error }） */
   caseEnsureByNumber: (caseNumber: string) => Promise<CaseRow | { error: string }>;
   caseUpdate: (id: number, patch: Partial<CaseRow>) => Promise<{ success: boolean }>;
-  caseClose: (id: number) => Promise<{ success: boolean }>;
+  /** M2 扩展：可选结案方式（判决/调解/撤诉/终本/执结），省略=不写 close_method */
+  caseClose: (id: number, method?: string | null) => Promise<{ success: boolean }>;
   caseReopen: (id: number) => Promise<{ success: boolean }>;
   caseTimeline: (caseNumber: string) => Promise<TimelineEvent[]>;
   caseMigrateNow: () => Promise<{
@@ -374,6 +540,30 @@ interface ElectronAPI {
     normalized: number;
     mergedCases: number;
   }>;
+
+  // ---- M2 案件工作区（五切片①a；实现在 src/db/caseDomain.ts）----
+  caseListV2: (opts?: { keyword?: string; status?: 'active' | 'closed' | ''; stage?: string; courtId?: number; limit?: number; offset?: number }) => Promise<{ rows: CaseListRowV2[]; total: number } | CaseDomainError>;
+  caseWorkspace: (input: { caseId: number }) => Promise<CaseWorkspaceDetail | CaseDomainError>;
+  caseCreate: (input: { title: string; cause?: string | null; ourRole?: string | null; subjectAmount?: number | null }) => Promise<{ caseId: number } | CaseDomainError>;
+  caseNumberAdd: (input: { caseId: number; rawNumber: string }) => Promise<{ numberId: number; canonical: string; courtId: number | null; courtPending: boolean } | { conflictCaseId: number; canonical: string } | CaseDomainError>;
+  caseNumberSetPrimary: (input: { caseId: number; numberId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  caseNumberReassign: (input: { numberId: number; toCaseId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  casePartyAdd: (input: { caseId: number; side: 'plaintiff' | 'defendant' | 'third_party'; partyId?: number; newParty?: { name: string; kind?: string | null; idKind?: string | null; idNumber?: string | null }; thirdPartyKind?: string | null; agentPartyIds?: number[] }) => Promise<{ membershipId: number; partyId: number; existed?: boolean } | { conflictPartyId: number; error: string } | CaseDomainError>;
+  casePartyExit: (input: { membershipId: number; exitStatus: 'withdrawn' | 'dismissed' }) => Promise<{ ok: true } | CaseDomainError>;
+  casePartyAgents: (input: { membershipId: number; agentPartyIds: number[]; scope: 'general' | 'special' }) => Promise<{ ok: true } | CaseDomainError>;
+  caseCourtSet: (input: { caseId: number; courtId: number; proceeding?: string | null }) => Promise<{ ok: true } | CaseDomainError>;
+  partySave: (input: { id?: number; name: string; kind?: string | null; idKind?: string | null; idNumber?: string | null; gender?: string | null; address?: string | null; note?: string | null; legalRepresentative?: string | null; orgName?: string | null }) => Promise<{ partyId: number } | { conflictPartyId: number } | CaseDomainError>;
+  partyList: (opts?: { keyword?: string; limit?: number }) => Promise<{ rows: PartyLibraryRow[]; total: number }>;
+  partyVerify: (input: { partyId: number; idKind: string; idNumber: string }) => Promise<{ ok: true } | { ok: false; conflictPartyId: number } | CaseDomainError>;
+  partyMerge: (input: { fromId: number; toId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  partyContactAdd: (input: { partyId: number; rawNumber: string; label?: string | null }) => Promise<{ contactId: number; existed?: boolean } | CaseDomainError>;
+  partyContactRevoke: (input: { partyId: number; contactId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  courtList: (opts?: { keyword?: string }) => Promise<{ rows: CourtRow[]; total: number }>;
+  courtSave: (input: { id?: number; name: string; level?: string | null; standardCode?: string | null; region?: string | null; phone?: string | null; address?: string | null; note?: string | null }) => Promise<{ courtId: number } | { conflictName: number } | { conflictCode: number } | CaseDomainError>;
+  courtAliasAdd: (input: { courtId: number; alias: string }) => Promise<{ ok: true } | CaseDomainError>;
+  caseTimelineV2: (input: { caseId: number; objectType?: 'document' | 'hearing' | 'sms'; caseNumberId?: number }) => Promise<TimelineEventV2[] | CaseDomainError>;
+  caseComms: (input: { caseId: number; limit?: number }) => Promise<CaseCommsResult | CaseDomainError>;
+  caseHearings: (input: { caseId: number }) => Promise<Record<string, unknown>[] | CaseDomainError>;
   // 文书分类与学习规则
   docClassifyAll: () => Promise<{ hashed: number; classified: number }>;
   docReclassify: (docId: number, itemCode: string) => Promise<{ success: boolean }>;

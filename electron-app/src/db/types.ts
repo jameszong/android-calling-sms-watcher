@@ -39,7 +39,10 @@ export interface CaseParty {
 /** cases 表行 */
 export interface CaseRow {
   id: number;
-  /** 规范化后的案号，唯一 */
+  /** 规范化后的案号（T18/M1 重建后是唯一案件域案的缓存串：可空=诉前、可 NULL=无主案号；
+   *  类型暂留 string 不破坏既有消费方——旧形状库上永为真串，见回报。
+   *  ⚠ P2-10 评审闭环曾收编为 string|null：tsc 实测破坏点落在 src/stores/cases.ts 两处
+   *  （openCase(case_number) 传参），本卡禁碰 stores/，按裁决回退本项；转 ①b 随渲染层收窄）。 */
   case_number: string;
   court_name: string | null;
   case_type: CaseType;
@@ -55,6 +58,16 @@ export interface CaseRow {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+
+  // —— T18/M1 重建新增（PRD D7）+ M2 close_method ——
+  // 旧形状库（未跑领域迁移的测试库）SELECT 不含这些列，故为可选；
+  // 域库行由 caseDomain.readCaseRow 显式列清单查出。
+  our_role?: string | null;
+  cause?: string | null;
+  subject_amount?: number | null;
+  current_stage?: string | null;
+  /** 结案方式（判决/调解/撤诉/终本/执结；M2 case:close method） */
+  close_method?: string | null;
 }
 
 export interface CaseListOptions {

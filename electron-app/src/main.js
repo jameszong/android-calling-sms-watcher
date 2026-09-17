@@ -1569,9 +1569,10 @@ ipcMain.handle('case:update', async (_e, id, patch = {}) => {
   return { success: true };
 });
 
-ipcMain.handle('case:close', async (_e, id) => {
+// M2（五切片①a）扩展：可选结案方式 method（判决/调解/撤诉/终本/执结）；省略=不写列
+ipcMain.handle('case:close', async (_e, id, method) => {
   const { closeCase } = await import('./db/caseService');
-  closeCase(id);
+  closeCase(id, method);
   return { success: true };
 });
 
@@ -1589,6 +1590,129 @@ ipcMain.handle('case:timeline', async (_e, caseNumber) => {
 ipcMain.handle('case:migrateNow', async () => {
   const { migrateDocumentsToCases } = await import('./db/caseService');
   return migrateDocumentsToCases();
+});
+
+/* ============================================================
+ * IPC: 案件工作区 M2（五切片①a 后端契约，2026-09-17）
+ * 服务实现唯一出处 src/db/caseDomain.ts；此处仅注册通道。
+ * 错误形态：caseDomain 各写函数自带 {error}/{conflict*} 返回值，
+ * 通道不做二次包装（渲染层按 §4 形状直读）。
+ * ============================================================ */
+
+// ---- 案件聚合读 / 诉前建档 ----
+ipcMain.handle('case:listV2', async (_e, opts = {}) => {
+  const { listCasesV2 } = await import('./db/caseDomain');
+  return listCasesV2(opts);
+});
+
+ipcMain.handle('case:workspace', async (_e, input = {}) => {
+  const { getCaseWorkspace } = await import('./db/caseDomain');
+  return getCaseWorkspace(input);
+});
+
+ipcMain.handle('case:create', async (_e, input = {}) => {
+  const { createCase } = await import('./db/caseDomain');
+  return createCase(input);
+});
+
+// ---- 案号原子操作 ----
+ipcMain.handle('case:numberAdd', async (_e, input = {}) => {
+  const { addCaseNumber } = await import('./db/caseDomain');
+  return addCaseNumber(input);
+});
+
+ipcMain.handle('case:numberSetPrimary', async (_e, input = {}) => {
+  const { setPrimaryCaseNumber } = await import('./db/caseDomain');
+  return setPrimaryCaseNumber(input);
+});
+
+ipcMain.handle('case:numberReassign', async (_e, input = {}) => {
+  const { reassignCaseNumber } = await import('./db/caseDomain');
+  return reassignCaseNumber(input);
+});
+
+// ---- 当事人（案件侧）与法院移转 ----
+ipcMain.handle('case:partyAdd', async (_e, input = {}) => {
+  const { addCaseParty } = await import('./db/caseDomain');
+  return addCaseParty(input);
+});
+
+ipcMain.handle('case:partyExit', async (_e, input = {}) => {
+  const { exitCaseParty } = await import('./db/caseDomain');
+  return exitCaseParty(input);
+});
+
+ipcMain.handle('case:partyAgents', async (_e, input = {}) => {
+  const { setPartyAgents } = await import('./db/caseDomain');
+  return setPartyAgents(input);
+});
+
+ipcMain.handle('case:courtSet', async (_e, input = {}) => {
+  const { setCaseCourt } = await import('./db/caseDomain');
+  return setCaseCourt(input);
+});
+
+// ---- 主体库（party 主数据 + 号码绑定）----
+ipcMain.handle('party:save', async (_e, input = {}) => {
+  const { saveParty } = await import('./db/caseDomain');
+  return saveParty(input);
+});
+
+ipcMain.handle('party:list', async (_e, opts = {}) => {
+  const { listParties } = await import('./db/caseDomain');
+  return listParties(opts);
+});
+
+ipcMain.handle('party:verify', async (_e, input = {}) => {
+  const { verifyParty } = await import('./db/caseDomain');
+  return verifyParty(input);
+});
+
+ipcMain.handle('party:merge', async (_e, input = {}) => {
+  const { mergeParties } = await import('./db/caseDomain');
+  return mergeParties(input);
+});
+
+ipcMain.handle('party:contactAdd', async (_e, input = {}) => {
+  const { addPartyContact } = await import('./db/caseDomain');
+  return addPartyContact(input);
+});
+
+ipcMain.handle('party:contactRevoke', async (_e, input = {}) => {
+  const { revokePartyContact } = await import('./db/caseDomain');
+  return revokePartyContact(input);
+});
+
+// ---- 法院库 ----
+ipcMain.handle('court:list', async (_e, opts = {}) => {
+  const { listCourts } = await import('./db/caseDomain');
+  return listCourts(opts);
+});
+
+ipcMain.handle('court:save', async (_e, input = {}) => {
+  const { saveCourt } = await import('./db/caseDomain');
+  return saveCourt(input);
+});
+
+ipcMain.handle('court:aliasAdd', async (_e, input = {}) => {
+  const { addCourtAlias } = await import('./db/caseDomain');
+  return addCourtAlias(input);
+});
+
+// ---- 读投影（时间线 V2 / 通信 / 历次开庭）----
+ipcMain.handle('case:timelineV2', async (_e, input = {}) => {
+  const { getCaseTimelineV2 } = await import('./db/caseDomain');
+  return getCaseTimelineV2(input);
+});
+
+ipcMain.handle('case:comms', async (_e, input = {}) => {
+  const { getCaseComms } = await import('./db/caseDomain');
+  return getCaseComms(input);
+});
+
+ipcMain.handle('case:hearings', async (_e, input = {}) => {
+  const { getCaseHearings } = await import('./db/caseDomain');
+  return getCaseHearings(input);
 });
 
 // ---- 文书分类与学习规则 ----

@@ -48,9 +48,10 @@
   `calls / sms / sms_pins / settings / sms_forward_rules / mms / mms_attachments / device_names / ios_devices / court_documents / court_hearings / cases / archive_rules`
   （`cases`、`archive_rules` 及 `court_documents` 的分类列见 `docs/文书卷宗能力优化计划.md`）
   ＋ T18/M1 领域 13 表（`party / party_alias / party_membership / agent_representation / contact / party_contacts / case_number / court / court_alias / case_court / link_suggestion / merge_log / related_case`，见 `docs/开发任务书-领域数据层-M1.md`）
-- `db/caseService.ts` — 案件实体（2026-09 新增）：案件 CRUD、案号推断类型/阶段、短信/文书/开庭时间线聚合、存量数据迁移；`normalizeCaseNumber`/`inferCaseTypeAndStage` 已收编为 `db/caseNumber.ts` 的转发（行为不变，import 路径不动）
+- `db/caseService.ts` — 案件实体（2026-09 新增）：案件 CRUD、案号推断类型/阶段、短信/文书/开庭时间线聚合、存量数据迁移；`normalizeCaseNumber`/`inferCaseTypeAndStage` 已收编为 `db/caseNumber.ts` 的转发（行为不变，import 路径不动）；`upsertCaseFromCaseNumber` 薄转发 `caseDomain.ensureCaseFromCaseNumber`（唯一建档入口）
+- `db/caseDomain.ts` — 案件域 M2 契约（切片①a，22 IPC 后端）：案件聚合读（listV2/workspace）、案号原子操作（add/setPrimary/reassign）、当事人/号码/法院写、timelineV2/comms/hearings 读投影；**双写缓存不变量**：cases.case_number=主案号串（无主=NULL）/court_name=当前法院，唯一同步口 `syncLegacyCaches`；无主案号 ⇒ current_stage='pre_litigation'（主案号**变更**才重派生，保 D5 人工覆盖）；merged_into 读面重定向单一出处 `resolvePartyTerminal`（链深≤1）；comms 窗=numberRawVariants 三形态 + sms/mms 绑号∪正文并集（通信表 number 列写路径零归一=裸串）
 - `db/caseNumber.ts` — 案号纯函数单一出处（T18/M1）：归一/旧口径推断/四要素解析/代字字典+阶段枚举/程序链/代字三态/挂案判定 `matchCaseNumberToCase`（零 IO）
-- `db/partyContact.ts` — 证件号/号码归一与公用号判定纯函数（T18/M1，PRD D1/§2.4）：`normalizeIdNumber`/`normalizePhoneNumber`/`isServiceNumber`
+- `db/partyContact.ts` — 证件号/号码归一与公用号判定纯函数（T18/M1，PRD D1/§2.4）：`normalizeIdNumber`/`normalizePhoneNumber`/`isServiceNumber`/`numberRawVariants`（号码三形态变体，①a 起 comms 预筛窗与 contact 查询共用）
 - `db/domainMigration.ts` — T18/M1：`applyDomainSchema`（initDb：13 表 DDL + 幂等 ALTER + **cases 一次性重建**，PRD D7 例外，检测幂等）+ `migrateCasesToDomain`（boot 存量迁移，幂等可重跑，单行脏数据只计数不抛）+ `insertMergeLog`
 - `db/documentService.ts` — 文书分类/学习规则持久化、内容哈希去重
 - `db/types.ts` — 数据库行类型与共享接口

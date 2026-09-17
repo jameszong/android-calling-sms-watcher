@@ -19,6 +19,8 @@ import {
   CASES_M1_INDEXES,
   DOMAIN_CREATE_STATEMENTS,
   DOMAIN_M1_ADD_COLUMNS,
+  DOMAIN_M2_ADD_COLUMNS,
+  DOMAIN_M2_INDEXES,
 } from './schema';
 import {
   normalizeCaseNumber,
@@ -111,6 +113,17 @@ export function applyDomainSchema(db: DB): void {
     }
   }
   rebuildCasesTableIfLegacy(db);
+  // M2（五切片①a）：cases.close_method / party.merged_into 追加列 + 读投影索引。
+  // 放在 cases 重建之后执行，ALTER 目标一定是新形状 cases；同 duplicate 纪律。
+  for (const sql of DOMAIN_M2_ADD_COLUMNS) {
+    try {
+      db.exec(sql);
+    } catch (e) {
+      const msg = e && typeof e === 'object' && 'message' in e ? String((e as Error).message) : '';
+      if (!/duplicate column name|already exists/i.test(msg)) throw e;
+    }
+  }
+  for (const sql of DOMAIN_M2_INDEXES) db.exec(sql);
 }
 
 /* ========================= 存量迁移 migrateCasesToDomain ========================= */
@@ -437,7 +450,8 @@ function migrateOnDb(db: DB, s: DomainMigrationSummary): void {
 export function insertMergeLog(
   db: DB,
   entry: {
-    kind: 'party' | 'court' | 'case';
+    // 'case_number'：M2 case:numberReassign 的归属调整审计（五切片①a，任务书 §2）
+    kind: 'party' | 'court' | 'case' | 'case_number';
     fromId: number;
     toId: number;
     reason?: string;

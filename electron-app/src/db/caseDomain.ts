@@ -1,0 +1,2356 @@
+/**
+ * M2 案件域读写服务（五切片①a 后端契约卡，2026-09-17）。
+ *
+ * 职责（任务书《开发任务书-案件工作区-M2.md》§2/§3）：
+ *  - 案件聚合读：listCasesV2 / getCaseWorkspace / getCaseTimelineV2 / getCaseComms / getCaseHearings；
+ *  - 案号原子操作：addCaseNumber / setPrimaryCaseNumber / reassignCaseNumber；
+ *  - 唯一建档入口：ensureCaseFromCaseNumber（caseService.upsertCaseFromCaseNumber 改薄转发到这里，
+ *    行为等价：旧列写入不变，追加 case_number 行幂等确保 + 代字命中则 case_court 移转）；
+ *  - 当事人 / 号码 / 法院主数据写：addCaseParty … saveCourt …；
+ *  - 双写缓存不变量（§3.1）：cases.case_number = 主案号规范串、cases.court_name = 当前法院名，
+ *    唯一同步出处 syncLegacyCachesOnDb；**域表是事实源，旧列是缓存**。
+ *
+ * 纪律：
+ *  - 纯 SQL + 既有纯函数（caseNumber.ts / partyContact.ts），零网络、零 UI；
+ *  - 时间归一复用 caseService 的 toEpochMs / fromEpochMsCst（§3.8；caseService⇄caseDomain
+ *    的 import 环是卡文设计的必然：caseService 转发建档到本模块、本模块复用其时区函数。
+ *    两侧顶层都只声明函数、不求值对方导出，ESM/rollup 环安全）；
+ *  - 未跑 T18 迁移的旧形状库（存量测试库）上 ensure 走 **legacy 降级路径**（无域表 = 纯旧行为），
+ *    保证 db.test.ts 等既有零修改全绿；
+ *  - 本文件是 13 张域表 SQL 的合法出处之一（domainGrepGuard 白名单，任务书 §3.7）。
+ */
+import path from 'node:path';
+import { openDb, type DB } from './connection';
+import {
+  normalizeCaseNumber,
+  parseCaseNumberParts,
+  stageFromTypeCode,
+  courtCodeFromCaseNumber,
+  inferLegacyTypeAndStage,
+  type CaseTypeCode,
+} from './caseNumber';
+import {
+  normalizeIdNumber,
+  normalizePhoneNumber,
+  isServiceNumber,
+  numberRawVariants,
+} from './partyContact';
+import { insertMergeLog } from './domainMigration';
+import { toEpochMs, fromEpochMsCst, getDownloadDir } from './caseService';
+import { getChecklist } from '../classifier/checklist';
+import { sanitizePathSegment } from '../pathUtil';
+import type { CaseRow, CaseType, CaseStage } from './types';
+
+/* ============================ 对外形状（§4） ============================ */
+
+export interface CaseListV2Options {
+  keyword?: string;
+  /** '' / undefined = 不限 */
+  status?: 'active' | 'closed' | '';
+  stage?: string;
+  courtId?: number;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CaseNumberBrief {
+  id: number;
+  case_number: string;
+  type_code: string | null;
+  stage: string | null;
+  is_primary: 0 | 1;
+}
+
+export interface PartySummary {
+  plaintiff: number;
+  defendant: number;
+  third_party: number;
+  agents: number;
+  /** 「原告名(s) → 被告名(s)」，缺组省略 */
+  label: string;
+}
+
+export interface CaseListRowV2 {
+  id: number;
+  title: string | null;
+  status: string;
+  close_method: string | null;
+  our_role: string | null;
+  cause: string | null;
+  /** 卡文写 string|null；DB 是 REAL，如实返回 number|null（回报出入） */
+  subject_amount: number | null;
+  current_stage: string | null;
+  /** 旧列只读展示（§3.2 冻结） */
+  case_type: string;
+  case_numbers: CaseNumberBrief[];
+  party_summary: PartySummary;
+  current_court_name: string | null;
+  next_hearing_at: string | null;
+  /** 主案号口径（§3.9）；无主案号 → null（UI 显示「—」） */
+  checklist: { total: number; done: number } | null;
+  /** 统一时间线最近 2 条短标（时间 DESC，最新在前） */
+  latest_events: { at: string; kind: string; text: string }[];
+  folder_path: string | null;
+}
+
+export interface CasePartyBrief {
+  id: number;
+  name: string;
+  kind: string | null;
+  verified: boolean;
+  legal_representative: string | null;
+  org_name: string | null;
+}
+
+export interface PartyMembershipRow {
+  membership_id: number;
+  side: string;
+  third_party_kind: string | null;
+  side_index: number | null;
+  joined_via: string | null;
+  exit_status: string | null;
+  sealed: number;
+  party: CasePartyBrief;
+  agents: { party_id: number; name: string; scope: string | null; phone: string | null }[];
+  contacts: {
+    contact_id: number;
+    number: string;
+    label: string | null;
+    valid_from: string | null;
+    valid_to: string | null;
+    source: string | null;
+  }[];
+}
+
+export interface CaseWorkspaceDetail {
+  case: {
+    id: number;
+    title: string | null;
+    status: string;
+    close_method: string | null;
+    our_role: string | null;
+    cause: string | null;
+    subject_amount: number | null;
+    current_stage: string | null;
+    folder_path: string | null;
+    created_at: string;
+  };
+  case_numbers: {
+    id: number;
+    case_number: string;
+    year: number | null;
+    court_code: string | null;
+    type_code: string | null;
+    seq_no: string | null;
+    stage: string | null;
+    is_primary: number;
+    court_id: number | null;
+    court_name: string | null;
+    opened_at: string | null;
+    closed_at: string | null;
+  }[];
+  parties: {
+    plaintiff: PartyMembershipRow[];
+    defendant: PartyMembershipRow[];
+    third_party: PartyMembershipRow[];
+  };
+  case_courts: {
+    case_court_id: number;
+    court_id: number;
+    court_name: string | null;
+    court_level: string | null;
+    proceeding: string | null;
+    is_current: number;
+    valid_from: string | null;
+    valid_to: string | null;
+  }[];
+}
+
+export interface TimelineEventV2 {
+  /** 东八区展示串（无时间则空串） */
+  at: string;
+  epoch_ms: number | null;
+  kind: 'document' | 'hearing' | 'sms';
+  /** null = 诉前材料 */
+  case_number_id: number | null;
+  /** 「民初2841」或「诉前」 */
+  case_number_label: string;
+  court_name: string | null;
+  text: string;
+  ref_kind: string;
+  ref_id: number;
+}
+
+export interface CaseCommsResult {
+  calls: Record<string, unknown>[];
+  sms: Record<string, unknown>[];
+  mms: Record<string, unknown>[];
+  recordings: Record<string, unknown>[];
+}
+
+export interface CourtRow {
+  id: number;
+  name: string;
+  level: string | null;
+  standard_code: string | null;
+  region: string | null;
+  phone: string | null;
+  address: string | null;
+  note: string | null;
+  created_source: string;
+  aliases: string[];
+}
+
+export interface PartyLibraryRow {
+  id: number;
+  kind: string | null;
+  name: string;
+  id_kind: string | null;
+  id_number: string | null;
+  verified: boolean;
+  gender: string | null;
+  address: string | null;
+  note: string | null;
+  legal_representative: string | null;
+  org_name: string | null;
+  case_count: number;
+  merged_into: number | null;
+  numbers: {
+    contact_id: number;
+    number: string;
+    label: string | null;
+    valid_from: string | null;
+    valid_to: string | null;
+    source: string | null;
+  }[];
+}
+
+/** 写操作统一错误形态（卡文只给了 conflict 系列字段；{error} 沿用 case:ensureByNumber 先例，见回报） */
+export interface DomainError {
+  error: string;
+}
+
+const isErr = (x: object): x is DomainError => 'error' in x;
+
+/* ============================ 内部工具 ============================ */
+
+const CASE_COLS_13 = `id, case_number, court_name, case_type, stage, title, parties_json, status,
+  folder_path, next_hearing_at, created_at, updated_at, closed_at`;
+const nowCst = (): string => fromEpochMsCst(Date.now());
+
+function err(msg: string): DomainError {
+  return { error: msg };
+}
+
+/**
+ * 域表是否就位（旧形状测试库 / 半迁移库 → false，ensure 走 legacy 降级路径）。
+ * 以 case_number + court + case_court 三张必要表同时存在为准。
+ */
+function domainTablesReady(db: DB): boolean {
+  try {
+    const r = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table'
+           AND name IN ('case_number', 'court', 'case_court')`,
+      )
+      .get() as { c: number };
+    return r.c === 3;
+  } catch {
+    return false;
+  }
+}
+
+function caseExists(db: DB, caseId: number): boolean {
+  try {
+    return !!db.prepare('SELECT 1 AS x FROM cases WHERE id = ?').get(caseId);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * cases 新列（T18 四列 + M2 close_method）按**实际表结构**取用。
+ * 不能假设「域表在 ⇒ 新列必在」：既有测试库（getAllCaseNumbers T14 损坏回退用例）
+ * 会在域表健在时把 cases 手动还原成 M1 裸形状；生产库 applyDomainSchema 保证五列齐。
+ * 列清单缓存挂在连接上（openDb 每操作短连接，一次 PRAGMA 开销可忽略）。
+ */
+const CASE_M2_EXTRA_COLS = ['our_role', 'cause', 'subject_amount', 'current_stage', 'close_method'] as const;
+const caseColCache = new WeakMap<DB, Set<string>>();
+
+function caseColumnsPresent(db: DB): Set<string> {
+  let have = caseColCache.get(db);
+  if (!have) {
+    const info = db.prepare('PRAGMA table_info(cases)').all() as { name: string }[];
+    have = new Set(info.map((c) => c.name));
+    caseColCache.set(db, have);
+  }
+  return have;
+}
+
+function caseHasColumn(db: DB, col: string): boolean {
+  return caseColumnsPresent(db).has(col);
+}
+
+/** 案件行显式列清单（避免 SELECT *，守卫 D 口径） */
+function caseSelectCols(db: DB): string {
+  const extras = CASE_M2_EXTRA_COLS.filter((c) => caseColumnsPresent(db).has(c));
+  return extras.length ? `${CASE_COLS_13}, ${extras.join(', ')}` : CASE_COLS_13;
+}
+
+/** 读取案件行（按实际列形态；旧形状 13 列 / 新形状含 M2 列均可） */
+function readCaseRow(db: DB, caseId: number): CaseRow | null {
+  return (
+    (db.prepare(`SELECT ${caseSelectCols(db)} FROM cases WHERE id = ?`).get(caseId) as
+      | CaseRow
+      | undefined) ?? null
+  );
+}
+
+function loadCaseNumberRows(db: DB, caseId: number): CaseNumberBrief[] {
+  return db
+    .prepare(
+      `SELECT id, case_number, type_code, stage, is_primary FROM case_number
+        WHERE case_id = ? ORDER BY is_primary DESC, id ASC`,
+    )
+    .all(caseId) as CaseNumberBrief[];
+}
+
+/** 案号串 → 「民初2841」式短标（无法拆四要素时回退原串） */
+function caseNumberLabelOf(parts: { typeCode: CaseTypeCode; seqNo: string | null }, raw: string): string {
+  return parts.seqNo ? `${parts.typeCode}${parts.seqNo}` : raw;
+}
+
+/* ==================== 并入重定向（P1-2 唯一出处） ==================== */
+
+/**
+ * 并入重定向后的终态主体 id。链深 ≤1：mergeParties 已挡「已并主体不能再并」与
+ * 「目标不得已被并走」，一跳 merged_into 即等价递归，无需 CTE。
+ * 四个读面（listV2 成员行 / workspace 三组卡 / comms 绑号集 / agents phone）
+ * **必须先经本函数落到终态主体**，再取姓名、号码（留行是同一人的另一条路径，
+ * merge 后终态号码集为留行号码的超集）；只有 listParties 保持 merged_into 排除。
+ */
+function resolvePartyTerminal(db: DB, partyId: number): number {
+  const hit = db
+    .prepare('SELECT merged_into FROM party WHERE id = ?')
+    .get(partyId) as { merged_into: number | null } | undefined;
+  return hit?.merged_into ?? partyId;
+}
+
+/** raw ids → 终态 id 批量映射（读面共用；同 id 只查一跳一次） */
+function resolveTerminalMap(db: DB, partyIds: Iterable<number>): Map<number, number> {
+  const map = new Map<number, number>();
+  for (const id of new Set(partyIds)) map.set(id, resolvePartyTerminal(db, id));
+  return map;
+}
+
+/** 批量取 party.name（读面重定向后按终态 id 集合一次查齐） */
+function loadPartyNames(db: DB, partyIds: number[]): Map<number, string> {
+  const map = new Map<number, string>();
+  if (!partyIds.length) return map;
+  const rows = db
+    .prepare(`SELECT id, name FROM party WHERE id IN (${partyIds.map(() => '?').join(',')})`)
+    .all(...partyIds) as Array<{ id: number; name: string }>;
+  for (const r of rows) map.set(r.id, r.name);
+  return map;
+}
+
+/* ==================== 事务内哨兵错误（P1-1 / 17b） ==================== */
+
+/**
+ * better-sqlite3 语义：事务回调 **return 即 COMMIT**。写后校验若要中止必须 throw
+ * 触发回滚，外层捕获转 {error}。以下两个哨兵都服务于此（评审裁决口径）。
+ */
+class SelfAgentError extends Error {}
+class BindTimestampError extends Error {}
+
+/* ==================== 双写缓存同步（§3.1 唯一出处） ==================== */
+
+/**
+ * 把「主案号串 / 当前法院名」从域事实源刷进旧列缓存。
+ *
+ * 规则（回报口径）：
+ *  - 案件在 case_number 表**有行** → cases.case_number = 主案号串（无主案号 = NULL）；
+ *    一条行都没有（未迁移旧行）→ 保留现值不清空（存量读路径不能被新域逻辑误伤）；
+ *  - 案件在 case_court 表**有行** → cases.court_name = 当前法院名（无 current = NULL）；
+ *    没有任何行 → 保留现值（旧库/旧 upsert 直接写 court_name  extras 的行为等价所需）；
+ *  - 两列都无变化时不写（不 bump updated_at，保住列表「最近更新」排序信号）。
+ */
+function syncLegacyCachesOnDb(db: DB, caseId: number): void {
+  const nums = db
+    .prepare('SELECT case_number, is_primary FROM case_number WHERE case_id = ?')
+    .all(caseId) as { case_number: string; is_primary: number }[];
+  const ccs = db
+    .prepare(
+      `SELECT cc.is_current AS is_current, ct.name AS name
+         FROM case_court cc JOIN court ct ON ct.id = cc.court_id
+        WHERE cc.case_id = ?`,
+    )
+    .all(caseId) as { is_current: number; name: string }[];
+
+  let newNum: string | null | undefined;
+  if (nums.length > 0) {
+    const primary = nums.find((n) => n.is_primary === 1);
+    newNum = primary ? primary.case_number : null;
+  }
+  let newCourt: string | null | undefined;
+  if (ccs.length > 0) {
+    const cur = ccs.find((c) => c.is_current === 1);
+    newCourt = cur ? cur.name : null;
+  }
+  if (newNum === undefined && newCourt === undefined) return;
+
+  const curRow = db
+    .prepare('SELECT case_number, court_name FROM cases WHERE id = ?')
+    .get(caseId) as { case_number: string | null; court_name: string | null } | undefined;
+  if (!curRow) return;
+
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  if (newNum !== undefined && (curRow.case_number ?? null) !== newNum) {
+    sets.push('case_number = ?');
+    values.push(newNum);
+  }
+  if (newCourt !== undefined && (curRow.court_name ?? null) !== newCourt) {
+    sets.push('court_name = ?');
+    values.push(newCourt);
+  }
+  if (sets.length === 0) return;
+  db.prepare(`UPDATE cases SET ${sets.join(', ')}, updated_at = datetime('now') WHERE id = ?`).run(
+    ...values,
+    caseId,
+  );
+}
+
+/** 缓存同步的独立入口（IPC 不需要；测试与后续卡复用） */
+export function syncLegacyCaches(caseId: number, dbPath?: string): void {
+  const db = openDb(dbPath);
+  try {
+    syncLegacyCachesOnDb(db, caseId);
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 案号行幂等确保 + 法院移转 ==================== */
+
+/** 单当前法院移转：旧 current 置 valid_to/is_current=0，新行置 current（§3.3） */
+function transferCaseCourtOnDb(
+  db: DB,
+  caseId: number,
+  courtId: number,
+  proceeding: string | null,
+  source: string,
+): void {
+  const cur = db
+    .prepare('SELECT id, court_id FROM case_court WHERE case_id = ? AND is_current = 1')
+    .get(caseId) as { id: number; court_id: number } | undefined;
+  if (cur && cur.court_id === courtId) {
+    // 已是当前法院：仅补 proceeding（若有），不移转
+    if (proceeding) db.prepare('UPDATE case_court SET proceeding = ? WHERE id = ?').run(proceeding, cur.id);
+    return;
+  }
+  if (cur) {
+    db.prepare('UPDATE case_court SET is_current = 0, valid_to = ? WHERE id = ?').run(nowCst(), cur.id);
+  }
+  db.prepare(
+    `INSERT INTO case_court (case_id, court_id, proceeding, is_current, valid_from, source)
+     VALUES (?, ?, ?, 1, ?, ?)`,
+  ).run(caseId, courtId, proceeding, nowCst(), source);
+}
+
+/** 案号 → court 主数据命中（代字三态走 courtCodeFromCaseNumber，§3.6） */
+function resolveCourtForNumber(
+  db: DB,
+  canon: string,
+): { courtId: number | null; courtPending: boolean } {
+  const courts = db
+    .prepare('SELECT id, standard_code FROM court WHERE standard_code IS NOT NULL')
+    .all() as Array<{ id: number; standard_code: string | null }>;
+  // 三态解析在纯函数内部完成（其自身会再 parse 一次，本函数不重复拆）
+  const res = courtCodeFromCaseNumber(canon, courts);
+  if (res.status === 'known') return { courtId: res.courtIds[0], courtPending: false };
+  return { courtId: null, courtPending: true };
+}
+
+interface EnsureNumberResult {
+  numberId: number;
+  created: boolean;
+  courtId: number | null;
+  courtPending: boolean;
+}
+
+/**
+ * case_number 行幂等确保：
+ *  - 已存在（全局唯一串）→ 不写（归属检查在调用方）；
+ *  - 缺行 → 插入；本案无主案号时自动 is_primary=1 并派生 current_stage（§3.2）；
+ *  - 代字 known 命中 court 主数据 → case_court 移转（§5.1 ensure 语义；unknown/ambiguous 不动）。
+ */
+function ensureNumberRowOnDb(db: DB, caseId: number, canon: string): EnsureNumberResult {
+  const existing = db
+    .prepare('SELECT id, court_id FROM case_number WHERE case_number = ?')
+    .get(canon) as { id: number; court_id: number | null } | undefined;
+  if (existing) {
+    return {
+      numberId: existing.id,
+      created: false,
+      courtId: existing.court_id,
+      courtPending: existing.court_id == null,
+    };
+  }
+  const parts = parseCaseNumberParts(canon);
+  const typeCode: CaseTypeCode = parts.matched ? parts.typeCode : 'other';
+  const stage = stageFromTypeCode(typeCode);
+  const hasPrimary = !!db
+    .prepare('SELECT 1 AS x FROM case_number WHERE case_id = ? AND is_primary = 1')
+    .get(caseId);
+  const isPrimary: 0 | 1 = hasPrimary ? 0 : 1;
+  const { courtId, courtPending } = resolveCourtForNumber(db, canon);
+
+  const info = db
+    .prepare(
+      `INSERT INTO case_number
+         (case_id, case_number, year, court_code, type_code, seq_no, stage, court_id, is_primary)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(caseId, canon, parts.year, parts.courtCode, typeCode, parts.seqNo, stage, courtId, isPrimary);
+
+  if (isPrimary === 1 && caseHasColumn(db, 'current_stage')) {
+    db.prepare(`UPDATE cases SET current_stage = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      stage,
+      caseId,
+    );
+  }
+  if (courtId != null) {
+    transferCaseCourtOnDb(db, caseId, courtId, null, 'case-number');
+  }
+  return { numberId: Number(info.lastInsertRowid), created: true, courtId, courtPending };
+}
+
+/* ==================== 唯一建档入口 ensureCaseFromCaseNumber ==================== */
+
+/** 旧形状库（无域表）上的逐字节旧行为（= caseService.upsertCaseOnDb 原体的移植） */
+function legacyUpsertCase(db: DB, num: string, extras: Partial<CaseRow>): CaseRow {
+  const existing = db
+    .prepare(`SELECT ${CASE_COLS_13} FROM cases WHERE case_number = ?`)
+    .get(num) as CaseRow | undefined;
+  if (existing) {
+    if (existing.case_type === 'unknown' || existing.stage === 'unknown') {
+      const inf = inferLegacyTypeAndStage(num);
+      db.prepare(
+        `UPDATE cases
+            SET case_type = CASE WHEN case_type = 'unknown' THEN ? ELSE case_type END,
+                stage = CASE WHEN stage = 'unknown' THEN ? ELSE stage END,
+                updated_at = datetime('now')
+          WHERE id = ?`,
+      ).run(inf.case_type, inf.stage, existing.id);
+      return db.prepare(`SELECT ${CASE_COLS_13} FROM cases WHERE id = ?`).get(existing.id) as CaseRow;
+    }
+    return existing;
+  }
+  const inf = inferLegacyTypeAndStage(num);
+  const folder = getDownloadDir(db);
+  const nowIso = new Date().toISOString();
+  const row: Record<string, unknown> = {
+    case_number: num,
+    court_name: extras.court_name ?? null,
+    case_type: extras.case_type && extras.case_type !== 'unknown' ? extras.case_type : inf.case_type,
+    stage: extras.stage && extras.stage !== 'unknown' ? extras.stage : inf.stage,
+    title: extras.title ?? null,
+    parties_json: extras.parties_json ?? '[]',
+    status: extras.status ?? 'active',
+    folder_path: extras.folder_path ?? (folder ? path.join(folder, sanitizePathSegment(num)) : null),
+    next_hearing_at: extras.next_hearing_at ?? null,
+    created_at: nowIso,
+    updated_at: nowIso,
+    closed_at: extras.closed_at ?? null,
+  };
+  const info = db
+    .prepare(
+      `INSERT INTO cases
+        (case_number, court_name, case_type, stage, title, parties_json, status,
+         folder_path, next_hearing_at, created_at, updated_at, closed_at)
+       VALUES
+        (@case_number, @court_name, @case_type, @stage, @title, @parties_json, @status,
+         @folder_path, @next_hearing_at, @created_at, @updated_at, @closed_at)`,
+    )
+    .run(row);
+  return db.prepare(`SELECT ${CASE_COLS_13} FROM cases WHERE id = ?`).get(info.lastInsertRowid) as CaseRow;
+}
+
+/** 域库上的新建案件（INSERT 列与旧实现逐字节一致；current_stage/域行由后续步骤补） */
+function insertCaseRowOnDb(db: DB, num: string, extras: Partial<CaseRow>): number {
+  const inf = inferLegacyTypeAndStage(num);
+  const folder = getDownloadDir(db);
+  const nowIso = new Date().toISOString();
+  const row: Record<string, unknown> = {
+    case_number: num,
+    court_name: extras.court_name ?? null,
+    case_type: extras.case_type && extras.case_type !== 'unknown' ? extras.case_type : inf.case_type,
+    stage: extras.stage && extras.stage !== 'unknown' ? extras.stage : inf.stage,
+    title: extras.title ?? null,
+    parties_json: extras.parties_json ?? '[]',
+    status: extras.status ?? 'active',
+    folder_path: extras.folder_path ?? (folder ? path.join(folder, sanitizePathSegment(num)) : null),
+    next_hearing_at: extras.next_hearing_at ?? null,
+    created_at: nowIso,
+    updated_at: nowIso,
+    closed_at: extras.closed_at ?? null,
+  };
+  const info = db
+    .prepare(
+      `INSERT INTO cases
+        (case_number, court_name, case_type, stage, title, parties_json, status,
+         folder_path, next_hearing_at, created_at, updated_at, closed_at)
+       VALUES
+        (@case_number, @court_name, @case_type, @stage, @title, @parties_json, @status,
+         @folder_path, @next_hearing_at, @created_at, @updated_at, @closed_at)`,
+    )
+    .run(row);
+  return Number(info.lastInsertRowid);
+}
+
+/**
+ * 全仓**唯一建档入口**（任务书 §5.1）：
+ *  - 域表未就位 → 纯旧行为（legacy 降级，db.test.ts 等既有测试库逐字节不变）；
+ *  - 域表就位 → 单事务：域案号行优先定位归属（全局唯一串是事实源），
+ *    旧缓存串次之；补建/补挂 + unknown 补全 + syncLegacyCaches。
+ * 返回形状与旧 upsertCaseFromCaseNumber 一致（CaseRow）。
+ */
+export function ensureCaseFromCaseNumber(
+  caseNumber: string,
+  extras: Partial<CaseRow> = {},
+  dbPath?: string,
+): CaseRow {
+  const db = openDb(dbPath);
+  try {
+    return ensureCaseFromCaseNumberOnDb(db, caseNumber, extras);
+  } finally {
+    db.close();
+  }
+}
+
+export function ensureCaseFromCaseNumberOnDb(
+  db: DB,
+  caseNumber: string,
+  extras: Partial<CaseRow> = {},
+): CaseRow {
+  const num = normalizeCaseNumber(caseNumber);
+  if (!num) throw new Error('caseNumber 不能为空');
+  if (!domainTablesReady(db)) return legacyUpsertCase(db, num, extras);
+
+  const run = db.transaction((): CaseRow => {
+    // 1) 域事实源：该规范串已登记在哪个案件（全局唯一）
+    const cnHit = db
+      .prepare('SELECT id, case_id FROM case_number WHERE case_number = ?')
+      .get(num) as { id: number; case_id: number } | undefined;
+    if (cnHit) {
+      fillUnknownLegacyTypeStage(db, cnHit.case_id, num);
+      syncLegacyCachesOnDb(db, cnHit.case_id);
+      return readCaseRow(db, cnHit.case_id) as CaseRow;
+    }
+    // 2) 旧缓存串命中（未迁移的旧行 / T18 迁移跳过的行）
+    const legacy = db
+      .prepare('SELECT id FROM cases WHERE case_number = ? ORDER BY id LIMIT 1')
+      .get(num) as { id: number } | undefined;
+    const caseId = legacy ? legacy.id : insertCaseRowOnDb(db, num, extras);
+    fillUnknownLegacyTypeStage(db, caseId, num);
+    // 3) 追加域行（幂等确保 + 主案号/阶段/法院移转）
+    ensureNumberRowOnDb(db, caseId, num);
+    syncLegacyCachesOnDb(db, caseId);
+    return readCaseRow(db, caseId) as CaseRow;
+  });
+  return run();
+}
+
+/** 旧行为：case_type/stage 仍为 unknown 时用最新推断补全，不覆盖人工值 */
+function fillUnknownLegacyTypeStage(db: DB, caseId: number, num: string): void {
+  const row = db
+    .prepare('SELECT case_type, stage FROM cases WHERE id = ?')
+    .get(caseId) as { case_type: string; stage: string } | undefined;
+  if (!row) return;
+  if (row.case_type === 'unknown' || row.stage === 'unknown') {
+    const inf = inferLegacyTypeAndStage(num);
+    db.prepare(
+      `UPDATE cases
+          SET case_type = CASE WHEN case_type = 'unknown' THEN ? ELSE case_type END,
+              stage = CASE WHEN stage = 'unknown' THEN ? ELSE stage END,
+              updated_at = datetime('now')
+        WHERE id = ?`,
+    ).run(inf.case_type, inf.stage, caseId);
+  }
+}
+
+/* ==================== 案件聚合读（listV2 / workspace / create） ==================== */
+
+export function listCasesV2(
+  opts: CaseListV2Options = {},
+  dbPath?: string,
+): { rows: CaseListRowV2[]; total: number } | DomainError {
+  const limit = opts.limit ?? 300;
+  const offset = opts.offset ?? 0;
+  const db = openDb(dbPath);
+  try {
+    // P2-4：与文件内其余读写面一致的域表门禁（旧形状库上 SQL 会引用 case_number/case_court）。
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (opts.status) {
+      where.push('c.status = ?');
+      params.push(opts.status);
+    }
+    if (opts.stage) {
+      where.push('c.current_stage = ?');
+      params.push(opts.stage);
+    }
+    if (opts.courtId) {
+      where.push(
+        'EXISTS (SELECT 1 FROM case_court f WHERE f.case_id = c.id AND f.is_current = 1 AND f.court_id = ?)',
+      );
+      params.push(opts.courtId);
+    }
+    const kw = String(opts.keyword ?? '').trim();
+    if (kw) {
+      const like = `%${kw}%`;
+      where.push(
+        `(IFNULL(c.case_number, '') LIKE ? OR IFNULL(c.title, '') LIKE ? OR IFNULL(c.court_name, '') LIKE ?
+          OR EXISTS (SELECT 1 FROM case_number f WHERE f.case_id = c.id AND f.case_number LIKE ?))`,
+      );
+      params.push(like, like, like, like);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const total = (
+      db.prepare(`SELECT COUNT(*) AS c FROM cases c ${whereSql}`).get(...params) as { c: number }
+    ).c;
+    // M2/T18 新列按实际表结构取用（半迁移库不炸；缺列时行内值为 undefined → null）
+    const extraCols = CASE_M2_EXTRA_COLS.filter((c) => caseColumnsPresent(db).has(c)).map((c) => `c.${c}`);
+    const base = db
+      .prepare(
+        `SELECT c.id, c.title, c.status, c.case_type, c.next_hearing_at, c.folder_path, c.updated_at${
+          extraCols.length ? `, ${extraCols.join(', ')}` : ''
+        }
+           FROM cases c ${whereSql}
+          ORDER BY CASE WHEN IFNULL(c.next_hearing_at, '') = '' THEN 1 ELSE 0 END ASC,
+                   c.next_hearing_at ASC, c.updated_at DESC
+          LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as Array<Record<string, unknown> & { id: number }>;
+
+    const ids = base.map((r) => r.id);
+    const rows = ids.length ? assembleListRows(db, ids, base) : [];
+    return { rows, total };
+  } finally {
+    db.close();
+  }
+}
+
+/** 列表页派生数据批量装配（一次拿全案号/当事人/法院/清单，latest_events 逐案走统一时间线） */
+function assembleListRows(
+  db: DB,
+  ids: number[],
+  base: Array<Record<string, unknown> & { id: number }>,
+): CaseListRowV2[] {
+  const ph = ids.map(() => '?').join(',');
+
+  const numberRows = db
+    .prepare(
+      `SELECT id, case_id, case_number, type_code, stage, is_primary FROM case_number
+        WHERE case_id IN (${ph}) ORDER BY case_id, is_primary DESC, id ASC`,
+    )
+    .all(...ids) as Array<{ case_id: number } & CaseNumberBrief>;
+  const numbersByCase = new Map<number, CaseNumberBrief[]>();
+  for (const r of numberRows) {
+    const arr = numbersByCase.get(r.case_id) ?? [];
+    arr.push({
+      id: r.id,
+      case_number: r.case_number,
+      type_code: r.type_code,
+      stage: r.stage,
+      is_primary: r.is_primary as 0 | 1,
+    });
+    numbersByCase.set(r.case_id, arr);
+  }
+
+  // P1-2：成员姓名按**终态主体**取名——被并主体的留行 membership 重定向到目标；
+  // 计数（plaintiff/defendant/agents）维持逐行统计不变。
+  const memberRowsRaw = db
+    .prepare(
+      `SELECT m.case_id, m.party_id, m.side, m.exit_status,
+              (SELECT COUNT(*) FROM agent_representation ar WHERE ar.membership_id = m.id) AS agent_count
+         FROM party_membership m
+        WHERE m.case_id IN (${ph})`,
+    )
+    .all(...ids) as Array<{
+    case_id: number;
+    party_id: number;
+    side: string | null;
+    exit_status: string | null;
+    agent_count: number;
+  }>;
+  const memberTerminal = resolveTerminalMap(db, memberRowsRaw.map((r) => r.party_id));
+  const memberNames = loadPartyNames(db, [...new Set(memberTerminal.values())]);
+  const memberRows = memberRowsRaw.map((r) => ({
+    ...r,
+    name: memberNames.get(memberTerminal.get(r.party_id) ?? r.party_id) ?? '',
+  }));
+  interface Agg {
+    plaintiff: number;
+    defendant: number;
+    third_party: number;
+    agents: number;
+    names: Record<'plaintiff' | 'defendant', string[]>;
+  }
+  const aggByCase = new Map<number, Agg>();
+  for (const r of memberRows) {
+    let a = aggByCase.get(r.case_id);
+    if (!a) {
+      a = { plaintiff: 0, defendant: 0, third_party: 0, agents: 0, names: { plaintiff: [], defendant: [] } };
+      aggByCase.set(r.case_id, a);
+    }
+    a.agents += r.agent_count;
+    if (r.exit_status) continue; // 退出的人不计
+    if (r.side === 'plaintiff') {
+      a.plaintiff += 1;
+      a.names.plaintiff.push(r.name);
+    } else if (r.side === 'defendant') {
+      a.defendant += 1;
+      a.names.defendant.push(r.name);
+    } else if (r.side === 'third_party') {
+      a.third_party += 1;
+    }
+  }
+
+  const courtRows = db
+    .prepare(
+      `SELECT cc.case_id, ct.name FROM case_court cc JOIN court ct ON ct.id = cc.court_id
+        WHERE cc.case_id IN (${ph}) AND cc.is_current = 1`,
+    )
+    .all(...ids) as Array<{ case_id: number; name: string }>;
+  const courtByCase = new Map<number, string>();
+  for (const r of courtRows) courtByCase.set(r.case_id, r.name);
+
+  // 清单齐备度（§3.9）：主案号名下 distinct 归档项命中数（archive_item 即 doc_type→清单项
+  // 的落库形态，分类唯一出处 classifier/rules.ts；不另建第二套映射，见回报）。
+  const checklistByCase = new Map<number, number>();
+  const cl = db
+    .prepare(
+      `SELECT cn.case_id AS case_id, COUNT(DISTINCT d.archive_item) AS done
+         FROM case_number cn JOIN court_documents d ON d.case_number_id = cn.id
+        WHERE cn.case_id IN (${ph}) AND cn.is_primary = 1
+          AND d.archive_item IS NOT NULL
+        GROUP BY cn.case_id`,
+    )
+    .all(...ids) as Array<{ case_id: number; done: number }>;
+  for (const r of cl) checklistByCase.set(r.case_id, r.done);
+
+  const checklistTotal = getChecklist('practical').filter((c) => !c.generated).length;
+
+  return base.map((b) => {
+    const caseId = b.id;
+    const numbers = numbersByCase.get(caseId) ?? [];
+    const primary = numbers.find((n) => n.is_primary === 1);
+    const a = aggByCase.get(caseId);
+    const summary: PartySummary = {
+      plaintiff: a?.plaintiff ?? 0,
+      defendant: a?.defendant ?? 0,
+      third_party: a?.third_party ?? 0,
+      agents: a?.agents ?? 0,
+      label: buildPartyLabel(a),
+    };
+    // 最新动态：统一时间线最近 2 条（时间 DESC，无时间的事件不入选）
+    const events = collectCaseEvents(db, caseId, numbers)
+      .filter((e) => e.epoch_ms != null)
+      .sort((x, y) => (y.epoch_ms as number) - (x.epoch_ms as number))
+      .slice(0, 2);
+    return {
+      id: caseId,
+      title: (b.title as string | null) ?? null,
+      status: b.status as string,
+      close_method: (b.close_method as string | null) ?? null,
+      our_role: (b.our_role as string | null) ?? null,
+      cause: (b.cause as string | null) ?? null,
+      subject_amount: (b.subject_amount as number | null) ?? null,
+      current_stage: (b.current_stage as string | null) ?? null,
+      case_type: b.case_type as string,
+      case_numbers: numbers,
+      party_summary: summary,
+      current_court_name: courtByCase.get(caseId) ?? null,
+      next_hearing_at: (b.next_hearing_at as string | null) ?? null,
+      checklist: primary ? { total: checklistTotal, done: checklistByCase.get(caseId) ?? 0 } : null,
+      latest_events: events.map((e) => ({ at: e.at, kind: e.kind, text: e.text })),
+      folder_path: (b.folder_path as string | null) ?? null,
+    };
+  });
+}
+
+function buildPartyLabel(a?: {
+  names: Record<'plaintiff' | 'defendant', string[]>;
+}): string {
+  if (!a) return '';
+  const groups: string[] = [];
+  if (a.names.plaintiff.length) groups.push(a.names.plaintiff.join('、'));
+  if (a.names.defendant.length) groups.push(a.names.defendant.join('、'));
+  return groups.join(' → ');
+}
+
+export function getCaseWorkspace(
+  input: { caseId: number },
+  dbPath?: string,
+): CaseWorkspaceDetail | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const caseId = Number(input?.caseId);
+    const row = readCaseRow(db, caseId);
+    if (!row) return err('案件不存在');
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）'); // P2-4
+
+    const numbers = db
+      .prepare(
+        `SELECT cn.id, cn.case_number, cn.year, cn.court_code, cn.type_code, cn.seq_no, cn.stage,
+                cn.is_primary, cn.court_id, ct.name AS court_name, cn.opened_at, cn.closed_at
+           FROM case_number cn LEFT JOIN court ct ON ct.id = cn.court_id
+          WHERE cn.case_id = ? ORDER BY cn.is_primary DESC, cn.id ASC`,
+      )
+      .all(caseId) as CaseWorkspaceDetail['case_numbers'];
+
+    const members = db
+      .prepare(
+        `SELECT m.id AS membership_id, m.side, m.third_party_kind, m.side_index, m.joined_via,
+                m.exit_status, m.sealed, m.party_id
+           FROM party_membership m
+          WHERE m.case_id = ? ORDER BY IFNULL(m.side, ''), m.side_index ASC, m.id ASC`,
+      )
+      .all(caseId) as Array<{
+      membership_id: number;
+      side: string | null;
+      third_party_kind: string | null;
+      side_index: number | null;
+      joined_via: string | null;
+      exit_status: string | null;
+      sealed: number;
+      party_id: number;
+    }>;
+
+    const membershipIds = members.map((m) => m.membership_id);
+    const agentRows = membershipIds.length
+      ? (db
+          .prepare(
+            `SELECT ar.membership_id, ar.agent_party_id, ar.scope
+               FROM agent_representation ar
+              WHERE ar.membership_id IN (${membershipIds.map(() => '?').join(',')})`,
+          )
+          .all(...membershipIds) as Array<{
+          membership_id: number;
+          agent_party_id: number;
+          scope: string | null;
+        }>)
+      : [];
+
+    // P1-2（读面 2/4）：当事人卡、代理人条与 phone 一律先重定向到**终态主体**再取名下
+    // 姓名/证件/号码。旧版 agent phone 子查询直接按 ar.agent_party_id 取绑——被并代理人的
+    // 号码会随 merge 迁到终态名下而留行为空，故 phone 也改为按终态 id 从同一批绑号里取
+    // （口径不变：valid_to IS NULL 中 pc.id 最大的一条）。
+    const terminalOf = resolveTerminalMap(
+      db,
+      [...members.map((m) => m.party_id), ...agentRows.map((a) => a.agent_party_id)],
+    );
+    const displayIds = [...new Set(terminalOf.values())];
+    interface PartyDisplay {
+      id: number;
+      name: string;
+      kind: string | null;
+      normalized_id_number: string | null;
+      legal_representative: string | null;
+      org_name: string | null;
+    }
+    const partyById = new Map<number, PartyDisplay>();
+    if (displayIds.length) {
+      const prows = db
+        .prepare(
+          `SELECT id, name, kind, normalized_id_number, legal_representative, org_name
+             FROM party WHERE id IN (${displayIds.map(() => '?').join(',')})`,
+        )
+        .all(...displayIds) as PartyDisplay[];
+      for (const p of prows) partyById.set(p.id, p);
+    }
+    const contactRows = displayIds.length
+      ? (db
+          .prepare(
+            `SELECT pc.party_id, pc.id AS contact_id, c.normalized_number AS number, c.label,
+                    pc.valid_from, pc.valid_to, pc.source
+               FROM party_contacts pc JOIN contact c ON c.id = pc.contact_id
+              WHERE pc.party_id IN (${displayIds.map(() => '?').join(',')})
+              ORDER BY pc.id ASC`,
+          )
+          .all(...displayIds) as Array<{
+          party_id: number;
+          contact_id: number;
+          number: string;
+          label: string | null;
+          valid_from: string | null;
+          valid_to: string | null;
+          source: string | null;
+        }>)
+      : [];
+    const courts = db
+      .prepare(
+        `SELECT cc.id AS case_court_id, cc.court_id, ct.name AS court_name, ct.level AS court_level,
+                cc.proceeding, cc.is_current, cc.valid_from, cc.valid_to
+           FROM case_court cc JOIN court ct ON ct.id = cc.court_id
+          WHERE cc.case_id = ? ORDER BY cc.is_current DESC, cc.id ASC`,
+      )
+      .all(caseId) as CaseWorkspaceDetail['case_courts'];
+
+    const groups: CaseWorkspaceDetail['parties'] = { plaintiff: [], defendant: [], third_party: [] };
+    const activePhone = (terminalId: number): string | null => {
+      const active = contactRows.filter((c) => c.party_id === terminalId && c.valid_to == null);
+      return active.length ? active[active.length - 1].number : null;
+    };
+    for (const m of members) {
+      const key = m.side === 'plaintiff' || m.side === 'defendant' || m.side === 'third_party' ? m.side : null;
+      if (!key) continue; // side NULL（旧迁移代理人/unknown）不进三组卡（见回报）
+      const terminalId = terminalOf.get(m.party_id) ?? m.party_id;
+      const p = partyById.get(terminalId);
+      if (!p) continue; // party 无删除通道，理论不可达；留空卡不如跳行（见回报）
+      groups[key].push({
+        membership_id: m.membership_id,
+        side: m.side ?? key,
+        third_party_kind: m.third_party_kind,
+        side_index: m.side_index,
+        joined_via: m.joined_via,
+        exit_status: m.exit_status,
+        sealed: m.sealed,
+        party: {
+          id: terminalId,
+          name: p.name,
+          kind: p.kind,
+          verified: p.normalized_id_number != null,
+          legal_representative: p.legal_representative,
+          org_name: p.org_name,
+        },
+        agents: agentRows
+          .filter((r) => r.membership_id === m.membership_id)
+          .map((r) => {
+            const at = terminalOf.get(r.agent_party_id) ?? r.agent_party_id;
+            return {
+              party_id: at,
+              name: partyById.get(at)?.name ?? '',
+              scope: r.scope,
+              phone: activePhone(at),
+            };
+          }),
+        contacts: contactRows
+          .filter((r) => r.party_id === terminalId)
+          .map((r) => ({
+            contact_id: r.contact_id,
+            number: r.number,
+            label: r.label,
+            valid_from: r.valid_from,
+            valid_to: r.valid_to,
+            source: r.source,
+          })),
+      });
+    }
+
+    return {
+      case: {
+        id: row.id,
+        title: row.title,
+        status: row.status,
+        close_method: row.close_method ?? null,
+        our_role: row.our_role ?? null,
+        cause: row.cause ?? null,
+        subject_amount: row.subject_amount ?? null,
+        current_stage: row.current_stage ?? null,
+        folder_path: row.folder_path,
+        created_at: row.created_at,
+      },
+      case_numbers: numbers,
+      parties: groups,
+      case_courts: courts,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function createCase(
+  input: { title: string; cause?: string | null; ourRole?: string | null; subjectAmount?: number | null },
+  dbPath?: string,
+): { caseId: number } | DomainError {
+  const title = String(input?.title ?? '').trim();
+  if (!title) return err('案件名称不能为空');
+  const db = openDb(dbPath);
+  try {
+    const nowIso = new Date().toISOString();
+    // P2-6 统一口径：新建案件尚无案号行 =「无主案号」⇒ current_stage 直接置 pre_litigation
+    // （半迁移库无此列则跳过，与文件内其余 current_stage 写入口径一致）。
+    const hasStage = caseHasColumn(db, 'current_stage');
+    const info = db
+      .prepare(
+        `INSERT INTO cases
+           (case_number, court_name, case_type, stage, title, parties_json, status,
+            folder_path, next_hearing_at, created_at, updated_at, our_role, cause, subject_amount${
+              hasStage ? ', current_stage' : ''
+            })
+         VALUES (NULL, NULL, 'unknown', 'unknown', @title, '[]', 'active',
+                 NULL, NULL, @created_at, @updated_at, @our_role, @cause, @subject_amount${
+                   hasStage ? ", 'pre_litigation'" : ''
+                 })`,
+      )
+      .run({
+        title,
+        created_at: nowIso,
+        updated_at: nowIso,
+        our_role: input?.ourRole ? String(input.ourRole) : null,
+        cause: input?.cause ? String(input.cause) : null,
+        subject_amount: typeof input?.subjectAmount === 'number' ? input.subjectAmount : null,
+      });
+    return { caseId: Number(info.lastInsertRowid) };
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 案号原子操作 ==================== */
+
+export function addCaseNumber(
+  input: { caseId: number; rawNumber: string },
+  dbPath?: string,
+):
+  | { numberId: number; canonical: string; courtId: number | null; courtPending: boolean }
+  | { conflictCaseId: number; canonical: string }
+  | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const caseId = Number(input?.caseId);
+    const canon = normalizeCaseNumber(input?.rawNumber);
+    // 显式添加通道必须可解析四要素（ensure 旧路径不校验，行为等价不动它）
+    if (!canon || !parseCaseNumberParts(canon).matched) return err('无法识别案号：输入为空或不符合案号格式');
+    if (!caseExists(db, caseId)) return err('案件不存在');
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const run = db.transaction(() => {
+      const existing = db
+        .prepare('SELECT id, case_id FROM case_number WHERE case_number = ?')
+        .get(canon) as { id: number; case_id: number } | undefined;
+      if (existing && existing.case_id !== caseId) {
+        return { conflictCaseId: existing.case_id, canonical: canon };
+      }
+      const r = ensureNumberRowOnDb(db, caseId, canon);
+      syncLegacyCachesOnDb(db, caseId);
+      return { numberId: r.numberId, canonical: canon, courtId: r.courtId, courtPending: r.courtPending };
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+export function setPrimaryCaseNumber(
+  input: { caseId: number; numberId: number },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const caseId = Number(input?.caseId);
+    const numberId = Number(input?.numberId);
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const row = db
+      .prepare('SELECT id, case_id, type_code, is_primary FROM case_number WHERE id = ?')
+      .get(numberId) as { id: number; case_id: number; type_code: string | null; is_primary: number } | undefined;
+    if (!row) return err('案号不存在');
+    if (row.case_id !== caseId) return err('案号不属于本案');
+    // P2-5：主案号未变 → 不写标记、**不重派 current_stage**（保护 D5 人工改过的阶段值）。
+    if (row.is_primary) return { ok: true };
+    const run = db.transaction(() => {
+      db.prepare('UPDATE case_number SET is_primary = 0 WHERE case_id = ? AND is_primary = 1').run(caseId);
+      db.prepare('UPDATE case_number SET is_primary = 1 WHERE id = ?').run(numberId);
+      const stage = stageFromTypeCode((row.type_code ?? 'other') as CaseTypeCode);
+      if (caseHasColumn(db, 'current_stage')) {
+        db.prepare(`UPDATE cases SET current_stage = ?, updated_at = datetime('now') WHERE id = ?`).run(
+          stage,
+          caseId,
+        );
+      }
+      syncLegacyCachesOnDb(db, caseId);
+      return { ok: true } as const;
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+export function reassignCaseNumber(
+  input: { numberId: number; toCaseId: number },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const numberId = Number(input?.numberId);
+    const toCaseId = Number(input?.toCaseId);
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    if (!caseExists(db, toCaseId)) return err('目标案件不存在');
+    const row = db
+      .prepare('SELECT id, case_id, case_number, type_code, is_primary FROM case_number WHERE id = ?')
+      .get(numberId) as
+      | { id: number; case_id: number; case_number: string; type_code: string | null; is_primary: number }
+      | undefined;
+    if (!row) return err('案号不存在');
+    if (row.case_id === toCaseId) return { ok: true };
+    const run = db.transaction(() => {
+      const targetHasPrimary = !!db
+        .prepare('SELECT 1 AS x FROM case_number WHERE case_id = ? AND is_primary = 1')
+        .get(toCaseId);
+      // 三态主案号规则（§5.2）：目标无主 → 自动升主；目标已有主 → 保持 0；
+      // 源案失去主案号 → 允许无主案号。单条 UPDATE 完成，
+      // 部分唯一索引 idx_case_number_primary 在任何时点都不被触碰。
+      const promoted = !targetHasPrimary;
+      db.prepare('UPDATE case_number SET case_id = ?, is_primary = ? WHERE id = ?').run(
+        toCaseId,
+        promoted ? 1 : 0,
+        numberId,
+      );
+      // P2-6/7（任务书 §3.2「主案号**变更**时重派生」——只在两种变更情形动，
+      // 非主号迁出/接收非主号两侧 current_stage 一律不碰，保住 D5 人工覆盖）：
+      //  - 源案：被迁号正是源案主号（迁前 is_primary=1）⇒ 源案必失主（一案一主不变量）
+      //    ⇒ 无主案号 ⇒ 'pre_litigation'（D5 零号特例，「末号迁走」分支）；
+      //  - 目标案：本次 promoted（迁前无主，被迁号自动升主）⇒ 按新主 type_code 重派生；
+      //  - 派生仍只走 stageFromTypeCode 一处。
+      if (caseHasColumn(db, 'current_stage') && row.is_primary === 1) {
+        db.prepare(`UPDATE cases SET current_stage = 'pre_litigation', updated_at = datetime('now') WHERE id = ?`).run(
+          row.case_id,
+        );
+      }
+      if (caseHasColumn(db, 'current_stage') && promoted) {
+        db.prepare(`UPDATE cases SET current_stage = ?, updated_at = datetime('now') WHERE id = ?`).run(
+          stageFromTypeCode((row.type_code ?? 'other') as CaseTypeCode),
+          toCaseId,
+        );
+      }
+      // P1-3：源案域行清零后，syncLegacyCaches 走「无域行 → 保留现值」分支，
+      // 缓存里会留下**已被他案持有**的串（两案同串，getCaseByNumber 按 id 撞错案）。
+      // 此处显式断掉残留：仅当缓存串 == 被迁串才置 NULL；court_name 侧不动。
+      const srcLeft = (
+        db.prepare('SELECT COUNT(*) AS c FROM case_number WHERE case_id = ?').get(row.case_id) as { c: number }
+      ).c;
+      if (srcLeft === 0) {
+        const srcCache = db.prepare('SELECT case_number FROM cases WHERE id = ?').get(row.case_id) as
+          | { case_number: string | null }
+          | undefined;
+        if (srcCache && (srcCache.case_number ?? null) === row.case_number) {
+          db.prepare(`UPDATE cases SET case_number = NULL, updated_at = datetime('now') WHERE id = ?`).run(
+            row.case_id,
+          );
+        }
+      }
+      insertMergeLog(db, {
+        kind: 'case_number',
+        fromId: row.case_id,
+        toId: toCaseId,
+        reason: '案号归属调整',
+        createdBy: 'manual',
+      });
+      syncLegacyCachesOnDb(db, toCaseId);
+      syncLegacyCachesOnDb(db, row.case_id);
+      return { ok: true } as const;
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 当事人（案件侧） ==================== */
+
+const SIDES = new Set(['plaintiff', 'defendant', 'third_party']);
+const EXIT_STATUSES = new Set(['withdrawn', 'dismissed']);
+const AGENT_SCOPES = new Set(['general', 'special']);
+
+/** idKind → party.kind 粗映射（D1「补证件号归一」；未知取值 NULL 不猜，见回报） */
+function deriveKindFromIdKind(idKind: string | null | undefined): string | null {
+  const k = String(idKind ?? '').trim();
+  if (['身份证', '居民身份证', '公民身份号码', 'person', '自然人'].includes(k)) return 'person';
+  if (['统一社会信用代码', 'org', '法人', '组织'].includes(k)) return 'org';
+  return null;
+}
+
+export function addCaseParty(
+  input: {
+    caseId: number;
+    side: string;
+    partyId?: number;
+    newParty?: { name: string; kind?: string | null; idKind?: string | null; idNumber?: string | null };
+    thirdPartyKind?: string | null;
+    agentPartyIds?: number[];
+  },
+  dbPath?: string,
+): { membershipId: number; partyId: number; existed?: boolean } | DomainError | ({ conflictPartyId: number } & DomainError) {
+  const db = openDb(dbPath);
+  try {
+    const caseId = Number(input?.caseId);
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    if (!caseExists(db, caseId)) return err('案件不存在');
+    if (!SIDES.has(input?.side)) return err('side 必须是 plaintiff/defendant/third_party');
+    // third_party 的有独三/无独三子标（thirdPartyKind）缺失**不拦**：列留 NULL，最小摩擦（回报口径）
+
+    // P1-1：代理人的「去重 / ≤2 / 存在性」三查移到事务**前**——此刻零写入，return err 安全。
+    // 旧实现放在 party/membership 插入**之后**，事务回调 return = COMMIT（better-sqlite3 语义），
+    // 半提交后重试又走 existed 分支返回 existed:true 永不补代理人 ⇒ 永久不一致。
+    const agentIds = [...new Set((input.agentPartyIds ?? []).map(Number).filter((n) => Number.isFinite(n) && n > 0))];
+    if (agentIds.length > 2) return err('代理人最多 2 人');
+    for (const aid of agentIds) {
+      if (!db.prepare('SELECT 1 AS x FROM party WHERE id = ?').get(aid)) return err(`代理人主体不存在：${aid}`);
+    }
+
+    const run = db.transaction((): { membershipId: number; partyId: number; existed?: boolean } | DomainError | ({ conflictPartyId: number } & DomainError) => {
+      let partyId: number;
+      if (input.partyId != null) {
+        const hit = db.prepare('SELECT id FROM party WHERE id = ?').get(Number(input.partyId)) as
+          | { id: number }
+          | undefined;
+        if (!hit) return err('主体不存在');
+        partyId = hit.id;
+      } else {
+        const name = String(input.newParty?.name ?? '').trim();
+        if (!name) return err('当事人名称不能为空（或需选择已有主体）');
+        const norm = normalizeIdNumber(input.newParty?.idNumber);
+        if (norm) {
+          const conflict = db
+            .prepare('SELECT id FROM party WHERE normalized_id_number = ? LIMIT 1')
+            .get(norm) as { id: number } | undefined;
+          if (conflict) return { error: '该证件号已存在于其他主体', conflictPartyId: conflict.id };
+        }
+        const kind = input.newParty?.kind ?? deriveKindFromIdKind(input.newParty?.idKind);
+        const info = db
+          .prepare(
+            `INSERT INTO party (kind, name, id_kind, id_number, normalized_id_number, created_source)
+             VALUES (?, ?, ?, ?, ?, 'manual')`,
+          )
+          .run(
+            kind,
+            name,
+            input.newParty?.idKind ?? null,
+            input.newParty?.idNumber ?? null,
+            norm,
+          );
+        partyId = Number(info.lastInsertRowid);
+      }
+
+      // 「非本人」校验唯一留在事务内的一处：newParty 分支要等**新行 id** 才能比。
+      // 必须 throw（事务内 return err = COMMIT），外层捕获转 err ⇒ 整体回滚。
+      if (agentIds.includes(partyId)) throw new SelfAgentError();
+
+      const existing = db
+        .prepare('SELECT id FROM party_membership WHERE case_id = ? AND party_id = ?')
+        .get(caseId, partyId) as { id: number } | undefined;
+      if (existing) return { membershipId: existing.id, partyId, existed: true };
+
+      const idxRow = db
+        .prepare(
+          `SELECT COALESCE(MAX(side_index), 0) + 1 AS n FROM party_membership
+            WHERE case_id = ? AND IFNULL(side, '') = ?`,
+        )
+        .get(caseId, input.side) as { n: number };
+      const mInfo = db
+        .prepare(
+          `INSERT INTO party_membership (case_id, party_id, side, third_party_kind, side_index, joined_via)
+           VALUES (?, ?, ?, ?, ?, 'manual')`,
+        )
+        .run(
+          caseId,
+          partyId,
+          input.side,
+          input.side === 'third_party' ? input.thirdPartyKind ?? null : null,
+          idxRow.n,
+        );
+      const membershipId = Number(mInfo.lastInsertRowid);
+
+      // 三查已在事务前完成（去重/≤2/存在性），此处只剩「已存在主体作代理人」的幂等插行。
+      for (const aid of agentIds) {
+        db.prepare('INSERT INTO agent_representation (membership_id, agent_party_id) VALUES (?, ?)').run(
+          membershipId,
+          aid,
+        );
+      }
+      return { membershipId, partyId };
+    });
+    try {
+      return run();
+    } catch (e) {
+      if (e instanceof SelfAgentError) return err('本人不能作为自己的代理人');
+      throw e;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export function exitCaseParty(
+  input: { membershipId: number; exitStatus: string },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const status = String(input?.exitStatus ?? '');
+    if (!EXIT_STATUSES.has(status)) return err('exitStatus 必须是 withdrawn 或 dismissed');
+    const info = db
+      .prepare('UPDATE party_membership SET exit_status = ? WHERE id = ?')
+      .run(status, Number(input?.membershipId));
+    if (info.changes === 0) return err('当事人记录不存在');
+    return { ok: true };
+  } finally {
+    db.close();
+  }
+}
+
+export function setPartyAgents(
+  input: { membershipId: number; agentPartyIds: number[]; scope: string },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const membershipId = Number(input?.membershipId);
+    if (!AGENT_SCOPES.has(input?.scope)) return err('scope 必须是 general 或 special');
+    const m = db
+      .prepare('SELECT id, party_id FROM party_membership WHERE id = ?')
+      .get(membershipId) as { id: number; party_id: number } | undefined;
+    if (!m) return err('当事人记录不存在');
+    const ids = [...new Set((input?.agentPartyIds ?? []).map(Number).filter((n) => Number.isFinite(n) && n > 0))];
+    // 「1–2 人校验，超限报错」：>2 拒绝；0 = 清空授权（回报取舍）
+    if (ids.length > 2) return err('代理人最多 2 人');
+    const run = db.transaction(() => {
+      for (const aid of ids) {
+        if (aid === m.party_id) return err('本人不能作为自己的代理人');
+        if (!db.prepare('SELECT 1 AS x FROM party WHERE id = ?').get(aid)) return err(`代理人主体不存在：${aid}`);
+      }
+      db.prepare('DELETE FROM agent_representation WHERE membership_id = ?').run(membershipId);
+      for (const aid of ids) {
+        db.prepare(
+          'INSERT INTO agent_representation (membership_id, agent_party_id, scope) VALUES (?, ?, ?)',
+        ).run(membershipId, aid, input.scope);
+      }
+      return { ok: true } as const;
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 案件法院移转 ==================== */
+
+export function setCaseCourt(
+  input: { caseId: number; courtId: number; proceeding?: string | null },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const caseId = Number(input?.caseId);
+    const courtId = Number(input?.courtId);
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    if (!caseExists(db, caseId)) return err('案件不存在');
+    if (!db.prepare('SELECT 1 AS x FROM court WHERE id = ?').get(courtId)) return err('法院不存在');
+    const run = db.transaction(() => {
+      transferCaseCourtOnDb(db, caseId, courtId, input?.proceeding ?? null, 'manual');
+      syncLegacyCachesOnDb(db, caseId);
+      return { ok: true } as const;
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 主体库（party 主数据） ==================== */
+
+export function saveParty(
+  input: {
+    id?: number;
+    name: string;
+    kind?: string | null;
+    idKind?: string | null;
+    idNumber?: string | null;
+    gender?: string | null;
+    address?: string | null;
+    note?: string | null;
+    legalRepresentative?: string | null;
+    orgName?: string | null;
+  },
+  dbPath?: string,
+): { partyId: number } | { conflictPartyId: number } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const name = String(input?.name ?? '').trim();
+    if (!name) return err('主体名称不能为空');
+    const id = input?.id != null ? Number(input.id) : null;
+    // P2-9：空串视为「无证件号」→ NULL（不让 id_number='' 幽灵值参与检索与后续判定）
+    const idNumber = input?.idNumber === '' ? null : input?.idNumber;
+    let existing: Record<string, unknown> | undefined;
+    if (id != null) {
+      existing = db
+        .prepare(
+          `SELECT id, kind, name, id_kind, id_number, normalized_id_number, merged_into
+             FROM party WHERE id = ?`,
+        )
+        .get(id) as Record<string, unknown> | undefined;
+      if (!existing) return err('主体不存在');
+    }
+    const norm = input?.idNumber !== undefined && input?.idNumber !== null
+      ? normalizeIdNumber(input.idNumber)
+      : ((existing?.normalized_id_number as string | null | undefined) ?? null);
+    if (norm) {
+      const conflict = db
+        .prepare('SELECT id FROM party WHERE normalized_id_number = ? AND id <> ? LIMIT 1')
+        .get(norm, id ?? -1) as { id: number } | undefined;
+      if (conflict) return { conflictPartyId: conflict.id };
+    }
+    const run = db.transaction(() => {
+      if (id != null && existing) {
+        const kind =
+          input.kind !== undefined ? input.kind : (existing.kind as string | null) ?? deriveKindFromIdKind(input.idKind ?? (existing.id_kind as string | null));
+        db.prepare(
+          `UPDATE party SET name = ?, kind = ?, id_kind = ?, id_number = ?, normalized_id_number = ?,
+                  gender = ?, address = ?, note = ?, legal_representative = ?, org_name = ?,
+                  updated_at = datetime('now')
+             WHERE id = ?`,
+        ).run(
+          name,
+          kind,
+          input.idKind !== undefined ? input.idKind : (existing.id_kind as string | null),
+          input.idNumber !== undefined ? idNumber ?? null : (existing.id_number as string | null),
+          norm,
+          input.gender !== undefined ? input.gender : (existing.gender as string | null),
+          input.address !== undefined ? input.address : (existing.address as string | null),
+          input.note !== undefined ? input.note : (existing.note as string | null),
+          input.legalRepresentative !== undefined
+            ? input.legalRepresentative
+            : (existing.legal_representative as string | null),
+          input.orgName !== undefined ? input.orgName : (existing.org_name as string | null),
+          id,
+        );
+        return { partyId: id };
+      }
+      const info = db
+        .prepare(
+          `INSERT INTO party
+             (kind, name, id_kind, id_number, normalized_id_number, gender, address, note,
+              legal_representative, org_name, created_source)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')`,
+        )
+        .run(
+          input.kind ?? deriveKindFromIdKind(input.idKind),
+          name,
+          input.idKind ?? null,
+          idNumber ?? null,
+          norm,
+          input.gender ?? null,
+          input.address ?? null,
+          input.note ?? null,
+          input.legalRepresentative ?? null,
+          input.orgName ?? null,
+        );
+      return { partyId: Number(info.lastInsertRowid) };
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+export function listParties(
+  opts: { keyword?: string; limit?: number } = {},
+  dbPath?: string,
+): { rows: PartyLibraryRow[]; total: number } {
+  const db = openDb(dbPath);
+  try {
+    const limit = opts.limit ?? 100;
+    const kw = String(opts.keyword ?? '').trim();
+    const where: string[] = ['p.merged_into IS NULL'];
+    const params: unknown[] = [];
+    if (kw) {
+      const like = `%${kw}%`;
+      where.push(
+        `(p.name LIKE ? OR IFNULL(p.id_number, '') LIKE ? OR IFNULL(p.normalized_id_number, '') LIKE ?
+          OR EXISTS (SELECT 1 FROM party_alias pa WHERE pa.party_id = p.id AND pa.alias LIKE ?))`,
+      );
+      params.push(like, like, like, like);
+    }
+    const whereSql = `WHERE ${where.join(' AND ')}`;
+    const total = (
+      db.prepare(`SELECT COUNT(*) AS c FROM party p ${whereSql}`).get(...params) as { c: number }
+    ).c;
+    const rows = db
+      .prepare(
+        `SELECT p.id, p.kind, p.name, p.id_kind, p.id_number, p.normalized_id_number, p.gender,
+                p.address, p.note, p.legal_representative, p.org_name, p.merged_into,
+                (SELECT COUNT(*) FROM party_membership m WHERE m.party_id = p.id) AS case_count
+           FROM party p ${whereSql}
+          ORDER BY p.updated_at DESC, p.id DESC LIMIT ?`,
+      )
+      .all(...params, limit) as Array<Record<string, unknown> & { id: number }>;
+    const ids = rows.map((r) => r.id);
+    const contactRows = ids.length
+      ? (db
+          .prepare(
+            `SELECT pc.party_id, pc.id AS contact_id, c.normalized_number AS number, c.label,
+                    pc.valid_from, pc.valid_to, pc.source
+               FROM party_contacts pc JOIN contact c ON c.id = pc.contact_id
+              WHERE pc.party_id IN (${ids.map(() => '?').join(',')}) ORDER BY pc.id ASC`,
+          )
+          .all(...ids) as Array<{
+          party_id: number;
+          contact_id: number;
+          number: string;
+          label: string | null;
+          valid_from: string | null;
+          valid_to: string | null;
+          source: string | null;
+        }>)
+      : [];
+    return {
+      rows: rows.map((r) => ({
+        id: r.id,
+        kind: (r.kind as string | null) ?? null,
+        name: r.name as string,
+        id_kind: (r.id_kind as string | null) ?? null,
+        id_number: (r.id_number as string | null) ?? null,
+        verified: r.normalized_id_number != null,
+        gender: (r.gender as string | null) ?? null,
+        address: (r.address as string | null) ?? null,
+        note: (r.note as string | null) ?? null,
+        legal_representative: (r.legal_representative as string | null) ?? null,
+        org_name: (r.org_name as string | null) ?? null,
+        case_count: r.case_count as number,
+        merged_into: (r.merged_into as number | null) ?? null,
+        numbers: contactRows
+          .filter((c) => c.party_id === r.id)
+          .map((c) => ({
+            contact_id: c.contact_id,
+            number: c.number,
+            label: c.label,
+            valid_from: c.valid_from,
+            valid_to: c.valid_to,
+            source: c.source,
+          })),
+      })),
+      total,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function verifyParty(
+  input: { partyId: number; idKind: string; idNumber: string },
+  dbPath?: string,
+): { ok: true } | { ok: false; conflictPartyId: number } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const partyId = Number(input?.partyId);
+    const norm = normalizeIdNumber(input?.idNumber);
+    if (!norm) return err('证件号无效（仅接受 18 位身份证号或统一社会信用代码）');
+    const p = db.prepare('SELECT id, kind FROM party WHERE id = ?').get(partyId) as
+      | { id: number; kind: string | null }
+      | undefined;
+    if (!p) return err('主体不存在');
+    const conflict = db
+      .prepare('SELECT id FROM party WHERE normalized_id_number = ? AND id <> ? LIMIT 1')
+      .get(norm, partyId) as { id: number } | undefined;
+    if (conflict) return { ok: false, conflictPartyId: conflict.id };
+    const kind = p.kind ?? deriveKindFromIdKind(input.idKind);
+    db.prepare(
+      `UPDATE party SET id_kind = ?, id_number = ?, normalized_id_number = ?, kind = ?,
+              updated_at = datetime('now')
+         WHERE id = ?`,
+    ).run(input.idKind ?? null, input.idNumber ?? null, norm, kind, partyId);
+    return { ok: true };
+  } finally {
+    db.close();
+  }
+}
+
+export function mergeParties(
+  input: { fromId: number; toId: number },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const fromId = Number(input?.fromId);
+    const toId = Number(input?.toId);
+    if (!Number.isFinite(fromId) || !Number.isFinite(toId)) return err('参数缺失');
+    if (fromId === toId) return err('不能并入自身');
+    const from = db
+      .prepare('SELECT id, merged_into FROM party WHERE id = ?')
+      .get(fromId) as { id: number; merged_into: number | null } | undefined;
+    if (!from) return err('被并主体不存在');
+    if (from.merged_into != null) return err('该主体已被并入其他主体，不能重复合并');
+    const to = db.prepare('SELECT id, merged_into FROM party WHERE id = ?').get(toId) as
+      | { id: number; merged_into: number | null }
+      | undefined;
+    if (!to) return err('目标主体不存在');
+    if (to.merged_into != null) return err('目标主体已被并入其他主体');
+
+    const run = db.transaction((): { ok: true } | DomainError => {
+      // 三表迁移：membership / party_alias / party_contacts。
+      // UNIQUE 撞键的同源行（目标主体同案已有 membership / 同别名 / 同号码同期绑定）
+      // 留在被并主体上不清除（D2 无删除通道）。
+      // P1-2 校准旧注释：**只有 listParties** 靠 `merged_into IS NULL` 排除留行；
+      // listV2 / workspace 三组卡 / comms 绑号集 / agents phone 四个读面经
+      // resolvePartyTerminal 重定向到目标主体（留行 = 同一人的另一条路径，
+      // 展示姓名与号码集并归终态；计数不 dedupe，维持逐行口径）。
+      const memberships = db
+        .prepare('SELECT id, case_id FROM party_membership WHERE party_id = ?')
+        .all(fromId) as Array<{ id: number; case_id: number }>;
+      for (const mm of memberships) {
+        const dup = db
+          .prepare('SELECT 1 AS x FROM party_membership WHERE case_id = ? AND party_id = ?')
+          .get(mm.case_id, toId);
+        if (!dup) {
+          db.prepare('UPDATE party_membership SET party_id = ? WHERE id = ?').run(toId, mm.id);
+        }
+      }
+      const aliases = db
+        .prepare('SELECT id, alias FROM party_alias WHERE party_id = ?')
+        .all(fromId) as Array<{ id: number; alias: string }>;
+      for (const al of aliases) {
+        const dup = db.prepare('SELECT 1 AS x FROM party_alias WHERE party_id = ? AND alias = ?').get(toId, al.alias);
+        if (!dup) db.prepare('UPDATE party_alias SET party_id = ? WHERE id = ?').run(toId, al.id);
+      }
+      const binds = db
+        .prepare('SELECT id, contact_id, valid_from FROM party_contacts WHERE party_id = ?')
+        .all(fromId) as Array<{ id: number; contact_id: number; valid_from: string | null }>;
+      for (const b of binds) {
+        const dup = db
+          .prepare(
+            'SELECT 1 AS x FROM party_contacts WHERE party_id = ? AND contact_id = ? AND IFNULL(valid_from, \'\') = ?',
+          )
+          .get(toId, b.contact_id, b.valid_from ?? '');
+        if (!dup) db.prepare('UPDATE party_contacts SET party_id = ? WHERE id = ?').run(toId, b.id);
+      }
+      db.prepare(`UPDATE party SET merged_into = ?, updated_at = datetime('now') WHERE id = ?`).run(toId, fromId);
+      insertMergeLog(db, { kind: 'party', fromId, toId, reason: '主体库人工合并', createdBy: 'manual' });
+      return { ok: true };
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 号码（contact 主数据 + 绑定） ==================== */
+
+export function addPartyContact(
+  input: { partyId: number; rawNumber: string; label?: string | null },
+  dbPath?: string,
+): { contactId: number; existed?: boolean } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const partyId = Number(input?.partyId);
+    if (!db.prepare('SELECT 1 AS x FROM party WHERE id = ?').get(partyId)) return err('主体不存在');
+    const norm = normalizePhoneNumber(input?.rawNumber);
+    if (!norm) return err('号码为空或无法解析');
+    if (isServiceNumber(norm)) return err('法院服务号（1068/1069/12368 等）不能绑定到当事人');
+    const run = db.transaction(() => {
+      let c = db.prepare('SELECT id, label FROM contact WHERE normalized_number = ?').get(norm) as
+        | { id: number; label: string | null }
+        | undefined;
+      if (!c) {
+        const info = db
+          .prepare('INSERT INTO contact (normalized_number, label, is_service) VALUES (?, ?, 0)')
+          .run(norm, input.label ?? null);
+        c = { id: Number(info.lastInsertRowid), label: input.label ?? null };
+      } else if (input.label && c.label !== input.label) {
+        // P2-8 口径留痕：contact 是**全局主数据**，label 后写者覆盖（任一主体带 label
+        // 重绑同一号码即改写全局标签）。维持现状不做 per-party 标签，界面提示语在 ①b。
+        db.prepare('UPDATE contact SET label = ? WHERE id = ?').run(input.label, c.id);
+      }
+      const active = db
+        .prepare('SELECT 1 AS x FROM party_contacts WHERE party_id = ? AND contact_id = ? AND valid_to IS NULL')
+        .get(partyId, c.id);
+      if (active) return { contactId: c.id, existed: true };
+      // 撤销后同秒再绑：valid_from 秒级精度会撞 UNIQUE(party_id,contact_id,valid_from)，
+      // 逐秒后移直到不撞（测试暴露的真实缺陷，非仅测试现象）。
+      let validFrom = nowCst();
+      let free = false;
+      for (let i = 0; i < 30; i++) {
+        const hit = db
+          .prepare('SELECT 1 AS x FROM party_contacts WHERE party_id = ? AND contact_id = ? AND valid_from = ?')
+          .get(partyId, c.id, validFrom);
+        if (!hit) {
+          free = true;
+          break;
+        }
+        const ms = toEpochMs(validFrom);
+        if (ms == null) break;
+        validFrom = fromEpochMsCst(ms + 1000);
+      }
+      // 17b：30 次仍撞 → 抛哨兵整体回滚（旧行为是 INSERT 裸抛 SqliteError 给 IPC 层）。
+      // 不能事务内 return err：上面可能已新建 contact 行/覆盖 label，return = COMMIT 半提交。
+      if (!free) throw new BindTimestampError();
+      db.prepare(
+        `INSERT INTO party_contacts (party_id, contact_id, valid_from, source, confidence)
+         VALUES (?, ?, ?, 'manual', 1.0)`,
+      ).run(partyId, c.id, validFrom);
+      return { contactId: c.id };
+    });
+    try {
+      return run();
+    } catch (e) {
+      if (e instanceof BindTimestampError) return err('绑定时间冲突：同秒重试窗口已用尽，请稍后再试');
+      throw e;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export function revokePartyContact(
+  input: { partyId: number; contactId: number },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    // 换号不删旧绑（§3.5）：只给未失效的当前绑置 valid_to
+    db.prepare(
+      `UPDATE party_contacts SET valid_to = ?
+        WHERE party_id = ? AND contact_id = ? AND valid_to IS NULL`,
+    ).run(nowCst(), Number(input?.partyId), Number(input?.contactId));
+    return { ok: true };
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 法院库 ==================== */
+
+export function listCourts(
+  opts: { keyword?: string } = {},
+  dbPath?: string,
+): { rows: CourtRow[]; total: number } {
+  const db = openDb(dbPath);
+  try {
+    const kw = String(opts.keyword ?? '').trim();
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (kw) {
+      const like = `%${kw}%`;
+      where.push(
+        `(ct.name LIKE ? OR IFNULL(ct.standard_code, '') LIKE ? OR IFNULL(ct.region, '') LIKE ?
+          OR EXISTS (SELECT 1 FROM court_alias ca WHERE ca.court_id = ct.id AND ca.alias LIKE ?))`,
+      );
+      params.push(like, like, like, like);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const total = (
+      db.prepare(`SELECT COUNT(*) AS c FROM court ct ${whereSql}`).get(...params) as { c: number }
+    ).c;
+    const rows = db
+      .prepare(
+        `SELECT ct.id, ct.name, ct.level, ct.standard_code, ct.region, ct.phone, ct.address,
+                ct.note, ct.created_source
+           FROM court ct ${whereSql} ORDER BY ct.name ASC`,
+      )
+      .all(...params) as Array<Record<string, unknown> & { id: number }>;
+    const ids = rows.map((r) => r.id);
+    const aliasRows = ids.length
+      ? (db
+          .prepare(`SELECT court_id, alias FROM court_alias WHERE court_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`)
+          .all(...ids) as Array<{ court_id: number; alias: string }>)
+      : [];
+    return {
+      rows: rows.map((r) => ({
+        id: r.id,
+        name: r.name as string,
+        level: (r.level as string | null) ?? null,
+        standard_code: (r.standard_code as string | null) ?? null,
+        region: (r.region as string | null) ?? null,
+        phone: (r.phone as string | null) ?? null,
+        address: (r.address as string | null) ?? null,
+        note: (r.note as string | null) ?? null,
+        created_source: r.created_source as string,
+        aliases: aliasRows.filter((a) => a.court_id === r.id).map((a) => a.alias),
+      })),
+      total,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function saveCourt(
+  input: {
+    id?: number;
+    name: string;
+    level?: string | null;
+    standardCode?: string | null;
+    region?: string | null;
+    phone?: string | null;
+    address?: string | null;
+    note?: string | null;
+  },
+  dbPath?: string,
+): { courtId: number } | { conflictName: number } | { conflictCode: number } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const name = String(input?.name ?? '').trim();
+    if (!name) return err('法院名称不能为空');
+    const id = input?.id != null ? Number(input.id) : null;
+    if (id != null && !db.prepare('SELECT 1 AS x FROM court WHERE id = ?').get(id)) return err('法院不存在');
+    const code = String(input?.standardCode ?? '').trim() || null;
+    const nameHit = db
+      .prepare('SELECT id FROM court WHERE name = ? AND id <> ? LIMIT 1')
+      .get(name, id ?? -1) as { id: number } | undefined;
+    if (nameHit) return { conflictName: nameHit.id };
+    if (code) {
+      const codeHit = db
+        .prepare('SELECT id FROM court WHERE standard_code = ? AND id <> ? LIMIT 1')
+        .get(code, id ?? -1) as { id: number } | undefined;
+      if (codeHit) return { conflictCode: codeHit.id };
+    }
+    const run = db.transaction(() => {
+      if (id != null) {
+        db.prepare(
+          `UPDATE court SET name = ?, level = ?, standard_code = ?, region = ?, phone = ?, address = ?,
+                  note = ?, updated_at = datetime('now')
+             WHERE id = ?`,
+        ).run(
+          name,
+          input.level ?? null,
+          code,
+          input.region ?? null,
+          input.phone ?? null,
+          input.address ?? null,
+          input.note ?? null,
+          id,
+        );
+        return { courtId: id };
+      }
+      const info = db
+        .prepare(
+          `INSERT INTO court (name, level, standard_code, region, phone, address, note, created_source)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'manual')`,
+        )
+        .run(name, input.level ?? null, code, input.region ?? null, input.phone ?? null, input.address ?? null, input.note ?? null);
+      return { courtId: Number(info.lastInsertRowid) };
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+export function addCourtAlias(
+  input: { courtId: number; alias: string },
+  dbPath?: string,
+): { ok: true } | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const courtId = Number(input?.courtId);
+    const alias = String(input?.alias ?? '').trim();
+    if (!alias) return err('别名不能为空');
+    if (!db.prepare('SELECT 1 AS x FROM court WHERE id = ?').get(courtId)) return err('法院不存在');
+    const dup = db
+      .prepare('SELECT 1 AS x FROM court_alias WHERE court_id = ? AND alias = ?')
+      .get(courtId, alias);
+    if (!dup) db.prepare('INSERT INTO court_alias (court_id, alias) VALUES (?, ?)').run(courtId, alias);
+    return { ok: true };
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 读投影：统一时间线 ==================== */
+
+/**
+ * 本案统一时间线三源事件（§4 口径，正序返回；无时间的事件排末尾）：
+ *  - documents：case_id 直挂 OR case_number_id IN 本案号 OR 旧串匹配（未回填行兜底）；
+ *  - hearings：case_number_id IN OR 旧串匹配；
+ *  - sms：正文 LIKE 本案任一规范案号 OR id IN 本案文书的 sms_id。
+ * 通话/录音/彩信上轴 = M3（§7），此函数零引用。
+ */
+function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]): TimelineEventV2[] {
+  const nums =
+    numbers ??
+    db
+      .prepare('SELECT id, case_number, type_code, seq_no FROM case_number WHERE case_id = ?')
+      .all(caseId) as CaseNumberBrief[];
+  const ids = nums.map((n) => n.id);
+  const serials = nums.map((n) => n.case_number);
+  const labelOf = new Map<number, string>();
+  for (const n of nums) {
+    labelOf.set(n.id, caseNumberLabelOf(parseCaseNumberParts(n.case_number), n.case_number));
+  }
+  labelOf.set(-1, '诉前'); // case_number_id NULL 的兜底标
+  const events: TimelineEventV2[] = [];
+
+  const orNums = (col: string): string =>
+    ids.length > 0 ? ` OR ${col} IN (${ids.map(() => '?').join(',')})` : '';
+
+  // 1) 文书
+  const docRows = db
+    .prepare(
+      `SELECT id, document_name, doc_title, download_time, sms_id, case_number_id, case_number
+         FROM court_documents
+        WHERE case_id = ?${orNums('case_number_id')}${serials.length ? ` OR case_number IN (${serials.map(() => '?').join(',')})` : ''}`,
+    )
+    .all(caseId, ...ids, ...serials) as Array<{
+    id: number;
+    document_name: string | null;
+    doc_title: string | null;
+    download_time: string | null;
+    sms_id: number | null;
+    case_number_id: number | null;
+    case_number: string | null;
+  }>;
+  // P2-3 回填件：本案 serial→号行 id 映射（也供 P2-2 正文命中的短信取归属）。
+  // **只查本案行，不跨案全局反查**（评审校准 2026-09-17：串可被 reassign 迁走，
+  // 全局反查会把本案文书的 id 回填成**他案号行**）；本案无此行 → 维持 null 标「诉前」。
+  const serialOwnId = new Map<string, number>();
+  for (const n of nums) serialOwnId.set(n.case_number, n.id);
+  const labelForCnid = (cnid: number | null): string => {
+    if (cnid == null) return '诉前';
+    return labelOf.get(cnid) ?? '诉前';
+  };
+  const resolveDocCnid = (d: { case_number_id: number | null; case_number: string | null }): number | null => {
+    if (d.case_number_id != null) return d.case_number_id;
+    const s = String(d.case_number ?? '').trim();
+    if (!s) return null;
+    return serialOwnId.get(s) ?? null; // 本案行命中才补；否则维持 null（「诉前」）
+  };
+
+  const linkedSms = new Map<number, number | null>(); // sms_id → 引用它的文书解析后的归属（P2-2：非空优先）
+  const courtByNumberId = new Map<number, string | null>();
+  for (const d of docRows) {
+    const cnid = resolveDocCnid(d);
+    if (d.sms_id != null) {
+      const prev = linkedSms.get(d.sms_id);
+      if (prev === undefined || (prev === null && cnid != null)) linkedSms.set(d.sms_id, cnid);
+    }
+    let courtName: string | null = null;
+    if (cnid != null) {
+      if (!courtByNumberId.has(cnid)) {
+        const c = db
+          .prepare('SELECT ct.name FROM case_number cn JOIN court ct ON ct.id = cn.court_id WHERE cn.id = ?')
+          .get(cnid) as { name: string | null } | undefined;
+        courtByNumberId.set(cnid, c?.name ?? null);
+      }
+      courtName = courtByNumberId.get(cnid) ?? null;
+    }
+    events.push({
+      at: '',
+      epoch_ms: toEpochMs(d.download_time),
+      kind: 'document',
+      case_number_id: cnid,
+      case_number_label: labelForCnid(cnid),
+      court_name: courtName,
+      text: `文书：${d.doc_title || d.document_name || '未命名文书'}`,
+      ref_kind: 'court_document',
+      ref_id: d.id,
+    });
+  }
+
+  // 2) 开庭
+  const hearingRows = db
+    .prepare(
+      `SELECT id, court_name, hearing_time, hearing_location, case_number_id FROM court_hearings
+        WHERE 1 = 0${orNums('case_number_id')}${serials.length ? ' OR (case_number_id IS NULL AND case_number IN (' + serials.map(() => '?').join(',') + '))' : ''}`,
+    )
+    .all(...ids, ...serials) as Array<{
+    id: number;
+    court_name: string;
+    hearing_time: string | null;
+    hearing_location: string | null;
+    case_number_id: number | null;
+  }>;
+  for (const h of hearingRows) {
+    events.push({
+      at: '',
+      epoch_ms: toEpochMs(h.hearing_time),
+      kind: 'hearing',
+      case_number_id: h.case_number_id,
+      case_number_label: h.case_number_id != null ? labelOf.get(h.case_number_id) ?? '诉前' : '诉前',
+      court_name: h.court_name,
+      text: `开庭：${h.court_name}${h.hearing_location ? `（${h.hearing_location}）` : ''}`,
+      ref_kind: 'court_hearing',
+      ref_id: h.id,
+    });
+  }
+
+  // 3) 短信：正文含案号，或被本案文书引用
+  if (ids.length > 0 || serials.length > 0) {
+    // P2-2 三径回填：① 正文命中本案某规范串 → 该案号行 id；② 被本案文书引用 →
+    // 该文书（P2-3 解析后）的 case_number_id；③ 两径皆无 → null 标「诉前」。
+    // 「短信」标废止（任务书校准：短信事件与文书/开庭同一套案号标口径）。
+    const smsRows: Array<{ id: number; time: string | null; content: string | null; cnid: number | null }> = [];
+    const seen = new Set<number>();
+    for (const s of serials) {
+      const hits = db
+        .prepare('SELECT id, time, content FROM sms WHERE content LIKE ?')
+        .all(`%${s}%`) as Array<{ id: number; time: string | null; content: string | null }>;
+      for (const r of hits) {
+        if (!seen.has(r.id)) {
+          seen.add(r.id);
+          smsRows.push({ ...r, cnid: serialOwnId.get(s) ?? null });
+        }
+      }
+    }
+    if (linkedSms.size > 0) {
+      const refs = db
+        .prepare(`SELECT id, time, content FROM sms WHERE id IN (${[...linkedSms.keys()].map(() => '?').join(',')})`)
+        .all(...linkedSms.keys()) as Array<{ id: number; time: string | null; content: string | null }>;
+      for (const r of refs) {
+        if (!seen.has(r.id)) {
+          seen.add(r.id);
+          smsRows.push({ ...r, cnid: linkedSms.get(r.id) ?? null });
+        }
+      }
+    }
+    for (const s of smsRows) {
+      events.push({
+        at: '',
+        epoch_ms: toEpochMs(s.time),
+        kind: 'sms',
+        case_number_id: s.cnid,
+        case_number_label: labelForCnid(s.cnid),
+        court_name: null,
+        text: (s.content ?? '').slice(0, 80),
+        ref_kind: 'sms',
+        ref_id: s.id,
+      });
+    }
+  }
+
+  events.sort((a, b) => {
+    if (a.epoch_ms == null && b.epoch_ms == null) return a.ref_id - b.ref_id;
+    if (a.epoch_ms == null) return 1;
+    if (b.epoch_ms == null) return -1;
+    return a.epoch_ms - b.epoch_ms;
+  });
+  for (const e of events) if (e.epoch_ms != null) e.at = fromEpochMsCst(e.epoch_ms);
+  return events;
+}
+
+export function getCaseTimelineV2(
+  input: { caseId: number; objectType?: string; caseNumberId?: number },
+  dbPath?: string,
+): TimelineEventV2[] | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const caseId = Number(input?.caseId);
+    if (!caseExists(db, caseId)) return err('案件不存在');
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    let events = collectCaseEvents(db, caseId);
+    if (input?.objectType) {
+      const kind = input.objectType as TimelineEventV2['kind'];
+      if (kind !== 'document' && kind !== 'hearing' && kind !== 'sms') return err('objectType 非法');
+      events = events.filter((e) => e.kind === kind);
+    }
+    if (input?.caseNumberId != null) {
+      const cnid = Number(input.caseNumberId);
+      events = events.filter((e) => e.case_number_id === cnid);
+    }
+    return events;
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 读投影：通信（号码集只读，§4/§7） ==================== */
+
+/**
+ * 号码集＝本案当事人全部曾绑号码（valid_to 不限期，简单匹配）。
+ * 「按发生时间匹配当时绑定」= ②/M3 规则层口径（任务书 §4 注释留痕，此处按
+ * 现行绑过即命中，party_name 取任一命中当事人）。
+ * P1-2：绑号集与归属姓名先经 resolvePartyTerminal 落到终态主体（留行号码并入）。
+ * P2-1（任务书 §4 CaseCommsResult 注释口径）：
+ *  - 四表号码预筛（禁全表扫描窗）：`number IN (numberRawVariants(绑号集) 展平去重)`。
+ *    三形态必要的理由：number 列的写路径（deviceMonitor.js:1183 等
+ *    `number: logData.number || '未知'`，从 content provider/通知栏解析直取；
+ *    database.js addCalls/addSms/addMms 原样透传）**零归一**——库内是裸串，
+ *    可带 +86/0086 前缀，甚至字面量「未知」，SQL 窗必须把三种历史形态都罩住；
+ *  - calls/recordings 只出绑号行（IN 窗后 JS 归一判定，未绑号不出，`continue` 兜底）；
+ *  - sms/mms 另 `OR content LIKE '%本案任一规范案号%'`：绑号行与正文行取**并集**
+ *    （屏 3 通信 tab「行显当事人标记」要求绑号个人短信必出；服务号走 content 径，
+ *    party_name=null 显示「未绑定」）；绑号集为空退化为纯 LIKE，两者皆空不发查询；
+ *  - 命中行的归属判定仍走 JS normalizePhoneNumber（T12 规则：判定口径唯一在
+ *    partyContact，SQL 只是匹配窗；+86/0086 形态归一后与主形态互盖，三窗合一判）。
+ *    每类各取 limit 条，time DESC。
+ */
+export function getCaseComms(
+  input: { caseId: number; limit?: number },
+  dbPath?: string,
+): CaseCommsResult | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const caseId = Number(input?.caseId);
+    if (!caseExists(db, caseId)) return err('案件不存在');
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const limit = input?.limit ?? 200;
+
+    // P1-2（comms 侧）：membership 先重定向到终态主体，**再按终态 id 取名下号码**——
+    // 跨案合并时留行 membership 的原绑号已迁到终态名下，按原 id 取会整体漏号（评审卡文：
+    // 终态是留行号码的超集）。同串多 membership 首见为准（side 随首见 membership）。
+    const memRows = db
+      .prepare('SELECT m.party_id AS party_id, m.side AS side FROM party_membership m WHERE m.case_id = ?')
+      .all(caseId) as Array<{ party_id: number; side: string | null }>;
+    const terminalOf = resolveTerminalMap(db, memRows.map((r) => r.party_id));
+    const termIds = [...new Set(terminalOf.values())];
+    const boundNames = loadPartyNames(db, termIds);
+    const boundContactRows = termIds.length
+      ? (db
+          .prepare(
+            `SELECT pc.party_id AS terminal_id, c.normalized_number AS number
+               FROM party_contacts pc JOIN contact c ON c.id = pc.contact_id
+              WHERE pc.party_id IN (${termIds.map(() => '?').join(',')})
+              ORDER BY pc.id ASC`,
+          )
+          .all(...termIds) as Array<{ terminal_id: number; number: string }>)
+      : [];
+    const contactsByTerminal = new Map<number, string[]>();
+    for (const r of boundContactRows) {
+      const arr = contactsByTerminal.get(r.terminal_id) ?? [];
+      arr.push(r.number);
+      contactsByTerminal.set(r.terminal_id, arr);
+    }
+    const bound = new Map<string, { name: string; side: string | null }>();
+    for (const m of memRows) {
+      const t = terminalOf.get(m.party_id) ?? m.party_id;
+      const name = boundNames.get(t);
+      if (!name) continue;
+      for (const num of contactsByTerminal.get(t) ?? []) {
+        if (!bound.has(num)) bound.set(num, { name, side: m.side });
+      }
+    }
+    const serials = (
+      db.prepare('SELECT case_number FROM case_number WHERE case_id = ?').all(caseId) as Array<{
+        case_number: string;
+      }>
+    ).map((r) => r.case_number);
+    // §4：四表号码列是写路径直存的裸串（零归一，见函数头注释），SQL 窗用三形态展平去重。
+    const numWindow = [...new Set([...bound.keys()].flatMap((n) => numberRawVariants(n)))];
+    const inPh = numWindow.map(() => '?').join(',');
+
+    const pickParty = (raw: string | null | undefined) => {
+      const n = normalizePhoneNumber(raw);
+      const hit = bound.get(n);
+      return hit ? { party_name: hit.name, party_side: hit.side } : { party_name: null, party_side: null };
+    };
+    const contentHit = (content: string | null | undefined) => {
+      if (!content || serials.length === 0) return false;
+      const text = String(content);
+      return serials.some((s) => text.includes(s));
+    };
+
+    const calls: Record<string, unknown>[] = [];
+    if (numWindow.length) {
+      const rows = db
+        .prepare(
+          `SELECT id, time, direction, number, duration, recording_file FROM calls
+            WHERE number IN (${inPh}) ORDER BY time DESC LIMIT ?`,
+        )
+        .all(...numWindow, limit) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const p = pickParty(r.number as string | null);
+        if (!p.party_name) continue; // IN 窗命中后 JS 归一判定兜底（三形态互盖，见函数头注释）
+        calls.push({ ...r, ...p });
+      }
+    }
+
+    // sms/mms：绑号行 ∪ 正文含本案串行（§4 并集口径）；归属按 JS 判定填。
+    const withContent = (table: 'sms' | 'mms') => {
+      const out: Record<string, unknown>[] = [];
+      const cols =
+        table === 'sms'
+          ? 'id, time, direction, number, content'
+          : 'id, time, direction, number, subject, content, attachment_count';
+      if (numWindow.length === 0 && serials.length === 0) return out;
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (numWindow.length) {
+        clauses.push(`number IN (${inPh})`);
+        params.push(...numWindow);
+      }
+      for (const s of serials) {
+        clauses.push('content LIKE ?');
+        params.push(`%${s}%`);
+      }
+      const rows = db
+        .prepare(`SELECT ${cols} FROM ${table} WHERE ${clauses.join(' OR ')} ORDER BY time DESC LIMIT ?`)
+        .all(...params, limit) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const p = pickParty(r.number as string | null);
+        if (p.party_name) {
+          out.push({ ...r, ...p }); // 绑号径（或绑号+正文双命中）→ 填当事人
+        } else if (contentHit(r.content as string | null)) {
+          out.push({ ...r, party_name: null, party_side: null }); // 正文径未绑 → 「未绑定」
+        }
+        // IN 窗命中但归一判不出归属且正文无串：理论不可达（IN 只含绑号集变体），不出行。
+      }
+      return out;
+    };
+
+    const recordings: Record<string, unknown>[] = [];
+    if (numWindow.length) {
+      const rows = db
+        .prepare(
+          `SELECT id, device_serial, number, call_id, direction, call_start_ms, bill_duration_sec,
+                  master_path, status, asr_status, asr_text
+             FROM call_recordings WHERE number IN (${inPh}) ORDER BY call_start_ms DESC LIMIT ?`,
+        )
+        .all(...numWindow, limit) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const p = pickParty(r.number as string | null);
+        if (!p.party_name) continue;
+        recordings.push({ ...r, ...p });
+      }
+    }
+
+    return { calls, sms: withContent('sms'), mms: withContent('mms'), recordings };
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 读投影：历次开庭 ==================== */
+
+export function getCaseHearings(
+  input: { caseId: number },
+  dbPath?: string,
+): Array<Record<string, unknown>> | DomainError {
+  const db = openDb(dbPath);
+  try {
+    const caseId = Number(input?.caseId);
+    if (!caseExists(db, caseId)) return err('案件不存在');
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const nums = loadCaseNumberRows(db, caseId);
+    const ids = nums.map((n) => n.id);
+    const serials = nums.map((n) => n.case_number);
+    if (ids.length === 0 && serials.length === 0) return [];
+    const rows = db
+      .prepare(
+        `SELECT id, case_number_id, case_number, court_name, hearing_time, hearing_location, notes, source_type
+           FROM court_hearings
+          WHERE 1 = 0${ids.length ? ` OR case_number_id IN (${ids.map(() => '?').join(',')})` : ''}${
+          serials.length ? ` OR (case_number_id IS NULL AND case_number IN (${serials.map(() => '?').join(',')}))` : ''
+        }`,
+      )
+      .all(...ids, ...serials) as Array<Record<string, unknown> & { hearing_time: string | null }>;
+    return rows
+      .sort((a, b) => (toEpochMs(String(b.hearing_time ?? '')) ?? -1) - (toEpochMs(String(a.hearing_time ?? '')) ?? -1))
+      .map((r) => ({ ...r }));
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 内部用：案件行读取（给 ①b 之外的服务） ==================== */
+
+export { isErr };
+export type { CaseType, CaseStage };

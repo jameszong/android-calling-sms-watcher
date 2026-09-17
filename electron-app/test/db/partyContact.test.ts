@@ -6,6 +6,7 @@ import {
   isServiceNumber,
   normalizeIdNumber,
   normalizePhoneNumber,
+  numberRawVariants,
 } from '../../src/db/partyContact';
 
 describe('normalizeIdNumber（PRD §2.3 D1）', () => {
@@ -61,6 +62,22 @@ describe('normalizePhoneNumber（PRD §2.4）', () => {
   ] as Array<[string | null | undefined, string]>)('%s → %s', (raw, want) => {
     expect(normalizePhoneNumber(raw)).toBe(want);
   });
+});
+
+describe('numberRawVariants（任务书 §4 comms 口径：三形态钉死 主/+86/0086，comms 预筛与 contact 查询共用）', () => {
+  it.each([
+    // 归一入参 → [主形态, +86形态, 0086形态]，顺序与内容不得漂移
+    ['13800000000', ['13800000000', '+8613800000000', '008613800000000']],
+    ['01012345678', ['01012345678', '+8601012345678', '008601012345678']],
+  ] as Array<[string, string[]]>)('%s → %j', (raw, want) => {
+    expect(numberRawVariants(raw)).toEqual(want);
+  });
+  it.each([[''], ['   '], [null], [undefined]] as Array<[string | null | undefined]>)(
+    '空/空白入参 → 空数组：%s',
+    (raw) => {
+      expect(numberRawVariants(raw)).toEqual([]);
+    },
+  );
 });
 
 describe('isServiceNumber（PRD §2.4：端口与公用号不绑当事人）', () => {
