@@ -1769,14 +1769,49 @@ function getSubpoenaDocumentsByCaseNumber(caseNumber, limit = 20) {
 
 /**
  * All distinct case numbers, sorted (for manual assignment dropdown).
+ *
+ * T14（架构审计卡）改源：候选 = 旧 cases 表非空案号 ∪ 未归案文书
+ * （court_documents.case_id IS NULL）的非空原始案号，逐条过
+ * normalizeCaseNumber 归一后去重排序（同一真实案号的全/半角变体归一后
+ * 合并为一个规范串是预期行为）。只读旧 cases / court_documents 两表，
+ * 不碰 T18 新域表（domainGrepGuard 红线）。
+ * fallback（卡文风险口径）：未迁移存量用户 cases 表无可用案号（表为空或
+ * 全 NULL——T18 后 case_number 可空）时，回退旧 court_documents DISTINCT
+ * 查询；新源 SQL 结构性异常（如半迁移库缺列）同样回退，下拉永不断供。
+ * 两条路径共用同一归一/去重/排序管线，保证「旧查询每个值归一后必在新列表」
+ * 的超集验收。消费方与 IPC 契约不变：string[] + limit。
  */
 function getAllCaseNumbers(limit = 1000) {
   const db = getDb();
-  const rows = db.prepare(
-    "SELECT DISTINCT case_number FROM court_documents WHERE case_number IS NOT NULL AND case_number != '' ORDER BY case_number LIMIT ?"
-  ).all(limit);
-  db.close();
-  return rows.map(r => r.case_number);
+  const legacyRows = () => db.prepare(
+    "SELECT DISTINCT case_number FROM court_documents WHERE case_number IS NOT NULL AND case_number != '' ORDER BY case_number"
+  ).all();
+  let rows;
+  try {
+    const caseRows = db.prepare(
+      "SELECT case_number FROM cases WHERE case_number IS NOT NULL AND case_number != ''"
+    ).all();
+    rows = caseRows.length === 0 ? legacyRows() : db.prepare(`
+      SELECT case_number FROM cases
+       WHERE case_number IS NOT NULL AND case_number != ''
+      UNION
+      SELECT case_number FROM court_documents
+       WHERE case_id IS NULL AND case_number IS NOT NULL AND case_number != ''
+    `).all();
+  } catch (e) {
+    // 结构性异常（表/列缺失等半迁移态）：回退旧查询，与 fallback 同口径；
+    // 留痕以便损坏库诊断（打包后无控制台，至少落主进程日志）
+    console.warn('[DB] getAllCaseNumbers 新源异常，已回退旧查询:', e && e.message ? e.message : e);
+    rows = legacyRows();
+  } finally {
+    db.close();
+  }
+  const seen = new Set();
+  for (const r of rows) {
+    const canon = normalizeCaseNumber(r.case_number);
+    if (canon) seen.add(canon);
+  }
+  return [...seen].sort().slice(0, limit);
 }
 
 /**
