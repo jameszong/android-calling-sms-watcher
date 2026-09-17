@@ -914,7 +914,7 @@
           <!-- Local notification toggle -->
           <el-form-item label="本地桌面通知">
             <div style="display:flex;align-items:center;gap:8px;">
-              <el-switch v-model="settingsForm.local_notification_enabled" active-value="true" inactive-value="false" />
+              <el-switch v-model="pushForm.local_notification_enabled" active-value="true" inactive-value="false" />
               <span style="font-size:12px;color:#909399;">收到新的通话/短信时弹出 Windows 通知</span>
             </div>
           </el-form-item>
@@ -925,16 +925,16 @@
           <el-divider />
 
           <el-form-item label="远程推送方式">
-            <el-select v-model="settingsForm.notification_type">
+            <el-select v-model="pushForm.notification_type">
               <el-option label="企业微信 (WeCom)" value="WeCom" />
               <el-option label="Telegram Bot" value="Telegram" />
             </el-select>
           </el-form-item>
 
           <!-- WeCom -->
-          <template v-if="settingsForm.notification_type !== 'Telegram'">
+          <template v-if="pushForm.notification_type !== 'Telegram'">
             <el-form-item label="Webhook URL">
-              <el-input v-model="settingsForm.wecom_webhook" placeholder="https://qyapi.weixin.qq.com/..." />
+              <el-input v-model="pushForm.wecom_webhook" placeholder="https://qyapi.weixin.qq.com/..." />
             </el-form-item>
             <el-form-item>
               <el-button size="small" @click="testWecom">测试 WeCom 推送</el-button>
@@ -944,10 +944,10 @@
           <!-- Telegram -->
           <template v-else>
             <el-form-item label="Bot Token">
-              <el-input v-model="settingsForm.tg_bot_token" placeholder="123456:ABC-DEF..." />
+              <el-input v-model="pushForm.tg_bot_token" placeholder="123456:ABC-DEF..." />
             </el-form-item>
             <el-form-item label="Chat ID">
-              <el-input v-model="settingsForm.tg_chat_id" placeholder="12345678" />
+              <el-input v-model="pushForm.tg_chat_id" placeholder="12345678" />
             </el-form-item>
             <el-form-item>
               <el-button size="small" @click="testTelegram">测试 Telegram 推送</el-button>
@@ -961,11 +961,11 @@
           </div>
 
           <el-form-item label="启用法院文书下载">
-            <el-switch v-model="settingsForm.court_enabled" active-value="true" inactive-value="false" />
+            <el-switch v-model="courtForm.court_enabled" active-value="true" inactive-value="false" />
           </el-form-item>
           <el-form-item label="下载目录">
             <div style="display:flex;gap:8px;width:100%;">
-              <el-input v-model="settingsForm.court_download_dir" placeholder="默认为应用数据目录/court_downloads" style="flex:1;" />
+              <el-input v-model="courtForm.court_download_dir" placeholder="默认为应用数据目录/court_downloads" style="flex:1;" />
               <el-button size="small" @click="browseCourtDownloadDir">选择目录</el-button>
             </div>
           </el-form-item>
@@ -1029,7 +1029,7 @@
             <el-input v-model="aiConfigForm.model" placeholder="doubao-vision-pro-32k" />
           </el-form-item>
           <el-form-item label="智能表格 webhook">
-            <el-input v-model="settingsForm.wecom_smartsheet_webhook" placeholder="企微智能表格 webhook（开庭记录推送用，仅本机保存）" />
+            <el-input v-model="pushForm.wecom_smartsheet_webhook" placeholder="企微智能表格 webhook（开庭记录推送用，仅本机保存）" />
           </el-form-item>
           <el-form-item label="提示词说明">
             <span style="font-size:12px;color:#909399;">
@@ -1410,7 +1410,7 @@ import CallRecordingHomeCard from './components/CallRecordingHomeCard.vue'
 import CallRecordingSettings from './components/CallRecordingSettings.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
 import { useDevicesStore } from './stores/devices'
-import { initialSyncEntry, syncProgressKey } from './deviceIdentity/syncProgress'
+import { useSettingsFormsStore } from './stores/settingsForms'
 import {
   confidenceLabel,
   confidenceTagType,
@@ -1744,8 +1744,13 @@ const connecting = ref(false)
 
 const connectForm = reactive({ ip: '', port: '5555', pairPort: '', pairCode: '' })
 const ruleForm = reactive({ device_serial: '', sender_number: '', wecom_agentid: '', wecom_secret: '', wecom_name: '', wecom_corpid: '', wecom_users: '' })
-const settingsForm = reactive({ local_notification_enabled: 'true', notification_type: 'WeCom', wecom_webhook: '', tg_bot_token: '', tg_chat_id: '', court_enabled: 'false', court_download_dir: '', wecom_smartsheet_webhook: '' })
-const aiConfigForm = reactive({ api_url: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions', api_key: '', model: 'doubao-vision-pro-32k' })
+// T11d：设置区表单按域拆分进 settingsForms store（pushForm 6 键 / courtForm 2 键 /
+// aiConfigForm 3 键，各域 save 只提交本域字段；DeepSeek→Volcano 读侧归一在 store.init）。
+// 这里只留稳定引用别名，供模板 v-model 绑定（对象本身是 store 状态，写回 store）。
+const settingsForms = useSettingsFormsStore()
+const pushForm = settingsForms.pushForm
+const courtForm = settingsForms.courtForm
+const aiConfigForm = settingsForms.aiConfigForm
 
 // --- Computed ---
 const deviceList = computed(() => {
@@ -2527,53 +2532,27 @@ const pushAllHearings = async () => {
   pushingAll.value = false
 }
 
-// --- Settings ---
+// --- Settings ---（T11d：表单状态与各域写回逻辑归 settingsForms store，
+// 这里只保留 UI 副作用：仪表盘展示位 downloadDir 与 toast）
 const loadSettings = async () => {
   try {
-    const s = await window.electronAPI.getSettings()
-    settingsForm.local_notification_enabled = s.local_notification_enabled || 'true'
-    settingsForm.notification_type = s.notification_type || 'WeCom'
-    settingsForm.wecom_webhook = s.wecom_webhook || ''
-    settingsForm.tg_bot_token = s.tg_bot_token || ''
-    settingsForm.tg_chat_id = s.tg_chat_id || ''
-    settingsForm.court_enabled = s.court_enabled || 'false'
-    settingsForm.court_download_dir = s.court_download_dir || ''
-    settingsForm.wecom_smartsheet_webhook = s.wecom_smartsheet_webhook || ''
-    downloadDir.value = s.court_download_dir || ''
-    // AI config: migrate old DeepSeek defaults to Volcano Engine
-    const oldDeepSeekUrl = 'https://api.deepseek.com/v1/chat/completions'
-    const oldDeepSeekModel = 'deepseek-chat'
-    const newVolcanoUrl = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions'
-    const newVolcanoModel = 'doubao-vision-pro-32k'
-
-    let aiUrl = s.ai_api_url || newVolcanoUrl
-    let aiModel = s.ai_model || newVolcanoModel
-
-    // Auto-migrate: if user hasn't customized (still using old DeepSeek defaults),
-    // replace with Volcano Engine defaults
-    if (aiUrl === oldDeepSeekUrl) aiUrl = newVolcanoUrl
-    if (aiModel === oldDeepSeekModel) aiModel = newVolcanoModel
-
-    aiConfigForm.api_url = aiUrl
-    aiConfigForm.api_key = s.ai_api_key || ''
-    aiConfigForm.model = aiModel
+    await settingsForms.init()
+    downloadDir.value = courtForm.court_download_dir
   } catch (e) { console.error(e) }
 }
 
 const saveAllSettings = async () => {
   try {
-    await window.electronAPI.saveSettings({ ...settingsForm })
+    // 推送域 + 法院域各自只提交本域字段（合计键集合与拆分前整包写回一致）
+    await settingsForms.savePushForm()
+    await settingsForms.saveCourtForm()
     ElMessage.success('设置已保存')
   } catch (e) { ElMessage.error(e.message) }
 }
 
 const saveAiConfig = async () => {
   try {
-    await window.electronAPI.saveSettings({
-      ai_api_url: aiConfigForm.api_url,
-      ai_api_key: aiConfigForm.api_key,
-      ai_model: aiConfigForm.model,
-    })
+    await settingsForms.saveAiConfigForm()
     ElMessage.success('AI 配置已保存')
   } catch (e) { ElMessage.error(e.message) }
 }
@@ -2587,14 +2566,14 @@ const testLocalNotify = async () => {
 
 const testWecom = async () => {
   try {
-    const res = await window.electronAPI.testWecomWebhook(settingsForm.wecom_webhook)
+    const res = await window.electronAPI.testWecomWebhook(pushForm.wecom_webhook)
     res.success ? ElMessage.success('推送成功') : ElMessage.error(`推送失败: ${res.message}`)
   } catch (e) { ElMessage.error(e.message) }
 }
 
 const testTelegram = async () => {
   try {
-    const res = await window.electronAPI.testTelegram(settingsForm.tg_bot_token, settingsForm.tg_chat_id)
+    const res = await window.electronAPI.testTelegram(pushForm.tg_bot_token, pushForm.tg_chat_id)
     res.success ? ElMessage.success('推送成功') : ElMessage.error(`推送失败: ${res.message}`)
   } catch (e) { ElMessage.error(e.message) }
 }
@@ -2841,7 +2820,7 @@ const browseCourtDownloadDir = async () => {
   try {
     const dir = await window.electronAPI.openCourtDownloadDir()
     if (dir) {
-      settingsForm.court_download_dir = dir
+      courtForm.court_download_dir = dir
     }
   } catch (e) { console.error(e) }
 }
@@ -3118,40 +3097,21 @@ onMounted(() => {
     loadHearingSubpoenas()
   })
 
-  // Sync events — T1：进度状态写入 devices store（键 = canonicalId || serial，
-  // 口径在 syncProgress.ts 纯函数单一出处）；本监听只保留副作用：事件流 /
-  // 数据刷新 / 对话框自动打开 / 错误 toast。
+  // Sync events — T11a：syncProgress 状态写入唯一入口在 devices store 的
+  // handleSyncEvent（键口径 canonicalId || serial 也在 store 内）；本监听只
+  // 保留 App 自持的 UI 副作用：事件流 / 数据刷新 / 对话框自动打开 / 错误 toast。
   window.electronAPI.onSyncProgress((data) => {
-    let entry = physicalDevices.syncProgress[syncProgressKey(data)]
-    if (!entry) {
-      entry = initialSyncEntry(data.serial)
-      physicalDevices.syncProgress[syncProgressKey(data)] = entry
-    }
-    entry.phase = data.phase
-    if (data.phase === 'calls') {
-      entry.calls = { current: data.current, total: data.total }
-    } else if (data.phase === 'sms') {
-      entry.sms = { current: data.current, total: data.total }
-      if (data.pdfCount !== undefined) entry.pdfCount = data.pdfCount
-    } else if (data.phase === 'mms') {
-      entry.mms = { current: data.current, total: data.total }
-    }
+    // 键口径单一出处 = handleSyncEvent 返回值（与 completed/error 监听同一写法）
+    const key = physicalDevices.handleSyncEvent('progress', data)
     // Auto-open dialog when sync starts if not already open
     if (!showSyncDialog.value && data.phase !== 'completed' && data.phase !== 'error') {
-      currentSyncTarget.value = syncProgressKey(data)
+      currentSyncTarget.value = key
       showSyncDialog.value = true
     }
   })
 
   window.electronAPI.onSyncCompleted((data) => {
-    const key = syncProgressKey(data)
-    let entry = physicalDevices.syncProgress[key]
-    if (!entry) {
-      entry = initialSyncEntry(data.serial)
-      physicalDevices.syncProgress[key] = entry
-    }
-    entry.phase = 'completed'
-    entry.completed = { calls: data.calls, sms: data.sms, mms: data.mms, cancelled: data.cancelled }
+    const key = physicalDevices.handleSyncEvent('completed', data)
     addEvent('同步完成', key, `通话${data.calls?.inserted || 0} 短信${data.sms?.inserted || 0} 彩信${data.mms?.inserted || 0}`)
     loadCalls()
     loadSmsGroups()
@@ -3162,14 +3122,7 @@ onMounted(() => {
   })
 
   window.electronAPI.onSyncError((data) => {
-    const key = syncProgressKey(data)
-    let entry = physicalDevices.syncProgress[key]
-    if (!entry) {
-      entry = initialSyncEntry(data.serial)
-      physicalDevices.syncProgress[key] = entry
-    }
-    entry.phase = 'error'
-    entry.error = data.error
+    const key = physicalDevices.handleSyncEvent('error', data)
     addEvent('同步错误', key, data.error)
     ElMessage.error(`设备 ${physicalDevices.labelFor(key)} 同步出错: ${data.error}`)
   })

@@ -137,7 +137,8 @@ async function reclassifyAll() {
 }
 
 async function removeRule(id: number) {
-  const res: any = await (window as any).electronAPI.docRulesDelete(id);
+  // T11b：删除 + 规则列表 reload 归 store（本组件只转发 + 组织提示文案）
+  const res = await store.deleteRule(id);
   ElMessage.success(
     res && res.recomputedDocs
       ? `规则已删除，${res.recomputedDocs} 份非人工文书已重算`

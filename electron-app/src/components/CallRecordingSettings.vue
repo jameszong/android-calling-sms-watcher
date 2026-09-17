@@ -257,7 +257,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
-import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useCallRecordingsStore, type TestCaptureEnvelope } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import { coverageDisplay } from '../callAudio/coverageDisplay';
 import type { CallAudioSettingsView } from '../db/types';
@@ -274,7 +274,8 @@ const store = useCallRecordingsStore();
 // T9b：设备显示名单一出处 = devices store labelFor（本组件只转发，不建映射）
 const devicesStore = useDevicesStore();
 
-type BridgeTest = NonNullable<Awaited<ReturnType<typeof window.electronAPI.callAudioTestCapture>>['result']>;
+/** 自检行类型 = store 归口信封的 result（T11c：单一声明源，组件不再碰 bridge 签名） */
+type BridgeTest = NonNullable<TestCaptureEnvelope['result']>;
 interface TestRow extends BridgeTest {
   tagType: 'success' | 'warning' | 'danger' | 'info';
   tagText: string;
@@ -369,8 +370,10 @@ function applyView(view: CallAudioSettingsView): void {
 }
 
 async function reload(): Promise<void> {
-  const res = await window.electronAPI.callAudioGetSettings();
-  if (res?.ok) applyView(res.view);
+  // T11c：设置读写 IPC 归口 callRecordings store（masked 回读语义不变，
+  // 本组件只展示 store 转发的 view）
+  const res = await store.getSettings();
+  if (res?.ok) applyView(res.view!);
   else ElMessage.error('读取录音设置失败');
 }
 
@@ -403,14 +406,16 @@ async function save(): Promise<void> {
   }
   saving.value = true;
   try {
-    const res = await window.electronAPI.callAudioUpdateSettings(patch);
-    if (res?.ok) {
-      applyView(res.view);
+    // T11c：走 store.updateSettings（成功后同步运行态 settings 快照；
+    // view 回传用于刷新本组件草稿基线，行为与原直调一致）
+    const res = await store.updateSettings(patch);
+    if (res.ok) {
+      applyView(res.view!);
       await store.loadState();
       ElMessage.success('已保存');
     } else {
-      ElMessage.error(res?.error || '保存失败');
-      if (res?.view) applyView(res.view);
+      ElMessage.error(res.error || '保存失败');
+      if (res.view) applyView(res.view);
     }
   } finally {
     saving.value = false;
@@ -452,11 +457,8 @@ async function runSelfTest(): Promise<void> {
   const targets = testAllSources.value ? SOURCES : [form.source];
   try {
     for (const src of targets) {
-      const res = await window.electronAPI.callAudioTestCapture({
-        serial: testSerial.value,
-        seconds: testSeconds.value,
-        source: src,
-      });
+      // T11c：自检 IPC 归口 store（信封原样转发，ok/error/result 消费不变）
+      const res = await store.testCapture(testSerial.value, testSeconds.value, src);
       if (!res?.ok) {
         testRows.value.push({
           ok: false,

@@ -233,3 +233,224 @@ describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', ()
     expect(store.syncingDevices.has('done_dev')).toBe(false); // 终态不占位
   });
 });
+
+/**
+ * T11a：同步事件写入唯一入口 handleSyncEvent（原 App.vue 三个监听的状态写
+ * 逻辑收口进 store）。表驱动钉死：阶段进度写入、三终态链
+ * （progress→completed / progress→cancelled / progress→error）、
+ * 「promise 结果不得覆写事件终态」回归、事件缺失时 summary 落终态链。
+ */
+describe('devices store：handleSyncEvent（T11a 单写入点 + 时序不变量）', () => {
+  let prevWindow: unknown;
+
+  function mockElectronAPI(overrides: Record<string, unknown> = {}) {
+    (globalThis as Record<string, unknown>).window = {
+      electronAPI: {
+        getMonitoredDevices: async () => [],
+        getMonitoredPhysicalDevices: async () => [],
+        startSync: async (_target: string) => ({ success: true, summary: { calls: { inserted: 2, skipped: 1 } } }),
+        cancelSync: async (_target: string) => ({ success: true }),
+        ...overrides,
+      },
+    };
+  }
+
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+    mockElectronAPI();
+  });
+
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  type ProgressStep = { serial: string; canonicalId?: string | null; phase: string; current: number; total: number; pdfCount?: number };
+
+  it('返回进度键 = canonicalId || serial（App 事件流/toast 与 store 同一键口径）', () => {
+    const store = useDevicesStore();
+    expect(
+      store.handleSyncEvent('error', { serial: 'ABC123', canonicalId: 'candev_1', error: 'x' }),
+    ).toBe('candev_1');
+    expect(
+      store.handleSyncEvent('error', { serial: 'LEGACY', canonicalId: null, error: 'x' }),
+    ).toBe('LEGACY');
+  });
+
+  it('无条目时以 initialSyncEntry 建条目（三阶段 0/0 + 裸 serial 记录）', () => {
+    const store = useDevicesStore();
+    store.handleSyncEvent('progress', {
+      serial: 'ABC123', canonicalId: 'candev_1', phase: 'starting', current: 0, total: 0,
+    });
+    const e = store.syncProgress['candev_1']!;
+    expect(e.serial).toBe('ABC123');
+    expect(e.calls).toEqual({ current: 0, total: 0 });
+    expect(e.sms).toEqual({ current: 0, total: 0 });
+    expect(e.mms).toEqual({ current: 0, total: 0 });
+  });
+
+  // 表驱动：进度事件按阶段写入对应槽位（与收口前 App.vue 监听逐字段一致）
+  const progressCases: Array<{ name: string; steps: ProgressStep[]; expect: (e: SyncProgressEntry) => void }> = [
+    {
+      name: 'calls 阶段只写 calls 槽，其余保持初始 0/0',
+      steps: [{ serial: 'S1', canonicalId: 'c1', phase: 'calls', current: 7, total: 20 }],
+      expect: (e) => {
+        expect(e.phase).toBe('calls');
+        expect(e.calls).toEqual({ current: 7, total: 20 });
+        expect(e.sms).toEqual({ current: 0, total: 0 });
+        expect(e.pdfCount).toBeUndefined();
+      },
+    },
+    {
+      name: 'sms 阶段写 sms 槽并顺带 pdfCount',
+      steps: [{ serial: 'S1', canonicalId: 'c1', phase: 'sms', current: 3, total: 9, pdfCount: 2 }],
+      expect: (e) => {
+        expect(e.phase).toBe('sms');
+        expect(e.sms).toEqual({ current: 3, total: 9 });
+        expect(e.pdfCount).toBe(2);
+      },
+    },
+    {
+      name: 'sms 后续事件无 pdfCount 时不覆盖已有值',
+      steps: [
+        { serial: 'S1', canonicalId: 'c1', phase: 'sms', current: 3, total: 9, pdfCount: 2 },
+        { serial: 'S1', canonicalId: 'c1', phase: 'sms', current: 4, total: 9 },
+      ],
+      expect: (e) => {
+        expect(e.sms).toEqual({ current: 4, total: 9 });
+        expect(e.pdfCount).toBe(2);
+      },
+    },
+    {
+      name: 'mms 阶段只写 mms 槽，calls 水位保留',
+      steps: [
+        { serial: 'S1', canonicalId: 'c1', phase: 'calls', current: 7, total: 20 },
+        { serial: 'S1', canonicalId: 'c1', phase: 'mms', current: 1, total: 5 },
+      ],
+      expect: (e) => {
+        expect(e.mms).toEqual({ current: 1, total: 5 });
+        expect(e.calls).toEqual({ current: 7, total: 20 });
+      },
+    },
+    {
+      name: '未知阶段只改 phase（防御，同旧行为）',
+      steps: [
+        { serial: 'S1', canonicalId: 'c1', phase: 'mms', current: 1, total: 5 },
+        { serial: 'S1', canonicalId: 'c1', phase: 'weird', current: 0, total: 0 },
+      ],
+      expect: (e) => {
+        expect(e.phase).toBe('weird');
+        expect(e.mms).toEqual({ current: 1, total: 5 });
+      },
+    },
+  ];
+  for (const c of progressCases) {
+    it(`progress：${c.name}`, () => {
+      const store = useDevicesStore();
+      for (const s of c.steps) store.handleSyncEvent('progress', s);
+      c.expect(store.syncProgress['c1']!);
+    });
+  }
+
+  it('终态链 progress→completed：completed 事件落权威终态（汇总写入 + 三阶段水位保留）', () => {
+    const store = useDevicesStore();
+    store.handleSyncEvent('progress', { serial: 'S1', canonicalId: 'c1', phase: 'calls', current: 5, total: 5 });
+    store.handleSyncEvent('completed', {
+      serial: 'S1', canonicalId: 'c1',
+      calls: { inserted: 4, skipped: 1 },
+      sms: { inserted: 2, skipped: 0, pdfCount: 1 },
+      mms: { inserted: 0, skipped: 0 },
+    });
+    const e = store.syncProgress['c1']!;
+    expect(e.phase).toBe('completed');
+    expect(isSyncTerminal(e)).toBe(true);
+    expect(e.completed).toEqual({
+      calls: { inserted: 4, skipped: 1 },
+      sms: { inserted: 2, skipped: 0, pdfCount: 1 },
+      mms: { inserted: 0, skipped: 0 },
+      cancelled: undefined,
+    });
+    expect(e.calls).toEqual({ current: 5, total: 5 }); // 进度水位不被终态事件抹掉
+  });
+
+  it('终态链 progress→cancelled：completed 事件带 cancelled:true ⇒ 终态且汇总标记取消', () => {
+    const store = useDevicesStore();
+    store.handleSyncEvent('progress', { serial: 'S1', canonicalId: 'c1', phase: 'sms', current: 1, total: 50 });
+    store.handleSyncEvent('completed', {
+      serial: 'S1', canonicalId: 'c1',
+      calls: { inserted: 0, skipped: 0 },
+      sms: { inserted: 1, skipped: 0, pdfCount: 0 },
+      mms: { inserted: 0, skipped: 0 },
+      cancelled: true,
+    });
+    const e = store.syncProgress['c1']!;
+    expect(e.phase).toBe('completed');
+    expect(e.completed?.cancelled).toBe(true);
+    expect(store.syncingDevices.has('c1')).toBe(false); // 取消也算终态，按钮复原
+  });
+
+  it('终态链 progress→error：error 事件落终态 + 错误文本', () => {
+    const store = useDevicesStore();
+    store.handleSyncEvent('progress', { serial: 'S1', canonicalId: 'c1', phase: 'calls', current: 2, total: 8 });
+    store.handleSyncEvent('error', { serial: 'S1', canonicalId: 'c1', error: 'adb offline' });
+    const e = store.syncProgress['c1']!;
+    expect(e.phase).toBe('error');
+    expect(e.error).toBe('adb offline');
+    expect(isSyncTerminal(e)).toBe(true);
+  });
+
+  // ---- 时序不变量回归：事件先于 promise 到达，promise 侧不得覆写事件终态 ----
+
+  it('不变量：completed 事件先到，syncHistory 后 resolve ⇒ 事件数据原样保留', async () => {
+    const store = useDevicesStore();
+    mockElectronAPI({
+      startSync: async (_target: string) => ({
+        success: true,
+        summary: { calls: { inserted: 999, skipped: 0 } }, // 与事件不一致的“陷阱”数据
+      }),
+    });
+    store.handleSyncEvent('progress', { serial: 'S1', canonicalId: 'c1', phase: 'calls', current: 5, total: 5 });
+    store.handleSyncEvent('completed', {
+      serial: 'S1', canonicalId: 'c1',
+      calls: { inserted: 5, skipped: 0 },
+      sms: { inserted: 0, skipped: 0, pdfCount: 0 },
+      mms: { inserted: 0, skipped: 0 },
+    });
+    const r = await store.syncHistory('c1'); // promise 在事件之后才 resolve
+    expect(r.ok).toBe(true);
+    const e = store.syncProgress['c1']!;
+    expect(e.calls).toEqual({ current: 5, total: 5 });
+    expect(e.completed?.calls?.inserted).toBe(5); // 未被 999 覆写
+  });
+
+  it('不变量：error 事件先到，syncHistory 后 resolve ⇒ 不被 summary 翻成 completed', async () => {
+    const store = useDevicesStore();
+    mockElectronAPI({
+      startSync: async (_target: string) => ({
+        success: true,
+        summary: { calls: { inserted: 1, skipped: 0 } },
+      }),
+    });
+    store.handleSyncEvent('progress', { serial: 'S1', canonicalId: 'c1', phase: 'calls', current: 1, total: 9 });
+    store.handleSyncEvent('error', { serial: 'S1', canonicalId: 'c1', error: 'boom' });
+    await store.syncHistory('c1');
+    const e = store.syncProgress['c1']!;
+    expect(e.phase).toBe('error');
+    expect(e.error).toBe('boom');
+  });
+
+  it('事件缺失（多窗口迟注册）：progress/completed 都没到 ⇒ syncHistory 用 res.summary 直接落终态', async () => {
+    const store = useDevicesStore();
+    mockElectronAPI({
+      startSync: async (_target: string) => ({
+        success: true,
+        summary: { calls: { inserted: 3, skipped: 2 }, cancelled: false },
+      }),
+    });
+    const r = await store.syncHistory('c1');
+    expect(r.ok).toBe(true);
+    const e = store.syncProgress['c1']!;
+    expect(e.phase).toBe('completed');
+    expect(e.calls).toEqual({ current: 5, total: 5 });
+  });
+});

@@ -205,32 +205,60 @@ describe('loadVisionApiConfig（#94/#95 重复段收敛）', () => {
 
 /* ---------------- ④ 白名单 ↔ 设置表单 对应守卫 ---------------- */
 
-describe('SETTINGS_PLAIN_WHITELIST 与 App.vue 设置区表单键一一对应', () => {
+/**
+ * T11d 起设置区拆为三个域表单（stores/settingsForms.ts 持状态，App.vue 模板 v-model）：
+ * pushForm（推送/通知 6 键）/ courtForm（法院送达 2 键）/ aiConfigForm（3 键）。
+ * 守卫从 App.vue grep 三个表单名的 v-model 推导键集合，白名单漂移即红。
+ */
+describe('SETTINGS_PLAIN_WHITELIST 与 App.vue 设置区三表单键一一对应', () => {
   const appVue = fs.readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8');
+  // T11d：各域写回映射（aiConfigForm.api_url → ai_api_url 等）挪进 store 文件
+  const formsFile = fs.readFileSync(
+    new URL('../src/stores/settingsForms.ts', import.meta.url),
+    'utf8',
+  );
 
-  const formKeys = [...appVue.matchAll(/v-model="settingsForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
+  const pushKeys = [...appVue.matchAll(/v-model="pushForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
+  const courtKeys = [...appVue.matchAll(/v-model="courtForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
   const aiFormKeys = [...appVue.matchAll(/v-model="aiConfigForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
 
-  it('settingsForm 每个输入字段都在白名单（否则迁移后表单回显残缺）', () => {
-    expect(formKeys.length).toBeGreaterThan(0);
-    for (const k of new Set(formKeys)) {
+  it('三个表单键集合钉死：push 6 键 / court 2 键 / ai 3 键（增删键必须同步本守卫与白名单）', () => {
+    expect([...new Set(pushKeys)].sort()).toEqual([
+      'local_notification_enabled',
+      'notification_type',
+      'tg_bot_token',
+      'tg_chat_id',
+      'wecom_smartsheet_webhook',
+      'wecom_webhook',
+    ]);
+    expect([...new Set(courtKeys)].sort()).toEqual(['court_download_dir', 'court_enabled']);
+    expect([...new Set(aiFormKeys)].sort()).toEqual(['api_key', 'api_url', 'model']);
+    // 旧单表单名不得复活（拆分后 App.vue 不允许再有 settingsForm.* 的 v-model）
+    expect([...appVue.matchAll(/v-model="settingsForm\./g)].length).toBe(0);
+  });
+
+  it('pushForm / courtForm 每个输入字段都在白名单（否则迁移后表单回显残缺）', () => {
+    expect(pushKeys.length).toBeGreaterThan(0);
+    expect(courtKeys.length).toBeGreaterThan(0);
+    for (const k of new Set([...pushKeys, ...courtKeys])) {
       expect(SETTINGS_PLAIN_WHITELIST).toContain(k);
     }
   });
 
-  it('AI 配置三键在 saveAiConfig 映射后落在白名单', () => {
-    // aiConfigForm.api_url/api_key/model 写回时映射为 ai_api_url/ai_api_key/ai_model（App.vue:2573-2575）
+  it('AI 配置三键在 store 侧 saveAiConfigForm 映射后落在白名单', () => {
+    // aiConfigForm.api_url/api_key/model 写回时映射为 ai_api_url/ai_api_key/ai_model
+    // （T11d 起映射在 stores/settingsForms.ts，不再是 App.vue）
     expect(aiFormKeys.sort()).toEqual(['api_key', 'api_url', 'model']);
-    expect(appVue).toMatch(/ai_api_url:\s*aiConfigForm\.api_url/);
-    expect(appVue).toMatch(/ai_api_key:\s*aiConfigForm\.api_key/);
-    expect(appVue).toMatch(/ai_model:\s*aiConfigForm\.model/);
+    expect(formsFile).toMatch(/ai_api_url:\s*aiConfigForm\.api_url/);
+    expect(formsFile).toMatch(/ai_api_key:\s*aiConfigForm\.api_key/);
+    expect(formsFile).toMatch(/ai_model:\s*aiConfigForm\.model/);
     for (const k of ['ai_api_url', 'ai_api_key', 'ai_model']) {
       expect(SETTINGS_PLAIN_WHITELIST).toContain(k);
     }
   });
 
-  it('白名单恰好 = 表单键集合（新增键必须先补表单来源并复核敏感性）', () => {
-    const derived = new Set([...formKeys, 'ai_api_url', 'ai_api_key', 'ai_model']);
+  it('白名单恰好 = 三表单键集合（新增键必须先补表单来源并复核敏感性）', () => {
+    const derived = new Set([...pushKeys, ...courtKeys, 'ai_api_url', 'ai_api_key', 'ai_model']);
     expect(new Set(SETTINGS_PLAIN_WHITELIST)).toEqual(derived);
     expect(SETTINGS_PLAIN_WHITELIST.length).toBe(new Set(SETTINGS_PLAIN_WHITELIST).size);
   });

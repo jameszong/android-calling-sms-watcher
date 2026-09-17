@@ -17,8 +17,22 @@ import {
   buildCompletedEntry,
   initialSyncEntry,
   isSyncTerminal,
+  syncProgressKey,
 } from '../deviceIdentity/syncProgress';
 import type { SyncCompletedSummary, SyncProgressEntry } from '../deviceIdentity/syncProgress';
+
+/** syncProgressKey 参数形状（三类同步事件载荷的公共字段） */
+type SyncEventKeyData = { serial: string; canonicalId?: string | null };
+/** 与 types.d.ts 的 onSyncProgress / onSyncCompleted / onSyncError 载荷对齐 */
+export type SyncProgressEventData = Parameters<
+  Parameters<typeof window.electronAPI.onSyncProgress>[0]
+>[0];
+export type SyncCompletedEventData = Parameters<
+  Parameters<typeof window.electronAPI.onSyncCompleted>[0]
+>[0];
+export type SyncErrorEventData = Parameters<
+  Parameters<typeof window.electronAPI.onSyncError>[0]
+>[0];
 
 export const useDevicesStore = defineStore('devices', () => {
   const devices = ref<PhysicalDeviceView[]>([]);
@@ -33,10 +47,18 @@ export const useDevicesStore = defineStore('devices', () => {
 
   /**
    * T1：历史同步进度（单一出处；App.vue 对话框与 DeviceListPanel 共享）。
-   * 键 = canonicalId（物理设备）或 legacy 裸 serial：事件键由 App.vue 经
-   * syncProgressKey(data) 统一（canonicalId 优先），条目同时带裸 serial
-   *（entry.serial）供旧裸表反查 loading。状态写侧在 App.vue 的同步事件
-   * 监听（与 T4 前同一位置，只改写入目标），本 store 持有状态 + 动作。
+   * 键 = canonicalId（物理设备）或 legacy 裸 serial：事件键经 syncProgressKey
+   *（本 store 内，T11a 起）统一（canonicalId 优先），条目同时带裸 serial
+   *（entry.serial）供旧裸表反查 loading。
+   *
+   * T11a：状态写侧收口到本 store 的 handleSyncEvent（App.vue 监听只剩
+   * 一行转发 + 自身 UI 副作用：事件流 / 列表刷新 / 对话框自动开 / toast）。
+   * 时序不变量（types.d.ts startSync 注释钉死）：事件在 promise resolve
+   * **之前**发出 ⇒ 事件终态是权威；syncHistory 只对「无记录/进行中」的
+   * target 条件初始化，**不得**用 promise 结果覆写 handleSyncEvent 已写入
+   * 的 completed/error 终态；事件缺失（多窗口迟注册）才用 res.summary 落
+   * 终态。禁止在 promise resolve 后补写进度。表驱动回归：
+   * test/deviceIdentity/syncProgress.test.ts。
    */
   const syncProgress = ref<Record<string, SyncProgressEntry>>({});
 
@@ -236,6 +258,55 @@ export const useDevicesStore = defineStore('devices', () => {
     }
   }
 
+  /**
+   * T11a：同步事件写入的**唯一入口**（原 App.vue 三个监听里的状态写逻辑
+   * 逐字搬入）。键 = syncProgressKey（canonicalId || serial），无条目时以
+   * initialSyncEntry 建条目；progress 按阶段写 current/total（sms 顺带
+   * pdfCount）；completed 落终态 + completed 汇总（cancelled 一并记录）；
+   * error 落终态 + 错误文本。返回进度键供 App 写事件流 / toast（同一口径，
+   * 避免第二处键逻辑）。
+   * 本方法**只**被 IPC 事件回调调用；syncHistory（promise 侧）不得调用它
+   * 补写终态——见 syncProgress 状态声明处的时序不变量。
+   */
+  function handleSyncEvent(kind: 'progress', data: SyncProgressEventData): string;
+  function handleSyncEvent(kind: 'completed', data: SyncCompletedEventData): string;
+  function handleSyncEvent(kind: 'error', data: SyncErrorEventData): string;
+  function handleSyncEvent(
+    kind: 'progress' | 'completed' | 'error',
+    data: SyncEventKeyData &
+      Partial<SyncProgressEventData> &
+      Partial<SyncCompletedEventData> &
+      Partial<SyncErrorEventData>,
+  ): string {
+    const key = syncProgressKey(data);
+    let entry = syncProgress.value[key];
+    if (!entry) {
+      entry = initialSyncEntry(data.serial);
+      syncProgress.value[key] = entry;
+    }
+    if (kind === 'progress') {
+      const d = data as SyncProgressEventData;
+      entry.phase = d.phase;
+      if (d.phase === 'calls') {
+        entry.calls = { current: d.current, total: d.total };
+      } else if (d.phase === 'sms') {
+        entry.sms = { current: d.current, total: d.total };
+        if (d.pdfCount !== undefined) entry.pdfCount = d.pdfCount;
+      } else if (d.phase === 'mms') {
+        entry.mms = { current: d.current, total: d.total };
+      }
+    } else if (kind === 'completed') {
+      const d = data as SyncCompletedEventData;
+      entry.phase = 'completed';
+      entry.completed = { calls: d.calls, sms: d.sms, mms: d.mms, cancelled: d.cancelled };
+    } else {
+      const d = data as SyncErrorEventData;
+      entry.phase = 'error';
+      entry.error = d.error;
+    }
+    return key;
+  }
+
 
   return {
     devices,
@@ -256,6 +327,7 @@ export const useDevicesStore = defineStore('devices', () => {
     syncingDevices,
     syncHistory,
     cancelSync,
+    handleSyncEvent,
     adbStatus,
     adbRescanning,
     fetchAdbStatus,

@@ -127,9 +127,17 @@ export const useCasesStore = defineStore('cases', () => {
     rules.value = await api().docRulesList();
   }
 
-  async function deleteRule(id: number): Promise<void> {
-    await api().docRulesDelete(id);
+  /**
+   * T11b：删除学习规则的唯一出口（CasesPage 不再直调 IPC）。
+   * 删除成功后本 store 内 reload 规则列表（旧组件直调路径漏了刷新）。
+   * 返回主进程结果（含 recomputedDocs）供调用方组织提示文案。
+   */
+  async function deleteRule(
+    id: number,
+  ): Promise<{ deleted?: boolean; recomputedDocs?: number }> {
+    const res = await api().docRulesDelete(id);
     await loadRules();
+    return res;
   }
 
   /** 手动触发一次全量哈希+分类回填 */
