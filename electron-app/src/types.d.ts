@@ -19,6 +19,21 @@ import type {
   CallRecordingListOptions as DbCallRecordingListOptions,
   CallAudioSettingsView as DbCallAudioSettingsView,
 } from './db/types';
+import type { CaseNumberParts as DbCaseNumberParts } from './db/caseNumber';
+// 第五红线配套（①b ambient 统一）：M2 形状**唯一事实源仍是 src/db/caseDomain.ts**，
+// 这里只做别名转发进全局，.vue/组件层不再（也不得）import ../db/*。
+// 注意本文件是模块（顶部 import + 尾部 export {}），模块顶层接口全局不可见——
+// 必须在 declare global 里以别名形态暴露。
+import type {
+  CaseListRowV2 as _CaseListRowV2,
+  CaseNumberBrief as _CaseNumberBrief,
+  PartyMembershipRow as _PartyMembershipRow,
+  CaseWorkspaceDetail as _CaseWorkspaceDetail,
+  CaseCommsResult as _CaseCommsResult,
+  TimelineEventV2 as _TimelineEventV2,
+  CourtRow as _CourtRow,
+  PartyLibraryRow as _PartyLibraryRow,
+} from './db/caseDomain';
 
 interface ElectronAPI {
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
@@ -285,19 +300,6 @@ interface CaseRow {
   close_method?: string | null;
 }
 
-interface CaseParty {
-  name: string;
-  role?: 'plaintiff' | 'defendant' | 'third_party' | 'unknown' | string;
-}
-
-interface TimelineEvent {
-  kind: 'sms' | 'document' | 'hearing';
-  at: string;
-  title: string;
-  meta?: Record<string, unknown>;
-  refId: number;
-}
-
 interface ArchiveRuleRow {
   id: number;
   scope: string;
@@ -353,163 +355,9 @@ interface ArchiveChecklistItem {
   generated?: boolean;
 }
 
-// ===== M2 案件工作区（五切片①a 后端契约；与 src/db/caseDomain.ts 导出形状一致）=====
+// ===== M2 案件工作区（五切片①a 后端契约）：M2 形状单一出处＝src/db/caseDomain.ts / caseNumber.ts，经文件底部 declare global 纯转发别名暴露给渲染层；①a 曾在此手抄局部接口，①b 评审 P2 收口后删除（防双抄漂移）
 interface CaseDomainError {
   error: string;
-}
-interface CaseNumberBrief {
-  id: number;
-  case_number: string;
-  type_code: string | null;
-  stage: string | null;
-  is_primary: 0 | 1;
-}
-interface PartySummary {
-  plaintiff: number;
-  defendant: number;
-  third_party: number;
-  agents: number;
-  label: string;
-}
-interface CaseListRowV2 {
-  id: number;
-  title: string | null;
-  status: string;
-  close_method: string | null;
-  our_role: string | null;
-  cause: string | null;
-  subject_amount: number | null;
-  current_stage: string | null;
-  case_type: string;
-  case_numbers: CaseNumberBrief[];
-  party_summary: PartySummary;
-  current_court_name: string | null;
-  next_hearing_at: string | null;
-  checklist: { total: number; done: number } | null;
-  latest_events: { at: string; kind: 'document' | 'hearing' | 'sms'; text: string }[];
-  folder_path: string | null;
-}
-interface CasePartyBrief {
-  id: number;
-  name: string;
-  kind: string | null;
-  verified: boolean;
-  legal_representative: string | null;
-  org_name: string | null;
-}
-interface PartyMembershipRow {
-  membership_id: number;
-  side: string;
-  third_party_kind: string | null;
-  side_index: number | null;
-  joined_via: string | null;
-  exit_status: string | null;
-  sealed: number;
-  party: CasePartyBrief;
-  agents: { party_id: number; name: string; scope: string | null; phone: string | null }[];
-  contacts: {
-    contact_id: number;
-    number: string;
-    label: string | null;
-    valid_from: string | null;
-    valid_to: string | null;
-    source: string | null;
-  }[];
-}
-interface CaseWorkspaceDetail {
-  case: {
-    id: number;
-    title: string | null;
-    status: string;
-    close_method: string | null;
-    our_role: string | null;
-    cause: string | null;
-    subject_amount: number | null;
-    current_stage: string | null;
-    folder_path: string | null;
-    created_at: string;
-  };
-  case_numbers: {
-    id: number;
-    case_number: string;
-    year: number | null;
-    court_code: string | null;
-    type_code: string | null;
-    seq_no: string | null;
-    stage: string | null;
-    is_primary: number;
-    court_id: number | null;
-    court_name: string | null;
-    opened_at: string | null;
-    closed_at: string | null;
-  }[];
-  parties: {
-    plaintiff: PartyMembershipRow[];
-    defendant: PartyMembershipRow[];
-    third_party: PartyMembershipRow[];
-  };
-  case_courts: {
-    case_court_id: number;
-    court_id: number;
-    court_name: string | null;
-    court_level: string | null;
-    proceeding: string | null;
-    is_current: number;
-    valid_from: string | null;
-    valid_to: string | null;
-  }[];
-}
-interface TimelineEventV2 {
-  at: string;
-  epoch_ms: number | null;
-  kind: 'document' | 'hearing' | 'sms';
-  case_number_id: number | null;
-  case_number_label: string;
-  court_name: string | null;
-  text: string;
-  ref_kind: string;
-  ref_id: number;
-}
-interface CaseCommsResult {
-  calls: Record<string, unknown>[];
-  sms: Record<string, unknown>[];
-  mms: Record<string, unknown>[];
-  recordings: Record<string, unknown>[];
-}
-interface CourtRow {
-  id: number;
-  name: string;
-  level: string | null;
-  standard_code: string | null;
-  region: string | null;
-  phone: string | null;
-  address: string | null;
-  note: string | null;
-  created_source: string;
-  aliases: string[];
-}
-interface PartyLibraryRow {
-  id: number;
-  kind: string | null;
-  name: string;
-  id_kind: string | null;
-  id_number: string | null;
-  verified: boolean;
-  gender: string | null;
-  address: string | null;
-  note: string | null;
-  legal_representative: string | null;
-  org_name: string | null;
-  case_count: number;
-  merged_into: number | null;
-  numbers: {
-    contact_id: number;
-    number: string;
-    label: string | null;
-    valid_from: string | null;
-    valid_to: string | null;
-    source: string | null;
-  }[];
 }
 
 interface ElectronAPI {
@@ -526,14 +374,12 @@ interface ElectronAPI {
 
   // 案件
   caseList: (opts?: { status?: string; limit?: number; offset?: number; keyword?: string }) => Promise<{ rows: CaseRow[]; total: number }>;
-  caseGetByNumber: (caseNumber: string) => Promise<CaseRow | null>;
   /** 取已有案件，不存在则按案号建（失败时返回 { error }） */
   caseEnsureByNumber: (caseNumber: string) => Promise<CaseRow | { error: string }>;
   caseUpdate: (id: number, patch: Partial<CaseRow>) => Promise<{ success: boolean }>;
   /** M2 扩展：可选结案方式（判决/调解/撤诉/终本/执结），省略=不写 close_method */
   caseClose: (id: number, method?: string | null) => Promise<{ success: boolean }>;
   caseReopen: (id: number) => Promise<{ success: boolean }>;
-  caseTimeline: (caseNumber: string) => Promise<TimelineEvent[]>;
   caseMigrateNow: () => Promise<{
     casesCreated: number;
     docsLinked: number;
@@ -548,6 +394,8 @@ interface ElectronAPI {
   caseNumberAdd: (input: { caseId: number; rawNumber: string }) => Promise<{ numberId: number; canonical: string; courtId: number | null; courtPending: boolean } | { conflictCaseId: number; canonical: string } | CaseDomainError>;
   caseNumberSetPrimary: (input: { caseId: number; numberId: number }) => Promise<{ ok: true } | CaseDomainError>;
   caseNumberReassign: (input: { numberId: number; toCaseId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  /** 四要素纯解析预览（①b 增补：零写无副作用；形状 = db/caseNumber.CaseNumberParts 单一出处） */
+  caseNumberParse: (raw: string) => Promise<DbCaseNumberParts>;
   casePartyAdd: (input: { caseId: number; side: 'plaintiff' | 'defendant' | 'third_party'; partyId?: number; newParty?: { name: string; kind?: string | null; idKind?: string | null; idNumber?: string | null }; thirdPartyKind?: string | null; agentPartyIds?: number[] }) => Promise<{ membershipId: number; partyId: number; existed?: boolean } | { conflictPartyId: number; error: string } | CaseDomainError>;
   casePartyExit: (input: { membershipId: number; exitStatus: 'withdrawn' | 'dismissed' }) => Promise<{ ok: true } | CaseDomainError>;
   casePartyAgents: (input: { membershipId: number; agentPartyIds: number[]; scope: 'general' | 'special' }) => Promise<{ ok: true } | CaseDomainError>;
@@ -723,6 +571,17 @@ declare global {
   interface Window {
     electronAPI: ElectronAPI;
   }
+
+  // ---- M2 渲染层全局形状别名（唯一出处 caseDomain/caseNumber，纯转发不复制字段）----
+  type CaseListRowV2 = _CaseListRowV2;
+  type CaseNumberBrief = _CaseNumberBrief;
+  type PartyMembershipRow = _PartyMembershipRow;
+  type CaseWorkspaceDetail = _CaseWorkspaceDetail;
+  type CaseCommsResult = _CaseCommsResult;
+  type TimelineEventV2 = _TimelineEventV2;
+  type CourtRow = _CourtRow;
+  type PartyLibraryRow = _PartyLibraryRow;
+  type CaseNumberParts = DbCaseNumberParts;
 }
 
 export {};

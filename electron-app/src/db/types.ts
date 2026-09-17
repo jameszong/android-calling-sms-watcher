@@ -39,11 +39,10 @@ export interface CaseParty {
 /** cases 表行 */
 export interface CaseRow {
   id: number;
-  /** 规范化后的案号（T18/M1 重建后是唯一案件域案的缓存串：可空=诉前、可 NULL=无主案号；
-   *  类型暂留 string 不破坏既有消费方——旧形状库上永为真串，见回报。
-   *  ⚠ P2-10 评审闭环曾收编为 string|null：tsc 实测破坏点落在 src/stores/cases.ts 两处
-   *  （openCase(case_number) 传参），本卡禁碰 stores/，按裁决回退本项；转 ①b 随渲染层收窄）。 */
-  case_number: string;
+  /** 规范化后的案号（T18/M1 重建后是唯一案件域案的缓存串：可空=诉前、可 NULL=无主案号）。
+   *  ①b 收编（P2-10）：渲染层已切 caseListV2/caseWorkspace，openCase(case_number) 传参破坏点
+   *  随 V2 store 重写消失，类型按事实源收窄为 string|null（NULL=无主案号，§3.1 缓存语义）。 */
+  case_number: string | null;
   court_name: string | null;
   case_type: CaseType;
   stage: CaseStage;

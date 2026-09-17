@@ -156,11 +156,7 @@ export function listCases(
 }
 
 const UPDATABLE_FIELDS = [
-  'court_name',
-  'case_type',
-  'stage',
   'title',
-  'parties_json',
   'status',
   'folder_path',
   'next_hearing_at',
@@ -171,6 +167,13 @@ const UPDATABLE_FIELDS = [
   'current_stage',
   'close_method',
 ] as const;
+// ①b 白名单收回（卡 §6.2）：court_name/case_type/stage/parties_json 四列退出人工写面——
+// court_name 自 §3.1 起是双写缓存列（唯一同步口 caseDomain.syncLegacyCachesOnDb）；
+// case_type/stage 为旧推断列（阶段以 current_stage 派生为准，§3.2）；
+// 当事人由 party 表维护（CaseDetailDrawer 已删，前端无写入方）。
+// 事实依据：建档入口 caseDomain.ensureCaseFromCaseNumberOnDb 对四列走直接 SQL
+// （insertCaseRowOnDb/syncLegacyCachesOnDb）不经 updateCase；updateCase 唯一调用方
+// = main.js case:update handler，人工写面以 V2 store.updateFields 五列白名单为准。
 
 export function updateCase(id: number, patch: Partial<CaseRow>, dbPath?: string): void {
   const keys = (Object.keys(patch) as (keyof CaseRow)[]).filter(
@@ -442,7 +445,10 @@ export function migrateDocumentsToCases(dbPath?: string): {
       .all() as CaseRow[];
     const byCanonical = new Map<string, CaseRow[]>();
     for (const c of casesAll) {
-      const key = normalizeCaseNumber(c.case_number) || c.case_number;
+      // ①b 交接①收编时暴露的运行时口径：case_number NULL（诉前案件 / 末号迁走 §3.1）
+      // 不参与分裂合并——空键会把多个无主案号案件误并成一件（T14 每次启动都跑本函数）。
+      const key = normalizeCaseNumber(c.case_number);
+      if (!key) continue;
       const arr = byCanonical.get(key) ?? [];
       arr.push(c);
       byCanonical.set(key, arr);

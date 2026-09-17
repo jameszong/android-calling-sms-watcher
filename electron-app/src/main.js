@@ -1540,14 +1540,11 @@ ipcMain.handle('ios:cancel', async (_e, udid) => {
  * ============================================================ */
 
 // ---- 案件 ----
+// ①b 保留（逐条 grep 后回报）：录音复核弹窗 / 录音页仍有活消费者（V1 行形状），
+// 不并入本卡删除清单；待通话录音域换源 case:listV2 后另卡摘除。
 ipcMain.handle('case:list', async (_e, opts = {}) => {
   const { listCases } = await import('./db/caseService');
   return listCases(opts);
-});
-
-ipcMain.handle('case:getByNumber', async (_e, caseNumber) => {
-  const { getCaseByNumber } = await import('./db/caseService');
-  return getCaseByNumber(caseNumber);
 });
 
 /**
@@ -1582,10 +1579,8 @@ ipcMain.handle('case:reopen', async (_e, id) => {
   return { success: true };
 });
 
-ipcMain.handle('case:timeline', async (_e, caseNumber) => {
-  const { getCaseTimeline } = await import('./db/caseService');
-  return getCaseTimeline(caseNumber);
-});
+// ①b 旧通道移除（§6.2）：case:getByNumber / case:timeline 全仓 grep 无活消费者，
+// 通道已删；caseService 侧 getCaseByNumber/getCaseTimeline 函数暂留（有单测覆盖，属服务层非通道）。
 
 ipcMain.handle('case:migrateNow', async () => {
   const { migrateDocumentsToCases } = await import('./db/caseService');
@@ -1629,6 +1624,13 @@ ipcMain.handle('case:numberSetPrimary', async (_e, input = {}) => {
 ipcMain.handle('case:numberReassign', async (_e, input = {}) => {
   const { reassignCaseNumber } = await import('./db/caseDomain');
   return reassignCaseNumber(input);
+});
+
+// 纯解析预览（屏 3 案号对话框，①b 增补）：零写无副作用，复用主进程同一份解析函数，
+// 组件不得 import db/caseNumber（渲染层包不吞主进程模块）——见 types.d.ts 声明
+ipcMain.handle('case:numberParse', async (_e, raw) => {
+  const { parseCaseNumberParts } = await import('./db/caseNumber');
+  return parseCaseNumberParts(String(raw ?? ''));
 });
 
 // ---- 当事人（案件侧）与法院移转 ----

@@ -177,9 +177,10 @@ describe('T15a · devices store attach/detach', () => {
 describe('T15a · cases store attach/detach', () => {
   const CHANNELS = ['cases-changed', 'court-docs-arrived', 'legal-docs-uploaded'] as const;
 
+  // ①b：loadList 换源 caseListV2（注册点/顺序/回调契约不变，仅 mock 键与行形状跟随 V2）
   type CaseListFn = () => Promise<{ rows: unknown[]; total: number }>;
-  function casesApi(b: ReturnType<typeof makeBridge>, caseList?: CaseListFn) {
-    return b.makeApi({ caseList: caseList ?? (async () => ({ rows: [], total: 0 })) });
+  function casesApi(b: ReturnType<typeof makeBridge>, caseListV2?: CaseListFn) {
+    return b.makeApi({ caseListV2: caseListV2 ?? (async () => ({ rows: [], total: 0 })) });
   }
 
   it('attach()：每频道恰好一次；detach() 全量反订阅；重复 attach 不叠', () => {
@@ -203,7 +204,18 @@ describe('T15a · cases store attach/detach', () => {
     setApi(
       casesApi(b, async () => {
         listCalls += 1;
-        return { rows: [{ id: 1, case_number: '（2026）京0105民初1号' }], total: 1 };
+        return {
+          rows: [
+            {
+              id: 1,
+              status: 'active',
+              case_type: 'civil',
+              case_numbers: [{ id: 10, case_number: '（2026）京0105民初1号', type_code: '民初', stage: 'first', is_primary: 1 }],
+              party_summary: { plaintiff: 1, defendant: 1, third_party: 0, agents: 0, label: '原1被1' },
+            },
+          ],
+          total: 1,
+        };
       }),
     );
     const store = useCasesStore();

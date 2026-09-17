@@ -2,7 +2,7 @@
   <el-dialog v-model="visible" title="一键生成卷宗" width="600px" append-to-body>
     <el-form label-width="90px" size="small">
       <el-form-item label="案号">
-        <span>{{ store.current?.case_number }}</span>
+        <span>{{ caseNumber }}</span>
       </el-form-item>
       <el-form-item label="清单模板">
         <el-select v-model="template" style="width: 240px" @change="previewMissing">
@@ -65,18 +65,25 @@
 import { ref, computed, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCasesStore } from '../stores/cases';
-import type { ArchiveTemplate, BuildArchiveResult, ChecklistItem } from '../db/types';
+// ①b props 化：案号由调用方传入（工作区/列表各持自己的号）；
+// 第五红线：不 import ../db/*——清单形状取自 classifier（非 db 域），
+// 模板与结果类型从 store 签名推导（契约唯一出处仍是 store/主进程）。
+import type { ChecklistItem } from '../classifier/checklist';
 
-const props = defineProps<{ modelValue: boolean }>();
+const props = defineProps<{ modelValue: boolean; caseNumber: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>();
 
+
 const store = useCasesStore();
+// 契约从 store 签名推导（模板枚举/结果形状的唯一出处在 store 与主进程）
+type Template = Parameters<typeof store.buildArchive>[1];
+type BuildArchiveResult = Awaited<ReturnType<typeof store.buildArchive>>;
 const visible = computed({
   get: () => props.modelValue,
   set: (v: boolean) => emit('update:modelValue', v),
 });
 
-const template = ref<ArchiveTemplate>('practical');
+const template = ref<Template>('practical');
 const items = ref<ChecklistItem[]>([]);
 const missing = ref<string[]>([]);
 const building = ref(false);
@@ -120,14 +127,17 @@ function previewMissing() {
 }
 
 async function build() {
+  if (!props.caseNumber) {
+    ElMessage.warning('该案还没有主案号，先生成/绑定案号再打卷宗');
+    return;
+  }
   building.value = true;
   progress.value = null;
-  const api = (window as any).electronAPI;
-  const off = api.onArchiveProgress?.((d: any) => {
+  const off = store.subscribeArchiveProgress((d) => {
     progress.value = { phase: d.phase, done: d.done, total: d.total };
   });
   try {
-    result.value = await store.buildArchive(template.value);
+    result.value = await store.buildArchive(props.caseNumber, template.value);
     if (result.value.ok) {
       ElMessage.success('卷宗已生成');
       previewMissing();
@@ -143,10 +153,13 @@ async function build() {
   }
 }
 
-const api = () => (window as any).electronAPI;
 const baseName = (p: string) => (p || '').split(/[\\/]/).pop() || p;
-const reveal = (p: string) => api().openFilePathInFolder(p);
-const openOutDir = () => result.value?.outDir && api().openFolderPath(result.value.outDir);
+const reveal = (p: string) => void store.openLocalFile(p);
+const openOutDir = async () => {
+  if (!result.value?.outDir) return;
+  const r = await store.openLocalFolder(result.value.outDir);
+  if (r && !r.success) ElMessage.warning(r.error || '打开失败');
+};
 const kindLabel = (k: string) =>
   (({ cover: '封面', register: '登记表', catalog: '卷内目录', merged_pdf: '卷宗PDF' }) as Record<string, string>)[k] || k;
 

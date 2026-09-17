@@ -100,7 +100,23 @@ export default tseslint.config(
       parser: vueEslintParser,
       // lang=ts 的 <script setup> 必须把子解析器交给 TS，否则 Parsing error
       parserOptions: { ecmaVersion: 2023, sourceType: 'module', extraFileExtensions: ['.vue'], parser: tseslint.parser },
-      globals: { ...globals.browser, ...globals.node, window: 'readonly' },
+      globals: {
+        ...globals.browser,
+        ...globals.node,
+        window: 'readonly',
+        // ①b 第五红线：.vue 不得 import ../db/*，M2 形状由 src/types.d.ts declare global
+        // 提供（唯一出处）。基础 no-undef 不做类型解析，看不见 .d.ts 全局别名，
+        // 故在此登记为只读全局——名字必须与 types.d.ts 的别名清单同步。
+        CaseListRowV2: 'readonly',
+        CaseNumberBrief: 'readonly',
+        CaseWorkspaceDetail: 'readonly',
+        CaseCommsResult: 'readonly',
+        TimelineEventV2: 'readonly',
+        CaseNumberParts: 'readonly',
+        PartyMembershipRow: 'readonly',
+        PartyLibraryRow: 'readonly',
+        CourtRow: 'readonly',
+      },
     },
     plugins: { vue: eslintPluginVue },
     rules: {

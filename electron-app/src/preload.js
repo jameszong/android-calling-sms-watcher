@@ -211,13 +211,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   // 案件实体（2026-09 文书卷宗能力）
-  caseList: (opts) => ipcRenderer.invoke('case:list', opts),
-  caseGetByNumber: (caseNumber) => ipcRenderer.invoke('case:getByNumber', caseNumber),
+  caseList: (opts) => ipcRenderer.invoke('case:list', opts), // ①b 保留：录音域 V1 活消费者，见 main.js 注
   caseEnsureByNumber: (caseNumber) => ipcRenderer.invoke('case:ensureByNumber', caseNumber),
   caseUpdate: (id, patch) => ipcRenderer.invoke('case:update', id, patch),
   caseClose: (id, method) => ipcRenderer.invoke('case:close', id, method),
   caseReopen: (id) => ipcRenderer.invoke('case:reopen', id),
-  caseTimeline: (caseNumber) => ipcRenderer.invoke('case:timeline', caseNumber),
   caseMigrateNow: () => ipcRenderer.invoke('case:migrateNow'),
 
   // 案件工作区 M2（五切片①a，2026-09-17）：实现在 src/db/caseDomain.ts，
@@ -228,6 +226,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   caseNumberAdd: (input) => ipcRenderer.invoke('case:numberAdd', input),
   caseNumberSetPrimary: (input) => ipcRenderer.invoke('case:numberSetPrimary', input),
   caseNumberReassign: (input) => ipcRenderer.invoke('case:numberReassign', input),
+  caseNumberParse: (raw) => ipcRenderer.invoke('case:numberParse', raw),
   casePartyAdd: (input) => ipcRenderer.invoke('case:partyAdd', input),
   casePartyExit: (input) => ipcRenderer.invoke('case:partyExit', input),
   casePartyAgents: (input) => ipcRenderer.invoke('case:partyAgents', input),

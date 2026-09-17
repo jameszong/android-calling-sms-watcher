@@ -131,7 +131,7 @@ export function applyDomainSchema(db: DB): void {
 /**
  * 旧 parties_json.role → membership.side 映射。
  * 取值集合以代码现状 grep 为准（任务书 §3.2）：
- *  - 唯一写入点是 CaseDetailDrawer.vue 的 partiesJson()，全写 'unknown'；
+ *  - 旧 role 值的唯一来源是 CaseDetailDrawer.vue（①b 已删）的 partiesJson() UI 写（恒写 'unknown'）；ensure 族路径为存量值纯透传复制、非角色值生产者；
  *  - types.d.ts:284 允许 'plaintiff' | 'defendant' | 'third_party' | 'unknown' | string；
  *  - 兼容直接编辑/外部导入的中文值与代理人角色（代理人无"方"，side=NULL，
  *    与本人挂接是 M2 的 agent_representation 工作）。

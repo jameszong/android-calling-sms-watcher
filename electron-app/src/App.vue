@@ -40,6 +40,7 @@
           <el-menu-item index="settings"><span>⚙️ 推送设置</span></el-menu-item>
           <el-menu-item index="ai-config"><span>🤖 AI配置</span></el-menu-item>
           <el-menu-item index="call-audio-settings"><span>🎙️ 录音设置</span></el-menu-item>
+          <el-menu-item index="court-library"><span>🏛️ 法院库</span></el-menu-item>
         </el-sub-menu>
       </el-menu>
     </el-aside>
@@ -729,6 +730,10 @@
         <CallRecordingSettings />
       </div>
 
+      <div v-show="activeTab === 'court-library'">
+        <CourtLibrary />
+      </div>
+
       <div v-show="activeTab === 'call-recordings'">
         <CallRecordingsPage />
       </div>
@@ -1408,6 +1413,7 @@ import CasesPage from './components/CasesPage.vue'
 import CallRecordingsPage from './components/CallRecordingsPage.vue'
 import CallRecordingHomeCard from './components/CallRecordingHomeCard.vue'
 import CallRecordingSettings from './components/CallRecordingSettings.vue'
+import CourtLibrary from './components/CourtLibrary.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
 import { useCasesStore } from './stores/cases'
 import { useDevicesStore } from './stores/devices'
@@ -1826,7 +1832,7 @@ const initClock = () => {
 
 // Auto-expand settings sub-menu when activeTab is a settings child
 const settingsOpen = computed(() => {
-  const settingsChildren = ['devices', 'rules', 'settings', 'ai-config', 'call-audio-settings']
+  const settingsChildren = ['devices', 'rules', 'settings', 'ai-config', 'call-audio-settings', 'court-library']
   return settingsChildren.includes(activeTab.value) ? ['settings-group'] : []
 })
 
