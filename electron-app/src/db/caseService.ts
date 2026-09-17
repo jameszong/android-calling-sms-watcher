@@ -8,71 +8,26 @@
 import path from 'node:path';
 import { openDb, type DB } from './connection';
 import { sanitizePathSegment } from '../pathUtil';
+import { inferLegacyTypeAndStage, normalizeCaseNumber } from './caseNumber';
 import type {
   CaseRow,
-  CaseStage,
   CaseStatus,
-  CaseType,
   CaseListOptions,
   TimelineEvent,
 } from './types';
 
-/**
- * 从案号汉字推断案件类型与审理阶段。
- * - 类型优先级：破产 > 刑事 > 行政 > 执行 > 民事（"行"须在"民"前判定）；
- * - "执保"是民事财产保全，不归执行；"执"（执/执恢/执异等）才是执行；
- * - 阶段：执保=preservation，执=enforcement，终=二审，再=再审，初=一审。
- */
-export function inferCaseTypeAndStage(caseNumber: string): {
-  case_type: CaseType;
-  stage: CaseStage;
-} {
-  const n = (caseNumber || '').replace(/\s/g, '');
-  if (!n) return { case_type: 'unknown', stage: 'unknown' };
-
-  const isPreservation = n.includes('执保');
-  const isEnforcementChar = !isPreservation && n.includes('执');
-
-  let caseType: CaseType;
-  if (n.includes('破')) caseType = 'bankruptcy';
-  else if (n.includes('刑')) caseType = 'criminal';
-  else if (n.includes('行')) caseType = 'administrative';
-  else if (isEnforcementChar) caseType = 'enforcement';
-  // "执保"是民事案件的财产保全（案号常写作"粤0605执保88号"，不含"民"字）
-  else if (n.includes('民') || isPreservation) caseType = 'civil';
-  else caseType = 'unknown';
-
-  let stage: CaseStage;
-  if (isPreservation) stage = 'preservation';
-  else if (isEnforcementChar) stage = 'enforcement';
-  else if (n.includes('终')) stage = 'second_trial';
-  else if (n.includes('再')) stage = 'retrial';
-  else if (n.includes('初')) stage = 'first_trial';
-  else stage = caseType === 'unknown' ? 'unknown' : 'other';
-
-  return { case_type: caseType, stage };
-}
+// T18/M1 收编（任务书 §4）：案号纯函数的实现唯一出处迁至 src/db/caseNumber.ts。
+// 下面两个同名导出保持**行为逐字节不变**的转发/再导出，既有消费方
+// （database.js / legalDocUpload.js / main.js / 测试）import 路径不动。
+export { normalizeCaseNumber };
 
 /**
- * 案号规范化（全仓唯一入口）。
- *
- * 不规范化会导致同一真实案件分裂为多条 cases（全/半角括号、内部空格差异），
- * 并使 `WHERE case_number = ?` 精确匹配的文书/开庭静默漏出案件与卷宗。
- *
- * 规则：去首尾空白 → 内部空白全删 → 半角 () 转全角（） → 若能从串中抽取
- * 标准案号子串则用抽取结果（AI/用户粘贴的长串也能归一）。
+ * 从案号汉字推断案件类型与审理阶段（旧 cases 表口径）。
+ * 一行转发：实现见 caseNumber.inferLegacyTypeAndStage（口径注释在那里）。
  */
-export function normalizeCaseNumber(raw: string | null | undefined): string {
-  if (!raw) return '';
-  let s = String(raw).trim().replace(/\s+/g, '').replace(/\(/g, '（').replace(/\)/g, '）');
-  const m = CASE_NUMBER_EXTRACT.exec(s);
-  if (m) s = m[0];
-  return s;
+export function inferCaseTypeAndStage(caseNumber: string) {
+  return inferLegacyTypeAndStage(caseNumber);
 }
-
-/** 标准案号子串（与 courtPdfDownloader.js 的 CASE_NUMBER_REGEX 保持同一口径） */
-const CASE_NUMBER_EXTRACT =
-  /（\d{4}）[京津沪渝蒙晋冀辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川黔云滇藏陕甘宁青新]\d{4}[民行刑执][初终申再撤赔恢保异]{0,2}\d+号/;
 
 /** 东八区偏移（毫秒） */
 const CST_OFFSET_MS = 8 * 60 * 60 * 1000;

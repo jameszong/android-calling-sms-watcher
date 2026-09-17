@@ -5,6 +5,10 @@ import { app } from 'electron';
 // 2026-09 文书卷宗能力：案件实体 / 文书分类学习服务（TypeScript，esbuild 直接编译）。
 // 两模块仅依赖 node 内置、better-sqlite3（external）与纯分类器，不触发 WASM/electron 惰性路径。
 import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
+// T18/M1 领域数据层（PRD v0.4 M1）：新表 DDL 与 cases 一次性重建在
+// src/db/domainMigration.ts（可单测），此处只做接线；存量迁移挂 boot 后
+// runPostSchemaMigrations（见下）。重建例外说明见 domainMigration 头注释与 CLAUDE.md 第 4 节。
+import { applyDomainSchema, migrateCasesToDomain } from './db/domainMigration';
 import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash } from './db/documentService';
 // 通话录音（2026-09-11）：call_recordings 的 DDL 单一事实源在 src/db/schema.ts，此处只做幂等执行。
 import { ensureCallRecordingSchema } from './db/callRecordingService';
@@ -572,6 +576,20 @@ function initDb() {
       WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL
   `);
 
+  // ==========================================================================
+  // 2026-09-17 T18/M1 领域数据层（PRD v0.4 M1，任务书 docs/开发任务书-领域数据层-M1.md）：
+  // 13 张领域新表（party/party_alias/party_membership/agent_representation/
+  // contact/party_contacts/case_number/court/court_alias/case_court/
+  // link_suggestion/merge_log/related_case）幂等建表，
+  // court_documents/court_hearings 追加 case_number_id 列（幂等 ALTER），
+  // 以及 cases 表一次性重建（PRD D7 唯一例外：case_number 去 NOT NULL/UNIQUE +
+  // our_role/cause/subject_amount/current_stage 四新列）。
+  // 检测幂等：sqlite_master 里 cases 的 CREATE 仍含 UNIQUE 才重建，重跑 = no-op；
+  // 行数校验不等则事务回滚抛错。实现与例外注释在 src/db/domainMigration.ts。
+  // M1 对旧界面不可见：不新增 IPC，旧 cases 读取路径行为不变。
+  // ==========================================================================
+  applyDomainSchema(db);
+
   // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
   // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。
   db.close();
@@ -603,6 +621,22 @@ async function runPostSchemaMigrations() {
   } catch (e) {
     report.errors.push('cases migration: ' + (e && e.message ? e.message : String(e)));
     console.error('[DB] cases migration failed:', e && e.message ? e.message : e);
+  }
+  // T18/M1 领域迁移：旧 cases 行 → case_number/party/membership/court/case_court
+  // + 回填 case_number_id。必须在 migrateDocumentsToCases 之后（案件行先合并归一）。
+  // 幂等可重跑；单行脏数据只计数不炸整体。
+  try {
+    const domain = migrateCasesToDomain();
+    report.domainMigration = domain;
+    if (domain.failed > 0 && domain.errors.length > 0) {
+      console.warn('[DB] 领域迁移单行失败 ' + domain.failed + ' 条:', domain.errors.slice(0, 5));
+    }
+    console.log(
+      `[DB] domain migration: ${domain.caseNumbersCreated} case_number, ${domain.partiesCreated} party (reuse ${domain.partiesReused}), ${domain.membershipsCreated} membership, ${domain.courtsCreated} court, ${domain.caseCourtsCreated} case_court, backfill doc/hearing ${domain.docBackfilled}/${domain.hearingBackfilled}, failed ${domain.failed}`
+    );
+  } catch (e) {
+    report.errors.push('domain migration: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] domain migration failed:', e && e.message ? e.message : e);
   }
   try {
     // 回填现在是异步分片任务：不阻塞主进程事件循环
