@@ -6,7 +6,7 @@ import started from 'electron-squirrel-startup';
 import { runAdbCommand, getAdbDevices, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
 import { DeviceMonitorManager } from './deviceMonitor.js';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
-import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, setDeviceName, getDeviceName, getAllDeviceNames, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
+import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { decorateDocRow } from './db/documentService';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
@@ -38,7 +38,8 @@ import { staleMonitoredSerials } from './deviceIdentity/monitorBinding';
 import { runManualSync } from './syncStartFlow';
 import * as deviceRepository from './deviceIdentity/deviceRepository';
 // T11-D：推送/toast 展示文本的别名单一出处（null ⇒ 调用方退 serial）。
-import { resolveDeviceLabel } from './deviceIdentity/deviceLabels';
+// T9a：getAllDeviceNames IPC 读侧收敛到 resolveAllDeviceLabels（同模块同链条）。
+import { resolveDeviceLabel, resolveAllDeviceLabels } from './deviceIdentity/deviceLabels';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
@@ -51,9 +52,9 @@ import {
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
 const callAudioHost = {
-  // T11-D：resolveDeviceLabel 的兜底链第三级就是旧 device_names 表（与 getDeviceName
-  // 同表同 SQL），再叠加 display_name/型号两级；null 语义与原 getDeviceName 一致
-  // （bootstrap.ts 调用方对 null 已有退 serial 兜底），故无需再串 getDeviceName。
+  // T11-D/T9a：resolveDeviceLabel 兜底链 display_name → 型号 → 旧 device_names 表
+  // （旧表唯一读方即第三级）；null 语义与原 database.getDeviceName 一致
+  // （bootstrap.ts 调用方对 null 已有退 serial 兜底）。
   deviceName: (serial) => resolveDeviceLabel(serial),
   ownNumber: (serial) => getDevicePhoneNumber(serial),
 };
@@ -441,20 +442,11 @@ ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName)
       const trimmed = displayName.trim();
       name = trimmed === '' ? null : trimmed;
     }
-    const hit = deviceRepository.setDisplayName(canonicalId, name);
-    if (!hit) {
+    // T9a：「写 display_name + 清旧 device_names 行」固定组合下沉仓储共享函数
+    // applyDisplayNameCanonical（与 setDeviceAlias 的 mapped 分支同一出处，
+    // T11-R1 回灌防御与清理失败隔离口径原样保留在仓储内）。
+    if (!deviceRepository.applyDisplayNameCanonical(canonicalId, name)) {
       return { ok: false, error: `设备行不存在或 canonical id 非法: ${String(canonicalId)}` };
-    }
-    // T11-R1：写别名唯一真源成功后必须同步清理旧 device_names 行，否则
-    // initDb 的 T11-B1 种子迁移（每次启动）会在下次启动把旧名回灌进
-    // display_name（“恢复默认”形同虚设）。失败隔离：清理失败不影响本次
-    // 写入结果（旧 setDeviceName 双写路径有意保留旧表写入，不走此处）。
-    try {
-      if (!deviceRepository.clearLegacyDeviceNames(canonicalId)) {
-        console.warn('[setDisplayName] 清理旧 device_names 未命中设备行（异常？），别名可能在下次启动被种子迁移回灌:', String(canonicalId));
-      }
-    } catch (error) {
-      console.warn('[setDisplayName] 清理旧 device_names 失败，别名可能在下次启动被种子迁移回灌:', error?.message ?? error);
     }
     return { ok: true };
   } catch (error) {
@@ -891,36 +883,24 @@ ipcMain.handle('getRules', async () => {
   return getRules();
 });
 
+// T9a 写侧收敛：双写删除。映射命中（Android serial / ip:port）→ 只写
+// devices.display_name 并清同名旧 device_names 行；未命中（iOS udid 等，
+// 暂无 ios: canonical 族）→ 有据例外照旧写旧表（App.vue 有 setDeviceName(udid,…)
+// 活调用）。全部写口径唯一出处 = deviceRepository.setDeviceAlias。返回形状不变。
 ipcMain.handle('setDeviceName', async (_event, serial, displayName) => {
-  // T11-B1 双写过渡期：旧表照写（iOS udid 与尚未映射进新体系的 serial 只认它），
-  // serial 能经 device_transports 映射到 canonical 时同步写别名唯一真源
-  // devices.display_name。读侧统一走 deviceLabels.resolveDeviceLabel；
-  // T9 收敛：旧表停写、getDeviceName 变纯转发后删除本双写。
-  setDeviceName(serial, displayName);
-  try {
-    if (typeof serial === 'string' && serial.trim()) {
-      const mapped = deviceRepository.getCanonicalByTransport(serial.trim());
-      if (mapped) {
-        deviceRepository.setDisplayName(
-          mapped.canonicalId,
-          typeof displayName === 'string' && displayName.trim() ? displayName.trim() : null,
-        );
-      }
-    }
-  } catch (error) {
-    // 新表读失败绝不阻断旧命名路径（旧 UI 行为优先保持）
-    console.warn('[identity] setDeviceName 双写 display_name 失败:', error?.message ?? error);
-  }
-  return { success: true };
+  return deviceRepository.setDeviceAlias(serial, displayName);
 });
 
-ipcMain.handle('getDeviceName', async (_event, serial) => {
-  return getDeviceName(serial);
-});
-
+// T9a 读侧收敛：键集 = 旧 device_names 全部键 ∪ device_transports 全部 serial
+// ∪ devices 全部 canonicalId；值 = resolveDeviceLabel(键)，null 剔除。
+// Record<string,string> 契约不变（preload/types.d.ts 未动）。
 ipcMain.handle('getAllDeviceNames', async () => {
-  return getAllDeviceNames();
+  return resolveAllDeviceLabels();
 });
+
+// T9a：`getDeviceName` IPC handler 已摘除——preload 桥在 T8 已删、渲染层零调用、
+// main 内部零消费；database.js 的同名函数仅剩一行委托 resolveDeviceLabel
+//（消费方 test/ios/database.test.js）。单键读一律走 deviceLabels.resolveDeviceLabel。
 
 // IPC Handlers for push notifications
 ipcMain.handle('testPush', async () => {

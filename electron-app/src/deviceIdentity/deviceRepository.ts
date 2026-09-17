@@ -2,7 +2,10 @@
  * 物理设备仓储（T2，依据设计方案 §4.1/§4.2/§9）。
  *
  * 只管 devices / device_transports / device_sync_state 三张新表的持久化，
- * 是本仓唯一直接写这三张表的模块（“一件事一个出处”）：
+ * 是本仓唯一直接写这三张表的模块（“一件事一个出处”）；
+ * 别名收敛（T9a）后本文件另管 device_names 的两处触达（均为此前既有的例外口径）：
+ * clearLegacyDeviceNames 的清理删除 + setDeviceAlias 的 iOS udid 兜底写
+ * （database.js 反向依赖 deviceIdentity 做读委托，这里不能再 import 它，否则 ESM 环）。
  *  - DDL 在 src/database.js 的 initDb() 内幂等追加；
  *  - 发现/识别（adb 指纹、canonical 解析）在 identity.ts / adbDiscovery.ts；
  *  - 业务表（calls/sms/…）的 canonical 化在 T5，本文件不碰。
@@ -395,6 +398,112 @@ export function clearLegacyDeviceNames(canonicalId: string, dbPath?: string): bo
   } finally {
     db.close();
   }
+}
+
+/**
+ * canonical 别名写入唯一出处（T9a）：写 devices.display_name → 清该 canonical
+ * 名下旧 device_names 行（防 initDb 种子迁移回灌，T11-R1）的固定组合。
+ * `device:setDisplayName` IPC 与 setDeviceAlias 的 mapped 分支共用本函数，
+ * 禁止两处各写一遍。
+ *  - setDisplayName 未命中（canonical 非法 / 设备行不存在）→ false，且不清旧表；
+ *  - 清理失败隔离：不影响本次写入结果，只告警（口径原样来自旧 main.js handler）。
+ */
+export function applyDisplayNameCanonical(
+  canonicalId: string,
+  displayName: string | null,
+  dbPath?: string,
+): boolean {
+  if (!setDisplayName(canonicalId, displayName, dbPath)) return false;
+  try {
+    if (!clearLegacyDeviceNames(canonicalId, dbPath)) {
+      console.warn(
+        '[applyDisplayNameCanonical] 清理旧 device_names 未命中设备行（异常？），别名可能在下次启动被种子迁移回灌:',
+        String(canonicalId),
+      );
+    }
+  } catch (error) {
+    console.warn(
+      '[applyDisplayNameCanonical] 清理旧 device_names 失败，别名可能在下次启动被种子迁移回灌:',
+      (error as Error | undefined)?.message ?? error,
+    );
+  }
+  return true;
+}
+
+/** setDeviceAlias 返回值（与旧 setDeviceName IPC 返回形状一致，前端契约不变） */
+export interface SetDeviceAliasResult {
+  success: true;
+}
+
+/**
+ * 旧 device_names 原样写（setDeviceAlias 的 udid 兜底分支专用）：
+ * SQL 与语义逐字对齐 src/database.js setDeviceName —— INSERT OR REPLACE、
+ * 键与名字都不 trim、undefined/null 原样传入（undefined 绑定会抛，旧行为相同）。
+ * 不 import database.js：后者已反向委托 resolveDeviceLabel（ESM 环规避）。
+ */
+function setLegacyDeviceNameRow(
+  serial: string,
+  displayName: string | null | undefined,
+  dbPath?: string,
+): void {
+  const db = openDb(dbPath);
+  try {
+    db.prepare('INSERT OR REPLACE INTO device_names (serial, display_name) VALUES (?, ?)').run(
+      serial,
+      displayName as string | null,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * T9a 别名写入收敛——所有别名的唯一写出口（setDeviceName IPC 一行转发到此）。
+ * 两条路径（James 裁决，勿扩大）：
+ *  1. key 能经 device_transports 映射到 canonical（Android serial / ip:port）
+ *     → 只写 devices.display_name（别名唯一真源）并清同名旧 device_names 行，
+ *     **停双写**；名的归一口径与旧双写一致：非字符串/trim 后空串 → null（清空）；
+ *  2. key 未命中映射（iOS udid 等，identity 体系暂无 ios: canonical 族）
+ *     → 照旧写 device_names 表（有据例外：App.vue 存在 setDeviceName(row.udid,…)
+ *     活调用，全停写会回归 iOS 命名；读侧由 resolveDeviceLabel 第三级兜底）。
+ * 新表读/写失败 → 退回旧表写路径并告警（保持旧 handler「新表失败绝不阻断
+ * 旧命名路径」的容错）。恒返回 { success: true }（含空键：照旧原样写旧表，
+ * 语义与旧实现一致，不顺手优化）。
+ */
+export function setDeviceAlias(
+  key: string,
+  displayName: string | null | undefined,
+  dbPath?: string,
+): SetDeviceAliasResult {
+  try {
+    if (typeof key === 'string' && key.trim()) {
+      const mapped = getCanonicalByTransport(key.trim(), dbPath);
+      if (mapped) {
+        const name = typeof displayName === 'string' ? displayName.trim() || null : null;
+        if (!applyDisplayNameCanonical(mapped.canonicalId, name, dbPath)) {
+          // D1（T9a 评审）：映射命中但 devices 行恰被删（changes=0）/ transports
+          // 里存了非 canonical 的脏值——此处的 false 不可能是入参校验拒绝
+          //（canonicalId 取自表内、name 已归一为 string|null；校验拒绝只存在于
+          // device:setDisplayName handler 的报错分支），即行缺失竞态一类。
+          // 与下方降级 catch 同口径：退旧表写（raw 透传），名字不许静默丢失。
+          console.warn(
+            '[setDeviceAlias] canonical 行缺失，退旧表写:',
+            mapped.canonicalId,
+          );
+          setLegacyDeviceNameRow(key, displayName, dbPath);
+        }
+        return { success: true };
+      }
+    }
+  } catch (error) {
+    // 新表侧失败不阻断命名（旧双写 catch 同口径）；退化为旧表写
+    console.warn(
+      '[setDeviceAlias] canonical 侧写入失败，退化为旧 device_names 写:',
+      (error as Error | undefined)?.message ?? error,
+    );
+  }
+  setLegacyDeviceNameRow(key, displayName, dbPath);
+  return { success: true };
 }
 
 /** 在线心跳：刷新 last_seen_at（设备行不存在返回 false，不隐式建设备） */

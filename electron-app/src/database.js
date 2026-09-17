@@ -12,6 +12,8 @@ import { ensureCallRecordingSchema } from './db/callRecordingService';
 // （零 IO，.js 直接 import .ts，esbuild 编译）。规则口径见
 // src/deviceIdentity/writeCanonical.ts 与任务书 T5b1。
 import { withCanonical, dedupeKey, sameBusinessRow } from './deviceIdentity/writeCanonical';
+// T9a 设备别名单出处：getDeviceName 委托别名链（旧表唯一读方 = 其第三级兜底）。
+import { resolveDeviceLabel } from './deviceIdentity/deviceLabels';
 
 // Case number pattern (案号), e.g. （2026）云2504民初1928号
 // Used to derive case_number from file paths / document names
@@ -450,14 +452,15 @@ function initDb() {
   // ==========================================================================
   // 2026-09-16 T11-B1：device_names 存量名字种子回填 devices.display_name
   //（用户拍板：别名唯一真源 = devices.display_name，默认兜底 = 型号名；
-  // 旧表保留只读 + 旧 setDeviceName 双写过渡，读侧统一 T9 收敛）。
+  // 旧表保留只读 + setDeviceAlias 的 iOS udid 兜底写，读侧统一 T9a 收敛）。
   // 关联路径：device_names.serial → device_transports.transport_serial →
   // canonical_id → devices。幂等守卫：仅 display_name IS NULL 才回填，
   // 绝不覆盖用户已显式设置的别名；纯空白名不算名。不删旧表不改旧表结构。
-  // ⚠ 边界（T11-R1）：本迁移每次启动都跑 ⇒“恢复默认”（清空 display_name）必须
-  // 走 `device:setDisplayName` IPC——它成功后同步删除该 canonical 名下的
+  // ⚠ 边界（T11-R1）：本迁移每次启动都跑 ⇒ canonical 侧改名/“恢复默认”必须
+  // 走 deviceRepository.applyDisplayNameCanonical（`device:setDisplayName` IPC 与
+  // setDeviceAlias 的 mapped 分支共用它）——成功后同步删除该 canonical 名下的
   // device_names 旧行才不回灌。直接调 deviceRepository.setDisplayName(null)
-  // 只清列、不清旧表，旧别名会在下次启动复活（后来者勿绕开 IPC）。
+  // 只清列、不清旧表，旧别名会在下次启动复活（后来者勿绕开该组合）。
   // ==========================================================================
   {
     const t11b1 = db.transaction(() => {
@@ -1276,6 +1279,12 @@ function getRulesByDevice(deviceSerial) {
 
 /**
  * Device name operations
+ * T9a 起 device_names 旧表已退出读写主路径：
+ *  - 读：唯一出处 deviceLabels.resolveDeviceLabel（其第三级兜底）；
+ *  - 写：唯一出口 deviceRepository.setDeviceAlias（仅 iOS udid 未映射键兜底写旧表，
+ *    及映射竞态 D1 降级退写）；测试用旧表写暂留本文件 setDeviceName（T10 挪 test helper）；
+ *  - getAllDeviceNames IPC 读侧改走 deviceLabels.resolveAllDeviceLabels。
+ * 新代码不要再接管旧表写入。
  */
 function setDeviceName(serial, displayName) {
   const db = getDb();
@@ -1285,24 +1294,11 @@ function setDeviceName(serial, displayName) {
 }
 
 function getDeviceName(serial) {
-  const db = getDb();
-  const stmt = db.prepare('SELECT display_name FROM device_names WHERE serial = ?');
-  const row = stmt.get(serial);
-  db.close();
-  return row ? row.display_name : null;
-}
-
-function getAllDeviceNames() {
-  const db = getDb();
-  const stmt = db.prepare('SELECT serial, display_name FROM device_names');
-  const rows = stmt.all();
-  db.close();
-  
-  const names = {};
-  for (const row of rows) {
-    names[row.serial] = row.display_name;
-  }
-  return names;
+  // T9a 读侧收敛：别名链唯一出处 = deviceLabels.resolveDeviceLabel
+  // （display_name → 型号 → 旧 device_names 三级）；旧表唯一读方是其第三级。
+  // 本函数仅剩一行委托（消费方：test/ios/database.test.js 的 udid 独立性断言，
+  // 未映射键走三级兜底，结果与旧实现等价）；新代码请直接调 resolveDeviceLabel。
+  return resolveDeviceLabel(serial);
 }
 
 /**
@@ -2085,7 +2081,6 @@ export {
   getRulesByDevice,
   setDeviceName,
   getDeviceName,
-  getAllDeviceNames,
   getIosDevices,
   getIosDevice,
   upsertIosDevice,

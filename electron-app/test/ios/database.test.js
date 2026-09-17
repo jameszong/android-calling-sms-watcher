@@ -9,6 +9,12 @@ vi.mock('electron', () => ({
   app: { getPath: () => tmpDir },
 }));
 
+// T9a：getDeviceName 已委托 deviceIdentity/deviceLabels（别名链），其内部走
+// src/db/connection.ts 的 openDb —— 该模块经 createRequire('electron') 取路径，
+// 不吃 vi.mock，必须显式注入同一个临时库文件（与 database.js 的 DB_FILE 同路径）。
+const { setTestDbPath } = await import('../../src/db/connection.js');
+setTestDbPath(path.join(tmpDir, 'android_monitor.db'));
+
 const dbMod = await import('../../src/database.js');
 
 afterAll(() => {
