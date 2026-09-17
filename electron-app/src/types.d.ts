@@ -21,25 +21,48 @@ import type {
 } from './db/types';
 
 interface ElectronAPI {
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getDevices: () => Promise<Record<string, string>>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   connectDevice: (target: string) => Promise<{ success: boolean; output: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   pairDevice: (ip: string, port: number, code: string) => Promise<{ success: boolean; output: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   disconnectDevice: (target: string) => Promise<{ success: boolean; output: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getDevicePhoneNumber: (serial: string) => Promise<string>;
-  /** T4：可传 canonical id（主进程适配为 active transport）或旧裸 serial；离线拒绝时 success:false */
+  /**
+   * T4：可传 canonical id（主进程适配为 active transport）或旧裸 serial；离线拒绝时 success:false
+   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
+   */
   startMonitoring: (serial: string) => Promise<{ success: boolean; error?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   stopMonitoring: (serial: string) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getMonitoredDevices: () => Promise<string[]>;
-  /** T5b2：物理设备监控态（available=false = 无通道保活中） */
+  /**
+   * T5b2：物理设备监控态（available=false = 无通道保活中）
+   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
+   */
   getMonitoredPhysicalDevices: () => Promise<Array<{ canonicalId: string; available: boolean }>>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCalls: (limit?: number, offset?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCallsCount: () => Promise<number>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getSms: (limit?: number, offset?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getSmsCount: () => Promise<number>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getMms: (limit?: number, offset?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getMmsCount: () => Promise<number>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getMmsAttachments: (mmsId: number) => Promise<any[]>;
-  /** ⚠ 旧通道（返回全表原始 KV 含密钥）：T12 统一标 @deprecated，新代码用 settingsGet */
+  /**
+   * ⚠ 旧通道（返回全表原始 KV 含密钥）：T12 统一标 @deprecated，新代码用 settingsGet
+   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
+   */
   getSettings: () => Promise<Record<string, string>>;
   /**
    * T10 新通道（domain:action + envelope）：masked 设置快照。
@@ -48,12 +71,19 @@ interface ElectronAPI {
    * src/settingsService.ts）保留原值。失败时 ok=false + error，settings 为 {}。
    */
   settingsGet: () => Promise<{ ok: boolean; settings: Record<string, string>; error?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getRules: () => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   saveSettings: (settings: Record<string, string>) => Promise<void>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   addRule: (rule: any) => Promise<{ success: boolean; id: number }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   updateRule: (id: number, rule: any) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   deleteRule: (id: number) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   setDeviceName: (serial: string, displayName: string) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getAllDeviceNames: () => Promise<Record<string, string>>;
   onCallStateChanged: (callback: (data: { state: number; serial: string }) => void) => void;
   onSmsArrived: (callback: (data: { serial: string }) => void) => void;
@@ -71,6 +101,7 @@ interface ElectronAPI {
    * 覆写 syncProgress 里事件已写入的 completed/error 终态，只能对无记录/
    * 进行中的 target 条件初始化；事件缺失时（多窗口迟注册）用 res.summary
    * 直接落终态（T1，交接文档:184 边角）。
+   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
    */
   startSync: (target: string) => Promise<{
     success: boolean;
@@ -96,7 +127,10 @@ interface ElectronAPI {
       error?: string;
     };
   }>;
-  /** target = canonicalId（物理设备）或 legacy 裸 serial（与 startSync 同口径） */
+  /**
+   * target = canonicalId（物理设备）或 legacy 裸 serial（与 startSync 同口径）
+   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
+   */
   cancelSync: (target: string) => Promise<{ success: boolean }>;
   /**
    * T1：同步事件载荷。serial = 事件发出瞬间的 active 裸 serial；canonicalId =
@@ -106,13 +140,20 @@ interface ElectronAPI {
   onSyncProgress: (callback: (data: { serial: string; canonicalId?: string | null; phase: string; current: number; total: number; pdfCount?: number }) => void) => void;
   onSyncCompleted: (callback: (data: { serial: string; canonicalId?: string | null; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => void;
   onSyncError: (callback: (data: { serial: string; canonicalId?: string | null; error: string }) => void) => void;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtDocuments: (limit?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtDocumentsBySms: (smsId: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtDocCountsBySms: (smsIds: number[]) => Promise<Record<number, number>>;
   // 打开目录选择对话框并返回所选路径（取消为 null）
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openCourtDownloadDir: () => Promise<string | null>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   testCourtDownload: (url: string) => Promise<{ success: boolean; count?: number; files?: Array<{name: string; size: number}>; hasSubpoena?: boolean; message?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   batchDownloadCourtPdfs: (text: string) => Promise<{ success: boolean; urlCount?: number; pdfCount?: number; caseNumber?: string | null; files?: Array<{name: string; size: number; path: string}>; hasSubpoena?: boolean; errors?: Array<{url: string; error: string}>; message?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   repairMissingCourtDocuments: () => Promise<{
     success: boolean;
     error?: string;
@@ -133,22 +174,36 @@ interface ElectronAPI {
   onRepairProgress: (cb: (payload: { phase: string; total?: number; index?: number; id?: number; document_name?: string; downloaded?: number; failed?: number }) => void) => () => void;
 
   // Court hearings (开庭日历)
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   addCourtHearing: (data: CourtHearingInput) => Promise<number>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   updateCourtHearing: (id: number, data: CourtHearingInput) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   deleteCourtHearing: (id: number) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtHearings: (limit?: number, offset?: number) => Promise<CourtHearing[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtHearingsCount: () => Promise<number>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtHearingsByMonth: (year: number, month: number) => Promise<CourtHearing[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getUpcomingHearings: (limit?: number) => Promise<CourtHearing[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openPdfPicker: () => Promise<string | null>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   extractHearingFromPdf: (pdfPath: string) => Promise<{ success: boolean; data?: CourtHearingInput; error?: string }>;
   onSubpoenaDownloaded: (callback: (data: SubpoenaDownloadedData) => void) => void;
 
   // Manual legal document upload (法律文书模块)
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   pickLegalDocFiles: () => Promise<string[] | null>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   uploadLegalDocuments: (items: Array<{ sourcePath: string; caseNumber?: string | null; displayName?: string }>) => Promise<LegalDocUploadResult>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   deleteLegalDocument: (id: number, removeFile?: boolean) => Promise<{ id: number; file_path: string | null; removed_file: boolean } | null>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   updateLegalDocument: (id: number, fields: { document_name?: string; case_number?: string | null; status?: string }) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   refreshLegalDocumentCaseNumber: (id: number) => Promise<{ id: number; case_number: string | null; changed: boolean } | null>;
   onLegalDocsUploaded: (callback: (data: { uploaded: LegalDocRecord[]; subpoenas: LegalDocRecord[] }) => void) => () => void;
 }
@@ -288,8 +343,11 @@ interface ElectronAPI {
   onCasesChanged: (callback: (data?: unknown) => void) => () => void;
 
   // 本地文件/目录打开（仅本机 shell，不联网）
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openFilePath: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openFilePathInFolder: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openFolderPath: (dirPath: string) => Promise<{ success: boolean; error?: string }>;
 
   // 案件

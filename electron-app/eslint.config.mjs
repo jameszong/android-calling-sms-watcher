@@ -3,6 +3,8 @@ import globals from 'globals';
 import tseslint from 'typescript-eslint';
 import eslintPluginVue from 'eslint-plugin-vue';
 import vueEslintParser from 'vue-eslint-parser';
+// T12 命名与出处守卫：本地插件（LEGACY_WHITELIST / MEMORY_QUERY_GRANDFATHER 由卡时点 grep/AST 扫描生成）
+import ipcGuards from './eslint-rules/ipcGuards.mjs';
 
 /**
  * ESLint 扁平配置。
@@ -76,6 +78,18 @@ export default tseslint.config(
     rules: {
       // 关键门禁：.js 不被 tsc 覆盖，no-undef 必须为 error
       'no-undef': 'error',
+    },
+  },
+  {
+    // T12 防增量守卫：IPC 通道命名（必须 domain:action）+ handler 体内禁内存查询形态。
+    // 只作用于 src/main.js（handler 注册集中地；James 裁决暂不全局铺开，防误报风暴）。
+    // 存量豁免走 eslint-rules/ipcGuards.mjs 内两张 grep/AST 生成的白名单，
+    // 漂移由 test/ipcGuards.test.ts 拦截。
+    files: ['src/main.js'],
+    plugins: { local: ipcGuards },
+    rules: {
+      'local/legacy-ipc-channel': 'error',
+      'local/no-handler-memory-query': 'error',
     },
   },
   {
