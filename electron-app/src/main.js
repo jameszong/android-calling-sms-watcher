@@ -9,7 +9,7 @@ import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encry
 // T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
 // 已改由 src/db/documentService.queryDocuments/countDocuments 唯一出口薄转发，database.js 侧
 // 同名查询函数留作存量导出不再被本文件引用（与 T8 的 *BySource 留待后续卡收编同模式）。
-import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
+import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, querySms, queryCalls, queryMms, queryMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
@@ -857,14 +857,6 @@ ipcMain.handle('getCallsCount', async () => {
   return getCallsCount();
 });
 
-ipcMain.handle('getSms', async (_event, limit = 100, offset = 0) => {
-  return getSms(limit, offset);
-});
-
-ipcMain.handle('getSmsCount', async () => {
-  return getSmsCount();
-});
-
 ipcMain.handle('getSmsGroups', async (_event, limit = 100, offset = 0) => {
   return getSmsGroups(limit, offset);
 });
@@ -890,6 +882,18 @@ ipcMain.handle('unpinSmsNumber', async (_event, number) => {
   unpinSmsNumber(number);
   return { success: true };
 });
+
+// T13 ④a（任务书《开发任务书-通信组-M3.md》§4.1）：通信域统一读通道。
+// 实现唯一在 database.js queryCommTable 族（envelope {rows,total} + 排序常量
+// COMM_QUERY_ORDER 都在那），本处一律一行直通（§3.7 零逻辑纪律）。
+// 非法 limit/offset 回 { error }（queryDocuments 同口径），不是 envelope。
+ipcMain.handle('sms:query', async (_e, input = {}) => querySms(input));
+
+ipcMain.handle('call:query', async (_e, input = {}) => queryCalls(input));
+
+ipcMain.handle('mms:query', async (_e, input = {}) => queryMms(input));
+
+ipcMain.handle('mms:attachments', async (_e, input = {}) => queryMmsAttachments(input));
 
 ipcMain.handle('addRule', async (_event, rule) => {
   const id = addRule(rule);
@@ -1116,9 +1120,9 @@ ipcMain.handle('getCourtDocumentsBySms', async (_event, smsId) => {
   return queryDocuments({ smsId }).rows;
 });
 
-ipcMain.handle('getCourtDocCountsBySms', async (_event, smsIds) => {
-  return getCourtDocCountsBySms(smsIds);
-});
+// ④a G 裁决（任务书 §4.1-7）：旧同名通道 'getCourtDocCountsBySms' 零消费者（grep 取证：
+// 全仓 ipcRenderer.invoke 无该通道名；preload:111 是**同名桥→documents:smsCounts**，
+// 见下方 T17③a「改名薄转发」handler，勿混）——本 handler 已删，database 查询函数保留。
 
 // IPC: Court Hearings (开庭日历)
 ipcMain.handle('addCourtHearing', async (_event, data) => {
@@ -1721,6 +1725,12 @@ ipcMain.handle('case:comms', async (_e, input = {}) => {
 ipcMain.handle('case:hearings', async (_e, input = {}) => {
   const { getCaseHearings } = await import('./db/caseDomain');
   return getCaseHearings(input);
+});
+
+// ④a 号码身份批量反查（通信域「这号是谁/哪个案子」身份卡，任务书 §4.1-5）
+ipcMain.handle('case:numberIdentity', async (_e, input = {}) => {
+  const { lookupNumberIdentity } = await import('./db/caseDomain');
+  return lookupNumberIdentity(input);
 });
 
 // ---- 文书分类与学习规则 ----

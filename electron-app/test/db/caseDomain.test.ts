@@ -751,11 +751,13 @@ describe('号码：contactAdd / contactRevoke', () => {
     const pid = (p as { partyId: number }).partyId;
     const r1 = cd.addPartyContact({ partyId: pid, rawNumber: '13900000002' }, dbFile);
     const cid = (r1 as { contactId: number }).contactId;
-    expect(cd.revokePartyContact({ partyId: pid, contactId: cid }, dbFile)).toEqual({ ok: true });
+    // ④a 终裁 D-2.3（James 批准扩授权，本文件两行）：changed=失效行数，
+    // 再撤零命中回 changed:0（不再静默 ok）
+    expect(cd.revokePartyContact({ partyId: pid, contactId: cid }, dbFile)).toEqual({ ok: true, changed: 1 });
     const rows = q<{ valid_to: string | null }>('SELECT valid_to FROM party_contacts WHERE party_id = ? AND contact_id = ?', pid, cid);
     expect(rows).toHaveLength(1);
     expect(rows[0].valid_to).toBeTruthy();
-    expect(cd.revokePartyContact({ partyId: pid, contactId: cid }, dbFile)).toEqual({ ok: true });
+    expect(cd.revokePartyContact({ partyId: pid, contactId: cid }, dbFile)).toEqual({ ok: true, changed: 0 });
     // 停用后再绑 = 新绑定行（valid_from 不同），旧行仍在。
     // 17b：同秒撞 UNIQUE(party_id,contact_id,valid_from) 不裸抛 SqliteError——
     // valid_from 逐秒后移避让，两行时间戳必不同（旧行仍占原秒）。

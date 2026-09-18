@@ -29,6 +29,15 @@ function extractCaseNumber(text) {
   return m ? m[0] : '';
 }
 
+// T13 ④a 通信读排序**唯一出处**（任务书《开发任务书-通信组-M3.md》§3.3）：
+// 新 query 族（querySms/queryCalls/queryMms）与旧读通道 getCalls/getMms/
+// getSmsByNumber/searchSms 一律引用本常量。getCalls/getMms 由 `id DESC`
+// 改为本口径是 H 裁决的 B2 行为变更（iOS 导入/批量回填后时间序才正确），
+// vitest 用「id 序 ≠ time 序」样本钉死防回退（任务书 §8.10）。
+// 不适用：getSmsGroups 的 pin 优先排序（不同语义，§3.3 明示不套）；
+// by-device 族与 getSms（④a 终裁后 getSms 通道已删，函数仅 importer.test 消费，不动）。
+const COMM_QUERY_ORDER = 'time DESC, id DESC';
+
 // Database file path
 const DB_FILE = path.join(app.getPath('userData'), 'android_monitor.db');
 
@@ -872,9 +881,10 @@ function addCall(callData) {
 
 function getCalls(limit = 100, offset = 0) {
   const db = getDb();
+  // ④a H 裁决：id DESC → COMM_QUERY_ORDER（行为变更，见常量注释）
   const stmt = db.prepare(`
     SELECT * FROM calls
-    ORDER BY id DESC
+    ORDER BY ${COMM_QUERY_ORDER}
     LIMIT ? OFFSET ?
   `);
   const rows = stmt.all(limit, offset);
@@ -978,6 +988,8 @@ function addSms(smsData) {
   }
 }
 
+// ④a 终裁：通道三层（handler/preload 桥/types 声明）已删，本函数仅测试消费
+// （test/ios/importer.test.js 直引 database.js，不走 IPC），随测试卡收编。
 function getSms(limit = 100, offset = 0) {
   const db = getDb();
   const stmt = db.prepare(`
@@ -990,6 +1002,7 @@ function getSms(limit = 100, offset = 0) {
   return rows;
 }
 
+// ④a 终裁：通道三层已删，本函数仅测试消费（importer.test.js），随测试卡收编。
 function getSmsCount() {
   const db = getDb();
   const row = db.prepare('SELECT COUNT(*) as total FROM sms').get();
@@ -1034,8 +1047,9 @@ function getSmsGroupsCount() {
  */
 function getSmsByNumber(number, limit = 500) {
   const db = getDb();
+  // ④a §3.3：值不变（本就是 time DESC, id DESC），仅排序出处归一到 COMM_QUERY_ORDER
   const rows = db.prepare(
-    'SELECT * FROM sms WHERE number = ? ORDER BY time DESC, id DESC LIMIT ?'
+    `SELECT * FROM sms WHERE number = ? ORDER BY ${COMM_QUERY_ORDER} LIMIT ?`
   ).all(number, limit);
   db.close();
   return rows;
@@ -1062,10 +1076,11 @@ function unpinSmsNumber(number) {
 function searchSms(keyword, limit = 500) {
   const db = getDb();
   const like = `%${keyword}%`;
+  // ④a §3.3：值不变（本就是 time DESC, id DESC），仅排序出处归一到 COMM_QUERY_ORDER
   const rows = db.prepare(`
     SELECT * FROM sms
     WHERE content LIKE ? OR number LIKE ?
-    ORDER BY time DESC, id DESC
+    ORDER BY ${COMM_QUERY_ORDER}
     LIMIT ?
   `).all(like, like, limit);
   db.close();
@@ -1162,9 +1177,10 @@ function addMms(mmsData) {
 
 function getMms(limit = 100, offset = 0) {
   const db = getDb();
+  // ④a H 裁决：id DESC → COMM_QUERY_ORDER（行为变更，见常量注释）
   const stmt = db.prepare(`
     SELECT * FROM mms
-    ORDER BY id DESC
+    ORDER BY ${COMM_QUERY_ORDER}
     LIMIT ? OFFSET ?
   `);
   const rows = stmt.all(limit, offset);
@@ -1232,10 +1248,99 @@ function addMmsAttachment(attData) {
 
 function getMmsAttachments(mmsId) {
   const db = getDb();
-  const stmt = db.prepare('SELECT * FROM mms_attachments WHERE mms_id = ?');
+  // ④a T13 缺口就地修：原无 ORDER BY（附件无顺序语义 → id 升序=自然序，行为变更可接受）。
+  // 旧通道 getMmsAttachments 与新 mms:attachments 信封共用本 SQL（排序唯一实现点）。
+  const stmt = db.prepare('SELECT * FROM mms_attachments WHERE mms_id = ? ORDER BY id');
   const rows = stmt.all(mmsId);
   db.close();
   return rows;
+}
+
+/* ==================== T13 ④a 统一通信查询通道（任务书 §4.1） ==================== */
+
+/** 分页默认上限（§4.1：limit 默认 200；offset 默认 0）。测试/演进引用本常量，勿另抄字面量。 */
+const COMM_QUERY_DEFAULT_LIMIT = 200;
+
+/**
+ * limit/offset 校验（与 documentService.queryDocuments 同口径）：
+ * null/undefined = 走默认；非负整数以外回 { error }（渲染层按 `'error' in res` 判别）。
+ */
+function validateCommPaging(input) {
+  const isNonNegInt = (v) =>
+    v === undefined || v === null || (typeof v === 'number' && Number.isInteger(v) && v >= 0);
+  if (!isNonNegInt(input?.limit)) return { error: 'limit 必须为非负整数' };
+  if (!isNonNegInt(input?.offset)) return { error: 'offset 必须为非负整数' };
+  return null;
+}
+
+/**
+ * 三通道共用的统一查询骨架（envelope/排序/条件组装唯一实现点；
+ * querySms/queryCalls/queryMms 只传表名与 q 命中列集）。
+ *  - input { limit?=200, offset?=0, number?, q? } → { rows, total }（§3.2 信封；
+ *    rows=该表 SELECT * 全列不裁剪；total=过滤后**全量** COUNT(*)，非当前页行数）；
+ *  - 排序唯一出处 COMM_QUERY_ORDER（§3.3）；
+ *  - number：number 列精确匹配（null/undefined/'' = 不限；参数绑定保证类型一致）；
+ *  - q：列集 OR 朴素 LIKE `%kw%`——与库内既有搜索写法同款（searchSms /
+ *    queryDocuments / listCourts 均不转义 %/_/单引号：绑定参数防注入，通配符误伤
+ *    在律师单机数据量级可容忍——任务书 §4.1-1 口径）。
+ */
+function queryCommTable(table, qColumns, input) {
+  const bad = validateCommPaging(input);
+  if (bad) return bad;
+  const limit = input?.limit ?? COMM_QUERY_DEFAULT_LIMIT;
+  const offset = input?.offset ?? 0;
+  const conds = [];
+  const params = [];
+  if (input?.number != null && input.number !== '') {
+    conds.push('number = ?');
+    params.push(String(input.number));
+  }
+  const q = input?.q == null ? '' : String(input.q).trim();
+  if (q) {
+    conds.push(`(${qColumns.map((c) => `${c} LIKE ?`).join(' OR ')})`);
+    params.push(...qColumns.map(() => `%${q}%`));
+  }
+  const whereSql = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
+  const db = getDb();
+  try {
+    const totalRow = db.prepare(`SELECT COUNT(*) AS total FROM ${table}${whereSql}`).get(...params);
+    const rows = db.prepare(
+      `SELECT * FROM ${table}${whereSql} ORDER BY ${COMM_QUERY_ORDER} LIMIT ? OFFSET ?`
+    ).all(...params, limit, offset);
+    return { rows, total: totalRow ? totalRow.total : 0 };
+  } finally {
+    db.close();
+  }
+}
+
+/** sms:query —— q 命中 number OR content（§4.1-1） */
+function querySms(input = {}) {
+  return queryCommTable('sms', ['number', 'content'], input);
+}
+
+/** call:query —— q 只命中 number（通话无正文字段；direction/duration 不参与，§4.1-1） */
+function queryCalls(input = {}) {
+  return queryCommTable('calls', ['number'], input);
+}
+
+/** mms:query —— q 命中 number OR subject OR content（§4.1-1） */
+function queryMms(input = {}) {
+  return queryCommTable('mms', ['number', 'subject', 'content'], input);
+}
+
+/**
+ * mms:attachments 信封（§4.1-4）：input { mmsId } → { rows, total: rows.length }；
+ * 排序=getMmsAttachments 的 id 升序自然序（附件无时间语义，不套 COMM_QUERY_ORDER）。
+ * ④a 终裁 D-5：mmsId 非正整数回 { error }（validateCommPaging 同口径），
+ * 不再让 better-sqlite3 绑参异常冒泡成 rejected promise。
+ */
+function queryMmsAttachments(input = {}) {
+  const mmsId = input?.mmsId;
+  if (!(typeof mmsId === 'number' && Number.isInteger(mmsId) && mmsId > 0)) {
+    return { error: 'mmsId 必须为正整数' };
+  }
+  const rows = getMmsAttachments(mmsId);
+  return { rows, total: rows.length };
 }
 
 function updateMmsAttachmentFilepath(attId, filepath, fileSize) {
@@ -2130,6 +2235,14 @@ export {
   addMmsAttachment,
   getMmsAttachments,
   updateMmsAttachmentFilepath,
+  // T13 ④a 统一通信查询（sms:query/call:query/mms:query/mms:attachments 的实现体）
+  // 与排序/默认值常量（测试钉死用，消费方勿另抄字面量）
+  COMM_QUERY_ORDER,
+  COMM_QUERY_DEFAULT_LIMIT,
+  querySms,
+  queryCalls,
+  queryMms,
+  queryMmsAttachments,
   addRule,
   updateRule,
   deleteRule,

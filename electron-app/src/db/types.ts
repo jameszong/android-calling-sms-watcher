@@ -143,6 +143,117 @@ export interface ArchiveRuleRow {
   updated_at: string;
 }
 
+/* ==================== 通信域统一查询（④a T13，任务书《开发任务书-通信组-M3.md》§4.1） ==================== */
+
+/**
+ * 三表行形状 = database.js `SELECT *` 全列不裁剪（§4.1-1）。
+ * canonical 两列（T5b1）与 android_id/device_id 系 initDb 幂等 ALTER 追加，
+ * 旧形状测试库可能缺列 ⇒ 一律标可选可空；渲染层消费前先 `?? null` 兜底。
+ */
+export interface CallRow {
+  id: number;
+  time: string | null;
+  direction: string | null;
+  number: string | null;
+  /** 话单时长字符串（列是 TEXT，形态由采集侧决定） */
+  duration: string | null;
+  device_id?: string | null;
+  recording_file?: string | null;
+  android_id?: string | null;
+  physical_device_id?: string | null;
+  identity_epoch?: number | null;
+}
+
+export interface SmsRow {
+  id: number;
+  time: string | null;
+  direction: string | null;
+  number: string | null;
+  content: string | null;
+  device_id?: string | null;
+  android_id?: string | null;
+  physical_device_id?: string | null;
+  identity_epoch?: number | null;
+}
+
+export interface MmsRow {
+  id: number;
+  time: string | null;
+  direction: string | null;
+  number: string | null;
+  subject: string | null;
+  content: string | null;
+  attachment_count?: number | null;
+  device_id?: string | null;
+  android_id?: string | null;
+  physical_device_id?: string | null;
+  identity_epoch?: number | null;
+}
+
+/** mms_attachments 行（④a 起返回顺序钉死 id 升序自然序） */
+export interface MmsAttachmentRow {
+  id: number;
+  mms_id: number | null;
+  part_id: string | null;
+  content_type: string | null;
+  filename: string | null;
+  filepath: string | null;
+  file_size: number | null;
+}
+
+/** sms:query / call:query / mms:query 统一入参（null/省略 = 不过滤该维） */
+export interface CommQueryInput {
+  /** 默认 200（database.js COMM_QUERY_DEFAULT_LIMIT）；须非负整数，否则回 { error } */
+  limit?: number | null;
+  /** 默认 0；须非负整数 */
+  offset?: number | null;
+  /** number 列精确匹配 */
+  number?: string | null;
+  /** LIKE `%q%`：sms=number|content；call=number；mms=number|subject|content */
+  q?: string | null;
+}
+
+/** 统一信封（§3.2）；total = 过滤后全量计数。非法分页参数时调用方回 { error } 而非本形状 */
+export interface CommQueryResult<T> {
+  rows: T[];
+  total: number;
+}
+
+/* ==================== 号码身份卡（④a case:numberIdentity，任务书 §4.1-5） ==================== */
+
+/** 一条生效绑定：号码挂在哪个终态当事人、其名下哪些案（④a 终裁 D-2 补解绑键） */
+export interface NumberIdentityBinding {
+  /** 终态主体 id（合并重定向后；仅展示/路由用——解绑对准行请用 boundPartyId） */
+  partyId: number;
+  /** 绑定行真实 party_id（合并留行时 ≠ 终态 partyId）；partyContactRevoke 的 partyId 入参 */
+  boundPartyId: number;
+  /** 绑定行 contact_id；partyContactRevoke 的 contactId 入参 */
+  contactId: number;
+  partyName: string;
+  /** 终态主体全部案件中 id 最小 membership 的 side（作用域异于 getCaseComms，见 D-4）；无 membership 行 = null */
+  side: string | null;
+  /** 终态主体全部 membership 所在案件的全部案号串，去重升序 */
+  caseNumbers: string[];
+}
+
+/**
+ * 身份卡行。**只含「有生效绑定 ∪ 服务号」的号码**：
+ * 未绑定的非服务号、归一失败的号码都不出现在 rows（前端按缺席渲染「未绑定」徽标）。
+ */
+export interface NumberIdentityRow {
+  /** 归一后号码（contact.normalized_number 口径） */
+  number: string;
+  /**
+   * 收敛到本 number 的全部输入原始串（trim 后形态，'+86…'/'0086…'/'裸号' 全收，
+   * 入参首见序；④a 终裁 D-3）。前端回显/查找按本字段建 map，禁止自行 import
+   * ../db/partyContact 归一（归一唯一出处在后端，渲染层零归一逻辑）。
+   */
+  rawNumbers: string[];
+  /** isServiceNumber 判定（与绑定守卫同源，B 裁决） */
+  isService: boolean;
+  bindings: NumberIdentityBinding[];
+}
+
 /* ============================ 时间线 ============================ */
 
 export type TimelineEventKind = 'sms' | 'document' | 'hearing';

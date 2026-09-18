@@ -20,6 +20,18 @@ import type {
   CallAudioSettingsView as DbCallAudioSettingsView,
 } from './db/types';
 import type { CaseNumberParts as DbCaseNumberParts } from './db/caseNumber';
+// ④a 通信组形状（第五红线同口径）：唯一事实源＝src/db/types.ts，
+// 这里只做别名转发进全局，渲染层不得 import ../db/*。
+import type {
+  CallRow as _CommCallRow,
+  SmsRow as _CommSmsRow,
+  MmsRow as _CommMmsRow,
+  MmsAttachmentRow as _MmsAttachmentRow,
+  CommQueryInput as _CommQueryInput,
+  CommQueryResult as _CommQueryResult,
+  NumberIdentityRow as _NumberIdentityRow,
+  NumberIdentityBinding as _NumberIdentityBinding,
+} from './db/types';
 // 第五红线配套（①b ambient 统一）：M2 形状**唯一事实源仍是 src/db/caseDomain.ts**，
 // 这里只做别名转发进全局，.vue/组件层不再（也不得）import ../db/*。
 // 注意本文件是模块（顶部 import + 尾部 export {}），模块顶层接口全局不可见——
@@ -75,16 +87,43 @@ interface ElectronAPI {
   getCalls: (limit?: number, offset?: number) => Promise<any[]>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCallsCount: () => Promise<number>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getSms: (limit?: number, offset?: number) => Promise<any[]>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getSmsCount: () => Promise<number>;
+  // ④a 终裁（D-1）：getSms / getSmsCount 通道三层（preload 桥 + handler + 本声明）已删；
+  // database.js 同名函数仅 test/ios/importer.test.js 直引消费（随测试卡收编）。
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getMms: (limit?: number, offset?: number) => Promise<any[]>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getMmsCount: () => Promise<number>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getMmsAttachments: (mmsId: number) => Promise<any[]>;
+  // —— ④a K 裁决：通信族既有 6 桥补声明（原 preload 有桥、types 无成员；④b SmsPage 仍是
+  //    消费者，通道保留为 T13 薄转发地位）。行为与 preload 现状一字不差，仅收编守卫。——
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  getSmsGroups: (limit?: number, offset?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  getSmsGroupsCount: () => Promise<number>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  getSmsByNumber: (number: string, limit?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  searchSms: (keyword: string, limit?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  pinSmsNumber: (number: string) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  unpinSmsNumber: (number: string) => Promise<{ success: boolean }>;
+  /**
+   * T13 ④a 短信统一读（sms:query）。q 命中 number OR content；排序唯一 time DESC, id DESC。
+   * rows=CommSmsRow（全列不裁剪）；total=过滤后全量计数；非法 limit/offset 回 { error }。
+   */
+  smsQuery: (input?: CommQueryInput) => Promise<CommQueryResult<CommSmsRow> | CaseDomainError>;
+  /** T13 ④a 通话统一读（call:query）。q 只命中 number（通话无正文字段）。信封同 smsQuery。 */
+  callQuery: (input?: CommQueryInput) => Promise<CommQueryResult<CommCallRow> | CaseDomainError>;
+  /** T13 ④a 彩信统一读（mms:query）。q 命中 number OR subject OR content。信封同 smsQuery。 */
+  mmsQuery: (input?: CommQueryInput) => Promise<CommQueryResult<CommMmsRow> | CaseDomainError>;
+  /**
+   * T13 ④a 彩信附件（mms:attachments）：rows 按 id 升序自然序（④a 起 SQL 钉死），
+   * total=rows.length。④a 终裁 D-5：mmsId 非正整数回 { error }（不再让 SQL 绑参异常
+   * 冒泡成 rejected promise），调用方按 `'error' in res` 判别。
+   */
+  mmsAttachments: (input: { mmsId: number }) => Promise<CommQueryResult<MmsAttachmentRow> | CaseDomainError>;
   /**
    * ⚠ 旧通道（返回全表原始 KV 含密钥）：T12 统一标 @deprecated，新代码用 settingsGet
    * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
@@ -183,7 +222,12 @@ interface ElectronAPI {
    * T17③a 起返回装饰行（纯增量列）；新代码请用 documentsQuery。
    */
   getSubpoenaDocumentsByCaseNumber: (caseNumber: string, limit?: number) => Promise<DecoratedDocRow[]>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  /**
+   * ④a parity（2026-09-18）：main.js 同名死通道 'getCourtDocCountsBySms' 已删（G 裁决），
+   * 本成员**不再是旧通道名**而是 preload 旧名桥 → 通道 documents:smsCounts（在用的改名薄转发），
+   * 故摘 @deprecated 标注（T12-B 三方一致：标注集合==旧通道∩成员）。
+   * 现消费者 App.vue 短信角标（④b 经 stores/sms 换源；本桥去留归 parity 收口卡 James 裁决）。
+   */
   getCourtDocCountsBySms: (smsIds: number[]) => Promise<Record<number, number>>;
   // 打开目录选择对话框并返回所选路径（取消为 null）
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
@@ -430,13 +474,23 @@ interface ElectronAPI {
   partyVerify: (input: { partyId: number; idKind: string; idNumber: string }) => Promise<{ ok: true } | { ok: false; conflictPartyId: number } | CaseDomainError>;
   partyMerge: (input: { fromId: number; toId: number }) => Promise<{ ok: true } | CaseDomainError>;
   partyContactAdd: (input: { partyId: number; rawNumber: string; label?: string | null }) => Promise<{ contactId: number; existed?: boolean } | CaseDomainError>;
-  partyContactRevoke: (input: { partyId: number; contactId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  /** ④a 终裁 D-2.3：changed = UPDATE 实际失效行数（0 = 无生效绑可撤，不再静默吞） */
+  partyContactRevoke: (input: { partyId: number; contactId: number }) => Promise<{ ok: true; changed: number } | CaseDomainError>;
   courtList: (opts?: { keyword?: string }) => Promise<{ rows: CourtRow[]; total: number }>;
   courtSave: (input: { id?: number; name: string; level?: string | null; standardCode?: string | null; region?: string | null; phone?: string | null; address?: string | null; note?: string | null }) => Promise<{ courtId: number } | { conflictName: number } | { conflictCode: number } | CaseDomainError>;
   courtAliasAdd: (input: { courtId: number; alias: string }) => Promise<{ ok: true } | CaseDomainError>;
   caseTimelineV2: (input: { caseId: number; objectType?: 'document' | 'hearing' | 'sms'; caseNumberId?: number }) => Promise<TimelineEventV2[] | CaseDomainError>;
   caseComms: (input: { caseId: number; limit?: number }) => Promise<CaseCommsResult | CaseDomainError>;
   caseHearings: (input: { caseId: number }) => Promise<Record<string, unknown>[] | CaseDomainError>;
+  /**
+   * ④a 号码身份批量反查（case:numberIdentity，任务书 §4.1-5 + ④a 终裁 D-2/D-3/D-4）：
+   * trim→去重→上限 500（超限回 { error:'号码数量超过上限' }）；归一失败号码丢弃；
+   * rows **只含「有生效绑定 ∪ 服务号」**——不在 rows 中 = 未绑定/未解析（前端徽标口径）；
+   * number=归一后号码，rawNumbers=收敛到它的全部输入原始串（store 按其建 map，
+   * 禁 import ../db/* 归一）；bindings 经终态重定向（合并留行绑号在终态名下），
+   * 解绑键 = binding.boundPartyId + binding.contactId（勿用终态 partyId 对准行）。
+   */
+  caseNumberIdentity: (input: { numbers: string[] }) => Promise<{ rows: NumberIdentityRow[] } | CaseDomainError>;
 
   // ---- M4 工作台待办中心（五切片②a；实现在 src/db/caseDomain.ts，纯逻辑 src/db/todoRules.ts）----
   /** windowDays：缺省=7；0/null=不限（②b「全部」档） */
@@ -654,6 +708,17 @@ declare global {
   type DocumentCountOptions = _DocumentCountOptions;
   type DocumentQueryOptions = _DocumentQueryOptions;
   type DocumentQueryResult = _DocumentQueryResult;
+  // ---- ④a 通信组渲染层全局形状别名（唯一出处 src/db/types.ts，纯转发）----
+  type CommCallRow = _CommCallRow;
+  type CommSmsRow = _CommSmsRow;
+  type CommMmsRow = _CommMmsRow;
+  type MmsAttachmentRow = _MmsAttachmentRow;
+  type CommQueryInput = _CommQueryInput;
+  type CommQueryResult<T> = _CommQueryResult<T>;
+  // ④a 终裁 D-3：store 按 row.rawNumbers 建 原始串→行 map，禁 import ../db/* 归一
+  //（归一唯一出处 src/db/partyContact.ts，渲染层零归一逻辑）。
+  type NumberIdentityRow = _NumberIdentityRow;
+  type NumberIdentityBinding = _NumberIdentityBinding;
 }
 
 export {};

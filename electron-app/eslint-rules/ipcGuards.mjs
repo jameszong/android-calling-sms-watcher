@@ -42,7 +42,8 @@ export const LEGACY_WHITELIST = Object.freeze([
   'getAllDeviceNames',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCalls',                         // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCallsCount',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getCourtDocCountsBySms',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
+  // ④a parity（2026-09-18）：'getCourtDocCountsBySms' 死同名通道随 main.js handler 一并摘除
+  // （通道级零 invoke，取证见 ④a 回报；preload 同名桥现指 documents:smsCounts，保留）。
   'getCourtDocumentsBySms',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCourtHearings',                 // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCourtHearingsByMonth',          // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
@@ -57,9 +58,9 @@ export const LEGACY_WHITELIST = Object.freeze([
   'getNtpTime',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getRules',                         // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getSettings',                      // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getSms',                           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
+  // ④a 终裁（D-1）：'getSms' / 'getSmsCount' 通道三层（handler/preload 桥/types 声明）
+  // 整体删除（渲染层零消费，database.js 同名函数仅 importer.test 直引），白名单同步摘除。
   'getSmsByNumber',                   // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getSmsCount',                      // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getSmsGroups',                     // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getSmsGroupsCount',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getSubpoenaDocumentsByCaseNumber', // 白名单来源：T12 卡时点 main.js grep（存量旧通道）

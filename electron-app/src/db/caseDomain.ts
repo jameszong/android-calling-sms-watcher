@@ -64,7 +64,13 @@ import {
   type TodoRefKind,
   type TodoRulesInput,
 } from './todoRules';
-import type { CaseRow, CaseType, CaseStage } from './types';
+import type {
+  CaseRow,
+  CaseType,
+  CaseStage,
+  NumberIdentityRow,
+  NumberIdentityBinding,
+} from './types';
 
 /* ============================ 对外形状（§4） ============================ */
 
@@ -1835,19 +1841,208 @@ export function addPartyContact(
   }
 }
 
+/**
+ * 解绑（④a 终裁 D-2.3）：返回 `changed` = UPDATE 实际失效的行数——零命中回
+ * `{ ok: true, changed: 0 }` 而非静默 ok（双活行/重复解绑场景调用方可据此判断
+ * 是否真撤掉了卡面所见的绑定；键对语义见 lookupNumberIdentity 头注释 D-2 条目）。
+ */
 export function revokePartyContact(
   input: { partyId: number; contactId: number },
   dbPath?: string,
-): { ok: true } | DomainError {
+): { ok: true; changed: number } | DomainError {
   const db = openDb(dbPath);
   try {
     if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
     // 换号不删旧绑（§3.5）：只给未失效的当前绑置 valid_to
-    db.prepare(
-      `UPDATE party_contacts SET valid_to = ?
-        WHERE party_id = ? AND contact_id = ? AND valid_to IS NULL`,
-    ).run(nowCst(), Number(input?.partyId), Number(input?.contactId));
-    return { ok: true };
+    const info = db
+      .prepare(
+        `UPDATE party_contacts SET valid_to = ?
+          WHERE party_id = ? AND contact_id = ? AND valid_to IS NULL`,
+      )
+      .run(nowCst(), Number(input?.partyId), Number(input?.contactId));
+    return { ok: true, changed: info.changes };
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== 号码身份批量反查（④a 通信组，任务书 §4.1-5） ==================== */
+
+/** 入参号码数上限（超限回 DomainError，**不静默截断**；律师单机一屏会话远小于此，护栏而非阈值） */
+const NUMBER_IDENTITY_MAX = 500;
+
+/**
+ * `case:numberIdentity`：通信域「这号是谁/在哪个案子」身份卡读通道（批量反查）。
+ * 归一与服务号判定与 addPartyContact **共用单一出处**（partyContact.ts，B 裁决）。
+ *
+ * 口径（任务书 §4.1-5 + ④a 终裁 D-2/D-3/D-4，逐条）：
+ *  - 入参 trim → 原始串去重 → 上限 500（超限回 DomainError('号码数量超过上限')）；
+ *  - normalizePhoneNumber 归一失败（清洗后为空串，如「未知」/纯字母）的号码**丢弃**；
+ *    归一后再按 norm 去重（'+86138…' 与 '138…' 收敛为同一行）；
+ *  - `number` 字段回**归一后**号码（contact.normalized_number 为键，域内读面同款口径，
+ *    如 getCaseComms 的 `c.normalized_number AS number`）；
+ *  - `rawNumbers`（D-3）：收敛到本归一号码的**全部**输入原始串（trim 后形态，
+ *    '+86…'/'0086…'/'裸号' 三者全收，非仅首见），按入参首见序——④b store 靠它建
+ *    原始串→行 的 map，**不得自行再归一**（归一唯一出处 partyContact.ts）；
+ *  - rows 只含「有生效绑定 ∪ 服务号」（§4.2 测试口径「未绑定=不出现在 rows」；
+ *    服务号必出——前端「服务号」徽标靠 isService）；不在 rows 中 = 未绑定/未解析；
+ *  - bindings：party_contacts(valid_to IS NULL) JOIN contact，party_id 经
+ *    resolveTerminalMap **终态重定向**后取姓名（P1-2 口径：跨案合并留行绑号在终态名下）；
+ *    同一号码对同一终态主体去重（合并撞双活行时只出**首见键对**，pc.id 升序=先绑行）；
+ *    一号绑多主体 → 多条 binding；
+ *  - 解绑键（D-2）：binding.boundPartyId（绑定行真实 party_id，合并留行时 ≠ 终态
+ *    partyId）+ binding.contactId 供 partyContactRevoke 对准行；既有 partyId 是终态
+ *    id，只作展示/路由。已知语义：解绑首见活行后，另一活行（不同 party_id 同 contact）
+ *    仍在 → 卡面仍显绑定，需再次解绑（caseDomainNumberIdentity.test 双活行用例有断言钉死）；
+ *  - side（D-4 措辞收窄）：与 getCaseComms **共用 resolveTerminalMap 重定向函数**；
+ *    side 作用域不同——本函数取终态主体全部案件中 id 最小 membership 的 side，
+ *    getCaseComms 为案件内首见；
+ *  - caseNumbers：终态主体全部 membership 所在案件的全部 case_number 串，去重升序。
+ */
+export function lookupNumberIdentity(
+  input: { numbers: string[] },
+  dbPath?: string,
+): { rows: NumberIdentityRow[] } | DomainError {
+  if (!Array.isArray(input?.numbers)) return err('numbers 必须为字符串数组');
+  // trim → 原始串去重 → 上限检查（先于一切重活；超限不截断）
+  const trimmed = [...new Set(input.numbers.map((n) => String(n ?? '').trim()).filter((s) => s !== ''))];
+  if (trimmed.length > NUMBER_IDENTITY_MAX) return err('号码数量超过上限');
+
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    // 归一并丢弃不可解析号码（norm 为空串 = 清洗后无数字，「未知」等字面量在此出局）；
+    // 同时按 norm 收集**全部**收敛到它的输入原始串（D-3：trim 后形态、入参首见序，
+    // trimmed 已做原始串去重故此处每形态只出现一次）——前端靠 rawNumbers 回显，禁自归一
+    const norms: string[] = [];
+    const rawByNorm = new Map<string, string[]>();
+    for (const t of trimmed) {
+      const norm = normalizePhoneNumber(t);
+      if (!norm) continue;
+      let raws = rawByNorm.get(norm);
+      if (!raws) {
+        raws = [];
+        rawByNorm.set(norm, raws);
+        norms.push(norm);
+      }
+      raws.push(t);
+    }
+    if (norms.length === 0) return { rows: [] };
+
+    // 生效绑定：号码（归一键）→ 绑定行（pc.id 升序 = 先绑先出，binding 数组顺序稳定）。
+    // D-2：带回 pc.id（绑定行 id，去重首见序依据）/ pc.party_id（解绑键 boundPartyId）/
+    // pc.contact_id（解绑键 contactId），解绑不再要求调用方猜终态 id 对准行。
+    const inPh = norms.map(() => '?').join(',');
+    const bindRows = db
+      .prepare(
+        `SELECT c.normalized_number AS number, pc.id AS bind_id,
+                pc.party_id AS party_id, pc.contact_id AS contact_id
+           FROM party_contacts pc JOIN contact c ON c.id = pc.contact_id
+          WHERE pc.valid_to IS NULL AND c.normalized_number IN (${inPh})
+          ORDER BY pc.id ASC`,
+      )
+      .all(...norms) as Array<{ number: string; bind_id: number; party_id: number; contact_id: number }>;
+
+    // 终态重定向（与 getCaseComms 共用 resolveTerminalMap 重定向函数；side 作用域不同见
+    // 头注释 D-4 条目）：留行绑号落到终态主体名下再取名/取案号
+    const terminalOf = resolveTerminalMap(db, bindRows.map((r) => r.party_id));
+    const termIds = [...new Set(bindRows.map((r) => terminalOf.get(r.party_id) ?? r.party_id))];
+    const partyNames = loadPartyNames(db, termIds);
+
+    // 终态主体 membership：含「一跳并进终态的留行主体」（party.merged_into ∈ termIds）——
+    // getCaseComms 也把重定向后的留行 membership 记在终态名下；本函数必须如此，否则合并
+    // 留行独占的案件会整体漏案号。side = 终态主体全部 membership 中 id 最小（最早）那条
+    // （作用域与 getCaseComms 的「案件内首见」不同，见头注释 D-4 条目）。
+    const memSrcRows = termIds.length
+      ? (db
+          .prepare(
+            `SELECT id FROM party WHERE id IN (${termIds.map(() => '?').join(',')})
+               OR merged_into IN (${termIds.map(() => '?').join(',')})`,
+          )
+          .all(...termIds, ...termIds) as Array<{ id: number }>)
+      : [];
+    const memSrcIds = memSrcRows.map((r) => r.id);
+    const memTerminalOf = resolveTerminalMap(db, memSrcIds);
+    const memRows = memSrcIds.length
+      ? (db
+          .prepare(
+            `SELECT party_id, case_id, side FROM party_membership
+              WHERE party_id IN (${memSrcIds.map(() => '?').join(',')}) ORDER BY id ASC`,
+          )
+          .all(...memSrcIds) as Array<{ party_id: number; case_id: number; side: string | null }>)
+      : [];
+    const caseIdsByTerminal = new Map<number, number[]>();
+    const sideByTerminal = new Map<number, string | null>();
+    for (const m of memRows) {
+      const t = memTerminalOf.get(m.party_id) ?? m.party_id;
+      if (!sideByTerminal.has(t)) sideByTerminal.set(t, m.side ?? null);
+      const arr = caseIdsByTerminal.get(t) ?? [];
+      if (!arr.includes(m.case_id)) arr.push(m.case_id);
+      caseIdsByTerminal.set(t, arr);
+    }
+    const allCaseIds = [...new Set(memRows.map((m) => m.case_id))];
+    const numberRowsByCase = new Map<number, string[]>();
+    if (allCaseIds.length) {
+      const cnRows = db
+        .prepare(
+          `SELECT case_id, case_number FROM case_number WHERE case_id IN (${allCaseIds.map(() => '?').join(',')})`,
+        )
+        .all(...allCaseIds) as Array<{ case_id: number; case_number: string }>;
+      for (const r of cnRows) {
+        const arr = numberRowsByCase.get(r.case_id) ?? [];
+        arr.push(r.case_number);
+        numberRowsByCase.set(r.case_id, arr);
+      }
+    }
+    // 终态级可缓存部分（姓名/side/案号集只由 terminalId 决定）；行级字段（contactId/
+    // boundPartyId）在装配循环按首见绑定行补齐——缓存不得整条复用，否则双活行场景
+    // 第二条不同来源行会带错解绑键（D-2）。
+    type BindingBase = Pick<NumberIdentityBinding, 'partyId' | 'partyName' | 'side' | 'caseNumbers'>;
+    const bindingCache = new Map<number, BindingBase | null>();
+    const bindingOf = (terminalId: number): BindingBase | null => {
+      if (bindingCache.has(terminalId)) return bindingCache.get(terminalId) ?? null;
+      const partyName = partyNames.get(terminalId);
+      if (!partyName) {
+        bindingCache.set(terminalId, null);
+        return null; // 终态主体行缺失（理论不可达）：无名可显，跳过（与 getCaseComms 一致）
+      }
+      const nums = new Set<string>();
+      for (const cid of caseIdsByTerminal.get(terminalId) ?? []) {
+        for (const n of numberRowsByCase.get(cid) ?? []) nums.add(n);
+      }
+      const b: BindingBase = {
+        partyId: terminalId,
+        partyName,
+        side: sideByTerminal.get(terminalId) ?? null,
+        caseNumbers: [...nums].sort(),
+      };
+      bindingCache.set(terminalId, b);
+      return b;
+    };
+
+    const bindingsByNumber = new Map<string, NumberIdentityBinding[]>();
+    for (const r of bindRows) {
+      const terminalId = terminalOf.get(r.party_id) ?? r.party_id;
+      const base = bindingOf(terminalId);
+      if (!base) continue;
+      const list = bindingsByNumber.get(r.number) ?? [];
+      // 键对 (number, 终态 id) 去重，bindRows 已按 pc.id 升序 ⇒ 留「首见键对」= 先绑行。
+      // D-2 已知语义：解绑该首见行后另一活行仍生效、卡面仍显绑定（头注释有述，测试有钉）。
+      if (!list.some((x) => x.partyId === terminalId)) {
+        list.push({ ...base, contactId: r.contact_id, boundPartyId: r.party_id });
+        bindingsByNumber.set(r.number, list);
+      }
+    }
+
+    // rows：按入参首见顺序装配；只出「有绑定 ∪ 服务号」（头注释口径）
+    const rows: NumberIdentityRow[] = [];
+    for (const norm of norms) {
+      const bindings = bindingsByNumber.get(norm) ?? [];
+      const isService = isServiceNumber(norm);
+      if (bindings.length === 0 && !isService) continue;
+      rows.push({ number: norm, isService, rawNumbers: rawByNorm.get(norm) ?? [], bindings });
+    }
+    return { rows };
   } finally {
     db.close();
   }

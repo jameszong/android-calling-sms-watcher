@@ -139,14 +139,17 @@ const onlyRule = (msgs: Linter.LintMessage[], rule: RuleName) =>
  * ③b parity 摘除：autoArchiveCourtDocument / getCourtDocumentGroups / getCourtDocumentsByCaseNumber /
  * searchCourtDocumentsByCaseNumber / updateCourtDocumentCaseNumber 五通道随 main.js handler
  * 一并删除（无 types 成员、渲染层零消费者），移出（19→14）。
+ * ④a（T13 通信组，K 裁决）：getSmsGroups / getSmsGroupsCount / getSmsByNumber / searchSms /
+ * pinSmsNumber / unpinSmsNumber 六桥按任务书 §4.2 补 types.d.ts 声明（标 @deprecated，
+ * ④b SmsPage 仍消费、通道保留薄转发地位），移出（14→8）。
+ * ④a parity：'getCourtDocCountsBySms' 死同名 handler 随 main.js 删除（通道不存在即不入本清单）。
  */
 const UNBOUND_LEGACY_CHANNELS: readonly string[] = [
   'getNtpTime',
-  'getSmsByNumber', 'getSmsGroups', 'getSmsGroupsCount',
-  'isMonitoring', 'pinSmsNumber',
+  'isMonitoring',
   'pushAllHearingsToWecom', 'pushCourtHearingToWecom',
-  'searchSms', 'testLocalNotification',
-  'testPush', 'testTelegram', 'testWecomWebhook', 'unpinSmsNumber',
+  'testLocalNotification',
+  'testPush', 'testTelegram', 'testWecomWebhook',
 ];
 
 describe('T12-B · LEGACY_WHITELIST ↔ main.js 旧通道 ↔ types.d.ts @deprecated', () => {
@@ -201,7 +204,8 @@ describe('T12-A · legacy-ipc-channel 规则', () => {
 
   it('合成命中白名单的旧名（字符串与模板字面量两形态）→ 放行', () => {
     expect(onlyRule(
-      lintCode(`ipcMain.handle('getCalls', async () => 1);\nipcMain.handle(\`getSms\`, async () => 1);`, { [R]: 'error' }), R,
+      // ④a 终裁（D-1）：样本原用 `getSms`（白名单已随通道删除摘除），换存活旧名 getSmsGroups
+      lintCode(`ipcMain.handle('getCalls', async () => 1);\nipcMain.handle(\`getSmsGroups\`, async () => 1);`, { [R]: 'error' }), R,
     ).length).toBe(0);
   });
 

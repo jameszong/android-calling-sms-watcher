@@ -43,8 +43,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Data queries
   getCalls: (limit, offset) => ipcRenderer.invoke('getCalls', limit, offset),
   getCallsCount: () => ipcRenderer.invoke('getCallsCount'),
-  getSms: (limit, offset) => ipcRenderer.invoke('getSms', limit, offset),
-  getSmsCount: () => ipcRenderer.invoke('getSmsCount'),
   getSmsGroups: (limit, offset) => ipcRenderer.invoke('getSmsGroups', limit, offset),
   getSmsGroupsCount: () => ipcRenderer.invoke('getSmsGroupsCount'),
   getSmsByNumber: (number, limit) => ipcRenderer.invoke('getSmsByNumber', number, limit),
@@ -54,6 +52,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getMms: (limit, offset) => ipcRenderer.invoke('getMms', limit, offset),
   getMmsCount: () => ipcRenderer.invoke('getMmsCount'),
   getMmsAttachments: (mmsId) => ipcRenderer.invoke('getMmsAttachments', mmsId),
+  // T13 ④a 通信域统一读（任务书 §4.1）：入参一律对象形态
+  // { limit?=200, offset?=0, number?, q? }，返回信封 { rows, total }（非法分页回 { error }）。
+  smsQuery: (input) => ipcRenderer.invoke('sms:query', input),
+  callQuery: (input) => ipcRenderer.invoke('call:query', input),
+  mmsQuery: (input) => ipcRenderer.invoke('mms:query', input),
+  mmsAttachments: (input) => ipcRenderer.invoke('mms:attachments', input),
   getSettings: () => ipcRenderer.invoke('getSettings'),
   getRules: () => ipcRenderer.invoke('getRules'),
 
@@ -230,6 +234,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   caseTimelineV2: (input) => ipcRenderer.invoke('case:timelineV2', input),
   caseComms: (input) => ipcRenderer.invoke('case:comms', input),
   caseHearings: (input) => ipcRenderer.invoke('case:hearings', input),
+  // ④a 号码身份批量反查（通信组身份卡）：input { numbers: string[] } → { rows } | { error }
+  caseNumberIdentity: (input) => ipcRenderer.invoke('case:numberIdentity', input),
   partySave: (input) => ipcRenderer.invoke('party:save', input),
   partyList: (opts) => ipcRenderer.invoke('party:list', opts),
   partyVerify: (input) => ipcRenderer.invoke('party:verify', input),
