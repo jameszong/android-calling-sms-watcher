@@ -186,6 +186,62 @@
               </div>
             </template>
           </el-card>
+
+          <!-- 本案下一步卡（切片②b）：与工作台「待办与下一步」同一口径两份投影——
+               数据取 stores/workbench 的 todo 流，过滤走 workbenchDisplay.todosForCase/suggestionsForCase
+               （唯一实现两处共用，不重写一遍）；标题/理由文案随行自带（todoRules 模板），组件零自造。 -->
+          <el-card shadow="never" class="next-card">
+            <template #header>
+              <b>本案下一步</b>
+              <span class="mini muted">（{{ caseTodos.length + caseSugs.length }}）</span>
+              <div class="spacer"></div>
+              <el-button size="small" link type="primary" @click="showNextTodo = true">＋ 新建待办</el-button>
+            </template>
+            <div v-if="wb.todoError" class="mini" style="color:#f56c6c;">
+              待办读取失败：{{ wb.todoError }}
+              <el-button size="small" link type="primary" @click="wb.loadTodos()">重试</el-button>
+            </div>
+            <div v-else-if="!wb.todoLoaded" class="mini muted">加载中…</div>
+            <div v-else-if="caseTodos.length + caseSugs.length === 0" class="mini muted">本案暂无待办与建议</div>
+            <template v-else>
+              <div v-for="t in caseTodos" :key="t.todoKey" class="nx-row">
+                <div class="nx-main">
+                  <div class="nx-title">
+                    {{ t.title }}
+                    <el-tag v-if="t.source === 'manual'" size="small" type="info" effect="plain">手动</el-tag>
+                    <!-- 防御性分支（②b 收口注记 Tom P2-4）：todo:list 只回 status='open' 行，
+                         该徽标与「回到待办」按钮目前不可达；契约若变可直接显示 -->
+                    <el-tag v-if="t.status === 'deferred'" size="small" type="warning" effect="plain">已延后</el-tag>
+                  </div>
+                  <div class="mini muted">
+                    <span v-if="t.dueAt" style="color:#e6a23c;">期限 {{ t.dueAt.slice(0, 16) }}</span>
+                    <span v-if="t.detail"> {{ t.detail }}</span>
+                  </div>
+                </div>
+                <div class="nx-acts">
+                  <el-button v-if="t.source === 'manual' && t.status === 'open'" size="small" type="success" link @click="nextComplete(t)">{{ ACT.complete }}</el-button>
+                  <el-button v-if="t.status === 'deferred'" size="small" link @click="nextRestore(t)">{{ ACT.undo }}</el-button>
+                  <el-button v-if="t.status === 'open'" size="small" link @click="nextDefer(t)">{{ ACT.defer }}</el-button>
+                  <el-button v-if="t.status === 'open'" size="small" link type="info" @click="nextDismiss(t)">{{ ACT.dismiss }}</el-button>
+                  <el-button v-if="t.source === 'manual'" size="small" link type="danger" @click="nextDelete(t)">{{ ACT.delete }}</el-button>
+                </div>
+              </div>
+              <div v-for="s in caseSugs" :key="'s' + s.id" class="nx-row">
+                <div class="nx-main">
+                  <div class="nx-title">
+                    <el-tag size="small" type="warning" effect="plain">建议</el-tag>
+                    <el-tag size="small" effect="plain">{{ suggestionSubjectLabel(s.subjectKind) }}</el-tag>
+                    {{ s.subjectTitle || '（无标题）' }}
+                  </div>
+                  <div class="mini muted">{{ s.reasons[0] || '' }}</div>
+                </div>
+                <div class="nx-acts">
+                  <el-button size="small" type="primary" link @click="nextAccept(s)">{{ nextNeedsPick(s) ? ACT.pickCase : ACT.accept }}</el-button>
+                  <el-button size="small" link type="info" @click="nextDismissSug(s)">{{ ACT.dismiss }}</el-button>
+                </div>
+              </div>
+            </template>
+          </el-card>
         </div>
 
         <!-- ==================== 右列：四标签 ==================== -->
@@ -519,6 +575,14 @@
       :membership="partyDlg.membership"
     />
     <PartyLibraryDialog v-model="libraryVisible" />
+
+    <!-- 本案下一步：新建 / 采纳对话框（与工作台共用组件，两份投影一套实现） -->
+    <WorkbenchTodoDialog
+      v-model="showNextTodo"
+      :preset-case-id="store.currentCaseId"
+      :preset-case-title="ws?.case.title ?? null"
+    />
+    <WorkbenchAcceptDialog v-model="nextAcceptVisible" :suggestion-id="nextAcceptId" />
   </div>
 </template>
 
@@ -551,9 +615,80 @@ import {
 import CasePartyDialog from './CasePartyDialog.vue';
 import PartyLibraryDialog from './PartyLibraryDialog.vue';
 import ArchiveDialog from './ArchiveDialog.vue';
+import WorkbenchTodoDialog from './WorkbenchTodoDialog.vue';
+import WorkbenchAcceptDialog from './WorkbenchAcceptDialog.vue';
+import { useWorkbenchStore } from '../stores/workbench';
+import {
+  ACT,
+  isMultiCandidate,
+  suggestionSubjectLabel,
+  suggestionsForCase,
+  todosForCase,
+} from './workbenchDisplay';
 
 const store = useCasesStore();
 const recStore = useCallRecordingsStore();
+const wb = useWorkbenchStore();
+
+/* ==================== 本案下一步（切片②b：与工作台同口径两份投影，过滤/文案零重写） ==================== */
+
+const caseTodos = computed(() => (store.currentCaseId != null ? todosForCase(wb.todos, store.currentCaseId) : []));
+const caseSugs = computed(() => (store.currentCaseId != null ? suggestionsForCase(wb.suggestions, store.currentCaseId) : []));
+
+/** watch 源=原始值 currentCaseId；todo 流仅在未加载过时补拉（工作台可见时已拉则复用，无轮询） */
+watch(
+  () => store.currentCaseId,
+  (id) => {
+    if (id != null) void wb.ensureTodos();
+  },
+  { immediate: true },
+);
+
+const showNextTodo = ref(false);
+const nextAcceptVisible = ref(false);
+const nextAcceptId = ref(0);
+
+function nextGuard(res: { ok: boolean; error?: string }): void {
+  if (!res.ok) ElMessage.error(res.error || '操作失败');
+}
+function nextNeedsPick(s: SuggestionRow): boolean {
+  return s.subjectKind === 'court_document' ? isMultiCandidate(s) : s.suggestedCourtId == null;
+}
+async function nextAccept(s: SuggestionRow): Promise<void> {
+  if (nextNeedsPick(s)) {
+    nextAcceptId.value = s.id;
+    nextAcceptVisible.value = true;
+    return;
+  }
+  nextGuard(await wb.acceptSuggestion(s.id));
+}
+async function nextDismissSug(s: SuggestionRow): Promise<void> {
+  nextGuard(await wb.dismissSuggestion(s.id));
+}
+async function nextComplete(t: TodoRow): Promise<void> {
+  nextGuard(await wb.setTodoStatus(t.todoKey, 'done'));
+}
+async function nextDefer(t: TodoRow): Promise<void> {
+  nextGuard(await wb.setTodoStatus(t.todoKey, 'deferred'));
+}
+async function nextRestore(t: TodoRow): Promise<void> {
+  nextGuard(await wb.setTodoStatus(t.todoKey, 'open'));
+}
+async function nextDismiss(t: TodoRow): Promise<void> {
+  nextGuard(await wb.setTodoStatus(t.todoKey, 'dismissed'));
+}
+async function nextDelete(t: TodoRow): Promise<void> {
+  try {
+    await ElMessageBox.confirm(`删除待办「${t.title}」？`, '删除手动待办', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    });
+  } catch {
+    return;
+  }
+  nextGuard(await wb.deleteManual(t.todoKey));
+}
 
 /* ==================== 派生读态 ==================== */
 
@@ -1164,6 +1299,37 @@ function onTabChange(t: string | number): void {
   gap: 8px;
   padding: 3px 0;
   font-size: 13px;
+}
+/* 本案下一步卡（②b） */
+.next-card :deep(.el-card__header) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.nx-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px dashed #f0f0f0;
+}
+.nx-row:last-child {
+  border-bottom: none;
+}
+.nx-main {
+  min-width: 0;
+  flex: 1;
+}
+.nx-title {
+  font-size: 13px;
+  color: #303133;
+}
+.nx-acts {
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
 }
 .cl-name {
   flex: 1;

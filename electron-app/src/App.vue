@@ -48,166 +48,16 @@
     <!-- Main Content -->
     <el-main class="app-main">
 
-      <!-- ===== 首页仪表盘 ===== -->
+      <!-- ===== 首页工作台（切片②b：整屏替换旧仪表盘；导航意图上抛，切页仍归 activeTab）
+           ②b 收口修复（Tom P0-1）：与其它页同款 v-show 包裹——visible prop 只驱动取数
+           watch、不控渲染，缺包裹时整屏常驻叠加在所有 tab 之上。 -->
       <div v-show="activeTab === 'dashboard'">
-        <div class="page-header">
-          <h2>仪表盘</h2>
-          <span style="color:#909399;font-size:13px;">{{ todayStr }}</span>
-        </div>
-
-        <!-- 统计卡片 -->
-        <div class="dash-stats">
-          <el-card class="dash-stat" shadow="hover" body-style="padding:16px;" @click="activeTab = 'calls'">
-            <div class="dash-stat-icon" style="background:#ecf5ff;color:#409eff;">📞</div>
-            <div class="dash-stat-body">
-              <div class="dash-stat-value">{{ dash.calls }}</div>
-              <div class="dash-stat-label">通话记录</div>
-            </div>
-          </el-card>
-          <el-card class="dash-stat" shadow="hover" body-style="padding:16px;" @click="activeTab = 'sms'">
-            <div class="dash-stat-icon" style="background:#f0f9eb;color:#67c23a;">💬</div>
-            <div class="dash-stat-body">
-              <div class="dash-stat-value">{{ dash.sms }}</div>
-              <div class="dash-stat-label">短信记录</div>
-            </div>
-          </el-card>
-          <el-card class="dash-stat" shadow="hover" body-style="padding:16px;" @click="activeTab = 'mms'">
-            <div class="dash-stat-icon" style="background:#fdf6ec;color:#e6a23c;">📷</div>
-            <div class="dash-stat-body">
-              <div class="dash-stat-value">{{ dash.mms }}</div>
-              <div class="dash-stat-label">彩信记录</div>
-            </div>
-          </el-card>
-          <el-card class="dash-stat" shadow="hover" body-style="padding:16px;" @click="activeTab = 'court-docs'">
-            <div class="dash-stat-icon" style="background:#f4f4f5;color:#909399;">⚖️</div>
-            <div class="dash-stat-body">
-              <div class="dash-stat-value">{{ dash.docs }}</div>
-              <div class="dash-stat-label">法院文书</div>
-            </div>
-          </el-card>
-          <el-card class="dash-stat" shadow="hover" body-style="padding:16px;" @click="activeTab = 'court-calendar'">
-            <div class="dash-stat-icon" style="background:#fef0f0;color:#f56c6c;">📅</div>
-            <div class="dash-stat-body">
-              <div class="dash-stat-value">{{ dash.hearings }}</div>
-              <div class="dash-stat-label">开庭安排</div>
-            </div>
-          </el-card>
-        </div>
-
-        <!-- 通话录音待处理卡（数据与动作全在组件/store 内，此处只挂载与跳转） -->
-        <CallRecordingHomeCard
+        <WorkbenchPage
           :visible="activeTab === 'dashboard'"
-          @navigate="activeTab = 'call-recordings'"
-          @settings="activeTab = 'call-audio-settings'"
+          :now-epoch-ms="nowEpochMs"
+          :clock-source="ntpSource"
+          @navigate="onWbNavigate"
         />
-
-        <!-- 主内容区 -->
-        <div style="display:flex;gap:16px;margin-top:16px;align-items:flex-start;">
-          <div style="flex:1.4;min-width:0;">
-            <el-card shadow="never">
-              <template #header>
-                <div class="dash-card-header">
-                  <span>近期开庭</span>
-                  <el-button size="small" link type="primary" @click="activeTab = 'court-calendar'">查看全部 →</el-button>
-                </div>
-              </template>
-              <div v-if="dash.upcomingHearings.length === 0" style="color:#909399;text-align:center;padding:24px 0;">
-                近期暂无开庭安排
-              </div>
-              <div v-for="h in dash.upcomingHearings" :key="h.id" class="dash-hearing-item">
-                <div class="dash-hearing-date">
-                  <div class="dash-hearing-month">{{ hearingMonthDay(h.hearing_time) }}</div>
-                  <div class="dash-hearing-week">{{ hearingWeekday(h.hearing_time) }}</div>
-                </div>
-                <div class="dash-hearing-main">
-                  <div class="dash-hearing-title">{{ h.court_name }} · {{ h.case_number }}</div>
-                  <div class="dash-hearing-sub">📍 {{ h.hearing_location || '地点待定' }} · {{ hearingClock(h.hearing_time) }}</div>
-                </div>
-                <el-tag size="small" :type="hearingDaysUntil(h.hearing_time) <= 1 ? 'danger' : 'warning'">
-                  {{ hearingDaysLabel(h.hearing_time) }}
-                </el-tag>
-              </div>
-            </el-card>
-
-            <el-card shadow="never" style="margin-top:16px;">
-              <template #header>
-                <div class="dash-card-header">
-                  <span>最近下载的法院文书</span>
-                  <el-button size="small" link type="primary" @click="activeTab = 'court-docs'">查看全部 →</el-button>
-                </div>
-              </template>
-              <div v-if="dash.recentDocs.length === 0" style="color:#909399;text-align:center;padding:24px 0;">
-                暂无下载记录
-              </div>
-              <div v-for="d in dash.recentDocs" :key="d.id" class="dash-doc-item">
-                <div class="dash-doc-icon">📄</div>
-                <div class="dash-doc-main">
-                  <div class="dash-doc-name">{{ d.document_name }}</div>
-                  <div class="dash-doc-sub">{{ d.case_number || '未识别案号' }} · {{ (d.file_size / 1024).toFixed(1) }} KB · {{ formatTime(d.download_time) }}</div>
-                </div>
-                <el-button size="small" @click="openCourtDocFile(d)">打开</el-button>
-              </div>
-            </el-card>
-          </div>
-
-          <div style="flex:1;min-width:0;">
-            <el-card shadow="never">
-              <template #header><span>设备状态</span></template>
-              <!-- T4：仪表盘按物理设备折叠（一台一行），与设置页 DeviceListPanel 同一 store/口径 -->
-              <!-- 与 DeviceListPanel 同口径：首拉/刷新 loading 中不闪“未连接任何设备”，给识别中文案 -->
-              <div v-if="physicalDevices.loading" style="color:#909399;text-align:center;padding:24px 0;">
-                识别中…
-              </div>
-              <div v-else-if="physicalDevices.devices.length === 0 && physicalDevices.pending.length === 0" style="color:#909399;text-align:center;padding:24px 0;">
-                未连接任何设备
-              </div>
-              <div v-for="row in physicalDevices.devices" :key="row.canonicalId" class="dash-device-item">
-                <el-tag size="small" :type="row.online ? 'success' : 'danger'">{{ row.online ? '已连接' : '离线' }}</el-tag>
-                <div class="dash-device-main">
-                  <div class="dash-device-name">
-                    {{ row.displayName || shortCanonicalLabel(row.canonicalId) }}
-                    <el-tag
-                      v-if="confidenceLabel(row.confidence)"
-                      size="small"
-                      class="dash-device-confidence"
-                      :type="confidenceTagType(row.confidence)"
-                    >{{ confidenceLabel(row.confidence) }}</el-tag>
-                  </div>
-                  <div class="dash-device-sub">{{ physicalChannelSummary(row) }} · {{ monitoredLabel(isPhysicalMonitored(row)) }}</div>
-                </div>
-                <el-switch
-                  :model-value="isPhysicalMonitored(row)"
-                  @change="(v) => togglePhysicalMonitoring(row, v)"
-                  size="small"
-                  :disabled="!row.online"
-                />
-                <el-button size="small" link type="primary" @click="activeTab = 'devices'">管理</el-button>
-              </div>
-              <!-- 待授权/识别中/身份冲突：仪表盘只显示一行灰态，细节到设备管理页看 -->
-              <div
-                v-if="physicalDevices.pending.length > 0"
-                class="dash-device-item dash-device-pending"
-              >
-                <el-tag size="small" type="warning">{{ pendingReasonShortLabel(physicalDevices.pending[0].reason) }}</el-tag>
-                <div class="dash-device-main">
-                  <div class="dash-device-name">待处理设备（{{ physicalDevices.pending.length }}）</div>
-                  <div class="dash-device-sub">{{ transportKindLabel(physicalDevices.pending[0].kind) }}</div>
-                </div>
-                <el-button size="small" link type="primary" @click="activeTab = 'devices'">管理</el-button>
-              </div>
-            </el-card>
-
-            <el-card shadow="never" style="margin-top:16px;">
-              <template #header><span>快捷操作</span></template>
-              <div style="display:flex;flex-wrap:wrap;gap:8px;">
-                <el-button size="small" @click="activeTab = 'devices'">📱 设备管理</el-button>
-                <el-button size="small" @click="activeTab = 'batch-download'">📥 批量下载</el-button>
-                <el-button size="small" type="primary" @click="openAddHearing">📅 新建开庭</el-button>
-                <el-button size="small" type="warning" @click="pushAllHearings" :loading="pushingAll">🔄 同步开庭到企业微信</el-button>
-              </div>
-            </el-card>
-          </div>
-        </div>
       </div>
 
       <!-- ===== 设备管理 ===== -->
@@ -1406,34 +1256,31 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import DeviceListPanel from './components/DeviceListPanel.vue'
 import CasesPage from './components/CasesPage.vue'
 import CallRecordingsPage from './components/CallRecordingsPage.vue'
-import CallRecordingHomeCard from './components/CallRecordingHomeCard.vue'
 import CallRecordingSettings from './components/CallRecordingSettings.vue'
 import CourtLibrary from './components/CourtLibrary.vue'
+import WorkbenchPage from './components/WorkbenchPage.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
 import { useCasesStore } from './stores/cases'
 import { useDevicesStore } from './stores/devices'
+import { useHearingsStore } from './stores/hearings'
+import { useWorkbenchStore } from './stores/workbench'
 import { useSettingsFormsStore } from './stores/settingsForms'
-import {
-  confidenceLabel,
-  confidenceTagType,
-  monitoredLabel,
-  pendingReasonShortLabel,
-  physicalChannelSummary,
-  shortCanonicalLabel,
-  transportKindLabel,
-} from './deviceIdentity/display'
+import { cstDateKey } from './components/workbenchDisplay'
 
 // --- State ---
 const activeTab = ref('dashboard')
 const callRecordings = useCallRecordingsStore()
 const casesStore = useCasesStore()
-// T4 物理设备折叠视图（仪表盘 + DeviceListPanel 共享 store 与同一份事件订阅）
+// T4 物理设备折叠视图（DeviceListPanel 共享 store 与同一份事件订阅；②b 起首页设备卡归 WorkbenchPage）
 const physicalDevices = useDevicesStore()
+// ②b：court_hearings 全局读写唯一面（日历页与本文件的一切开庭取数经此 store）
+const hearingsStore = useHearingsStore()
+const workbenchStore = useWorkbenchStore()
 const devices = ref({})
 const deviceNames = ref({})
 const phoneNumber = ref('')
@@ -1490,21 +1337,8 @@ const courtRepairing = ref(false)
 const courtRepairResult = ref(null)
 const showRepairDetail = ref(false)
 
-// Dashboard (仪表盘) state
-const dash = reactive({
-  calls: 0,
-  sms: 0,
-  mms: 0,
-  docs: 0,
-  hearings: 0,
-  upcomingHearings: [],
-  recentDocs: [],
-})
-
-// Court hearing (开庭日历) state
+// Court hearing (开庭日历) state —— 行数据本体在 stores/hearings（②b 单读面），这里只留 UI 态
 const calendarDate = ref(new Date())
-const hearings = ref([])
-const hearingDates = ref(new Set())
 const showHearingDialog = ref(false)
 const editingHearingId = ref(null)
 const hearingFilter = ref('upcoming')
@@ -1687,7 +1521,8 @@ async function startIosImport() {
       iosProgressPct.value = 100
       iosProgressText.value = '导入完成'
       loadIosDevices()
-      loadDashboard()
+      // iPhone 备份导入会走法院文书后处理管线（可能新增文书/开庭/派生待办）→ 整体刷新工作台一次
+      void workbenchStore.refreshAll(nowEpochMs.value)
     } else {
       iosReport.value = { errors: [res.error || '导入失败'], calls: { inserted: 0, skipped: 0 }, sms: { inserted: 0, skipped: 0 }, mms: { inserted: 0, skipped: 0, attachments: 0 } }
       iosProgressText.value = '导入失败'
@@ -1774,41 +1609,10 @@ const ntpSource = ref('local')
 let clockTimer = null
 let ntpRefreshTimer = null
 
-// 将 epoch 毫秒按东八区（Asia/Shanghai）格式化为 年月日 星期 时分秒
-const formatCstDateTime = (epochMs) => {
-  const parts = new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-    weekday: 'long',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).formatToParts(new Date(epochMs))
-  const map = {}
-  for (const p of parts) map[p.type] = p.value
-  return `${map.year}年${map.month}月${map.day}日 ${map.weekday} ${map.hour}:${map.minute}:${map.second}`
-}
-
-const todayStr = computed(() => formatCstDateTime(nowEpochMs.value))
-
 // Use the same (NTP-synchronised) East-8 date for all day-based calculations.
 // Keeping the date as YYYY-MM-DD also avoids browser timezone/DST differences
 // when hearing_time is stored as a local date-time string.
-const cstDateKey = (epochMs) => {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(new Date(epochMs))
-  const map = {}
-  for (const p of parts) map[p.type] = p.value
-  return `${map.year}-${map.month}-${map.day}`
-}
-
+// （cstDateKey/formatCstDateTime 已平移至 components/workbenchDisplay —— 单一出处，这里 import 转发）
 const todayDateKey = computed(() => cstDateKey(nowEpochMs.value))
 
 const syncNtpTime = async () => {
@@ -1836,34 +1640,62 @@ const settingsOpen = computed(() => {
   return settingsChildren.includes(activeTab.value) ? ['settings-group'] : []
 })
 
-// Filtered hearings based on current filter
+// Filtered hearings based on current filter（行集来自 stores/hearings 单读面）
 const filteredHearings = computed(() => {
+  const rows = hearingsStore.rows
   if (hearingFilter.value === 'upcoming') {
-    // Include today and all future dates (compare date-only strings, local time)
-    const today = formatTodayStr()
-    return hearings.value.filter(h => h.hearing_time >= today)
+    // Include today and all future dates (compare date-only strings, East-8 clock)
+    const today = todayDateKey.value
+    return rows.filter(h => h.hearing_time >= today)
   }
   if (hearingFilter.value === 'date' && selectedDate.value) {
     // selectedDate.value is already "YYYY-MM-DD" string from calendar data.day
     const dateStr = selectedDate.value
-    return hearings.value.filter(h => h.hearing_time.startsWith(dateStr))
+    return rows.filter(h => h.hearing_time.startsWith(dateStr))
   }
-  return hearings.value
+  return rows
 })
+
+// 日历红点日期集（同一行集派生；refresh 换数组引用即触发重算）
+const hearingDates = computed(() => new Set(hearingsStore.rows.map(h => (h.hearing_time || '').substring(0, 10))))
+
+// court-docs 页装载（菜单导航 / 工作台统计卡导航共用——②b 收口修复 Tom P2-6：
+// 旧为两处各抄两行，含一处新增 electronAPI 直调）
+const openCourtDocsTab = () => {
+  loadCourtDocGroups()
+  window.electronAPI.getAllCaseNumbers(1000).then(v => { allCaseNumbers.value = v || [] }).catch(() => {})
+}
 
 // --- Helpers ---
 const onMenuSelect = (index) => {
   activeTab.value = index
   if (index === 'dashboard') {
-    // Refresh the dashboard when it becomes visible instead of keeping the
-    // snapshot from the previous visit.
-    loadHearings()
-    loadDashboard()
+    // 工作台可见性刷新由 WorkbenchPage 自己的 watch(visible) 承担（无轮询；todo:list 带幂等写副作用）
+  } else if (index === 'court-calendar') {
+    // 进日历即重读单读面 store（覆盖其它页新增/删除开庭后的过期快照）
+    void hearingsStore.refresh()
   } else if (index === 'court-docs') {
     // Refresh the grouping + assign-dropdown when the page becomes visible
     // (covers manual uploads done from other pages / devices).
-    loadCourtDocGroups()
-    window.electronAPI.getAllCaseNumbers(1000).then(v => { allCaseNumbers.value = v || [] }).catch(() => {})
+    openCourtDocsTab()
+  }
+}
+
+// 工作台统计卡/待办行/新到材料的点击导航（目的地口径唯一出处=workbenchDisplay.todoNavTarget；
+// App 只做 activeTab 切换与既有页面装载器的复用）
+const onWbNavigate = (nav) => {
+  activeTab.value = nav.tab === 'cases' ? 'cases' : nav.tab
+  if (nav.tab === 'cases') {
+    if (nav.openCaseId != null) {
+      void casesStore.openWorkspace(nav.openCaseId)
+    } else {
+      casesStore.statusFilter = 'active'
+      void casesStore.loadList()
+    }
+  } else if (nav.tab === 'call-recordings' && nav.preset === 'pending') {
+    void callRecordings.showPending()
+  } else if (nav.tab === 'court-docs') {
+    openCourtDocsTab()
   }
 }
 
@@ -1918,23 +1750,9 @@ const getPhoneNumber = async (serial) => {
   } catch (e) { console.error(e) }
 }
 
-// --- T4 物理设备视图辅助（口径函数全在 deviceIdentity/display.ts，这里不写文案判定）---
-const isPhysicalMonitored = (row) => {
-  // T5b2：监控灯按物理设备记账（保活态 active 为 null 也保持亮）
-  return physicalDevices.monitoredPhysical.has(row.canonicalId)
-}
-
-// 监控开关：与 DeviceListPanel.toggleMonitor 同一语义（canonical id 启停，监控态由 store 回读）
-const togglePhysicalMonitoring = async (row, enabled) => {
-  if (enabled) {
-    const r = await physicalDevices.startMonitoring(row.canonicalId)
-    if (!r.ok) { ElMessage.error(r.error || '启动监控失败'); return }
-  } else {
-    // T5b2：保活态 activeTransportSerial 为 null 也必须能停（按 canonicalId 停）
-    await physicalDevices.stopMonitoring(row.canonicalId)
-  }
-}
-
+// 切片②b：旧首页设备卡的 isPhysicalMonitored / togglePhysicalMonitoring 已对等删除
+// （零引用取证：grep 仅命中定义行；采集状态卡用 WorkbenchPage 自己的 store 行投影，
+//   监控开关语义唯一出处仍是 DeviceListPanel.toggleMonitor）
 const toggleMonitoring = async (serial) => {
   try {
     if (monitoredDevices.has(serial)) {
@@ -2181,15 +1999,8 @@ const removeRule = async (id) => {
 }
 
 // --- Court Hearings (开庭日历) ---
-const formatTodayStr = () => todayDateKey.value
-
-const formatDateStr = (d) => {
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
-}
-
+// （切片②b：首页专用「今天/几月几日/星期/钟点/倒计时」文案助手已对等删除，
+//   唯一口径出处 = src/components/workbenchDisplay.ts；这里只留日历页仍在用的）
 const formatHearingTime = (t) => {
   if (!t) return '-'
   try {
@@ -2198,110 +2009,28 @@ const formatHearingTime = (t) => {
   } catch { return t }
 }
 
-const hearingMonthDay = (t) => {
-  if (!t) return '-'
-  try {
-    const d = new Date(t)
-    return `${d.getMonth() + 1}月${d.getDate()}日`
-  } catch { return '-' }
-}
-
-const hearingWeekday = (t) => {
-  if (!t) return ''
-  try {
-    return new Date(t).toLocaleDateString('zh-CN', { weekday: 'short' })
-  } catch { return '' }
-}
-
-const hearingClock = (t) => {
-  if (!t) return ''
-  try {
-    return new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-  } catch { return '' }
-}
-
-const hearingDateKey = (t) => {
-  if (!t) return ''
-  const match = String(t).match(/^(\d{4}-\d{2}-\d{2})/)
-  return match ? match[1] : ''
-}
-
-const hearingDaysUntil = (t) => {
-  const targetKey = hearingDateKey(t)
-  if (!targetKey) return 999
-
-  // Access the computed clock date so Vue re-evaluates this value when the
-  // date changes while the dashboard remains open.
-  const todayKey = todayDateKey.value
-  const target = Date.parse(`${targetKey}T00:00:00Z`)
-  const today = Date.parse(`${todayKey}T00:00:00Z`)
-  if (!Number.isFinite(target) || !Number.isFinite(today)) return 999
-  return Math.round((target - today) / 86400000)
-}
-
-const hearingDaysLabel = (t) => {
-  const days = hearingDaysUntil(t)
-  if (days < 0) return '已过期'
-  if (days === 0) return '今天'
-  if (days === 1) return '明天'
-  return `${days} 天后`
-}
-
-const loadDashboard = async () => {
-  try {
-    const [calls, sms, mms, docs, hearings, upcoming, recent] = await Promise.all([
-      window.electronAPI.getCallsCount(),
-      window.electronAPI.getSmsCount(),
-      window.electronAPI.getMmsCount(),
-      window.electronAPI.getCourtDocumentsCount(),
-      window.electronAPI.getCourtHearingsCount(),
-      window.electronAPI.getUpcomingHearings(6),
-      window.electronAPI.getCourtDocuments(5),
-    ])
-    dash.calls = calls
-    dash.sms = sms
-    dash.mms = mms
-    dash.docs = docs
-    dash.hearings = hearings
-    dash.upcomingHearings = upcoming || []
-    dash.recentDocs = recent || []
-  } catch (e) { console.error(e) }
-}
-
-const loadHearings = async () => {
-  try {
-    const [list, upcoming, total] = await Promise.all([
-      window.electronAPI.getCourtHearings(200, 0),
-      window.electronAPI.getUpcomingHearings(6),
-      window.electronAPI.getCourtHearingsCount(),
-    ])
-    hearings.value = list || []
-
-    // Keep the dashboard's hearing section backed by the same fresh calendar
-    // query. This is important after editing/deleting a hearing on the
-    // calendar page, and when returning from the tray.
-    dash.hearings = total
-    dash.upcomingHearings = upcoming || []
-
-    await loadHearingSubpoenas()
-    // Build set of dates that have hearings for calendar indicators
-    const dates = new Set()
-    hearings.value.forEach(h => {
-      if (h.hearing_time) dates.add(h.hearing_time.substring(0, 10))
-    })
-    hearingDates.value = dates
-  } catch (e) { console.error(e) }
-}
-
+// 切片②b：loadDashboard / loadHearings 双写已删——统计与「即将开庭」由 stores/workbench +
+// stores/hearings（单读面）承载；日历角标 hearingDates 改为 store.rows 派生 computed。
+// 传票附件缓存（getSubpoenaDocumentsByCaseNumber 是文书读，不属 hearing 全局面，留在 App）：
+// ②b 收口修复（Tom P1-1）——旧 loadHearings() 内部与行集刷新成对调用本函数；store 拆分后
+// 配对丢失（全新启动→日历传票区空白，直到下一次文书事件）。改单触发点：watch 行集身份串
+// （id+case_number；含 case_number 以覆盖「同 id 换案号」的更新）。refresh 与写路径的自动
+// 重读都经 store 换 rows ⇒ 此处一处承接全部刷新点，不再逐点手工配对。
+// watch 源返回拼接串（原始值按值比较），不返回新建数组/对象。
 const loadHearingSubpoenas = async () => {
   try {
-    const caseNumbers = [...new Set(hearings.value.map(h => h.case_number).filter(Boolean))]
+    const caseNumbers = [...new Set(hearingsStore.rows.map(h => h.case_number).filter(Boolean))]
     await Promise.all(caseNumbers.map(async (cn) => {
       const docs = await window.electronAPI.getSubpoenaDocumentsByCaseNumber(cn, 20)
       hearingSubpoenas[cn] = docs || []
     }))
   } catch (e) { console.error(e) }
 }
+
+watch(
+  () => hearingsStore.rows.map((h) => `${h.id}:${h.case_number ?? ''}`).join(','),
+  () => { void loadHearingSubpoenas() },
+)
 
 const hearingSubpoenaDocs = (h) => {
   return (h && h.case_number && hearingSubpoenas[h.case_number]) || []
@@ -2321,7 +2050,7 @@ const pickSubpoenaPdf = async () => {
 
 const onCalendarMonthChange = () => {
   // Calendar month changed - reload hearings for new month if needed
-  loadHearings()
+  void hearingsStore.refresh()
 }
 
 const onCalendarDateClick = (data) => {
@@ -2396,15 +2125,16 @@ const doAiExtractAndFill = async (pdfPath) => {
   aiExtracting.value = true
 
   try {
-    const result = await window.electronAPI.extractHearingFromPdf(pdfPath)
+    // 切片②b：extract/add 走 stores/hearings 单读面（add 成功即自动 refresh，不再手动 loadHearings）
+    const result = await hearingsStore.extractHearingFromPdf(pdfPath)
 
-    if (result.success && result.data) {
+    if (result.ok && result.data) {
       const data = result.data
       data.hearing_time = normalizeHearingTime(data.hearing_time)
 
       if (hasAllHearingFields(data)) {
         // All fields present → auto-save, skip dialog
-        const result = await window.electronAPI.addCourtHearing({
+        const saved = await hearingsStore.addHearing({
           court_name: data.court_name,
           case_number: data.case_number,
           hearing_time: data.hearing_time,
@@ -2414,15 +2144,18 @@ const doAiExtractAndFill = async (pdfPath) => {
           source_sms_id: null,
           source_pdf_path: pdfPath,
         })
-        ElMessage.success(`已自动创建开庭: ${data.court_name} — ${data.hearing_time}`)
-        // 推送到企业微信智能表格
-        const pushRes = await pushSingleHearing(data)
-        if (pushRes.success) {
-          ElMessage.success('已同步到企业微信')
+        if (!saved.ok) {
+          ElMessage.error('自动保存开庭失败：' + (saved.error || '未知错误'))
         } else {
-          ElMessage.warning('推送企业微信失败：' + (pushRes.message || '未知错误'))
+          ElMessage.success(`已自动创建开庭: ${data.court_name} — ${data.hearing_time}`)
+          // 推送到企业微信智能表格
+          const pushRes = await pushSingleHearing(data)
+          if (pushRes.success) {
+            ElMessage.success('已同步到企业微信')
+          } else {
+            ElMessage.warning('推送企业微信失败：' + (pushRes.message || '未知错误'))
+          }
         }
-        loadHearings()
       } else {
         // Missing fields → open dialog for manual completion
         resetHearingForm()
@@ -2477,39 +2210,37 @@ const submitHearing = async () => {
     ElMessage.warning('请填写法院名称、案号和开庭时间')
     return
   }
-  try {
-    if (editingHearingId.value) {
-      await window.electronAPI.updateCourtHearing(editingHearingId.value, { ...hearingForm })
-      ElMessage.success('已更新')
+  // 切片②b：写操作走 stores/hearings（成功即自动 refresh，日历/工作台共用同一行集）
+  if (editingHearingId.value) {
+    const r = await hearingsStore.updateHearing(editingHearingId.value, { ...hearingForm })
+    if (!r.ok) { ElMessage.error(r.error || '更新失败'); return }
+    ElMessage.success('已更新')
+  } else {
+    const r = await hearingsStore.addHearing({ ...hearingForm })
+    if (!r.ok) { ElMessage.error(r.error || '添加失败'); return }
+    ElMessage.success('已添加')
+    // 推送到企业微信智能表格
+    const pushRes = await pushSingleHearing({
+      court_name: hearingForm.court_name,
+      case_number: hearingForm.case_number,
+      hearing_time: hearingForm.hearing_time,
+      hearing_location: hearingForm.hearing_location,
+      notes: hearingForm.notes,
+    })
+    if (pushRes.success) {
+      ElMessage.success('已同步到企业微信')
     } else {
-      const result = await window.electronAPI.addCourtHearing({ ...hearingForm })
-      ElMessage.success('已添加')
-      // 推送到企业微信智能表格
-      const pushRes = await pushSingleHearing({
-        court_name: hearingForm.court_name,
-        case_number: hearingForm.case_number,
-        hearing_time: hearingForm.hearing_time,
-        hearing_location: hearingForm.hearing_location,
-        notes: hearingForm.notes,
-      })
-      if (pushRes.success) {
-        ElMessage.success('已同步到企业微信')
-      } else {
-        ElMessage.warning('推送企业微信失败：' + (pushRes.message || '未知错误'))
-      }
+      ElMessage.warning('推送企业微信失败：' + (pushRes.message || '未知错误'))
     }
-    showHearingDialog.value = false
-    resetHearingForm()
-    loadHearings()
-  } catch (e) { ElMessage.error(e.message) }
+  }
+  showHearingDialog.value = false
+  resetHearingForm()
 }
 
 const deleteHearing = async (id) => {
-  try {
-    await window.electronAPI.deleteCourtHearing(id)
-    ElMessage.success('已删除')
-    loadHearings()
-  } catch (e) { ElMessage.error(e.message) }
+  const r = await hearingsStore.deleteHearing(id)
+  if (!r.ok) { ElMessage.error(r.error || '删除失败'); return }
+  ElMessage.success('已删除')
 }
 
 const pushSingleHearing = async (hearingData) => {
@@ -2724,7 +2455,7 @@ const saveCourtDocEdit = async () => {
     showCourtDocEditDialog.value = false
     loadCourtDocGroups()
     loadHearingSubpoenas()
-    loadDashboard()
+    // 切片②b：不再后台刷旧仪表盘计数——工作台可见时自刷新（WorkbenchPage watch visible）
   } catch (e) {
     ElMessage.error(e.message)
   }
@@ -2746,7 +2477,7 @@ const confirmDeleteCourtDoc = async (d) => {
     }
     loadCourtDocGroups()
     loadHearingSubpoenas()
-    loadDashboard()
+    // 切片②b：同上，统计由工作台可见性刷新承担
   } catch (e) {
     ElMessage.error(e.message)
   }
@@ -2920,7 +2651,7 @@ const confirmUploadLegalDocs = async () => {
     legalDocPendingFiles.value = []
     legalDocDetectedCaseNumber.value = ''
     await loadCourtDocGroups()
-    loadDashboard()
+    // 切片②b：旧仪表盘后台刷新已删（工作台可见时自刷新）
 
     // Subpoena files → auto-extract hearing info into the 开庭日历.
     // This mirrors the behaviour of auto-downloaded 传票: run AI extraction,
@@ -3000,8 +2731,8 @@ const closeSyncDialog = () => {
   loadSmsGroups()
   loadMms()
   loadCourtDocs()
-  loadHearings()
-  loadDashboard()
+  // 切片②b：同步可能经传票短信生成开庭 → 重读单读面；旧仪表盘计数刷新由工作台可见性承担
+  void hearingsStore.refresh()
 }
 
 const testCourtDownload = async () => {
@@ -3086,8 +2817,13 @@ onMounted(() => {
     // Re-sync the clock as well: renderer timers may be throttled while the
     // window is hidden, otherwise the day counter could keep an old date.
     syncNtpTime()
-    loadHearings()
-    loadDashboard()
+    // 切片②b：回窗即重读——首页（工作台）走 refreshAll（含 todo 流/统计/开庭/新到材料），
+    // 其余页面只保证日历单读面不过期（工作台可见性刷新覆盖它自己的场景）
+    if (activeTab.value === 'dashboard') {
+      void workbenchStore.refreshAll(nowEpochMs.value)
+    } else {
+      void hearingsStore.refresh()
+    }
   })
 
   listenIpc('onCallStateChanged', (data) => {
@@ -3125,8 +2861,8 @@ onMounted(() => {
       loadSmsGroups()
       loadMms()
       loadCourtDocs()
-      loadHearings()
-      loadDashboard()
+      // 切片②b：同步链路可能生成开庭（传票短信）→ 单读面重读；工作台统计可见时自刷
+      void hearingsStore.refresh()
     },
     onSyncError: (data, key) => {
       addEvent('同步错误', key, data.error)
@@ -3147,12 +2883,11 @@ onMounted(() => {
       loadCourtDocs()
       loadHearingSubpoenas()
     },
-    // Manual legal-doc upload completed. Refresh the court-doc page and the
-    // dashboard. Subpoena extraction into the hearing calendar is handled by
+    // Manual legal-doc upload completed. Refresh the court-doc page.
+    // Subpoena extraction into the hearing calendar is handled by
     // `confirmUploadLegalDocs` (renderer side), so here we just refresh data.
     onLegalDocsUploaded: () => {
       loadCourtDocs()
-      loadDashboard()
     },
   })
 
@@ -3179,8 +2914,9 @@ onMounted(() => {
   loadCourtDocs()
   loadRules()
   loadSettings()
-  loadHearings()
-  loadDashboard()
+  // 切片②b：日历角标/列表首拉走单读面；工作台（dashboard）首刷由 WorkbenchPage 的
+  // watch(visible, immediate) 触发，不在 App 挂载序列里双写
+  void hearingsStore.refresh()
   initClock()
 })
 
@@ -3278,166 +3014,6 @@ html, body {
 .page-header h2, .page-header h3 {
   margin: 0;
   color: #303133;
-}
-
-/* ===== 仪表盘 ===== */
-.dash-stats {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 14px;
-}
-.dash-stat {
-  cursor: pointer;
-  border-radius: 8px;
-  transition: transform .15s ease, box-shadow .15s ease;
-}
-.dash-stat:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.08);
-}
-.dash-stat :deep(.el-card__body) {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.dash-stat-icon {
-  width: 46px;
-  height: 46px;
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 22px;
-  flex-shrink: 0;
-}
-.dash-stat-value {
-  font-size: 22px;
-  font-weight: 700;
-  color: #303133;
-  line-height: 1.1;
-}
-.dash-stat-label {
-  font-size: 12px;
-  color: #909399;
-  margin-top: 2px;
-}
-.dash-card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-.dash-hearing-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 4px;
-  border-bottom: 1px solid #f0f0f0;
-}
-.dash-hearing-item:last-child {
-  border-bottom: none;
-}
-.dash-hearing-date {
-  min-width: 54px;
-  text-align: center;
-  background: #ecf5ff;
-  color: #409eff;
-  border-radius: 8px;
-  padding: 6px 4px;
-  flex-shrink: 0;
-}
-.dash-hearing-month {
-  font-size: 13px;
-  font-weight: 700;
-}
-.dash-hearing-week {
-  font-size: 11px;
-  opacity: .8;
-}
-.dash-hearing-main {
-  flex: 1;
-  min-width: 0;
-}
-.dash-hearing-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: #303133;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.dash-hearing-sub {
-  font-size: 12px;
-  color: #909399;
-  margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.dash-doc-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 4px;
-  border-bottom: 1px solid #f0f0f0;
-}
-.dash-doc-item:last-child {
-  border-bottom: none;
-}
-.dash-doc-icon {
-  font-size: 20px;
-  flex-shrink: 0;
-}
-.dash-doc-main {
-  flex: 1;
-  min-width: 0;
-}
-.dash-doc-name {
-  font-size: 13px;
-  color: #303133;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.dash-doc-sub {
-  font-size: 12px;
-  color: #909399;
-  margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.dash-device-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 4px;
-  border-bottom: 1px solid #f0f0f0;
-}
-.dash-device-item:last-child {
-  border-bottom: none;
-}
-.dash-device-pending {
-  opacity: 0.85;
-}
-.dash-device-confidence {
-  margin-left: 6px;
-  font-weight: 400;
-}
-.dash-device-main {
-  flex: 1;
-  min-width: 0;
-}
-.dash-device-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: #303133;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.dash-device-sub {
-  font-size: 12px;
-  color: #909399;
 }
 
 /* ===== 短信会话视图 ===== */

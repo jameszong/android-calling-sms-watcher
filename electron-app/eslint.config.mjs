@@ -116,6 +116,9 @@ export default tseslint.config(
         PartyMembershipRow: 'readonly',
         PartyLibraryRow: 'readonly',
         CourtRow: 'readonly',
+        // ②b：M4 待办中心形状别名（types.d.ts declare global 增补后，按上方同步义务登记）
+        TodoRow: 'readonly',
+        SuggestionRow: 'readonly',
       },
     },
     plugins: { vue: eslintPluginVue },
