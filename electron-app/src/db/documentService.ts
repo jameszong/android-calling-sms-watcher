@@ -26,6 +26,11 @@ import {
   type DocType,
 } from '../classifier/rules';
 import { upsertCaseOnDb } from './caseService';
+// T17③a：传票文件名判定**唯一出处**（courtPdfDownloader.js，经本地 .d.ts 声明）；
+// onlySubpoena 经 db.function 在 SQL 层调用本函数，禁抄第二份正则/匹配串。
+import { isSubpoenaFile } from '../courtPdfDownloader.js';
+// 错误形态与 case 域同形（type-only import，运行时零依赖、无循环）
+import type { DomainError } from './caseDomain';
 
 /**
  * 给 court_documents 行附加展示用标签（不写库，仅返回时加工）。
@@ -47,6 +52,178 @@ export function decorateDocRow<T extends object>(row: T): T & { doc_type_label: 
     doc_type_label: docType ? ((DOC_TYPE_TITLES as Record<string, string>)[docType as DocType] || docType) : '',
     archive_item_name: archiveItem ? getChecklistItemName(archiveItem) : '',
   };
+}
+
+/* ==================== 文书库唯一读出口（T17③a / documents:query） ==================== */
+
+/**
+ * 「未识别」SQL 片段**单一常量**（任务书 §3.3）：query 的 unlinked 参数与 count 通道共用。
+ * 口径＝**未归案**（case_id IS NULL），不是「case_number 为空」——旧分组通道的
+ * COALESCE『未识别案号』随旧模板消亡（§2.2），本常量是全仓唯一的新口径出处。
+ */
+export const UNLINKED_WHERE_SQL = 'case_id IS NULL';
+
+/** 文书库排序口径**单一常量**（任务书 §3.4，T13 模式）；legacy download_time 混格式行漂移记账不特判（§1.10）。 */
+export const DOC_ORDER_BY_SQL = 'ORDER BY download_time DESC, id DESC';
+
+/** documents:query 的 limit 默认值（任务书 §4.1） */
+export const DOC_QUERY_DEFAULT_LIMIT = 200;
+
+/**
+ * 旧分组通道的『未识别案号』显示串（database.js getCourtDocumentGroups 的 COALESCE 值）。
+ * 旧读通道 getCourtDocumentsByCaseNumber 的薄转发在 ③b 删除前仍会收到这个字面量
+ * （App.vue 未识别分组展开即传它），故 queryDocuments 把它**兼容映射**回 §3.3 新口径；
+ * 它不是新契约的公开取值（③b 起前端只传 unlinked:true），③b 删除旧通道后本常量随之退役。
+ */
+export const LEGACY_UNRECOGNIZED_GROUP_LABEL = '未识别案号';
+
+/** documents:query 入参（任务书 §4.1 全参数；null/undefined = 不过滤该维） */
+export interface DocumentQueryOptions {
+  /** 原始串精确匹配（写入侧零归一是事实，UI 不得另做归一第二出处） */
+  caseNumber?: string | null;
+  /** 三合一关键词：case_number / document_name / doc_title 单条 SQL LIKE */
+  keyword?: string | null;
+  sourceType?: string | null;
+  docType?: string | null;
+  archiveItem?: string | null;
+  smsId?: number | null;
+  /** 传票筛选：复用 isSubpoenaFile 判定（SQL 层 db.function，禁抄第二份正则） */
+  onlySubpoena?: boolean;
+  /** 未识别＝未归案（UNLINKED_WHERE_SQL 单一常量） */
+  unlinked?: boolean;
+  /** 默认 DOC_QUERY_DEFAULT_LIMIT(200)；须为非负整数 */
+  limit?: number;
+  /** 默认 0；须为非负整数 */
+  offset?: number;
+}
+
+/** 装饰后的文书行（decorateDocRow 出口产物；全仓文书读通道的统一行形状） */
+export interface DecoratedDocRow extends DocumentRow {
+  doc_type_label: string;
+  archive_item_name: string;
+}
+
+export interface DocumentQueryResult {
+  rows: DecoratedDocRow[];
+  total: number;
+}
+
+const isNonNegInt = (v: unknown): v is number =>
+  v === undefined || v === null || (typeof v === 'number' && Number.isInteger(v) && v >= 0);
+
+/**
+ * court_documents 行读**唯一通道**（任务书 §3.1）；main.js 的新旧读 handler 一律薄转发到这里。
+ *
+ * - WHERE 组合：unlinked(§3.3 常量) / caseNumber(精确，兼容映射旧分组字面量) /
+ *   keyword(case_number|document_name|doc_title 三字段 LIKE，单条 SQL) /
+ *   sourceType / docType / archiveItem / smsId / onlySubpoena(db.function→isSubpoenaFile) —— 全部 AND；
+ * - 排序唯一 = DOC_ORDER_BY_SQL；
+ * - **出口强制 decorateDocRow**（§3.2 装饰唯一点）：经本函数的通道行形状统一，
+ *   旧裸行消费者（短信 BySms / 日历传票）只拿到纯增量列，兼容。
+ *
+ * 同步实现（better-sqlite3 短连接）；limit/offset 非整数或负数 → DomainError（{error}，
+ * 与 case 域写操作错误形态同形，渲染层可用 `'error' in res` 判别）。
+ */
+export function queryDocuments(
+  opts: DocumentQueryOptions = {},
+  dbPath?: string,
+): DocumentQueryResult | DomainError {
+  if (!isNonNegInt(opts.limit)) return { error: 'limit 必须为非负整数' };
+  if (!isNonNegInt(opts.offset)) return { error: 'offset 必须为非负整数' };
+  if (opts.smsId != null && !(typeof opts.smsId === 'number' && Number.isInteger(opts.smsId))) {
+    return { error: 'smsId 必须为整数' };
+  }
+
+  const limit = opts.limit ?? DOC_QUERY_DEFAULT_LIMIT;
+  const offset = opts.offset ?? 0;
+
+  const db = openDb(dbPath);
+  try {
+    const conds: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (opts.unlinked) conds.push(UNLINKED_WHERE_SQL);
+    if (opts.caseNumber != null) {
+      if (opts.caseNumber === LEGACY_UNRECOGNIZED_GROUP_LABEL) conds.push(UNLINKED_WHERE_SQL);
+      else {
+        conds.push('case_number = ?');
+        params.push(opts.caseNumber);
+      }
+    }
+    const kw = typeof opts.keyword === 'string' ? opts.keyword : '';
+    if (kw) {
+      conds.push('(case_number LIKE ? OR document_name LIKE ? OR doc_title LIKE ?)');
+      const like = `%${kw}%`;
+      params.push(like, like, like);
+    }
+    if (opts.sourceType) {
+      conds.push('source_type = ?');
+      params.push(opts.sourceType);
+    }
+    if (opts.docType) {
+      conds.push('doc_type = ?');
+      params.push(opts.docType);
+    }
+    if (opts.archiveItem) {
+      conds.push('archive_item = ?');
+      params.push(opts.archiveItem);
+    }
+    if (opts.smsId != null) {
+      conds.push('sms_id = ?');
+      params.push(opts.smsId);
+    }
+    if (opts.onlySubpoena) {
+      // SQL 层复用判定单一出处：注册 is_subpoena 走 isSubpoenaFile，不复制正则。
+      db.function('is_subpoena', (name: unknown) => (isSubpoenaFile(name as string | null) ? 1 : 0));
+      conds.push('is_subpoena(document_name) = 1');
+    }
+    const whereSql = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
+
+    const totalRow = db
+      .prepare(`SELECT COUNT(*) AS total FROM court_documents${whereSql}`)
+      .get(...params) as { total: number };
+    const rows = db
+      .prepare(
+        `SELECT * FROM court_documents${whereSql} ${DOC_ORDER_BY_SQL} LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as DocumentRow[];
+
+    return { rows: rows.map((r) => decorateDocRow(r)), total: totalRow.total };
+  } finally {
+    db.close();
+  }
+}
+
+/** documents:count 入参（任务书 §4.1：合并旧 getCourtDocumentsCount 与已废 BySource 总数两口径） */
+export interface DocumentCountOptions {
+  /** 未识别＝未归案（与 query 共用 UNLINKED_WHERE_SQL 常量，§3.3） */
+  unlinked?: boolean;
+  sourceType?: string | null;
+}
+
+/**
+ * court_documents 总数**唯一 count 出口**（documents:count）；旧 getCourtDocumentsCount
+ * 通道 = 本函数空参薄转发。
+ */
+export function countDocuments(opts: DocumentCountOptions = {}, dbPath?: string): number {
+  const conds: string[] = [];
+  const params: string[] = [];
+  if (opts.unlinked) conds.push(UNLINKED_WHERE_SQL);
+  if (opts.sourceType) {
+    conds.push('source_type = ?');
+    params.push(opts.sourceType);
+  }
+  const whereSql = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
+
+  const db = openDb(dbPath);
+  try {
+    const row = db
+      .prepare(`SELECT COUNT(*) AS total FROM court_documents${whereSql}`)
+      .get(...params) as { total: number };
+    return row.total;
+  } finally {
+    db.close();
+  }
 }
 
 /* ------------------------------ 哈希 ------------------------------ */

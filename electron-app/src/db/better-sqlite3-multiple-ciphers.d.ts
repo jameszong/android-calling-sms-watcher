@@ -22,6 +22,8 @@ declare module 'better-sqlite3-multiple-ciphers' {
     exec(sql: string): Database;
     prepare<BindParameters extends unknown[] = unknown[]>(sql: string): Statement<BindParameters>;
     transaction<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R;
+    /** 注册 SQL 标量函数（T17③a：documents:query 的 onlySubpoena 复用 isSubpoenaFile 判定单一出处） */
+    function(name: string, fn: (...args: unknown[]) => unknown): Database;
     close(): void;
   }
 

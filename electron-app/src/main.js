@@ -6,8 +6,10 @@ import started from 'electron-squirrel-startup';
 import { runAdbCommand, getAdbDevices, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
 import { DeviceMonitorManager } from './deviceMonitor.js';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
-import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
-import { decorateDocRow } from './db/documentService';
+// T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
+// 已改由 src/db/documentService.queryDocuments/countDocuments 唯一出口薄转发，database.js 侧
+// 同名查询函数留作存量导出不再被本文件引用（与 T8 的 *BySource 留待后续卡收编同模式）。
+import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
@@ -953,12 +955,17 @@ ipcMain.handle('testTelegram', async (_event, botToken, chatId) => {
 });
 
 // IPC: Court PDF documents
+// T17③a：以下旧读通道全部改为对 documentService.queryDocuments/countDocuments 的薄转发
+// （一行调用、零逻辑复制；装饰 decorateDocRow 收进 service 出口——T12 grandfather 三点已消除）。
+// 新代码请用 documents:query / documents:count（注册在本文件域命名段，见 documents:suggestions 附近）。
 ipcMain.handle('getCourtDocuments', async (_event, limit = 100) => {
-  return getCourtDocuments(limit).map(decorateDocRow);
+  const { queryDocuments } = await import('./db/documentService');
+  return queryDocuments({ limit }).rows;
 });
 
 ipcMain.handle('getCourtDocumentsCount', async () => {
-  return getCourtDocumentsCount();
+  const { countDocuments } = await import('./db/documentService');
+  return countDocuments();
 });
 
 ipcMain.handle('verifyCourtDocumentPaths', async () => {
@@ -1098,28 +1105,36 @@ ipcMain.handle('getCourtDocumentGroups', async (_event, limit = 200) => {
 });
 
 ipcMain.handle('getCourtDocumentsByCaseNumber', async (_event, caseNumber, limit = 200) => {
-  return getCourtDocumentsByCaseNumber(caseNumber, limit).map(decorateDocRow);
+  const { queryDocuments } = await import('./db/documentService');
+  return queryDocuments({ caseNumber, limit }).rows;
 });
 
 ipcMain.handle('searchCourtDocumentsByCaseNumber', async (_event, keyword, limit = 500) => {
-  return searchCourtDocumentsByCaseNumber(keyword, limit).map(decorateDocRow);
+  const { queryDocuments } = await import('./db/documentService');
+  return queryDocuments({ keyword, limit }).rows;
 });
 
 ipcMain.handle('getSubpoenaDocumentsByCaseNumber', async (_event, caseNumber, limit = 20) => {
-  return getSubpoenaDocumentsByCaseNumber(caseNumber, limit);
+  const { queryDocuments } = await import('./db/documentService');
+  return queryDocuments({ caseNumber, onlySubpoena: true, limit }).rows;
 });
 
 ipcMain.handle('getAllCaseNumbers', async (_event, limit = 1000) => {
   return getAllCaseNumbers(limit);
 });
 
-ipcMain.handle('updateCourtDocumentCaseNumber', async (_event, docId, caseNumber) => {
+// T17③a（§4.2 对照表）：手动归案写入新名 documents:assign；旧通道同名函数薄转发（@deprecated）。
+async function documentsAssign(_event, docId, caseNumber) {
   updateCourtDocumentCaseNumber(docId, caseNumber);
   return { success: true };
-});
+}
+ipcMain.handle('documents:assign', documentsAssign);
+ipcMain.handle('updateCourtDocumentCaseNumber', documentsAssign); // @deprecated 旧通道薄转发
 
 ipcMain.handle('getCourtDocumentsBySms', async (_event, smsId) => {
-  return getCourtDocumentsBySms(smsId);
+  // T17③a：薄转发（裸行→装饰行属纯增量列，短信页消费者兼容，任务书 §3.2）
+  const { queryDocuments } = await import('./db/documentService');
+  return queryDocuments({ smsId }).rows;
 });
 
 ipcMain.handle('getCourtDocCountsBySms', async (_event, smsIds) => {
@@ -1229,12 +1244,15 @@ ipcMain.handle('openPdfPicker', async () => {
  *    and can be auto-picked by the hearing calendar.
  * ========================================================================== */
 
-ipcMain.handle('pickLegalDocFiles', async () => {
+// T17③a（§4.2 对照表）：写族实现挂在 documents:* 新通道上（documents:pickFiles/upload/delete/
+// update/refreshCaseNumber；documents:assign、documents:autoArchive 分别在手动归案与 AI 归档段注册）；
+// 旧通道名保留为**同一函数**的薄转发注册（@deprecated，③b/④ parity 后按清单摘除）。
+async function documentsPickFiles() {
   const { pickFiles } = await import('./legalDocUpload.js');
   return await pickFiles();
-});
+}
 
-ipcMain.handle('uploadLegalDocuments', async (_event, items) => {
+async function documentsUpload(_event, items) {
   const { ingestMany } = await import('./legalDocUpload.js');
   const result = await ingestMany(items || []);
 
@@ -1254,23 +1272,35 @@ ipcMain.handle('uploadLegalDocuments', async (_event, items) => {
     });
   }
   return result;
-});
+}
 
-ipcMain.handle('deleteLegalDocument', async (_event, id, removeFile) => {
+async function documentsDelete(_event, id, removeFile) {
   const { removeOne } = await import('./legalDocUpload.js');
   return removeOne(id, removeFile !== false);
-});
+}
 
-ipcMain.handle('updateLegalDocument', async (_event, id, fields) => {
+async function documentsUpdate(_event, id, fields) {
   const { updateCourtDocument } = await import('./database.js');
   updateCourtDocument(id, fields || {});
   return { success: true };
-});
+}
 
-ipcMain.handle('refreshLegalDocumentCaseNumber', async (_event, id) => {
+async function documentsRefreshCaseNumber(_event, id) {
   const { refreshCourtDocumentCaseNumber } = await import('./legalDocUpload.js');
   return refreshCourtDocumentCaseNumber(id);
-});
+}
+
+ipcMain.handle('documents:pickFiles', documentsPickFiles);
+ipcMain.handle('documents:upload', documentsUpload);
+ipcMain.handle('documents:delete', documentsDelete);
+ipcMain.handle('documents:update', documentsUpdate);
+ipcMain.handle('documents:refreshCaseNumber', documentsRefreshCaseNumber);
+// —— 旧通道薄转发（@deprecated，同一实现零复制；渲染层换桥后按 parity 清单摘除）——
+ipcMain.handle('pickLegalDocFiles', documentsPickFiles);
+ipcMain.handle('uploadLegalDocuments', documentsUpload);
+ipcMain.handle('deleteLegalDocument', documentsDelete);
+ipcMain.handle('updateLegalDocument', documentsUpdate);
+ipcMain.handle('refreshLegalDocumentCaseNumber', documentsRefreshCaseNumber);
 
 // T8（2026-09-17）：getLegalDocument* 读族五通道（Groups/ByCaseNumber/search/DownloadDir/Count）
 // 渲染层零调用，已随 preload 桥一并摘除；database.js 的 *BySource 查询函数保留
@@ -1286,7 +1316,7 @@ ipcMain.handle('extractHearingFromPdf', async (_event, pdfPath) => {
 });
 
 // IPC: Auto-archive an unassigned court document by OCR'ing its case number with LLM
-ipcMain.handle('autoArchiveCourtDocument', async (_event, docId, pdfPath) => {
+async function documentsAutoArchive(_event, docId, pdfPath) {
   const { extractCaseNumberFromPdf } = await import('./aiPdf');
   // T10：与 extractHearingFromPdf 共用 settingsService 的 apiConfig 组装（重复段归一）。
   const result = await extractCaseNumberFromPdf(pdfPath, loadVisionApiConfig());
@@ -1295,7 +1325,9 @@ ipcMain.handle('autoArchiveCourtDocument', async (_event, docId, pdfPath) => {
     return { success: true, caseNumber: result.caseNumber };
   }
   return { success: false, message: result.error || '未识别到案号' };
-});
+}
+ipcMain.handle('documents:autoArchive', documentsAutoArchive);
+ipcMain.handle('autoArchiveCourtDocument', documentsAutoArchive); // @deprecated 旧通道薄转发（T17③a §4.2）
 
 ipcMain.handle('openCourtDownloadDir', async () => {
   const { dialog } = require('electron');
@@ -1817,4 +1849,21 @@ ipcMain.handle('link:dismiss', async (_e, input = {}) => {
 ipcMain.handle('documents:suggestions', async (_e, input = {}) => {
   const { listDocumentSuggestions } = await import('./db/caseDomain');
   return listDocumentSuggestions(input);
+});
+
+// T17③a：文书库唯一读出口（任务书 §4.1）。service=queryDocuments/countDocuments（documentService.ts），
+// 旧 getCourtDocuments* 读通道在本文件旧段逐个薄转发到同一 service，出口装饰唯一。
+ipcMain.handle('documents:query', async (_e, opts = {}) => {
+  const { queryDocuments } = await import('./db/documentService');
+  return queryDocuments(opts);
+});
+
+ipcMain.handle('documents:count', async (_e, opts = {}) => {
+  const { countDocuments } = await import('./db/documentService');
+  return countDocuments(opts);
+});
+
+// 按短信聚合文书数：与旧 getCourtDocCountsBySms 通道共用 database.js 查询（改名薄转发，④ 接手）
+ipcMain.handle('documents:smsCounts', async (_e, opts = {}) => {
+  return getCourtDocCountsBySms((opts && opts.smsIds) || []);
 });

@@ -37,6 +37,13 @@ import type {
   SuggestionRow as _SuggestionRow,
   WorkbenchTodoListResult as _WorkbenchTodoListResult,
 } from './db/caseDomain';
+// T17③a 文书库形状（第五红线同口径）：唯一事实源＝src/db/documentService.ts，
+// 这里只做别名转发进全局，渲染层不得 import ../db/*。
+import type {
+  DocumentQueryOptions as _DocumentQueryOptions,
+  DocumentQueryResult as _DocumentQueryResult,
+  DecoratedDocRow as _DecoratedDocRow,
+} from './db/documentService';
 
 interface ElectronAPI {
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
@@ -170,6 +177,16 @@ interface ElectronAPI {
   getCourtDocuments: (limit?: number) => Promise<any[]>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtDocumentsBySms: (smsId: number) => Promise<any[]>;
+  /**
+   * @deprecated 旧通道（③a 补声明缺口，T11/②b P2）：语义已指向 documents:count（countDocuments 薄转发）；
+   * 新代码请用 documentsCount。②b workbench 缓存取数在 ③b 换声明通道。
+   */
+  getCourtDocumentsCount: () => Promise<number>;
+  /**
+   * @deprecated 旧通道（③a 补声明缺口）：薄转发 documents:query({ caseNumber, onlySubpoena: true })，
+   * T17③a 起返回装饰行（纯增量列）；新代码请用 documentsQuery。
+   */
+  getSubpoenaDocumentsByCaseNumber: (caseNumber: string, limit?: number) => Promise<DecoratedDocRow[]>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtDocCountsBySms: (smsIds: number[]) => Promise<Record<number, number>>;
   // 打开目录选择对话框并返回所选路径（取消为 null）
@@ -429,12 +446,36 @@ interface ElectronAPI {
   /** 按 subject 过滤的建议子集；返回形状与 todo:list 的 suggestions 字段完全同形 */
   documentsSuggestions: (input?: { subjectKind?: 'court_document' | 'case_number'; subjectId?: number | null; windowDays?: number | null }) => Promise<SuggestionRow[] | CaseDomainError>;
 
+  // ---- T17③a 文书库后端契约（实现＝src/db/documentService.queryDocuments/countDocuments；
+  // 行读唯一通道 documents:query，形状单一出处 documentService，经本文件底部 declare global 别名转发）----
+  /** court_documents 行读唯一通道（未识别口径＝case_id IS NULL；排序 download_time DESC, id DESC） */
+  documentsQuery: (opts?: DocumentQueryOptions) => Promise<DocumentQueryResult | CaseDomainError>;
+  /** 总数唯一出口（unlinked/sourceType 可组合；缺省=全表计数） */
+  documentsCount: (opts?: { unlinked?: boolean; sourceType?: string | null }) => Promise<number>;
+  /** 按短信 id 批量聚合文书数（旧 getCourtDocCountsBySms 改名薄转发；④ 通信组接手） */
+  documentsSmsCounts: (smsIds: number[]) => Promise<Record<number, number>>;
+  /** 上传文书入库（旧 uploadLegalDocuments 的新名；渲染层新代码只准用本桥） */
+  documentsUpload: (items: Array<{ sourcePath: string; caseNumber?: string | null; displayName?: string }>) => Promise<LegalDocUploadResult>;
+  /** 删除文书（旧 deleteLegalDocument 的新名） */
+  documentsDelete: (id: number, removeFile?: boolean) => Promise<{ id: number; file_path: string | null; removed_file: boolean } | null>;
+  /** 编辑文书记录（旧 updateLegalDocument 的新名） */
+  documentsUpdate: (id: number, fields: { document_name?: string; case_number?: string | null; status?: string }) => Promise<{ success: boolean }>;
+  /** 重侦案号（旧 refreshLegalDocumentCaseNumber 的新名） */
+  documentsRefreshCaseNumber: (id: number) => Promise<{ id: number; case_number: string | null; changed: boolean } | null>;
+  /** AI OCR 识别案号并归案（旧 autoArchiveCourtDocument 的新名） */
+  documentsAutoArchive: (docId: number, pdfPath: string) => Promise<{ success: boolean; caseNumber?: string; message?: string }>;
+  /** 手动归案（旧 updateCourtDocumentCaseNumber 的新名） */
+  documentsAssign: (docId: number, caseNumber: string) => Promise<{ success: boolean }>;
+  /** 文件选择对话框（旧 pickLegalDocFiles 的新名） */
+  documentsPickFiles: () => Promise<string[] | null>;
+
   // 文书分类与学习规则
   docClassifyAll: () => Promise<{ hashed: number; classified: number }>;
   docReclassify: (docId: number, itemCode: string) => Promise<{ success: boolean }>;
   docGroupsByCase: (caseNumber: string) => Promise<CourtDocGroup[]>;
   docRulesList: () => Promise<ArchiveRuleRow[]>;
-  docRulesDelete: (id: number) => Promise<{ success: boolean }>;
+  /** 删学习规则并回退重算非人工行（③a 订正 T11 P2 不实声明：实为 {deleted, recomputedDocs}） */
+  docRulesDelete: (id: number) => Promise<{ deleted: boolean; recomputedDocs: number }>;
   // 一键卷宗
   archiveBuild: (opts: { caseNumber: string; template?: 'practical'; outRoot?: string }) => Promise<ArchiveBuildResult>;
   archiveChecklist: (template?: 'practical') => Promise<ArchiveChecklistItem[]>;
@@ -603,6 +644,10 @@ declare global {
   type TodoRow = _TodoRow;
   type SuggestionRow = _SuggestionRow;
   type WorkbenchTodoListResult = _WorkbenchTodoListResult;
+  // ---- T17③a 文书库渲染层全局形状别名（唯一出处 documentService，纯转发）----
+  type DecoratedDocRow = _DecoratedDocRow;
+  type DocumentQueryOptions = _DocumentQueryOptions;
+  type DocumentQueryResult = _DocumentQueryResult;
 }
 
 export {};

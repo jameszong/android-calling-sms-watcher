@@ -113,11 +113,9 @@ export const LEGACY_WHITELIST = Object.freeze([
  * 漂移守卫（test/ipcGuards.test.ts 全量 lint src/main.js）会拦住忘摘的登记。
  */
 export const MEMORY_QUERY_GRANDFATHER = Object.freeze({
-  // —— 文书读族：`.map(decorateDocRow)`（审计通道表 #62/#67/#68）——
-  // T17（documents 域合并）验收含「decorateDocRow 唯一化（service 出口强制）」，归 T17 摘除。
-  getCourtDocuments: { count: 1, removalCard: 'T17' }, // main.js:957（卡时点行号）
-  getCourtDocumentsByCaseNumber: { count: 1, removalCard: 'T17' }, // main.js:1101
-  searchCourtDocumentsByCaseNumber: { count: 1, removalCard: 'T17' }, // main.js:1105
+  // —— 文书读族 `.map(decorateDocRow)` 三点（审计通道表 #62/#67/#68，removalCard T17）：
+  // T17③a 已消除——main.js 旧读 handler 改为 documentService.queryDocuments 薄转发，
+  // 装饰收进 service 出口（任务书 §3.1/§3.2）。登记随实现摘除，勿再往 handler 体写内存整形。——
   // —— 审计未点名的存量出现点：待裁决 ——
   repairMissingCourtDocuments: { count: 1, removalCard: '待裁决' }, // main.js:1054 .map(（结果整形）
   updateCourtHearing: { count: 2, removalCard: '待裁决' }, // main.js:1142 .filter( + 1145 new Set(

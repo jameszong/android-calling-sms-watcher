@@ -11,6 +11,7 @@ import path from 'node:path';
 import {
   initSettingsService,
   resolveCourtDownloadDir,
+  resolveCourtDirValue,
   defaultCourtDownloadDir,
   maskSecretValue,
   maskSettings,
@@ -63,6 +64,34 @@ describe('resolveCourtDownloadDir', () => {
   it('仅空格设置值 → 真值透传（旧实现 falsy 判断仅拦空串，不得顺手加 trim）', () => {
     wire({ values: { court_download_dir: ' ' } });
     expect(resolveCourtDownloadDir()).toBe(' ');
+  });
+});
+
+/* ---------------- ①b resolveCourtDirValue（T17③a §4.4 下载目录口径唯一纯函数） ---------------- */
+
+describe('resolveCourtDirValue（表驱动：设置值 → 生效目录）', () => {
+  const DEFAULT_DIR = path.join(USER_DATA, 'court_downloads');
+  const TABLE: Array<[string | null | undefined, string]> = [
+    ['D:\\法院文书', '非空值原样透传'],
+    ['  D:\\奇 怪\\路径\\ ', '不 trim 不改分隔符'],
+    ['', '空串回退默认'],
+    [' ', '仅空格为真值，透传'],
+    [null, 'null 回退默认'],
+    [undefined, 'undefined 回退默认'],
+  ];
+  // 两个读点（resolveCourtDownloadDir 的 getSetting 段 / caseService.getDownloadDir 的
+  // db 读段）共用本纯函数——表驱动锁定语义，防任一侧顺手加分支造成口径分歧。
+  it.each(TABLE)('%s → %s', (value) => {
+    const out = resolveCourtDirValue(value);
+    if (value) expect(out).toBe(value);
+    else expect(out).toBe(DEFAULT_DIR);
+  });
+
+  it('与 resolveCourtDownloadDir 同口径（后者=读设置段薄包装本函数）', () => {
+    wire({ values: { court_download_dir: 'D:\\x' } });
+    expect(resolveCourtDirValue('D:\\x')).toBe(resolveCourtDownloadDir());
+    wire({ values: {} });
+    expect(resolveCourtDirValue('')).toBe(resolveCourtDownloadDir());
   });
 });
 

@@ -93,8 +93,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cancelSync: (target) => ipcRenderer.invoke('cancelSync', target),
 
   // Court PDF documents
+  // T17③a：以下旧读桥返回**行数组**（documents:query 返回 {rows,total} 信封，形状不同），
+  // 故保留调用旧通道——旧通道在 main.js 已是对 queryDocuments/countDocuments 的薄转发，
+  // 全仓行读实现仍唯一；Count/CountBySms/写族旧桥返回形状与新通道一致，内部已改指新通道。
   getCourtDocuments: (limit) => ipcRenderer.invoke('getCourtDocuments', limit),
-  getCourtDocumentsCount: () => ipcRenderer.invoke('getCourtDocumentsCount'),
+  getCourtDocumentsCount: () => ipcRenderer.invoke('documents:count', {}),
   verifyCourtDocumentPaths: () => ipcRenderer.invoke('verifyCourtDocumentPaths'),
   repairMissingCourtDocuments: () => ipcRenderer.invoke('repairMissingCourtDocuments'),
   onRepairProgress: (cb) => {
@@ -107,10 +110,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   searchCourtDocumentsByCaseNumber: (keyword, limit) => ipcRenderer.invoke('searchCourtDocumentsByCaseNumber', keyword, limit),
   getSubpoenaDocumentsByCaseNumber: (caseNumber, limit) => ipcRenderer.invoke('getSubpoenaDocumentsByCaseNumber', caseNumber, limit),
   getAllCaseNumbers: (limit) => ipcRenderer.invoke('getAllCaseNumbers', limit),
-  updateCourtDocumentCaseNumber: (docId, caseNumber) => ipcRenderer.invoke('updateCourtDocumentCaseNumber', docId, caseNumber),
-  autoArchiveCourtDocument: (docId, pdfPath) => ipcRenderer.invoke('autoArchiveCourtDocument', docId, pdfPath),
+  updateCourtDocumentCaseNumber: (docId, caseNumber) => ipcRenderer.invoke('documents:assign', docId, caseNumber),
+  autoArchiveCourtDocument: (docId, pdfPath) => ipcRenderer.invoke('documents:autoArchive', docId, pdfPath),
   getCourtDocumentsBySms: (smsId) => ipcRenderer.invoke('getCourtDocumentsBySms', smsId),
-  getCourtDocCountsBySms: (smsIds) => ipcRenderer.invoke('getCourtDocCountsBySms', smsIds),
+  getCourtDocCountsBySms: (smsIds) => ipcRenderer.invoke('documents:smsCounts', { smsIds }),
   openCourtDownloadDir: () => ipcRenderer.invoke('openCourtDownloadDir'),
   openFilePath: (filePath) => ipcRenderer.invoke('openFilePath', filePath),
   openFilePathInFolder: (filePath) => ipcRenderer.invoke('openFilePathInFolder', filePath),
@@ -132,11 +135,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   pushAllHearingsToWecom: () => ipcRenderer.invoke('pushAllHearingsToWecom'),
 
   // Manual legal document upload (法律文书模块)
-  pickLegalDocFiles: () => ipcRenderer.invoke('pickLegalDocFiles'),
-  uploadLegalDocuments: (items) => ipcRenderer.invoke('uploadLegalDocuments', items),
-  deleteLegalDocument: (id, removeFile) => ipcRenderer.invoke('deleteLegalDocument', id, removeFile),
-  updateLegalDocument: (id, fields) => ipcRenderer.invoke('updateLegalDocument', id, fields),
-  refreshLegalDocumentCaseNumber: (id) => ipcRenderer.invoke('refreshLegalDocumentCaseNumber', id),
+  // T17③a（§4.2 对照表）：旧写桥保留方法名、内部改指 documents:* 新通道（@deprecated 名，
+  // 渲染层零改动；③b/④ 换用新桥后旧方法随 parity 清单摘除）。
+  pickLegalDocFiles: () => ipcRenderer.invoke('documents:pickFiles'),
+  uploadLegalDocuments: (items) => ipcRenderer.invoke('documents:upload', items),
+  deleteLegalDocument: (id, removeFile) => ipcRenderer.invoke('documents:delete', id, removeFile),
+  updateLegalDocument: (id, fields) => ipcRenderer.invoke('documents:update', id, fields),
+  refreshLegalDocumentCaseNumber: (id) => ipcRenderer.invoke('documents:refreshCaseNumber', id),
 
   // Event listeners
   // T15a：全部事件桥统一返回反订阅函数（样板 = onDeviceEvent）。组件/页面
@@ -253,6 +258,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
   linkAccept: (input) => ipcRenderer.invoke('link:accept', input),
   linkDismiss: (input) => ipcRenderer.invoke('link:dismiss', input),
   documentsSuggestions: (input) => ipcRenderer.invoke('documents:suggestions', input),
+
+  // T17③a 文书库后端契约（任务书 §4.1/§4.2）：documents:query 为 court_documents 行读唯一通道；
+  // 写族 7 桥（query/count/smsCounts + upload..pickFiles）；旧方法名保留于上方旧段（内部指新通道）。
+  documentsQuery: (opts) => ipcRenderer.invoke('documents:query', opts),
+  documentsCount: (opts) => ipcRenderer.invoke('documents:count', opts),
+  documentsSmsCounts: (smsIds) => ipcRenderer.invoke('documents:smsCounts', { smsIds }),
+  documentsUpload: (items) => ipcRenderer.invoke('documents:upload', items),
+  documentsDelete: (id, removeFile) => ipcRenderer.invoke('documents:delete', id, removeFile),
+  documentsUpdate: (id, fields) => ipcRenderer.invoke('documents:update', id, fields),
+  documentsRefreshCaseNumber: (id) => ipcRenderer.invoke('documents:refreshCaseNumber', id),
+  documentsAutoArchive: (docId, pdfPath) => ipcRenderer.invoke('documents:autoArchive', docId, pdfPath),
+  documentsAssign: (docId, caseNumber) => ipcRenderer.invoke('documents:assign', docId, caseNumber),
+  documentsPickFiles: () => ipcRenderer.invoke('documents:pickFiles'),
 
   // 文书分类与学习规则
   docClassifyAll: () => ipcRenderer.invoke('doc:classifyAll'),

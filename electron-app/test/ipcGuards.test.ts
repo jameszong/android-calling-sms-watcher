@@ -132,12 +132,14 @@ const onlyRule = (msgs: Linter.LintMessage[], rule: RuleName) =>
  * 按任务书「不标、报 James」处理）。新增/消失即红——逼后续卡片同步演进：
  * 给方法补 types.d.ts 声明（随后必须标 @deprecated）或随 handler 一起摘除。
  * 其中 isMonitoring / testPush 连 preload 桥都没有（纯僵尸通道，已在完成报告列给 James）。
+ * T17③a：getCourtDocumentsCount / getSubpoenaDocumentsByCaseNumber 已按任务书 §4.3 补声明
+ * （标 @deprecated），从本清单移出（23→21）。
  */
 const UNBOUND_LEGACY_CHANNELS: readonly string[] = [
   'autoArchiveCourtDocument', 'getAllCaseNumbers', 'getCourtDocumentGroups',
-  'getCourtDocumentsByCaseNumber', 'getCourtDocumentsCount', 'getNtpTime',
+  'getCourtDocumentsByCaseNumber', 'getNtpTime',
   'getSmsByNumber', 'getSmsGroups', 'getSmsGroupsCount',
-  'getSubpoenaDocumentsByCaseNumber', 'isMonitoring', 'pinSmsNumber',
+  'isMonitoring', 'pinSmsNumber',
   'pushAllHearingsToWecom', 'pushCourtHearingToWecom',
   'searchCourtDocumentsByCaseNumber', 'searchSms', 'testLocalNotification',
   'testPush', 'testTelegram', 'testWecomWebhook', 'unpinSmsNumber',

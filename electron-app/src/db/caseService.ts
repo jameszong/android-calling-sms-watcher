@@ -7,6 +7,10 @@
  */
 import { openDb, type DB } from './connection';
 import { inferLegacyTypeAndStage, normalizeCaseNumber } from './caseNumber';
+// T17③a §4.4：下载目录口径唯一纯函数（settingsService）；main.js 接线时注入 getSetting
+// 读值段（与 resolveCourtDownloadDir 同一实现），未接线时本模块函数会抛——
+// getDownloadDir 的 catch 维持测试库旧回退语义（''）。
+import { resolveCourtDirValue } from '../settingsService';
 // M2（五切片①a）：建档唯一入口迁至 caseDomain。两个模块互为静态 import
 // （caseDomain 复用本模块的 toEpochMs/fromEpochMsCst/getDownloadDir）——
 // 两侧顶层都只有函数声明、不求值对方导出，ESM 提升保证环安全；
@@ -73,17 +77,31 @@ export function fromEpochMsCst(ms: number | null): string {
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
 }
 
-/** 从 settings 取下载目录（惰性，缺失 electron 时安全回退）。M2 起导出给 caseDomain 复用（不得抄第二份）。 */
+/**
+ * 从 settings 取下载目录（T17③a §4.4：口径对齐 settingsService.resolveCourtDirValue，
+ * 「设置值空 = 回退默认目录」不再有两套语义——旧版缺失返回 ''，与
+ * resolveCourtDownloadDir() 的默认目录口径分歧，属同一事实两出处，就此消除）。
+ * M2 起导出给 caseDomain 复用（不得抄第二份）。
+ * 安全回退保持：测试库 settings 表缺失、或 settingsService 未接线
+ * （defaultCourtDownloadDir 依赖 DI 的 userDataDir）时返回 ''（旧行为，单测零扰动）。
+ */
 export function getDownloadDir(db: DB): string {
+  let value: string | undefined;
   try {
     const row = db
       .prepare("SELECT value FROM settings WHERE key = 'court_download_dir'")
       .get() as { value?: string } | undefined;
-    if (row?.value) return row.value;
+    value = row?.value;
   } catch {
     // settings 表在测试库可能不存在
   }
-  return '';
+  if (value) return value;
+  try {
+    return resolveCourtDirValue('');
+  } catch {
+    // settingsService 未接线（vitest 纯 Node 环境）：维持旧回退语义
+    return '';
+  }
 }
 
 /**

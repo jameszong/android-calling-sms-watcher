@@ -59,11 +59,23 @@ export function defaultCourtDownloadDir(): string {
 }
 
 /**
- * 当前生效的法院文书下载目录。空设置值 = 回退默认目录；不做 trim、不改分隔符——
+ * 设置值 → 生效目录的**纯函数**（T17③a §4.4：下载目录口径唯一出处）。
+ * 空值（''/null/undefined）= 回退默认目录；不做 trim、不改分隔符——
  * 与旧内联 `getSetting(...) || path.join(...)` 的语义逐字一致（行为字节等价）。
+ * 两个读点同用本函数：`resolveCourtDownloadDir()`（getSetting 段）与
+ * `caseService.getDownloadDir(db)`（直接 db 读 settings 行段，T10 遗留口径分歧就此消除）。
+ * ⚠ 依赖 initSettingsService 接线（defaultCourtDownloadDir 需要 userDataDir）；
+ * 未接线（如纯 Node 测试库）会抛 NOT_INITIALIZED——调用方按各自安全回退处理。
+ */
+export function resolveCourtDirValue(value: string | null | undefined): string {
+  return value || defaultCourtDownloadDir();
+}
+
+/**
+ * 当前生效的法院文书下载目录（口径见 resolveCourtDirValue，本函数只是 getSetting 段薄包装）。
  */
 export function resolveCourtDownloadDir(): string {
-  return getSetting('court_download_dir', '') || defaultCourtDownloadDir();
+  return resolveCourtDirValue(getSetting('court_download_dir', ''));
 }
 
 /* ===================== ② masked 快照（settings:get 通道） ===================== */
