@@ -41,7 +41,7 @@
             <el-option v-for="c in store.courts" :key="c.id" :label="c.name" :value="c.id" />
           </el-select>
           <el-button size="small" :loading="store.listLoading" @click="store.loadList()">刷新</el-button>
-          <el-button size="small" @click="showRules = true">学习规则</el-button>
+          <!-- ③b：「学习规则」管理入口随文书域迁往文书库页（DocumentsPage），此处不再放第二入口 -->
           <el-button size="small" :loading="classifying" @click="reclassifyAll">重新识别全部文书</el-button>
           <el-button size="small" type="primary" plain @click="openCreateDialog">＋ 手动建档</el-button>
         </div>
@@ -184,24 +184,7 @@
     <!-- ===== 生成卷宗（列表快捷入口：主案号；工作区内有选号入口） ===== -->
     <ArchiveDialog v-model="showArchive" :case-number="archiveCaseNumber" />
 
-    <el-dialog v-model="showRules" title="文书分类学习规则" width="640px">
-      <div style="font-size: 12px; color: #909399; margin-bottom: 10px">
-        你在案件工作区里手动改过归类后，系统会从文件名 learned 出规则；下次同类文件自动归对。删除规则即回退到内置规则。
-      </div>
-      <el-table :data="store.rules" size="small" max-height="380" empty-text="尚无学习到的规则">
-        <el-table-column prop="keyword" label="文件名关键词" min-width="140" />
-        <el-table-column label="归入" min-width="150">
-          <template #default="{ row }">{{ itemName(row.item_code) }}（{{ row.item_code }}）</template>
-        </el-table-column>
-        <el-table-column prop="scope" label="作用域" width="110" />
-        <el-table-column prop="hit_count" label="命中" width="70" />
-        <el-table-column label="操作" width="80">
-          <template #default="{ row }">
-            <el-button size="small" link type="danger" @click="removeRule(row.id)">删除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </el-dialog>
+    <!-- ③b：学习规则对话框（含表格/删除）整体迁往 DocumentsPage.vue，此处不留第二份 -->
   </div>
 </template>
 
@@ -209,7 +192,6 @@
 import { ref, reactive, onMounted } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCasesStore } from '../stores/cases';
-import type { ChecklistItem } from '../classifier/checklist';
 // CaseListRowV2 / CaseNumberBrief 为全局形状别名（types.d.ts 声明，第五红线：组件零 ../db/* import）
 import {
   STAGE_OPTIONS,
@@ -224,7 +206,6 @@ import CaseWorkspace from './CaseWorkspace.vue';
 import ArchiveDialog from './ArchiveDialog.vue';
 
 const store = useCasesStore();
-const showRules = ref(false);
 const showCreate = ref(false);
 const classifying = ref(false);
 const creating = ref(false);
@@ -235,20 +216,14 @@ const showArchive = ref(false);
 const archiveCaseNumber = ref('');
 
 /**
- * 清单仅从主进程取（archive:checklist）。
- * 渲染层不得 import classifier/checklist 的运行时值：否则主进程与渲染层各持一份
- * 清单，日后清单改为可 DB 配置时两边会静默错位。
+ * 清单仅从主进程取（archive:checklist，缓存在 cases store）——③b：本页只保留
+ * 「生成卷宗」打开前的缓存预热（openArchiveForRow）；学习规则对话框的「归入」列名
+ * 消费面已随对话框迁往 DocumentsPage。渲染层不得 import classifier/checklist 的
+ * 运行时值：否则主进程与渲染层各持一份清单，日后清单改为可 DB 配置时两边会静默错位。
  */
-const checklistItems = ref<ChecklistItem[]>([]);
-const nameByCode = ref<Record<string, string>>({});
-
-async function loadChecklist() {
-  if (checklistItems.value.length) return;
-  checklistItems.value = await store.loadChecklist('practical');
-  nameByCode.value = Object.fromEntries(checklistItems.value.map((c) => [c.code, c.name]));
+function warmChecklist() {
+  void store.loadChecklist('practical');
 }
-
-const itemName = (code: string) => nameByCode.value[code] || code;
 
 /** 主案号（§3.1 缓存列口径的界面投影）；无主案号 → 列表快捷「生成卷宗」不可用 */
 function primaryOf(row: CaseListRowV2): CaseNumberBrief | null {
@@ -259,7 +234,7 @@ function openArchiveForRow(row: CaseListRowV2) {
   const p = primaryOf(row);
   if (!p) return;
   archiveCaseNumber.value = p.case_number;
-  loadChecklist();
+  warmChecklist();
   showArchive.value = true;
 }
 
@@ -317,22 +292,10 @@ async function reclassifyAll() {
   }
 }
 
-async function removeRule(id: number) {
-  // T11b：删除 + 规则列表 reload 归 store（本组件只转发 + 组织提示文案）
-  const res = await store.deleteRule(id);
-  ElMessage.success(
-    res && res.recomputedDocs
-      ? `规则已删除，${res.recomputedDocs} 份非人工文书已重算`
-      : '规则已删除',
-  );
-}
-
-store.loadChecklist('practical'); // 学习规则对话框的「归入」列名（单一出处仍是主进程）
-
-// ①b：cases-changed / court-docs-arrived / legal-docs-uploaded 的监听收口在
-// cases store 的 attach（App.vue 根挂载时注册一次；T15a 不变量）。本组件不注册监听。
+// ①b：cases-changed 的监听收口在 cases store 的 attach（App.vue 根挂载时注册一次；
+// T15a 不变量）。③b：文书两事件的监听改收口在 documents store 的 attach。本组件不注册监听。
 onMounted(() => {
-  void Promise.all([store.loadList(), store.loadRules(), store.loadCourts()]);
+  void Promise.all([store.loadList(), store.loadCourts()]);
 });
 </script>
 

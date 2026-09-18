@@ -8,12 +8,19 @@
 import { computed, reactive, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useWorkbenchStore } from '../stores/workbench';
+import { useDocumentsStore } from '../stores/documents';
 import { useCasesStore } from '../stores/cases';
 
 const props = defineProps<{
   modelValue: boolean;
   /** 目标建议 id（0=未指定；行数据从 store 现取，避免对象 prop 的引用比较问题） */
   suggestionId: number;
+  /**
+   * 采纳动作属主（调用方显式声明，③b 收口 P1）：决定 confirm 走哪个 store 的
+   * acceptSuggestion——写后只刷新属主侧（documents 刷文书流 / workbench 刷 todo 流），
+   * 另一侧在页面下次可见时自会重拉（防双写环）。
+   */
+  owner: 'workbench' | 'documents';
 }>();
 
 const emit = defineEmits<{
@@ -21,9 +28,18 @@ const emit = defineEmits<{
 }>();
 
 const wb = useWorkbenchStore();
+const doc = useDocumentsStore();
 const casesStore = useCasesStore();
 
-const suggestion = computed(() => wb.suggestions.find((s) => s.id === props.suggestionId) ?? null);
+/**
+ * 行数据两个 store 可能同 id 同形（court_document 建议同源）：先查 wb 再回落 doc，
+ * 只用于**展示**（标题/候选/建议法院）；写路径由 owner prop 显式路由（见 confirm），
+ * 不按列表成员猜——两列表同 id 并存时旧写法会恒走 wb 侧，文书库页采纳后本页不刷
+ * （③b 收口 P1 根因）。
+ */
+const wbSuggestion = computed(() => wb.suggestions.find((s) => s.id === props.suggestionId) ?? null);
+const docSuggestion = computed(() => doc.suggestions.find((s) => s.id === props.suggestionId) ?? null);
+const suggestion = computed(() => wbSuggestion.value ?? docSuggestion.value);
 const mode = computed<'case' | 'court'>(() => (suggestion.value?.subjectKind === 'court_document' ? 'case' : 'court'));
 
 const draft = reactive({
@@ -73,11 +89,17 @@ async function confirm(): Promise<void> {
   draft.busy = true;
   try {
     if (mode.value === 'case') {
-      if (draft.selectedCaseId == null) {
+      // 零候选允许空选直采：后端 link:accept 对无案建议自动建档（caseDomain
+      // ensureCaseFromCaseNumberOnDb，与工作台「0 候选＝服务端自动建档」同口径）；
+      // 有候选（>1）则必须人工选案。
+      if (draft.selectedCaseId == null && s.candidates.length > 0) {
         ElMessage.warning('请选择归入的案件');
         return;
       }
-      const res = await wb.acceptSuggestion(s.id, { caseId: draft.selectedCaseId });
+      // owner 显式路由（prop，调用方声明）：属主侧写后自刷，另一侧页面可见时重拉
+      const res = props.owner === 'documents'
+        ? await doc.acceptSuggestion(s.id, { caseId: draft.selectedCaseId })
+        : await wb.acceptSuggestion(s.id, { caseId: draft.selectedCaseId });
       if (!res.ok) {
         ElMessage.error(res.error || '采纳失败');
         return;

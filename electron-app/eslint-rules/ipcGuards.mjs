@@ -31,12 +31,10 @@
 export const LEGACY_WHITELIST = Object.freeze([
   'addCourtHearing',                  // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'addRule',                          // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'autoArchiveCourtDocument',         // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'batchDownloadCourtPdfs',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'cancelSync',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'connectDevice',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'deleteCourtHearing',               // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'deleteLegalDocument',              // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'deleteRule',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'disconnectDevice',                 // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'extractHearingFromPdf',            // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
@@ -45,11 +43,7 @@ export const LEGACY_WHITELIST = Object.freeze([
   'getCalls',                         // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCallsCount',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCourtDocCountsBySms',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getCourtDocumentGroups',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getCourtDocuments',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getCourtDocumentsByCaseNumber',    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCourtDocumentsBySms',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getCourtDocumentsCount',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCourtHearings',                 // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCourtHearingsByMonth',          // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCourtHearingsCount',            // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
@@ -77,14 +71,11 @@ export const LEGACY_WHITELIST = Object.freeze([
   'openFolderPath',                   // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'openPdfPicker',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'pairDevice',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'pickLegalDocFiles',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'pinSmsNumber',                     // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'pushAllHearingsToWecom',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'pushCourtHearingToWecom',          // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'refreshLegalDocumentCaseNumber',   // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'repairMissingCourtDocuments',      // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'saveSettings',                     // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'searchCourtDocumentsByCaseNumber', // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'searchSms',                        // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'setDeviceName',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'startMonitoring',                  // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
@@ -96,11 +87,8 @@ export const LEGACY_WHITELIST = Object.freeze([
   'testTelegram',                     // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'testWecomWebhook',                 // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'unpinSmsNumber',                   // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'updateCourtDocumentCaseNumber',    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'updateCourtHearing',               // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'updateLegalDocument',              // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'updateRule',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'uploadLegalDocuments',             // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'verifyCourtDocumentPaths',         // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
 ]);
 

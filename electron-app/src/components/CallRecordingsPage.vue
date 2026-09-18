@@ -100,7 +100,7 @@
       <el-button size="small" :loading="batching" @click="doBatch('discard')">批量丢弃</el-button>
       <el-select v-model="batchCaseId" size="small" style="width: 220px" placeholder="批量归入案件" clearable filterable
         @change="(v: number | null) => v != null && doBatch('assign')">
-        <el-option v-for="c in caseOptions" :key="c.id" :label="c.case_number" :value="c.id" />
+        <el-option v-for="c in caseOptions" :key="c.id" :label="caseNumberCellLabel(c)" :value="c.id" />
       </el-select>
     </div>
 
@@ -277,6 +277,11 @@ import { useDevicesStore } from '../stores/devices';
 import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import MirrorModeControl from './MirrorModeControl.vue';
+import {
+  caseNumberCellLabel,
+  findCaseRowByNumber,
+  type CaseOptionRow,
+} from './caseOptionDisplay';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -348,12 +353,14 @@ onMounted(async () => {
 });
 
 /** 案件号映射：自己取一份无 keyword 的列表，不用 casesStore.rows——
- * 后者带的是「案件页」上次的搜索/状态过滤，会让批量归案的下拉被无关页面掉空。 */
-const caseOptions = ref<Array<{ id: number; case_number: string }>>([]);
+ * 后者带的是「案件页」上次的搜索/状态过滤，会让批量归案的下拉被无关页面掉空。
+ * ③b：换源 case:listV2（旧 case:list 随本卡摘除）；DomainError 按失败处理（清空保交互），
+ * 展示/匹配口径一律走 caseOptionDisplay（主案号，无号→「诉前」）。 */
+const caseOptions = ref<CaseOptionRow[]>([]);
 async function loadCaseOptions(): Promise<void> {
   try {
-    const res = await window.electronAPI.caseList({ limit: 300 });
-    caseOptions.value = (res?.rows ?? []).map((c) => ({ id: c.id, case_number: c.case_number }));
+    const res = await window.electronAPI.caseListV2({ limit: 300 });
+    caseOptions.value = 'error' in res ? [] : res.rows;
   } catch {
     caseOptions.value = [];
   }
@@ -452,16 +459,17 @@ async function doDiscard(row: CallRecordingRow) {
 async function openCasePicker(row: CallRecordingRow) {
   try {
     const { value } = await ElMessageBox.prompt('输入案号（可留空以移出案件）', `归入案件 · #${row.id}`, {
-      inputPlaceholder: caseOptions.value[0]?.case_number || '(2024)沪0110民初1234号',
+      inputPlaceholder: caseOptions.value[0] ? caseNumberCellLabel(caseOptions.value[0]) : '(2024)沪0110民初1234号',
       inputValue: row.case_id != null ? caseNoOf(row.case_id) : '',
     });
-    const hit = caseOptions.value.find((c) => c.case_number === (value || '').trim());
+    // ③b：任一案号串命中即算（多号案件输入副号不再误报未找到）——口径见 caseOptionDisplay
+    const hit = findCaseRowByNumber(caseOptions.value, (value || '').trim());
     if (!hit) {
       ElMessage.warning(value ? '未找到该案号的案件，请先在「案件」页创建' : '已取消归案');
       return;
     }
     const r = await store.assignCase(row.id, hit.id);
-    if (r.ok) ElMessage.success(`已归入 ${hit.case_number}`);
+    if (r.ok) ElMessage.success(`已归入 ${caseNumberCellLabel(hit)}`);
   } catch {
     /* 用户取消 */
   }
@@ -525,8 +533,10 @@ function labelOf(serial: string) {
 }
 
 function caseNoOf(caseId: number | null) {
+  // ③b：旧 `#${id}` 显示兜底废除（id 不是用户口径）；找不到行（超出 300 行窗口）返回空不显示。
   if (caseId == null) return '';
-  return caseOptions.value.find((c) => c.id === caseId)?.case_number || `#${caseId}`;
+  const hit = caseOptions.value.find((c) => c.id === caseId);
+  return hit ? caseNumberCellLabel(hit) : '';
 }
 
 function parseIntegrity(row: CallRecordingRow) {

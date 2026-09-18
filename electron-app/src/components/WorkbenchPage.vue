@@ -128,7 +128,8 @@ const docsNewInWindow = computed(() => {
     return wDays == null || t >= startMs;
   }).length;
 });
-const docsUnidentified = computed(() => store.docsCache.filter((d) => !d.case_number).length);
+// 未识别数=documents store badge 同数（③b 口径统一：documents:count {unlinked:true}，
+// 旧为本页缓存行 !case_number 计数，两套数会分叉）
 
 const recStats = computed(() => store.recordingStats);
 const onlineCount = computed(() => store.onlineDeviceCount);
@@ -286,7 +287,7 @@ function onArrival(item: NewArrivalItem): void {
       <div class="wb-stat" role="button" tabindex="0" @click="emit('navigate', { tab: 'court-docs' })" @keyup.enter="emit('navigate', { tab: 'court-docs' })">
         <div class="wb-stat-v">{{ store.docsTotal }}</div>
         <div class="wb-stat-k">文书总量</div>
-        <div class="wb-stat-d">{{ windowLabel(store.window) }}新增 {{ docsNewInWindow }} · 未识别 {{ docsUnidentified }}</div>
+        <div class="wb-stat-d">{{ windowLabel(store.window) }}新增 {{ docsNewInWindow }} · 未识别 {{ store.docsUnidentified }}</div>
       </div>
       <div class="wb-stat" role="button" tabindex="0" @click="emit('navigate', { tab: 'call-recordings' })" @keyup.enter="emit('navigate', { tab: 'call-recordings' })">
         <div class="wb-stat-v">{{ recStats.total }}</div>
@@ -481,8 +482,8 @@ function onArrival(item: NewArrivalItem): void {
       </div>
     </div>
 
-    <!-- 采纳 / 改判：共享对话框（与案件工作区同一实现） -->
-    <WorkbenchAcceptDialog v-model="acceptDlgVisible" :suggestion-id="acceptDlgId" />
+    <!-- 采纳 / 改判：共享对话框（与文书库同一实现）；owner 显式声明本侧为属主（③b 收口 P1） -->
+    <WorkbenchAcceptDialog v-model="acceptDlgVisible" :suggestion-id="acceptDlgId" owner="workbench" />
 
     <WorkbenchTodoDialog v-model="showNewTodo" />
   </div>

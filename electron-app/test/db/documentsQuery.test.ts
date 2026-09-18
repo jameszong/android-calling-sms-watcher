@@ -254,7 +254,8 @@ describe('queryDocuments · 排序与分页', () => {
     expect(names(r.rows)).toEqual(['同秒大id', '同秒小id', '晚', '早']);
   });
 
-  it('limit 缺省=200（DOC_QUERY_DEFAULT_LIMIT）；total 报全量', () => {
+  // ③b 收口：本用例批量插 205 行，③a 曾录得 1/5 概率 5s 超时（本机负载相关）——显式放宽
+  it('limit 缺省=200（DOC_QUERY_DEFAULT_LIMIT）；total 报全量', { timeout: 15000 }, () => {
     for (let i = 0; i < DOC_QUERY_DEFAULT_LIMIT + 5; i++) {
       insertDoc({ document_name: `批量${i}.pdf`, download_time: `2026-01-01T00:00:0${i % 9}.000Z`.slice(0, 24) });
     }
@@ -402,15 +403,18 @@ describe('T17③a 薄转发静态守卫', () => {
     expect(main).not.toMatch(/^\s*import[^;]*decorateDocRow/m);
   });
 
-  it('5 个旧读 handler 全部薄转发 queryDocuments/countDocuments（一行 lambda 零逻辑）', () => {
-    for (const ch of ['getCourtDocuments', 'getCourtDocumentsByCaseNumber', 'searchCourtDocumentsByCaseNumber', 'getSubpoenaDocumentsByCaseNumber', 'getCourtDocumentsBySms']) {
+  it('③b parity 后：已删旧读通道零注册；幸存两例外仍是 queryDocuments 薄转发', () => {
+    // ③b 已按 parity 清单摘除（main+preload+types+守卫同卡）：
+    for (const ch of ['getCourtDocuments', 'getCourtDocumentsCount', 'getCourtDocumentsByCaseNumber', 'searchCourtDocumentsByCaseNumber', 'getCourtDocumentGroups']) {
+      expect(main, `旧读通道 ${ch} 应已随 ③b 摘除`).not.toContain(`ipcMain.handle('${ch}'`);
+    }
+    // 有意保留的两个例外（App 传票缓存 / 短信页 ④ 前）仍是薄转发零逻辑：
+    for (const ch of ['getSubpoenaDocumentsByCaseNumber', 'getCourtDocumentsBySms']) {
       const idx = main.indexOf(`ipcMain.handle('${ch}'`);
-      expect(idx, `缺旧读 handler ${ch}`).toBeGreaterThan(-1);
+      expect(idx, `缺例外旧读 handler ${ch}`).toBeGreaterThan(-1);
       const body = main.slice(idx, idx + 400);
       expect(body, `${ch} 未转发 queryDocuments`).toMatch(/queryDocuments\(/);
     }
-    const cIdx = main.indexOf("ipcMain.handle('getCourtDocumentsCount'");
-    expect(main.slice(cIdx, cIdx + 400)).toMatch(/countDocuments\(/);
   });
 
   it('新读通道 documents:query/count/smsCounts 已注册', () => {
@@ -419,7 +423,7 @@ describe('T17③a 薄转发静态守卫', () => {
     }
   });
 
-  it('写族 7 新通道已注册且旧名同体保留（双注册=薄转发，§4.2 旧通道全留）', () => {
+  it('写族 7 新通道已注册；③b 已摘除旧名双注册（写面唯一出口 documents:*）', () => {
     const PAIRS: Array<[string, string]> = [
       ['uploadLegalDocuments', 'documents:upload'],
       ['deleteLegalDocument', 'documents:delete'],
@@ -431,28 +435,25 @@ describe('T17③a 薄转发静态守卫', () => {
     ];
     for (const [oldCh, newCh] of PAIRS) {
       expect(main, `缺新通道 ${newCh}`).toContain(`ipcMain.handle('${newCh}'`);
-      expect(main, `旧通道 ${oldCh} 不得删除（③b 收编前）`).toContain(`ipcMain.handle('${oldCh}'`);
+      expect(main, `旧通道 ${oldCh} 应已随 ③b parity 摘除`).not.toContain(`ipcMain.handle('${oldCh}'`);
     }
   });
 
-  it('preload 旧桥内部 invoke 新通道（旧名保留，§5.3/审计 :266 废弃策略）', () => {
-    const BRIDGES: Array<[string, string]> = [
-      ['getCourtDocumentsCount', 'documents:count'],
-      ['getCourtDocCountsBySms', 'documents:smsCounts'],
-      ['updateCourtDocumentCaseNumber', 'documents:assign'],
-      ['autoArchiveCourtDocument', 'documents:autoArchive'],
-      ['uploadLegalDocuments', 'documents:upload'],
-      ['deleteLegalDocument', 'documents:delete'],
-      ['updateLegalDocument', 'documents:update'],
-      ['refreshLegalDocumentCaseNumber', 'documents:refreshCaseNumber'],
-      ['pickLegalDocFiles', 'documents:pickFiles'],
-    ];
-    for (const [bridge, chan] of BRIDGES) {
-      const idx = preload.indexOf(`${bridge}:`);
-      expect(idx, `preload 缺桥 ${bridge}`).toBeGreaterThan(-1);
-      const body = preload.slice(idx, idx + 300);
-      expect(body, `${bridge} 未改走 ${chan}`).toContain(`'${chan}'`);
+  it('preload：③b 后旧桥只剩例外两枚，其余零注册；新桥齐（读面唯一出口）', () => {
+    // 已删旧桥（③b parity，与 main/types 同卡）：
+    for (const bridge of [
+      'getCourtDocuments', 'getCourtDocumentsCount', 'getCourtDocumentGroups',
+      'getCourtDocumentsByCaseNumber', 'searchCourtDocumentsByCaseNumber',
+      'updateCourtDocumentCaseNumber', 'autoArchiveCourtDocument',
+      'pickLegalDocFiles', 'uploadLegalDocuments', 'deleteLegalDocument',
+      'updateLegalDocument', 'refreshLegalDocumentCaseNumber',
+    ]) {
+      expect(preload, `旧桥 ${bridge} 应已随 ③b 摘除`).not.toContain(`  ${bridge}: (`);
     }
+    // 有意保留、内部已改指新通道的旧桥（§5.3 废弃策略仅剩这一枚）：
+    const smsIdx = preload.indexOf('getCourtDocCountsBySms:');
+    expect(smsIdx).toBeGreaterThan(-1);
+    expect(preload.slice(smsIdx, smsIdx + 300)).toContain("'documents:smsCounts'");
     for (const bridge of ['documentsQuery', 'documentsCount', 'documentsSmsCounts']) {
       expect(preload, `preload 缺新桥 ${bridge}`).toContain(`${bridge}:`);
     }

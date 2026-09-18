@@ -42,6 +42,7 @@ import type {
 import type {
   DocumentQueryOptions as _DocumentQueryOptions,
   DocumentQueryResult as _DocumentQueryResult,
+  DocumentCountOptions as _DocumentCountOptions,
   DecoratedDocRow as _DecoratedDocRow,
 } from './db/documentService';
 
@@ -173,15 +174,10 @@ interface ElectronAPI {
   onSyncCompleted: (callback: (data: { serial: string; canonicalId?: string | null; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => () => void;
   /** T15a：返回反订阅函数 */
   onSyncError: (callback: (data: { serial: string; canonicalId?: string | null; error: string }) => void) => () => void;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getCourtDocuments: (limit?: number) => Promise<any[]>;
+  // ③b parity 摘除（2026-09-18）：getCourtDocuments / getCourtDocumentsCount 成员声明已删
+  // （main.js handler 与 preload 桥同卡摘除；读面唯一出口 documentsQuery/documentsCount）。
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtDocumentsBySms: (smsId: number) => Promise<any[]>;
-  /**
-   * @deprecated 旧通道（③a 补声明缺口，T11/②b P2）：语义已指向 documents:count（countDocuments 薄转发）；
-   * 新代码请用 documentsCount。②b workbench 缓存取数在 ③b 换声明通道。
-   */
-  getCourtDocumentsCount: () => Promise<number>;
   /**
    * @deprecated 旧通道（③a 补声明缺口）：薄转发 documents:query({ caseNumber, onlySubpoena: true })，
    * T17③a 起返回装饰行（纯增量列）；新代码请用 documentsQuery。
@@ -215,6 +211,21 @@ interface ElectronAPI {
     verifyResult?: { repaired: number; missing: number; downloadDir: string } | null;
   }>;
   onRepairProgress: (cb: (payload: { phase: string; total?: number; index?: number; id?: number; document_name?: string; downloaded?: number; failed?: number }) => void) => () => void;
+  /**
+   * @deprecated 旧通道（③b 补声明缺口，同 ③a getCourtDocumentsCount 先例）：文书库「校验文件位置」
+   * 现用通道；③a 契约无等价 domain:action，缺口已列 ③b 回报单（待 James 裁决后随通道一并退役）。
+   */
+  verifyCourtDocumentPaths: () => Promise<{
+    total: number;
+    downloadDir?: string;
+    repaired: Array<{ id: number; document_name: string; old_path: string | null; new_path: string }>;
+    missing: Array<{ id: number; document_name: string; file_path: string | null }>;
+  }>;
+  /**
+   * @deprecated 旧通道（③b 补声明缺口）：既有案件/未归案文书的案号候选（手动归案/编辑/上传抽屉下拉）；
+   * 新契约的「案号候选」通道待立（③b 回报单），届时本通道退役。
+   */
+  getAllCaseNumbers: (limit?: number) => Promise<string[]>;
 
   // Court hearings (开庭日历)
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
@@ -239,16 +250,9 @@ interface ElectronAPI {
   onSubpoenaDownloaded: (callback: (data: SubpoenaDownloadedData) => void) => () => void;
 
   // Manual legal document upload (法律文书模块)
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  pickLegalDocFiles: () => Promise<string[] | null>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  uploadLegalDocuments: (items: Array<{ sourcePath: string; caseNumber?: string | null; displayName?: string }>) => Promise<LegalDocUploadResult>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  deleteLegalDocument: (id: number, removeFile?: boolean) => Promise<{ id: number; file_path: string | null; removed_file: boolean } | null>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  updateLegalDocument: (id: number, fields: { document_name?: string; case_number?: string | null; status?: string }) => Promise<{ success: boolean }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  refreshLegalDocumentCaseNumber: (id: number) => Promise<{ id: number; case_number: string | null; changed: boolean } | null>;
+  // ③b parity 摘除（2026-09-18）：legal 写族五成员（pickLegalDocFiles/uploadLegalDocuments/
+  // deleteLegalDocument/updateLegalDocument/refreshLegalDocumentCaseNumber）声明已删；
+  // 写面唯一出口是 documents* 成员（见下 documents 区段），返回形状逐字沿用。
   onLegalDocsUploaded: (callback: (data: { uploaded: LegalDocRecord[]; subpoenas: LegalDocRecord[] }) => void) => () => void;
 }
 
@@ -393,7 +397,8 @@ interface ElectronAPI {
   openFolderPath: (dirPath: string) => Promise<{ success: boolean; error?: string }>;
 
   // 案件
-  caseList: (opts?: { status?: string; limit?: number; offset?: number; keyword?: string }) => Promise<{ rows: CaseRow[]; total: number }>;
+  // ③b：caseList 成员随旧 case:list 通道摘除（录音域换源 caseListV2 后 grep 归零）；
+  // CaseRow 声明保留（caseEnsureByNumber/caseUpdate 等仍回旧形状）。
   /** 取已有案件，不存在则按案号建（失败时返回 { error }） */
   caseEnsureByNumber: (caseNumber: string) => Promise<CaseRow | { error: string }>;
   caseUpdate: (id: number, patch: Partial<CaseRow>) => Promise<{ success: boolean }>;
@@ -451,7 +456,7 @@ interface ElectronAPI {
   /** court_documents 行读唯一通道（未识别口径＝case_id IS NULL；排序 download_time DESC, id DESC） */
   documentsQuery: (opts?: DocumentQueryOptions) => Promise<DocumentQueryResult | CaseDomainError>;
   /** 总数唯一出口（unlinked/sourceType 可组合；缺省=全表计数） */
-  documentsCount: (opts?: { unlinked?: boolean; sourceType?: string | null }) => Promise<number>;
+  documentsCount: (opts?: DocumentCountOptions) => Promise<number>;
   /** 按短信 id 批量聚合文书数（旧 getCourtDocCountsBySms 改名薄转发；④ 通信组接手） */
   documentsSmsCounts: (smsIds: number[]) => Promise<Record<number, number>>;
   /** 上传文书入库（旧 uploadLegalDocuments 的新名；渲染层新代码只准用本桥） */
@@ -646,6 +651,7 @@ declare global {
   type WorkbenchTodoListResult = _WorkbenchTodoListResult;
   // ---- T17③a 文书库渲染层全局形状别名（唯一出处 documentService，纯转发）----
   type DecoratedDocRow = _DecoratedDocRow;
+  type DocumentCountOptions = _DocumentCountOptions;
   type DocumentQueryOptions = _DocumentQueryOptions;
   type DocumentQueryResult = _DocumentQueryResult;
 }

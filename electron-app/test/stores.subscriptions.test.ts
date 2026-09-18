@@ -1,5 +1,7 @@
 /**
  * T15a：preload 反订阅补齐后的「订阅搬家」store 级回归。
+ * ③b 归属迁移：court-docs-arrived / legal-docs-uploaded 的注册点从 cases store
+ * 迁到 documents store——cases 段新增「文书两频道零注册」守卫，documents 段复刻同口径。
  * 钉死三件事：
  *  ① devices/cases store 的 attach() 对每个频道**恰好注册一次**监听器，
  *     detach() 把注册时拿到的全部 unsubscribe **逐一调用**；
@@ -13,6 +15,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
 import { useDevicesStore } from '../src/stores/devices';
 import { useCasesStore } from '../src/stores/cases';
+import { useDocumentsStore } from '../src/stores/documents';
 
 type Handler = (data: any) => void;
 
@@ -174,31 +177,33 @@ describe('T15a · devices store attach/detach', () => {
 /* cases store：cases-changed / court-docs / legal-docs（双头消除属主） */
 /* ------------------------------------------------------------------ */
 
-describe('T15a · cases store attach/detach', () => {
-  const CHANNELS = ['cases-changed', 'court-docs-arrived', 'legal-docs-uploaded'] as const;
+/* ------------------------------------------------------------------ */
+/* cases store：③b 后只挂 cases-changed（文书两事件迁往 documents store） */
+/* ------------------------------------------------------------------ */
 
+describe('T15a/③b · cases store attach/detach', () => {
   // ①b：loadList 换源 caseListV2（注册点/顺序/回调契约不变，仅 mock 键与行形状跟随 V2）
   type CaseListFn = () => Promise<{ rows: unknown[]; total: number }>;
   function casesApi(b: ReturnType<typeof makeBridge>, caseListV2?: CaseListFn) {
     return b.makeApi({ caseListV2: caseListV2 ?? (async () => ({ rows: [], total: 0 })) });
   }
 
-  it('attach()：每频道恰好一次；detach() 全量反订阅；重复 attach 不叠', () => {
+  it('attach() 只注册 cases-changed 一频道；文书两频道零注册（旧监听归属不得回归）；detach 全卸、重挂不叠', () => {
     const b = makeBridge();
     setApi(casesApi(b));
     const store = useCasesStore();
     store.attach({});
-    for (const ch of CHANNELS) expect(b.counts[ch], ch).toBe(1);
+    expect(b.counts['cases-changed']).toBe(1);
+    expect(b.counts['court-docs-arrived'] ?? 0).toBe(0);
+    expect(b.counts['legal-docs-uploaded'] ?? 0).toBe(0);
     store.attach({}); // 幂等重挂
-    for (const ch of CHANNELS) expect(b.live[ch], ch).toHaveLength(1);
+    expect(b.live['cases-changed']).toHaveLength(1);
     store.detach();
-    for (const ch of CHANNELS) {
-      expect(b.offs[ch], ch).toBeGreaterThanOrEqual(1);
-      expect(b.live[ch], ch).toHaveLength(0);
-    }
+    expect(b.offs['cases-changed']).toBeGreaterThanOrEqual(1);
+    expect(b.live['cases-changed']).toHaveLength(0);
   });
 
-  it('court-docs / legal-docs / cases-changed 均先 store 内刷列表，再同步回调 App 副作用', async () => {
+  it('cases-changed 先 store 内 loadList 再同步回调；detach 后事件不再触发', async () => {
     const b = makeBridge();
     let listCalls = 0;
     setApi(
@@ -221,37 +226,96 @@ describe('T15a · cases store attach/detach', () => {
     const store = useCasesStore();
     const seq: string[] = [];
     store.attach({
-      onCourtDocsArrived: (d) => {
-        // 回调触发时 loadList 已发起（与旧「CasesPage 监听先、App 监听后」同序）
-        seq.push(`docs:${d.serial}:${d.count}:${listCalls}`);
-      },
-      onLegalDocsUploaded: (d) => seq.push(`legal:${d.uploaded.length}:${listCalls}`),
       onCasesChanged: () => seq.push(`changed:${listCalls}`),
     });
-    b.fire('court-docs-arrived', { serial: 'S1', smsId: 7, count: 2 });
-    b.fire('legal-docs-uploaded', { uploaded: [1, 2].map((id) => ({ id })), subpoenas: [] });
     b.fire('cases-changed', undefined);
-    expect(seq).toEqual(['docs:S1:2:1', 'legal:2:2', 'changed:3']);
+    expect(seq).toEqual(['changed:1']); // 回调触发时 loadList 已发起（同序不变）
     await new Promise((r) => setTimeout(r, 0));
     expect(store.rows).toHaveLength(1); // loadList 完成后行已入库
+    store.detach();
+    b.fire('cases-changed', undefined);
+    expect(listCalls).toBe(1); // 反订阅生效
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* ③b：文书事件归属 documents store（注册点迁移后的同口径守卫）           */
+/* ------------------------------------------------------------------ */
+
+describe('T15a/③b · documents store attach/detach', () => {
+  const CHANNELS = ['court-docs-arrived', 'legal-docs-uploaded'] as const;
+
+  function docsApi(b: ReturnType<typeof makeBridge>, query?: () => Promise<unknown>) {
+    return b.makeApi({
+      caseListV2: async () => ({ rows: [], total: 0 }),
+      documentsQuery: query ?? (async () => ({ rows: [], total: 0 })),
+      documentsCount: async () => 0,
+      documentsSuggestions: async () => [],
+      docRulesList: async () => [],
+    });
+  }
+
+  it('attach()：文书两频道恰好各一次；重复 attach 不叠；cases-changed 零注册（归属互斥）', () => {
+    const b = makeBridge();
+    setApi(docsApi(b));
+    const store = useDocumentsStore();
+    store.attach({});
+    for (const ch of CHANNELS) expect(b.counts[ch], ch).toBe(1);
+    expect(b.counts['cases-changed'] ?? 0).toBe(0);
+    store.attach({}); // 幂等重挂（先卸再装）
+    for (const ch of CHANNELS) expect(b.live[ch], ch).toHaveLength(1);
+    store.detach();
+    for (const ch of CHANNELS) {
+      expect(b.offs[ch], ch).toBeGreaterThanOrEqual(1);
+      expect(b.live[ch], ch).toHaveLength(0);
+    }
   });
 
-  it('detach 后事件不再触发 loadList / 回调', async () => {
+  it('court-docs / legal-docs 均先 store 内 refreshPage（文书读面自刷），再同步回调 App 副作用，载荷透传', async () => {
     const b = makeBridge();
-    let listCalls = 0;
+    let queryCalls = 0;
     setApi(
-      casesApi(b, async () => {
-        listCalls += 1;
+      docsApi(b, async () => {
+        queryCalls += 1;
         return { rows: [], total: 0 };
       }),
     );
-    const store = useCasesStore();
+    const store = useDocumentsStore();
+    const seq: string[] = [];
+    store.attach({
+      onCourtDocsArrived: (d) => {
+        // 回调触发时 refreshPage 已发起（App 侧案件列表/传票缓存挂在此回调后，序不变）
+        seq.push(`docs:${d.serial}:${d.count}:${queryCalls}`);
+      },
+      onLegalDocsUploaded: (d) => seq.push(`legal:${d.uploaded.length}:${queryCalls}`),
+    });
+    b.fire('court-docs-arrived', { serial: 'S1', smsId: 7, count: 2 });
+    b.fire('legal-docs-uploaded', { uploaded: [1, 2].map((id) => ({ id })), subpoenas: [] });
+    // refreshPage = load + refreshArrivals 各发起一次 documentsQuery（回调前已同步发出）；
+    // 数字为回调时点的 queryCalls 快照（第二次 fire 落在 in-flight 去重内，仍为 2）
+    expect(seq).toHaveLength(2);
+    expect(seq[0]).toMatch(/^docs:S1:2:([2-9]|\d{2,})$/);
+    expect(seq[1]).toMatch(/^legal:2:/);
+    await new Promise((r) => setTimeout(r, 0));
+    store.detach();
+  });
+
+  it('detach 后事件不再触发读面刷新 / 回调', async () => {
+    const b = makeBridge();
+    let queryCalls = 0;
+    setApi(
+      docsApi(b, async () => {
+        queryCalls += 1;
+        return { rows: [], total: 0 };
+      }),
+    );
+    const store = useDocumentsStore();
     let cb = 0;
     store.attach({ onCourtDocsArrived: () => (cb += 1) });
     store.detach();
     b.fire('court-docs-arrived', { serial: 'S', smsId: 1, count: 1 });
     await Promise.resolve();
-    expect(listCalls).toBe(0);
+    expect(queryCalls).toBe(0);
     expect(cb).toBe(0);
   });
 });

@@ -22,14 +22,20 @@
           <span>📷 彩信记录</span>
         </el-menu-item>
         <el-menu-item index="court-docs">
-          <span>⚖️ 法院文书</span>
+          <!-- ③b：badge＝未识别案号数（documents:count {unlinked:true}，与文书库页/工作台卡同一出处） -->
+          <span>⚖️ 文书库
+            <el-badge
+              v-if="documentsStore.badgeUnlinked"
+              :value="documentsStore.badgeUnlinked"
+              :max="999"
+              class="menu-badge"
+            />
+          </span>
         </el-menu-item>
         <el-menu-item index="cases">
           <span>📁 案件</span>
         </el-menu-item>
-        <el-menu-item index="batch-download">
-          <span>📥 批量下载</span>
-        </el-menu-item>
+        <!-- ③b：「批量下载」独立页并入文书库页的批量下载工具对话框（DocumentsPage），菜单去重 -->
         <el-menu-item index="court-calendar">
           <span>📅 开庭日历</span>
         </el-menu-item>
@@ -378,195 +384,9 @@
         </div>
       </div>
 
-      <!-- ===== 法院文书 ===== -->
+      <!-- ===== 文书库（③b：整页迁至 DocumentsPage.vue，App 只留 v-show 包装——②b P0 教训：包装在本属主处） ===== -->
       <div v-show="activeTab === 'court-docs'">
-        <div class="page-header">
-          <h2>法院文书下载记录</h2>
-          <div style="display:flex;gap:8px;">
-            <el-input
-              v-model="courtDocSearch"
-              placeholder="按案号 / 文件名搜索..."
-              clearable
-              style="width:260px;"
-              size="small"
-              @keyup.enter="searchCourtDocs"
-              @clear="backFromSearch"
-            />
-            <el-button type="primary" size="small" @click="searchCourtDocs">搜索</el-button>
-            <el-button size="small" @click="backFromSearch">刷新</el-button>
-            <el-button size="small" :loading="verifyingDocPaths" @click="verifyDocPaths">校验文件位置</el-button>
-          </div>
-        </div>
-
-        <!-- 手动上传区：拖拽 + 选择文件 -->
-        <el-card class="legal-doc-uploader" :body-style="{ padding: '16px' }" shadow="never">
-          <div
-            class="legal-doc-dropzone"
-            :class="{ 'is-dragover': isLegalDocDragging }"
-            @dragenter.prevent.stop="onLegalDocDragEnter"
-            @dragover.prevent.stop="onLegalDocDragOver"
-            @dragleave.prevent.stop="onLegalDocDragLeave"
-            @drop.prevent.stop="onLegalDocDrop"
-          >
-            <div class="legal-doc-dropzone-icon">📑</div>
-            <div class="legal-doc-dropzone-title">手动上传法律文书</div>
-            <div class="legal-doc-dropzone-sub">
-              支持 PDF / 图片 / Word / Excel / TXT — 上传后会自动识别案号并归类到对应文件夹；含“传票”的文件会自动提取开庭信息并添加到开庭日历。
-            </div>
-            <div class="legal-doc-dropzone-hint" v-if="legalDocDetectedCaseNumber">
-              最近一次检测到案号：<b>{{ legalDocDetectedCaseNumber }}</b>
-            </div>
-            <div style="margin-top:12px;display:flex;justify-content:center;gap:8px;">
-              <el-button type="primary" :loading="legalDocUploading" @click="pickAndUploadLegalDocs">
-                {{ legalDocUploading ? '上传中...' : '选择文件上传' }}
-              </el-button>
-              <el-button v-if="legalDocPendingFiles.length > 0" plain @click="clearLegalDocPending">清空待上传 ({{ legalDocPendingFiles.length }})</el-button>
-            </div>
-          </div>
-
-          <!-- 待上传文件列表：允许手动调整案号 / 文件名 -->
-          <div v-if="legalDocPendingFiles.length > 0" class="legal-doc-pending">
-            <h4 style="margin:12px 0 8px;">待上传（{{ legalDocPendingFiles.length }}）</h4>
-            <el-table :data="legalDocPendingFiles" stripe size="small" max-height="240" :row-class-name="legalDocPendingRowClass">
-              <el-table-column label="原文件名" min-width="220">
-                <template #default="{ row }">
-                  <span :title="row.sourcePath">{{ row.displayName }}</span>
-                </template>
-              </el-table-column>
-              <el-table-column label="自动识别案号" width="200">
-                <template #default="{ row }">
-                  <span :class="row.autoCaseNumber ? 'legal-doc-case-ok' : 'legal-doc-case-miss'">
-                    {{ row.autoCaseNumber || '未识别' }}
-                  </span>
-                </template>
-              </el-table-column>
-              <el-table-column label="最终案号" width="280">
-                <template #default="{ row }">
-                  <el-select
-                    v-model="row.caseNumber"
-                    filterable
-                    allow-create
-                    default-first-option
-                    placeholder="选择已有案号，或输入新案号"
-                    size="small"
-                    style="width:100%;"
-                  >
-                    <el-option v-for="cn in allCaseNumbers" :key="cn" :label="cn" :value="cn" />
-                  </el-select>
-                </template>
-              </el-table-column>
-              <el-table-column label="文件名" min-width="200">
-                <template #default="{ row }">
-                  <el-input v-model="row.displayName" size="small" />
-                </template>
-              </el-table-column>
-              <el-table-column label="是否传票" width="100" align="center">
-                <template #default="{ row }">
-                  <el-tag v-if="row.isSubpoena" type="warning" size="small">传票</el-tag>
-                  <span v-else style="color:#c0c4cc;">—</span>
-                </template>
-              </el-table-column>
-              <el-table-column label="操作" width="80" align="center">
-                <template #default="{ $index }">
-                  <el-button size="small" type="danger" link @click="legalDocPendingFiles.splice($index, 1)">移除</el-button>
-                </template>
-              </el-table-column>
-            </el-table>
-            <div style="margin-top:12px;text-align:right;">
-              <el-button type="primary" :loading="legalDocUploading" @click="confirmUploadLegalDocs">
-                确认上传
-              </el-button>
-            </div>
-          </div>
-        </el-card>
-
-        <!-- 搜索结果视图（卡片） -->
-        <template v-if="courtDocSearching">
-          <div class="court-doc-cards" v-if="courtDocSearchResults.length > 0">
-            <el-card v-for="d in courtDocSearchResults" :key="d.id" class="court-doc-card" shadow="hover">
-              <div class="court-doc-card-top">
-                <span class="court-doc-type">📄</span>
-                <el-tag size="small" :type="d.status === 'completed' ? 'success' : 'danger'">{{ d.status }}</el-tag>
-              </div>
-              <div class="court-doc-name" :title="d.document_name">{{ d.doc_title || d.document_name }}<el-tag v-if="d.doc_type_label" size="small" style="margin-left:6px;">{{ d.doc_type_label }}</el-tag></div>
-              <div class="court-doc-meta">案号：{{ d.case_number || '未识别' }}</div>
-              <div class="court-doc-meta">{{ (d.file_size / 1024).toFixed(1) }} KB · {{ formatTime(d.download_time) }}</div>
-              <div class="court-doc-actions">
-                <el-button size="small" @click="openCourtDocFile(d)">打开</el-button>
-                <el-button size="small" @click="openCourtDocFolder(d)">所在文件夹</el-button>
-                <el-button size="small" @click="openCourtDocEditDialog(d)">编辑</el-button>
-                <el-button size="small" type="danger" @click="confirmDeleteCourtDoc(d)">删除</el-button>
-              </div>
-            </el-card>
-          </div>
-          <el-empty v-else description="未找到匹配的文书" />
-        </template>
-
-        <!-- 按案号分组视图（卡片） -->
-        <template v-else>
-          <el-tabs v-model="courtDocTab" @tab-change="onCourtDocTabChange">
-            <el-tab-pane label="全部案号" name="all">
-              <div v-if="visibleCourtDocGroups.length > 0">
-                <el-card v-for="g in visibleCourtDocGroups" :key="g.case_number" class="court-case-card" shadow="hover">
-                  <div class="court-case-header" @click="toggleCaseExpand(g.case_number)">
-                    <div class="court-case-title">
-                      <span class="court-case-arrow" :class="{ expanded: isCaseExpanded(g.case_number) }">▸</span>
-                      <span class="court-case-number">⚖️ {{ g.case_number }}</span>
-                      <el-tag size="small" type="info">{{ g.count }} 份</el-tag>
-                    </div>
-                    <div class="court-case-last">
-                      <span class="court-case-last-label">最近文书：</span>
-                      <span class="court-case-last-name">{{ lastDocName(g.case_number) }}</span>
-                    </div>
-                    <div class="court-case-actions" @click.stop>
-                      <el-button size="small" @click="openCaseFolder(g.case_number)">所在文件夹</el-button>
-                    </div>
-                  </div>
-                  <el-collapse-transition>
-                    <div v-show="isCaseExpanded(g.case_number)" class="court-case-details" v-loading="!!groupDocsLoading[g.case_number]">
-                      <div v-for="d in groupDocs[g.case_number] || []" :key="d.id" class="court-case-doc-row">
-                        <span class="court-case-doc-icon">📄</span>
-                        <div class="court-case-doc-info">
-                          <div class="court-case-doc-name">{{ d.document_name }}</div>
-                          <div class="court-case-doc-meta">{{ (d.file_size / 1024).toFixed(1) }} KB · {{ formatTime(d.download_time) }} · {{ d.status }}</div>
-                        </div>
-                        <div class="court-case-doc-actions">
-                          <el-button size="small" @click="openCourtDocFile(d)">打开</el-button>
-                          <el-button size="small" @click="openCourtDocFolder(d)">所在文件夹</el-button>
-                          <el-button size="small" @click="openCourtDocEditDialog(d)">编辑</el-button>
-                          <el-button size="small" type="danger" @click="confirmDeleteCourtDoc(d)">删除</el-button>
-                        </div>
-                      </div>
-                    </div>
-                  </el-collapse-transition>
-                </el-card>
-              </div>
-              <el-empty v-else description="暂无法院文书记录" />
-            </el-tab-pane>
-
-            <el-tab-pane :label="`未识别案号${unassignedDocs.length ? ' (' + unassignedDocs.length + ')' : ''}`" name="unassigned">
-              <div class="court-doc-cards" v-if="unassignedDocs.length > 0">
-                <el-card v-for="d in unassignedDocs" :key="d.id" class="court-doc-card" shadow="hover">
-                  <div class="court-doc-card-top">
-                    <span class="court-doc-type">📄</span>
-                    <el-tag size="small" type="warning">未识别</el-tag>
-                  </div>
-                  <div class="court-doc-name" :title="d.document_name">{{ d.doc_title || d.document_name }}<el-tag v-if="d.doc_type_label" size="small" style="margin-left:6px;">{{ d.doc_type_label }}</el-tag></div>
-                  <div class="court-doc-meta">{{ (d.file_size / 1024).toFixed(1) }} KB · {{ formatTime(d.download_time) }}</div>
-                  <div class="court-doc-actions">
-                    <el-button size="small" @click="openCourtDocFile(d)">打开</el-button>
-                    <el-button size="small" @click="openCourtDocFolder(d)">所在文件夹</el-button>
-                    <el-button size="small" type="primary" :loading="autoArchivingId === d.id" @click="autoArchiveDoc(d)">{{ autoArchivingId === d.id ? '识别中...' : '自动归档' }}</el-button>
-                    <el-button size="small" @click="openAssignDialog(d)">手动归类</el-button>
-                    <el-button size="small" @click="openCourtDocEditDialog(d)">编辑</el-button>
-                    <el-button size="small" type="danger" @click="confirmDeleteCourtDoc(d)">删除</el-button>
-                  </div>
-                </el-card>
-              </div>
-              <el-empty v-else description="没有未识别案号的文书" />
-            </el-tab-pane>
-          </el-tabs>
-        </template>
+        <DocumentsPage :visible="activeTab === 'court-docs'" @navigate="onWbNavigate" />
       </div>
 
       <!-- ===== 案件（文书卷宗 / 时间线 / 一键归档）===== -->
@@ -586,64 +406,6 @@
 
       <div v-show="activeTab === 'call-recordings'">
         <CallRecordingsPage />
-      </div>
-
-      <!-- ===== 批量下载法院文书 ===== -->
-      <div v-show="activeTab === 'batch-download'">
-        <div class="page-header">
-          <h2>批量下载法院文书</h2>
-        </div>
-
-        <el-card style="margin-bottom:16px;">
-          <template #header>
-            <span>将短信内容粘贴到下方文本框，点击按钮自动提取案号和链接并下载PDF</span>
-          </template>
-          <el-input
-            v-model="batchText"
-            type="textarea"
-            :rows="10"
-            placeholder="在此粘贴一条或多条短信内容...&#10;&#10;示例：&#10;【福贡县人民法院】宗昕，请点击链接查阅：https://zxfw.court.gov.cn/zxfw/#/....&#10;【弥勒市人民法院】向宗昕发送了:（2026）云2504民初1928号案件相关文书..."
-          />
-          <div style="margin-top:12px;display:flex;align-items:center;gap:12px;">
-            <el-button type="primary" @click="doBatchDownload" :loading="batchDownloading" :disabled="!batchText.trim()">
-              提取并下载
-            </el-button>
-            <el-tag v-if="batchResult" :type="batchResult.success ? 'success' : 'danger'" size="small">
-              {{ batchResult.success ? `成功下载 ${batchResult.pdfCount} 个PDF` : batchResult.message }}
-            </el-tag>
-          </div>
-        </el-card>
-
-        <!-- Results -->
-        <el-card v-if="batchResult?.success">
-          <template #header>
-            <span>下载结果</span>
-          </template>
-          <el-descriptions :column="2" border size="small" style="margin-bottom:16px;">
-            <el-descriptions-item label="识别链接数">{{ batchResult.urlCount }}</el-descriptions-item>
-            <el-descriptions-item label="下载PDF数">{{ batchResult.pdfCount }}</el-descriptions-item>
-            <el-descriptions-item label="案号">{{ batchResult.caseNumber || '未识别' }}</el-descriptions-item>
-            <el-descriptions-item label="保存位置">{{ downloadDir || '(默认)' }}</el-descriptions-item>
-          </el-descriptions>
-          <el-table :data="batchResult.files" stripe size="small" style="width:100%" v-if="batchResult.files?.length > 0">
-            <el-table-column prop="name" label="文件名" min-width="250" show-overflow-tooltip />
-            <el-table-column label="大小" width="100">
-              <template #default="{ row }">{{ (row.size / 1024).toFixed(1) }} KB</template>
-            </el-table-column>
-            <el-table-column label="操作" width="80" align="center">
-              <template #default="{ row }">
-                <el-button size="small" @click="openBatchFilePath(row.path)">打开</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-          <div v-if="batchResult.errors?.length" style="margin-top:12px;">
-            <el-alert v-for="(err, i) in batchResult.errors" :key="i"
-              :title="`下载失败: ${err.url}`" :description="err.error"
-              type="warning" :closable="false" show-icon style="margin-bottom:4px;" />
-          </div>
-        </el-card>
-
-        <el-empty v-if="!batchResult && !batchDownloading" description="粘贴短信内容后点击「提取并下载」" />
       </div>
 
       <!-- ===== 开庭日历 ===== -->
@@ -1059,51 +821,7 @@
       </template>
     </el-dialog>
 
-    <!-- 文书案号归类对话框 -->
-    <el-dialog v-model="showAssignDialog" title="归类文书案号" width="480px">
-      <div style="margin-bottom:12px;font-size:13px;color:#606266;">
-        当前文件：<b>{{ assignDoc?.document_name }}</b>
-      </div>
-      <el-form label-width="70px" size="small">
-        <el-form-item label="案号">
-          <el-select
-            v-model="assignTargetCaseNumber"
-            filterable
-            allow-create
-            default-first-option
-            placeholder="选择已有案号，或输入新案号"
-            style="width:100%;"
-          >
-            <el-option v-for="cn in allCaseNumbers" :key="cn" :label="cn" :value="cn" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="说明">
-          <span style="font-size:12px;color:#909399;">可从下拉选择已有案号；没有合适案号时，直接输入新案号即可创建并归类。</span>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="showAssignDialog = false">取消</el-button>
-        <el-button type="primary" :disabled="!assignTargetCaseNumber.trim()" @click="confirmAssignDoc">确定归类</el-button>
-      </template>
-    </el-dialog>
 
-    <!-- 缺失文件清单对话框 -->
-    <el-dialog v-model="showMissingDocsDialog" title="文件缺失清单" width="640px">
-      <el-alert
-        type="warning"
-        :closable="false"
-        show-icon
-        title="以下文书在本地未找到对应文件，可手动将文件移回法院文书下载目录后再次点击「校验文件位置」"
-        style="margin-bottom:12px;"
-      />
-      <el-table :data="missingDocs" stripe size="small" style="width:100%" max-height="360">
-        <el-table-column prop="document_name" label="文档名称" min-width="180" show-overflow-tooltip />
-        <el-table-column prop="file_path" label="记录中的路径" min-width="240" show-overflow-tooltip />
-      </el-table>
-      <template #footer>
-        <el-button @click="showMissingDocsDialog = false">关闭</el-button>
-      </template>
-    </el-dialog>
 
     <!-- 历史同步进度对话框 -->
     <el-dialog v-model="showSyncDialog" :title="`同步历史记录 - ${physicalDevices.labelFor(currentSyncTarget)}`" width="480px" :close-on-click-modal="false">
@@ -1224,34 +942,6 @@
         <el-button type="primary" @click="submitHearing">{{ editingHearingId ? '保存' : '确定' }}</el-button>
       </template>
     </el-dialog>
-
-    <!-- 编辑法院文书对话框（重命名 / 改案号） -->
-    <el-dialog v-model="showCourtDocEditDialog" title="编辑法院文书" width="480px" @close="courtDocEditForm.id = null">
-      <el-form label-width="80px" size="small" @submit.prevent>
-        <el-form-item label="文件名">
-          <el-input v-model="courtDocEditForm.document_name" />
-        </el-form-item>
-        <el-form-item label="案号">
-          <el-select
-            v-model="courtDocEditForm.case_number"
-            filterable
-            allow-create
-            default-first-option
-            placeholder="选择已有案号，或输入新案号"
-            style="width:100%;"
-          >
-            <el-option v-for="cn in allCaseNumbers" :key="cn" :label="cn" :value="cn" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="路径">
-          <span style="font-size:12px;color:#909399;word-break:break-all;">{{ courtDocEditForm.file_path }}</span>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="showCourtDocEditDialog = false">取消</el-button>
-        <el-button type="primary" @click="saveCourtDocEdit">保存</el-button>
-      </template>
-    </el-dialog>
   </el-container>
 </template>
 
@@ -1263,10 +953,12 @@ import CasesPage from './components/CasesPage.vue'
 import CallRecordingsPage from './components/CallRecordingsPage.vue'
 import CallRecordingSettings from './components/CallRecordingSettings.vue'
 import CourtLibrary from './components/CourtLibrary.vue'
+import DocumentsPage from './components/DocumentsPage.vue'
 import WorkbenchPage from './components/WorkbenchPage.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
 import { useCasesStore } from './stores/cases'
 import { useDevicesStore } from './stores/devices'
+import { useDocumentsStore } from './stores/documents'
 import { useHearingsStore } from './stores/hearings'
 import { useWorkbenchStore } from './stores/workbench'
 import { useSettingsFormsStore } from './stores/settingsForms'
@@ -1276,6 +968,8 @@ import { cstDateKey } from './components/workbenchDisplay'
 const activeTab = ref('dashboard')
 const callRecordings = useCallRecordingsStore()
 const casesStore = useCasesStore()
+// ③b：文书域唯一读面（行/计数/建议/规则/写族 + 文书到达事件）；侧栏 badge 只转发 badgeUnlinked
+const documentsStore = useDocumentsStore()
 // T4 物理设备折叠视图（DeviceListPanel 共享 store 与同一份事件订阅；②b 起首页设备卡归 WorkbenchPage）
 const physicalDevices = useDevicesStore()
 // ②b：court_hearings 全局读写唯一面（日历页与本文件的一切开庭取数经此 store）
@@ -1307,27 +1001,8 @@ const mmsPage = ref(1)
 const mmsTotal = ref(0)
 const showAttachmentDialog = ref(false)
 const currentMmsAttachments = ref([])
-const courtDocs = ref([])
-const courtDocGroups = ref([])
-const courtDocExpanded = ref([])
-const groupDocs = reactive({})
-const groupDocsLoading = reactive({})
-const courtDocSearch = ref('')
-const courtDocSearching = ref(false)
-const courtDocSearchResults = ref([])
-const courtDocTab = ref('all')
-const expandedCases = reactive({})
-const autoArchivingId = ref(null)
-const verifyingDocPaths = ref(false)
-const showMissingDocsDialog = ref(false)
-const missingDocs = ref([])
-const unassignedDocs = ref([])
-const allCaseNumbers = ref([])
-const showAssignDialog = ref(false)
-const assignDoc = ref(null)
-const assignTargetCaseNumber = ref('')
-const showCourtDocEditDialog = ref(false)
-const courtDocEditForm = reactive({ id: null, document_name: '', case_number: '', file_path: '' })
+// ③b：法院文书页状态（courtDocs/分组/搜索/归类/编辑/校验/未识别等 21 项）整体删除——
+// 文书读面与 UI 态归 stores/documents + DocumentsPage；这里只保留短信侧「本案文书」对话框三件套。
 const courtDocCounts = ref({})
 const showCourtDocsDialog = ref(false)
 const currentSmsCourtDocs = ref([])
@@ -1356,20 +1031,9 @@ const hearingForm = reactive({
   source_pdf_path: '',
 })
 
-// Batch download state
-const batchText = ref('')
-const batchDownloading = ref(false)
-const batchResult = ref(null)
-const downloadDir = ref('')
-
-// Legal document (法律文书) state — manual upload module (integrated into
-// the 法院文书 page). Each item in `legalDocPendingFiles` represents a file
-// the user has chosen but not yet committed. The user can override the case
-// number and the display name before the actual copy + DB insert happens.
-const isLegalDocDragging = ref(false)
-const legalDocUploading = ref(false)
-const legalDocPendingFiles = ref([])
-const legalDocDetectedCaseNumber = ref('')
+// ③b：批量下载状态（batchText/batchDownloading/batchResult）与手动上传状态
+// （isLegalDocDragging/legalDocUploading/legalDocPendingFiles/legalDocDetectedCaseNumber）
+// 整体删除——批量下载工具对话框与上传抽屉在 DocumentsPage；downloadDir 展示位已无消费方，一并删。
 
 // Sync state
 const showSyncDialog = ref(false)
@@ -1659,12 +1323,8 @@ const filteredHearings = computed(() => {
 // 日历红点日期集（同一行集派生；refresh 换数组引用即触发重算）
 const hearingDates = computed(() => new Set(hearingsStore.rows.map(h => (h.hearing_time || '').substring(0, 10))))
 
-// court-docs 页装载（菜单导航 / 工作台统计卡导航共用——②b 收口修复 Tom P2-6：
-// 旧为两处各抄两行，含一处新增 electronAPI 直调）
-const openCourtDocsTab = () => {
-  loadCourtDocGroups()
-  window.electronAPI.getAllCaseNumbers(1000).then(v => { allCaseNumbers.value = v || [] }).catch(() => {})
-}
+// ③b：court-docs 页装载删除（openCourtDocsTab）——DocumentsPage 自己的
+// watch(visible) 在页面转可见时调 documents store.refreshPage()，菜单/工作台两处导航都只切 tab。
 
 // --- Helpers ---
 const onMenuSelect = (index) => {
@@ -1674,10 +1334,6 @@ const onMenuSelect = (index) => {
   } else if (index === 'court-calendar') {
     // 进日历即重读单读面 store（覆盖其它页新增/删除开庭后的过期快照）
     void hearingsStore.refresh()
-  } else if (index === 'court-docs') {
-    // Refresh the grouping + assign-dropdown when the page becomes visible
-    // (covers manual uploads done from other pages / devices).
-    openCourtDocsTab()
   }
 }
 
@@ -1694,9 +1350,8 @@ const onWbNavigate = (nav) => {
     }
   } else if (nav.tab === 'call-recordings' && nav.preset === 'pending') {
     void callRecordings.showPending()
-  } else if (nav.tab === 'court-docs') {
-    openCourtDocsTab()
   }
+  // ③b：nav.tab === 'court-docs' 的装载分支删除——切 tab 即可见，DocumentsPage 自刷
 }
 
 const formatTime = (t) => {
@@ -2271,12 +1926,11 @@ const pushAllHearings = async () => {
   pushingAll.value = false
 }
 
-// --- Settings ---（T11d：表单状态与各域写回逻辑归 settingsForms store，
-// 这里只保留 UI 副作用：仪表盘展示位 downloadDir 与 toast）
+// --- Settings ---（T11d：表单状态与各域写回逻辑归 settingsForms store；
+// ③b：仪表盘展示位 downloadDir 已无消费方，随文书页状态删除）
 const loadSettings = async () => {
   try {
     await settingsForms.init()
-    downloadDir.value = courtForm.court_download_dir
   } catch (e) { console.error(e) }
 }
 
@@ -2317,195 +1971,9 @@ const testTelegram = async () => {
   } catch (e) { ElMessage.error(e.message) }
 }
 
-// --- Court PDF ---
-const loadCourtDocs = async () => {
-  try {
-    courtDocs.value = await window.electronAPI.getCourtDocuments(200)
-    await loadCourtDocGroups()
-  } catch (e) { console.error(e) }
-}
-
-const loadCourtDocGroups = async () => {
-  try {
-    courtDocGroups.value = await window.electronAPI.getCourtDocumentGroups(200)
-    courtDocExpanded.value = courtDocGroups.value.map(g => g.case_number)
-    for (const g of courtDocGroups.value) {
-      loadGroupDocs(g.case_number)
-    }
-    // 默认展开第一个有案号的卡片
-    const first = visibleCourtDocGroups.value[0]
-    if (first) expandedCases[first.case_number] = true
-    loadUnassignedDocs()
-  } catch (e) { console.error(e) }
-}
-
-// 主视图只显示已识别案号（未识别案号集中在独立 tab）
-const visibleCourtDocGroups = computed(() =>
-  courtDocGroups.value.filter(g => g.case_number !== '未识别案号')
-)
-
-const isCaseExpanded = (caseNumber) => !!expandedCases[caseNumber]
-
-const toggleCaseExpand = (caseNumber) => {
-  expandedCases[caseNumber] = !expandedCases[caseNumber]
-}
-
-const lastDocName = (caseNumber) => {
-  const docs = groupDocs[caseNumber] || []
-  return docs.length > 0 ? docs[0].document_name : '-'
-}
-
-const dirOf = (fp) => {
-  if (!fp) return ''
-  return String(fp).replace(/[\\/][^\\/]*$/, '')
-}
-
-const openCaseFolder = (caseNumber) => {
-  const docs = groupDocs[caseNumber] || []
-  if (docs.length === 0) return
-  const dir = dirOf(docs[0].file_path)
-  if (dir) window.electronAPI.openFilePath(dir)
-}
-
-const autoArchiveDoc = async (d) => {
-  autoArchivingId.value = d.id
-  ElMessage.info(`正在OCR识别案号：${d.document_name || d.file_path}，请稍候...`)
-  try {
-    const res = await window.electronAPI.autoArchiveCourtDocument(d.id, d.file_path)
-    if (res.success) {
-      ElMessage.success(`已自动归档到案号：${res.caseNumber}`)
-      loadCourtDocGroups()
-      loadHearingSubpoenas()
-    } else {
-      ElMessage.warning(res.message || '未识别到案号，可手动归类')
-    }
-  } catch (e) {
-    ElMessage.error('自动归档出错：' + (e.message || '未知错误'))
-  }
-  autoArchivingId.value = null
-}
-
-const verifyDocPaths = async () => {
-  verifyingDocPaths.value = true
-  try {
-    const res = await window.electronAPI.verifyCourtDocumentPaths()
-    if (res.repaired && res.repaired.length > 0) {
-      ElMessage.success(`文件校验完成：修复了 ${res.repaired.length} 条记录的位置`)
-    } else {
-      ElMessage.success(`文件校验完成：共 ${res.total || 0} 条记录，均有效`)
-    }
-    if (res.missing && res.missing.length > 0) {
-      missingDocs.value = res.missing
-      showMissingDocsDialog.value = true
-    }
-    loadCourtDocGroups()
-    loadHearingSubpoenas()
-  } catch (e) {
-    ElMessage.error('文件校验出错：' + (e.message || '未知错误'))
-  }
-  verifyingDocPaths.value = false
-}
-
-const loadUnassignedDocs = async () => {
-  try {
-    unassignedDocs.value = await window.electronAPI.getCourtDocumentsByCaseNumber('未识别案号', 500)
-    allCaseNumbers.value = await window.electronAPI.getAllCaseNumbers(1000)
-  } catch (e) { console.error(e) }
-}
-
-const onCourtDocTabChange = (name) => {
-  if (name === 'unassigned') loadUnassignedDocs()
-}
-
-const openAssignDialog = (doc) => {
-  assignDoc.value = doc
-  assignTargetCaseNumber.value = ''
-  showAssignDialog.value = true
-}
-
-const confirmAssignDoc = async () => {
-  const cn = (assignTargetCaseNumber.value || '').trim()
-  if (!cn) { ElMessage.warning('请输入或选择案号'); return }
-  try {
-    await window.electronAPI.updateCourtDocumentCaseNumber(assignDoc.value.id, cn)
-    ElMessage.success(`已归入案号：${cn}`)
-    showAssignDialog.value = false
-    assignDoc.value = null
-    loadCourtDocGroups()
-    loadHearingSubpoenas()
-  } catch (e) { ElMessage.error(e.message) }
-}
-
-const openCourtDocEditDialog = (d) => {
-  courtDocEditForm.id = d.id
-  courtDocEditForm.document_name = d.document_name
-  courtDocEditForm.case_number = d.case_number || ''
-  courtDocEditForm.file_path = d.file_path
-  showCourtDocEditDialog.value = true
-}
-
-const saveCourtDocEdit = async () => {
-  if (!courtDocEditForm.id) return
-  try {
-    await window.electronAPI.updateLegalDocument(courtDocEditForm.id, {
-      document_name: courtDocEditForm.document_name,
-      case_number: courtDocEditForm.case_number || null,
-    })
-    ElMessage.success('已保存')
-    showCourtDocEditDialog.value = false
-    loadCourtDocGroups()
-    loadHearingSubpoenas()
-    // 切片②b：不再后台刷旧仪表盘计数——工作台可见时自刷新（WorkbenchPage watch visible）
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
-}
-
-const confirmDeleteCourtDoc = async (d) => {
-  try {
-    const { ElMessageBox } = await import('element-plus')
-    await ElMessageBox.confirm(
-      `确定删除「${d.document_name}」吗？\n默认同时删除磁盘上的文件。`,
-      '删除确认',
-      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' }
-    )
-  } catch { return }
-  try {
-    const res = await window.electronAPI.deleteLegalDocument(d.id, true)
-    if (res) {
-      ElMessage.success(res.removed_file ? '已删除文件与记录' : '已删除记录')
-    }
-    loadCourtDocGroups()
-    loadHearingSubpoenas()
-    // 切片②b：同上，统计由工作台可见性刷新承担
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
-}
-
-const loadGroupDocs = async (caseNumber) => {
-  try {
-    groupDocsLoading[caseNumber] = true
-    groupDocs[caseNumber] = await window.electronAPI.getCourtDocumentsByCaseNumber(caseNumber, 200)
-  } catch (e) { console.error(e) }
-  groupDocsLoading[caseNumber] = false
-}
-
-const searchCourtDocs = async () => {
-  const kw = courtDocSearch.value.trim()
-  if (!kw) { backFromSearch(); return }
-  courtDocSearching.value = true
-  try {
-    courtDocSearchResults.value = await window.electronAPI.searchCourtDocumentsByCaseNumber(kw, 500)
-  } catch (e) { console.error(e) }
-}
-
-const backFromSearch = () => {
-  courtDocSearching.value = false
-  courtDocSearchResults.value = []
-  loadCourtDocGroups()
-}
-
+// --- 短信侧「本案法院文书」对话框（③b：法院文书页函数群 loadCourtDocs/分组/搜索/
+//     归类/编辑/删除/校验、批量下载 doBatchDownload、手动上传 stage/confirm/drag 全套已删——
+//     读写面归 stores/documents + DocumentsPage；下面只留短信对话框与 shell 薄helper） ---
 const showCourtDocsForSms = async (row) => {
   try {
     currentSmsCourtDocs.value = await window.electronAPI.getCourtDocumentsBySms(row.id)
@@ -2529,32 +1997,6 @@ const openFilePath = async (fp) => {
   if (res && !res.success) ElMessage.error('打开失败：' + (res.error || '未知错误'))
 }
 
-// --- Batch Download ---
-const doBatchDownload = async () => {
-  if (!batchText.value.trim()) return
-  batchDownloading.value = true
-  batchResult.value = null
-  try {
-    const res = await window.electronAPI.batchDownloadCourtPdfs(batchText.value)
-    batchResult.value = res
-    if (res.success) {
-      ElMessage.success(`成功下载 ${res.pdfCount} 个PDF文件`)
-      loadCourtDocs()
-    } else {
-      ElMessage.warning(res.message)
-    }
-  } catch (e) {
-    batchResult.value = { success: false, message: e.message }
-    ElMessage.error(e.message)
-  }
-  batchDownloading.value = false
-}
-
-const openBatchFilePath = async (filePath) => {
-  const res = await window.electronAPI.openFilePath(filePath)
-  if (res && !res.success) ElMessage.error('打开失败：' + (res.error || '未知错误'))
-}
-
 const browseCourtDownloadDir = async () => {
   try {
     const dir = await window.electronAPI.openCourtDownloadDir()
@@ -2562,144 +2004,6 @@ const browseCourtDownloadDir = async () => {
       courtForm.court_download_dir = dir
     }
   } catch (e) { console.error(e) }
-}
-
-// --- Legal Documents (法律文书手动上传) ---
-// The manual-upload feature lives inside the 法院文书 page (source_type =
-// 'manual_upload' rows are shown in the same grouped view). Only the upload
-// helpers below are kept; the standalone legal-doc list/edit/search UI was
-// merged into the 法院文书 module.
-
-// Quick client-side check matching the main process's `isSubpoenaFile`. We
-// re-implement it here so the UI can highlight 传票 rows without a round-trip.
-const isSubpoenaName = (name) => {
-  if (!name) return false
-  return /传票/.test(String(name))
-}
-
-// --- Upload (drag/drop + button) ---
-
-// Stage files for upload: detect case number from filename, default the
-// display name, set the user-editable case number to whatever was detected.
-// Multiple calls accumulate into `legalDocPendingFiles` so the user can fix
-// the case number on one and then drop more files in the same session.
-const stageLegalDocFiles = (filePaths) => {
-  if (!filePaths || filePaths.length === 0) return
-  for (const fp of filePaths) {
-    const base = String(fp).split(/[\\/]/).pop() || fp
-    const parent = String(fp).split(/[\\/]/).slice(-2, -1)[0] || ''
-    // Mirror the main process detection as closely as possible from the renderer.
-    // The exact case-number regex is in the main process; here we use a lightweight
-    // string check that catches the common shape and let the user override.
-    const CASE_RE = /[（(]\d{4}[）)][京津沪渝蒙晋冀辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川黔云滇藏陕甘宁青新]\d{4}[民行刑执][初终申再撤赔恢保异]{0,2}\d+号/
-    const fromName = base.match(CASE_RE)?.[0] || null
-    const fromDir = parent.match(CASE_RE)?.[0] || null
-    const autoCase = fromName || fromDir || null
-    legalDocPendingFiles.value.push({
-      sourcePath: fp,
-      displayName: base,
-      autoCaseNumber: autoCase,
-      caseNumber: autoCase || '',
-      isSubpoena: isSubpoenaName(base),
-    })
-    if (autoCase) legalDocDetectedCaseNumber.value = autoCase
-  }
-  ElMessage.success(`已添加 ${filePaths.length} 个文件到待上传列表，请检查案号后确认上传。`)
-}
-
-const pickAndUploadLegalDocs = async () => {
-  try {
-    const paths = await window.electronAPI.pickLegalDocFiles()
-    if (paths && paths.length > 0) stageLegalDocFiles(paths)
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
-}
-
-const clearLegalDocPending = () => {
-  legalDocPendingFiles.value = []
-}
-
-const legalDocPendingRowClass = ({ row }) => {
-  // Highlight rows whose case number is missing or different from auto-detected
-  if (!row.caseNumber && row.autoCaseNumber) return 'legal-doc-row-warn'
-  return ''
-}
-
-const confirmUploadLegalDocs = async () => {
-  if (legalDocPendingFiles.value.length === 0) return
-  legalDocUploading.value = true
-  try {
-    const items = legalDocPendingFiles.value.map(f => ({
-      sourcePath: f.sourcePath,
-      displayName: f.displayName,
-      caseNumber: f.caseNumber || null,
-    }))
-    const res = await window.electronAPI.uploadLegalDocuments(items)
-    if (res.uploaded.length > 0) {
-      let msg = `成功上传 ${res.uploaded.length} 份法律文书`
-      if (res.subpoenas.length > 0) {
-        msg += `（含 ${res.subpoenas.length} 份传票）`
-      }
-      ElMessage.success(msg)
-    }
-    if (res.failed.length > 0) {
-      ElMessage.warning(`${res.failed.length} 个文件上传失败，请查看日志。`)
-      console.warn('[LegalDocUpload] failures:', res.failed)
-    }
-    // Clear staging and refresh
-    legalDocPendingFiles.value = []
-    legalDocDetectedCaseNumber.value = ''
-    await loadCourtDocGroups()
-    // 切片②b：旧仪表盘后台刷新已删（工作台可见时自刷新）
-
-    // Subpoena files → auto-extract hearing info into the 开庭日历.
-    // This mirrors the behaviour of auto-downloaded 传票: run AI extraction,
-    // auto-save when all fields are present, else open the manual dialog.
-    if (res.subpoenas.length > 0) {
-      const names = res.subpoenas.map(s => s.document_name || s.file_path || '').filter(Boolean)
-      ElMessage.info(`检测到 ${res.subpoenas.length} 份传票，正在用 AI 提取开庭信息...`)
-      // Sequential processing avoids API rate limits / DB write conflicts.
-      for (const sp of res.subpoenas) {
-        if (!sp.file_path) continue
-        try {
-          await doAiExtractAndFill(sp.file_path)
-        } catch (e) {
-          console.error('[LegalDocUpload] AI extract failed for', sp.file_path, e)
-        }
-      }
-    }
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
-  legalDocUploading.value = false
-}
-
-// Drag & drop handlers. We only flip a CSS class for visual feedback — the
-// actual ingest is triggered by the drop event so the user always has a
-// chance to review the staged list.
-const onLegalDocDragEnter = () => { isLegalDocDragging.value = true }
-const onLegalDocDragOver = () => { isLegalDocDragging.value = true }
-const onLegalDocDragLeave = (e) => {
-  // dragleave fires for child elements too; only flip off when leaving the
-  // dropzone itself. We compare currentTarget with relatedTarget to detect
-  // the genuine leave.
-  if (!e.currentTarget.contains(e.relatedTarget)) {
-    isLegalDocDragging.value = false
-  }
-}
-const onLegalDocDrop = (e) => {
-  isLegalDocDragging.value = false
-  // Electron exposes the absolute path on File.path (not part of the standard
-  // web File API, but consistent in Chromium-based renderers).
-  const files = Array.from(e.dataTransfer?.files || [])
-  if (files.length === 0) return
-  const paths = files.map(f => f.path).filter(Boolean)
-  if (paths.length === 0) {
-    ElMessage.warning('拖拽上传失败：未能读取文件路径。请改用“选择文件上传”按钮。')
-    return
-  }
-  stageLegalDocFiles(paths)
 }
 
 // --- Sync Operations ---
@@ -2730,7 +2034,8 @@ const closeSyncDialog = () => {
   loadCalls()
   loadSmsGroups()
   loadMms()
-  loadCourtDocs()
+  // ③b：文书读面唯一在 documents store（旧 loadCourtDocs 已删）
+  void documentsStore.refreshPage()
   // 切片②b：同步可能经传票短信生成开庭 → 重读单读面；旧仪表盘计数刷新由工作台可见性承担
   void hearingsStore.refresh()
 }
@@ -2746,7 +2051,7 @@ const testCourtDownload = async () => {
     const res = await window.electronAPI.testCourtDownload(url)
     if (res.success) {
       ElMessage.success(`成功下载 ${res.count} 个 PDF 文件`)
-      loadCourtDocs()
+      void documentsStore.refreshPage() // ③b：文书读面唯一在 documents store
       loadSmsGroups()
     } else {
       ElMessage.error(`下载失败: ${res.message}`)
@@ -2779,7 +2084,7 @@ const repairMissingCourtDocs = async () => {
         ElMessage.info('未发现文件丢失的记录')
       } else {
         ElMessage.success(`修复完成: ${res.downloaded}/${res.count} 成功下载，${res.failed} 失败`)
-        loadCourtDocs()
+        void documentsStore.refreshPage() // ③b
         loadSmsGroups()
       }
     } else {
@@ -2793,9 +2098,11 @@ const repairMissingCourtDocs = async () => {
 
 // --- Event Listeners ---
 // T15a：全部 IPC 事件订阅已结构性收口——同步三事件 + device-error 归 devices
-// store（physicalDevices.attach/detach）；court-docs / legal-docs / cases-changed
-// 归 cases store（casesStore.attach/detach，消除 App+CasesPage 双头）；
-// call-recording-event 归 callRecordings store。以下 6 个频道暂无对应域 store
+// store（physicalDevices.attach/detach）；cases-changed 归 cases store
+// （casesStore.attach/detach，消除 App+CasesPage 双头）；③b：court-docs /
+// legal-docs 随文书域归 documents store（documentsStore.attach/detach，App 根
+// 挂载时注入 UI 副作用回调）；call-recording-event 归 callRecordings store。
+// 以下 6 个频道暂无对应域 store
 // （通话/短信/彩信/批量下载-AI 队列/iOS 导入/窗口生命周期，属后续切片），
 // 暂留 App 但一律经 listenIpc 收口：unsubscribe 存本地数组，onBeforeUnmount
 // 全量调用，结构上可退订。App 对任何频道不再有第二处 `electronAPI.on*` 直调。
@@ -2860,7 +2167,7 @@ onMounted(() => {
       loadCalls()
       loadSmsGroups()
       loadMms()
-      loadCourtDocs()
+      void documentsStore.refreshPage() // ③b：文书读面唯一在 documents store
       // 切片②b：同步链路可能生成开庭（传票短信）→ 单读面重读；工作台统计可见时自刷
       void hearingsStore.refresh()
     },
@@ -2874,22 +2181,46 @@ onMounted(() => {
     },
   })
 
-  // 文书到达族 + cases-changed：唯一 IPC 注册点在 cases store（双头订阅已消除，
-  // 案件列表刷新 loadList 在 store 内先发起）；以下回调 = 原 App 监听的副作用。
-  casesStore.attach({
+  // ③b：文书到达族（court-docs-arrived / legal-docs-uploaded）的唯一 IPC 注册点
+  // 随文书域迁往 documents store（T15a 不变量在新属主处保持：store 内先做
+  // refreshPage 再回调本处 UI 副作用）；以下回调＝旧 App 监听的行为逐字承接：
+  // 事件流 / 短信组刷新 / 传票 AI 提取 / 日历传票挂附，外加旧「文书事件顺带刷
+  // 案件列表」（原实现在 cases store attach 内 loadList，随注册点迁移编排于此）。
+  documentsStore.attach({
     onCourtDocsArrived: (data) => {
       addEvent('法院文书', data.serial, `下载了 ${data.count} 个PDF`)
       loadSmsGroups()
-      loadCourtDocs()
+      loadHearingSubpoenas() // 旧回调逐字保留（新下载可能含传票 → 日历挂附变化）
+      void casesStore.loadList()
+    },
+    onLegalDocsUploaded: (data) => {
+      // 旧 confirmUploadLegalDocs 内联的传票 AI 提取改挂主进程事件载荷
+      // （documentsUpload emit {uploaded, subpoenas}）：从任何入口手动上传都同覆盖。
+      const subpoenas = Array.isArray(data?.subpoenas) ? data.subpoenas : []
+      if (subpoenas.length === 0) return
+      ElMessage.info(`检测到 ${subpoenas.length} 份传票，正在用 AI 提取开庭信息...`)
+      void (async () => {
+        // Sequential processing avoids API rate limits / DB write conflicts.
+        for (const sp of subpoenas) {
+          if (!sp.file_path) continue
+          try {
+            await doAiExtractAndFill(sp.file_path)
+          } catch (e) {
+            console.error('[LegalDocUpload] AI extract failed for', sp.file_path, e)
+          }
+        }
+      })()
+    },
+    onMutated: () => {
+      // 归案/改判/删除/重侦等写操作后，日历传票挂附可能变化（旧实现逐操作调
+      // loadHearingSubpoenas，收口为写后钩子一处）
       loadHearingSubpoenas()
     },
-    // Manual legal-doc upload completed. Refresh the court-doc page.
-    // Subpoena extraction into the hearing calendar is handled by
-    // `confirmUploadLegalDocs` (renderer side), so here we just refresh data.
-    onLegalDocsUploaded: () => {
-      loadCourtDocs()
-    },
   })
+
+  // cases-changed：唯一 IPC 注册点仍在 cases store（列表刷新 loadList 在 store 内先发起）；
+  // ③b 起文书两事件不再经它，App 无额外 UI 副作用 ⇒ 空挂载。
+  casesStore.attach()
 
   // Subpoena downloaded event — auto-extract using AI
   listenIpc('onSubpoenaDownloaded', async (data) => {
@@ -2911,7 +2242,8 @@ onMounted(() => {
   loadCalls()
   loadSmsGroups()
   loadMms()
-  loadCourtDocs()
+  // ③b：文书首拉不在这里——DocumentsPage（v-show 常驻挂载）的 watch(visible, immediate)
+  // 自管：冷启动先带计数+到达缓存（badge/工作台），转可见再全量 refreshPage；App 不留第二调用点。
   loadRules()
   loadSettings()
   // 切片②b：日历角标/列表首拉走单读面；工作台（dashboard）首刷由 WorkbenchPage 的
@@ -2926,6 +2258,7 @@ onBeforeUnmount(() => {
   physicalDevices.detach()
   physicalDevices.release()
   casesStore.detach()
+  documentsStore.detach() // ③b：文书到达族监听（原 cases store 名下两频道随域迁移）
   for (const off of ipcEventOffs.splice(0)) {
     try { off() } catch { /* 卸载期反订阅异常可忽略（与 store detach 同口径） */ }
   }
@@ -3110,6 +2443,11 @@ html, body {
 .sms-group-badge {
   flex-shrink: 0;
 }
+/* ③b 侧栏「文书库」未识别角标（数值出处 documents:count，单一读面） */
+.menu-badge {
+  margin-left: 6px;
+  vertical-align: 2px;
+}
 .sms-message-panel {
   flex: 1;
   min-width: 0;
@@ -3200,162 +2538,6 @@ html, body {
   color: #e6a23c;
 }
 
-/* ===== 法院文书卡片 ===== */
-.court-doc-cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 12px;
-}
-.court-doc-card {
-  border-radius: 8px;
-}
-.court-doc-card :deep(.el-card__body) {
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-}
-.court-doc-card-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 8px;
-}
-.court-doc-type {
-  font-size: 20px;
-}
-.court-doc-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: #303133;
-  margin-bottom: 6px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.court-doc-meta {
-  font-size: 12px;
-  color: #909399;
-  margin-bottom: 3px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.court-doc-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
-}
-.court-group-header {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-weight: 600;
-  margin-bottom: 10px;
-}
-
-/* 一案号一卡片（可展开） */
-.court-case-card {
-  margin-bottom: 12px;
-  border-radius: 8px;
-}
-.court-case-card :deep(.el-card__body) {
-  padding: 0;
-}
-.court-case-header {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 14px 16px;
-  cursor: pointer;
-  border-radius: 8px;
-}
-.court-case-header:hover {
-  background: #f5f7fa;
-}
-.court-case-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 240px;
-}
-.court-case-arrow {
-  display: inline-block;
-  color: #c0c4cc;
-  transition: transform .2s;
-  font-size: 12px;
-}
-.court-case-arrow.expanded {
-  transform: rotate(90deg);
-  color: #409eff;
-}
-.court-case-number {
-  font-weight: 600;
-  color: #303133;
-}
-.court-case-last {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  overflow: hidden;
-}
-.court-case-last-label {
-  font-size: 12px;
-  color: #909399;
-  flex-shrink: 0;
-}
-.court-case-last-name {
-  font-size: 13px;
-  color: #303133;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.court-case-actions {
-  flex-shrink: 0;
-}
-.court-case-details {
-  border-top: 1px solid #ebeef5;
-  padding: 6px 16px;
-  background: #fafbfc;
-}
-.court-case-doc-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 4px;
-  border-bottom: 1px solid #f0f2f5;
-}
-.court-case-doc-row:last-child {
-  border-bottom: none;
-}
-.court-case-doc-icon {
-  font-size: 16px;
-  flex-shrink: 0;
-}
-.court-case-doc-info {
-  flex: 1;
-  min-width: 0;
-}
-.court-case-doc-name {
-  font-size: 13px;
-  color: #303133;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.court-case-doc-meta {
-  font-size: 12px;
-  color: #909399;
-  margin-top: 2px;
-}
-.court-case-doc-actions {
-  display: flex;
-  gap: 8px;
-  flex-shrink: 0;
-}
 
 .attachment-card {
   border: 1px solid #e0e0e0;
@@ -3391,60 +2573,6 @@ html, body {
   overflow: hidden;
 }
 
-/* ===== 法律文书手动上传页 ===== */
-.legal-doc-uploader {
-  margin-bottom: 16px;
-}
-.legal-doc-dropzone {
-  border: 2px dashed #d4dbe5;
-  border-radius: 8px;
-  background: #fafbfc;
-  padding: 28px 16px;
-  text-align: center;
-  transition: border-color .15s ease, background .15s ease, transform .15s ease;
-}
-.legal-doc-dropzone.is-dragover {
-  border-color: #409eff;
-  background: #ecf5ff;
-  transform: scale(1.005);
-}
-.legal-doc-dropzone-icon {
-  font-size: 36px;
-  margin-bottom: 8px;
-}
-.legal-doc-dropzone-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: #303133;
-  margin-bottom: 4px;
-}
-.legal-doc-dropzone-sub {
-  font-size: 12px;
-  color: #909399;
-  max-width: 460px;
-  margin: 0 auto;
-  line-height: 1.6;
-}
-.legal-doc-dropzone-hint {
-  font-size: 12px;
-  color: #67c23a;
-  margin-top: 8px;
-}
-.legal-doc-pending {
-  margin-top: 4px;
-  border-top: 1px dashed #ebeef5;
-  padding-top: 8px;
-}
-.legal-doc-case-ok {
-  color: #67c23a;
-  font-weight: 600;
-}
-.legal-doc-case-miss {
-  color: #e6a23c;
-}
-:deep(.legal-doc-row-warn) {
-  background: #fdf6ec;
-}
 
 /* ===== 修复历史法院文书 结果面板 ===== */
 .court-repair-result {

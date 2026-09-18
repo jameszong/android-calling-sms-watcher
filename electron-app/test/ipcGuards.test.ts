@@ -134,16 +134,19 @@ const onlyRule = (msgs: Linter.LintMessage[], rule: RuleName) =>
  * 其中 isMonitoring / testPush 连 preload 桥都没有（纯僵尸通道，已在完成报告列给 James）。
  * T17③a：getCourtDocumentsCount / getSubpoenaDocumentsByCaseNumber 已按任务书 §4.3 补声明
  * （标 @deprecated），从本清单移出（23→21）。
+ * T17③b：verifyCourtDocumentPaths / getAllCaseNumbers 因 DocumentsPage（校验文件位置/案号候选）
+ * 消费而同口径补声明（标 @deprecated），移出（21→19，见 ③b 回报单偏差项）。
+ * ③b parity 摘除：autoArchiveCourtDocument / getCourtDocumentGroups / getCourtDocumentsByCaseNumber /
+ * searchCourtDocumentsByCaseNumber / updateCourtDocumentCaseNumber 五通道随 main.js handler
+ * 一并删除（无 types 成员、渲染层零消费者），移出（19→14）。
  */
 const UNBOUND_LEGACY_CHANNELS: readonly string[] = [
-  'autoArchiveCourtDocument', 'getAllCaseNumbers', 'getCourtDocumentGroups',
-  'getCourtDocumentsByCaseNumber', 'getNtpTime',
+  'getNtpTime',
   'getSmsByNumber', 'getSmsGroups', 'getSmsGroupsCount',
   'isMonitoring', 'pinSmsNumber',
   'pushAllHearingsToWecom', 'pushCourtHearingToWecom',
-  'searchCourtDocumentsByCaseNumber', 'searchSms', 'testLocalNotification',
+  'searchSms', 'testLocalNotification',
   'testPush', 'testTelegram', 'testWecomWebhook', 'unpinSmsNumber',
-  'updateCourtDocumentCaseNumber', 'verifyCourtDocumentPaths',
 ];
 
 describe('T12-B · LEGACY_WHITELIST ↔ main.js 旧通道 ↔ types.d.ts @deprecated', () => {

@@ -582,7 +582,8 @@
       :preset-case-id="store.currentCaseId"
       :preset-case-title="ws?.case.title ?? null"
     />
-    <WorkbenchAcceptDialog v-model="nextAcceptVisible" :suggestion-id="nextAcceptId" />
+    <!-- owner=workbench：本案下一步的建议流取自 wb.suggestions（:636），直采路径亦走 wb.acceptSuggestion -->
+    <WorkbenchAcceptDialog v-model="nextAcceptVisible" :suggestion-id="nextAcceptId" owner="workbench" />
   </div>
 </template>
 

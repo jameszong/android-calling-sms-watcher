@@ -8,13 +8,16 @@
  * （幂等）——**本 store 不挂任何轮询定时器**，只在页面可见、时间窗切换、写操作成功后拉取。
  *
  * 跨域投影只读不订阅：录音统计借 stores/callRecordings（stats/storage refs），
- * 设备在线借 stores/devices（App 根持有 attach/init 引用计数），开庭借 stores/hearings。
+ * 设备在线借 stores/devices（App 根持有 attach/init 引用计数），开庭借 stores/hearings，
+ * 文书借 stores/documents（③b 换源：总数/未识别=documents:count 声明通道，
+ * 新到材料行缓存=documents.arrivalCache——与侧栏 badge 同一出处，不留第二读面）。
  * 本 store 自身不 attach 任何事件监听（attach 独立性可测：不注册监听、不等别的 store attach）。
  */
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { useCallRecordingsStore } from './callRecordings';
 import { useDevicesStore } from './devices';
+import { useDocumentsStore } from './documents';
 import { useHearingsStore } from './hearings';
 import {
   ARRIVAL_WINDOW_MS,
@@ -41,12 +44,9 @@ const isErr = (x: unknown): x is DomainError =>
   !!x && typeof x === 'object' && typeof (x as { error?: unknown }).error === 'string';
 
 /** 新到材料源行的最小结构约束（形状出处见 workbenchDisplay，store 不手抄字段） */
-type DocCacheRow = Awaited<ReturnType<typeof window.electronAPI.getCourtDocuments>>[number];
 type RecRow = Awaited<ReturnType<typeof window.electronAPI.callAudioList>>['rows'][number];
 type MmsRow = Awaited<ReturnType<typeof window.electronAPI.getMms>>[number];
 
-/** 文书缓存上限：本机工具量级；「本周新增/未识别」统计基于缓存，超限时为下界（回报留痕） */
-const DOC_CACHE_LIMIT = 500;
 const ARRIVAL_FETCH_LIMIT = 50;
 
 export const useWorkbenchStore = defineStore('workbench', () => {
@@ -118,36 +118,17 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     }
   }
 
-  /** 文书：总数走 count 通道（精确）；行缓存供新到材料 + 窗内新增/未识别计数 */
-  const docsTotal = ref(0);
-  const docsCache = ref<DocCacheRow[]>([]);
-
   /**
-   * getCourtDocumentsCount 通道在 preload.js/main.js 均已存在（旧仪表盘就在用），
-   * 但 types.d.ts 未声明它，而 types.d.ts 本卡冻结不可动——只做一次结构取用，
-   * 不复制形状；后续卡应补一行声明再收编此处（②b 回报偏差项）。
+   * 文书统计换源（③b）：总数/未识别借 documents store（documents:count 声明通道，
+   * 与侧栏 badge 同一出处——②b P2「结构取用 getCourtDocumentsCount」与
+   * 「缓存行数当未识别数」两个偏差一并收口）；新到材料行缓存也借 documents.arrivalCache
+   * （documents:query 唯一读出口），本 store 不再持第二读面。
    */
-  function countFn(api: typeof window.electronAPI): (() => Promise<number>) | null {
-    const fn = (api as unknown as Record<string, unknown>).getCourtDocumentsCount;
-    return typeof fn === 'function' ? (fn as () => Promise<number>) : null;
-  }
-
-  async function loadDocs(): Promise<void> {
-    const api = el();
-    if (!api) return;
-    try {
-      const countChannel = countFn(api);
-      const [count, rows] = await Promise.all([
-        countChannel ? countChannel.call(api) : Promise.resolve(null),
-        api.getCourtDocuments(DOC_CACHE_LIMIT),
-      ]);
-      docsCache.value = Array.isArray(rows) ? rows : [];
-      // 通道缺失/失败退回缓存长度（缓存=最近 500 条，届时总数为下界，UI 不加「+」号以免误导）
-      docsTotal.value = typeof count === 'number' && count >= 0 ? count : docsCache.value.length;
-    } catch {
-      /* 同上：静默保旧值 */
-    }
-  }
+  const docStore = useDocumentsStore();
+  const docsCache = computed(() => docStore.arrivalCache);
+  const docsTotal = computed(() => docStore.totalCount);
+  /** 未识别＝badge 同数（documents:count {unlinked:true}；旧为缓存行 !case_number 计数，口径已统一） */
+  const docsUnidentified = computed(() => docStore.unlinkedCount);
 
   /** 录音统计/存储：借 callRecordings store（不 require attach，loadStats 是纯查询） */
   const recStore = useCallRecordingsStore();
@@ -222,7 +203,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       await Promise.all([
         loadTodos(),
         loadActiveCases(),
-        loadDocs(),
+        // 文书缓存+计数（documents store 唯一读面；③b 换源）
+        docStore.refreshArrivals(),
         ensureRecordingStats(),
         hearingStore.refresh(),
         loadArrivals(nowMs),
@@ -318,11 +300,16 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   ): Promise<OpResult & { effectCaseId?: number | null }> {
     const api = el();
     if (!api) return { ok: false, error: '渲染层未注入 electronAPI' };
+    const row = suggestions.value.find((s) => s.id === suggestionId) ?? null;
     const res = await api
       .linkAccept({ suggestionId, overrides })
       .catch((err) => ({ error: String((err as Error)?.message ?? err) }));
     if (isErr(res)) return { ok: false, error: res.error };
-    await loadTodos();
+    await Promise.all([
+      loadTodos(),
+      // ③b 同源要求：归案改变「未识别」计数 → documents:count 同步重取（badge 与工作bench 卡不分叉）
+      row?.subjectKind === 'court_document' ? docStore.refreshCounts() : Promise.resolve(),
+    ]);
     return { ok: true, effectCaseId: res.effectCaseId };
   }
 
@@ -344,7 +331,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
         errors.push(res.error);
       }
     }
-    await loadTodos();
+    // ③b 同源要求同 acceptSuggestion：本批含文书归案则重取 documents:count
+    const touchedDocs = suggestions.value.some(
+      (s) => suggestionIds.includes(s.id) && s.subjectKind === 'court_document',
+    );
+    await Promise.all([loadTodos(), touchedDocs ? docStore.refreshCounts() : Promise.resolve()]);
     if (failed > 0) {
       return { ok: failed < suggestionIds.length, error: errors[0] || `${failed} 条采纳失败` };
     }
@@ -382,6 +373,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     stageBucketsView,
     docsTotal,
     docsCache,
+    docsUnidentified,
     recordingStats,
     deviceRows,
     devicesLoading,

@@ -9,7 +9,7 @@ import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encry
 // T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
 // 已改由 src/db/documentService.queryDocuments/countDocuments 唯一出口薄转发，database.js 侧
 // 同名查询函数留作存量导出不再被本文件引用（与 T8 的 *BySource 留待后续卡收编同模式）。
-import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
+import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
@@ -955,18 +955,8 @@ ipcMain.handle('testTelegram', async (_event, botToken, chatId) => {
 });
 
 // IPC: Court PDF documents
-// T17③a：以下旧读通道全部改为对 documentService.queryDocuments/countDocuments 的薄转发
-// （一行调用、零逻辑复制；装饰 decorateDocRow 收进 service 出口——T12 grandfather 三点已消除）。
-// 新代码请用 documents:query / documents:count（注册在本文件域命名段，见 documents:suggestions 附近）。
-ipcMain.handle('getCourtDocuments', async (_event, limit = 100) => {
-  const { queryDocuments } = await import('./db/documentService');
-  return queryDocuments({ limit }).rows;
-});
-
-ipcMain.handle('getCourtDocumentsCount', async () => {
-  const { countDocuments } = await import('./db/documentService');
-  return countDocuments();
-});
+// ③b parity 摘除（2026-09-18）：旧读通道 getCourtDocuments / getCourtDocumentsCount 已删
+// （渲染层零消费者取证见任务书卡报告；读面唯一出口 documents:query / documents:count）。
 
 ipcMain.handle('verifyCourtDocumentPaths', async () => {
   return verifyAndRepairCourtDocumentPaths();
@@ -1100,20 +1090,9 @@ ipcMain.handle('repairMissingCourtDocuments', async (event) => {
   };
 });
 
-ipcMain.handle('getCourtDocumentGroups', async (_event, limit = 200) => {
-  return getCourtDocumentGroups(limit);
-});
-
-ipcMain.handle('getCourtDocumentsByCaseNumber', async (_event, caseNumber, limit = 200) => {
-  const { queryDocuments } = await import('./db/documentService');
-  return queryDocuments({ caseNumber, limit }).rows;
-});
-
-ipcMain.handle('searchCourtDocumentsByCaseNumber', async (_event, keyword, limit = 500) => {
-  const { queryDocuments } = await import('./db/documentService');
-  return queryDocuments({ keyword, limit }).rows;
-});
-
+// ③b parity 摘除（2026-09-18）：getCourtDocumentGroups / getCourtDocumentsByCaseNumber /
+// searchCourtDocumentsByCaseNumber 三通道已删（渲染层零消费者；documents:query 覆盖其形态）。
+// getSubpoenaDocumentsByCaseNumber 保留：App 传票缓存（loadHearingSubpoenas）是唯一例外读面。
 ipcMain.handle('getSubpoenaDocumentsByCaseNumber', async (_event, caseNumber, limit = 20) => {
   const { queryDocuments } = await import('./db/documentService');
   return queryDocuments({ caseNumber, onlySubpoena: true, limit }).rows;
@@ -1123,13 +1102,13 @@ ipcMain.handle('getAllCaseNumbers', async (_event, limit = 1000) => {
   return getAllCaseNumbers(limit);
 });
 
-// T17③a（§4.2 对照表）：手动归案写入新名 documents:assign；旧通道同名函数薄转发（@deprecated）。
+// T17③a（§4.2 对照表）：手动归案写入 documents:assign；旧通道 updateCourtDocumentCaseNumber
+// 已随 ③b parity 清单摘除（2026-09-18）。
 async function documentsAssign(_event, docId, caseNumber) {
   updateCourtDocumentCaseNumber(docId, caseNumber);
   return { success: true };
 }
 ipcMain.handle('documents:assign', documentsAssign);
-ipcMain.handle('updateCourtDocumentCaseNumber', documentsAssign); // @deprecated 旧通道薄转发
 
 ipcMain.handle('getCourtDocumentsBySms', async (_event, smsId) => {
   // T17③a：薄转发（裸行→装饰行属纯增量列，短信页消费者兼容，任务书 §3.2）
@@ -1295,12 +1274,9 @@ ipcMain.handle('documents:upload', documentsUpload);
 ipcMain.handle('documents:delete', documentsDelete);
 ipcMain.handle('documents:update', documentsUpdate);
 ipcMain.handle('documents:refreshCaseNumber', documentsRefreshCaseNumber);
-// —— 旧通道薄转发（@deprecated，同一实现零复制；渲染层换桥后按 parity 清单摘除）——
-ipcMain.handle('pickLegalDocFiles', documentsPickFiles);
-ipcMain.handle('uploadLegalDocuments', documentsUpload);
-ipcMain.handle('deleteLegalDocument', documentsDelete);
-ipcMain.handle('updateLegalDocument', documentsUpdate);
-ipcMain.handle('refreshLegalDocumentCaseNumber', documentsRefreshCaseNumber);
+// ③b parity 摘除（2026-09-18）：旧写入通道薄转发五连（pickLegalDocFiles/uploadLegalDocuments/
+// deleteLegalDocument/updateLegalDocument/refreshLegalDocumentCaseNumber）已删；
+// 渲染层唯一出口是 documents:pickFiles/upload/delete/update/refreshCaseNumber。
 
 // T8（2026-09-17）：getLegalDocument* 读族五通道（Groups/ByCaseNumber/search/DownloadDir/Count）
 // 渲染层零调用，已随 preload 桥一并摘除；database.js 的 *BySource 查询函数保留
@@ -1311,7 +1287,7 @@ ipcMain.handle('refreshLegalDocumentCaseNumber', documentsRefreshCaseNumber);
 ipcMain.handle('extractHearingFromPdf', async (_event, pdfPath) => {
   const { extractHearingFromPdf } = await import('./aiPdf');
   // T10：apiConfig 组装（含 DeepSeek→Volcano 自动迁移）收敛到 settingsService，
-  // 与 autoArchiveCourtDocument 共用同一实现；返回形状逐字不变。
+  // 与 documents:autoArchive 共用同一实现；返回形状逐字不变。
   return await extractHearingFromPdf(pdfPath, loadVisionApiConfig());
 });
 
@@ -1327,7 +1303,7 @@ async function documentsAutoArchive(_event, docId, pdfPath) {
   return { success: false, message: result.error || '未识别到案号' };
 }
 ipcMain.handle('documents:autoArchive', documentsAutoArchive);
-ipcMain.handle('autoArchiveCourtDocument', documentsAutoArchive); // @deprecated 旧通道薄转发（T17③a §4.2）
+// ③b parity 摘除（2026-09-18）：旧通道 autoArchiveCourtDocument 薄转发已删。
 
 ipcMain.handle('openCourtDownloadDir', async () => {
   const { dialog } = require('electron');
@@ -1572,12 +1548,10 @@ ipcMain.handle('ios:cancel', async (_e, udid) => {
  * ============================================================ */
 
 // ---- 案件 ----
-// ①b 保留（逐条 grep 后回报）：录音复核弹窗 / 录音页仍有活消费者（V1 行形状），
-// 不并入本卡删除清单；待通话录音域换源 case:listV2 后另卡摘除。
-ipcMain.handle('case:list', async (_e, opts = {}) => {
-  const { listCases } = await import('./db/caseService');
-  return listCases(opts);
-});
+// ③b：旧 `case:list` 已摘除（①b 预告兑现）——录音页/复核弹窗换源 case:listV2 后
+// grep 归零（renderer 无消费者，test/ipcGuards.test.ts 的 'case:list' 仅为 lint 规则
+// 样例串不经 IPC）。caseService.listCases **保留**：db.test.ts / db/domainMigration.test.ts
+// 是直接 import 的活消费者（删除会挂基线测试，已按约定回报，不自行裁决）。
 
 /**
  * 取已有案件，不存在则按案号建一个（复用 caseService 的案号规范化与类型/阶段推断）。
@@ -1851,8 +1825,8 @@ ipcMain.handle('documents:suggestions', async (_e, input = {}) => {
   return listDocumentSuggestions(input);
 });
 
-// T17③a：文书库唯一读出口（任务书 §4.1）。service=queryDocuments/countDocuments（documentService.ts），
-// 旧 getCourtDocuments* 读通道在本文件旧段逐个薄转发到同一 service，出口装饰唯一。
+// T17③a：文书库唯一读出口（任务书 §4.1）。service=queryDocuments/countDocuments（documentService.ts）。
+// ③b：旧 getCourtDocuments* 读通道已全数摘除（含薄转发段），本处即 court_documents 唯一行读入口。
 ipcMain.handle('documents:query', async (_e, opts = {}) => {
   const { queryDocuments } = await import('./db/documentService');
   return queryDocuments(opts);

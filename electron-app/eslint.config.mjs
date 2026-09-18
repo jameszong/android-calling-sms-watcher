@@ -119,6 +119,8 @@ export default tseslint.config(
         // ②b：M4 待办中心形状别名（types.d.ts declare global 增补后，按上方同步义务登记）
         TodoRow: 'readonly',
         SuggestionRow: 'readonly',
+        // ③b：文书库行形状别名（唯一事实源 db/documentService.ts，经 types.d.ts 转发进全局）
+        DecoratedDocRow: 'readonly',
       },
     },
     plugins: { vue: eslintPluginVue },

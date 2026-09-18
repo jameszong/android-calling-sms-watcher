@@ -185,8 +185,10 @@ describe('stores/workbench：refreshAll 不依赖任何 attach（零监听、零
     mockElectronAPI({
       todoList,
       caseListV2: async () => ({ rows: [], total: 0 }),
-      getCourtDocuments: async () => [],
-      getCourtDocumentsCount: async () => 0,
+      // ③b 收口 D-7：旧 getCourtDocuments* 读通道已随卡摘除（桥上不存）——
+      // 换 documents:query/count 声明通道，顺带钉死计数换源（与侧栏 badge 同出处）
+      documentsQuery: async () => ({ rows: [], total: 0 }),
+      documentsCount: async (opts?: { unlinked?: boolean }) => (opts?.unlinked ? 2 : 10),
       callAudioStats: async () => ({ ok: true, stats: { total: 3, asrQueued: 0, asrRunning: 0, asrFailed: 0, pending: 0 }, storage: { masterBytes: 0, byDevice: [] } }),
       callAudioList: async () => ({ ok: true, rows: [] }),
       getMms: async () => [],
@@ -204,6 +206,10 @@ describe('stores/workbench：refreshAll 不依赖任何 attach（零监听、零
     expect(todoList).toHaveBeenCalledWith({ windowDays: 7 }); // 默认窗口 week
     expect(store.hearingRows).toEqual([]);
     expect(store.deviceRows).toEqual([]); // devices store 未 init：空而非抛错
+    // ③b 收口 D-7：文书统计已换源 documents:count（totalCount/unlinkedCount 直读，
+    // 不再走旧「getCourtDocumentsCount 当总数」口径）
+    expect(store.docsTotal).toBe(10);
+    expect(store.docsUnidentified).toBe(2);
     expect(onSpy).not.toHaveBeenCalled();
   });
 

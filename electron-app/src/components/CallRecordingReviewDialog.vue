@@ -203,16 +203,12 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
+import { caseOptionFullLabel, type CaseOptionRow } from './caseOptionDisplay';
 import type { CallRecordingRow } from '../db/types';
 
-/** 案件下拉用的最小形状（CaseRow 的局部投影，避免依赖模块局部的全局类型） */
-interface CaseOption {
-  id: number;
-  case_number: string;
-  title: string | null;
-  court_name: string | null;
-  status: string;
-}
+/** 案件下拉行（③b 换源 case:listV2）：最小形状与标签/匹配口径唯一出处在 caseOptionDisplay，
+ *  与录音页共用，不在此另写一份（旧 CaseOption.case_number/court_name 单列随 case:list 退役） */
+type CaseOption = CaseOptionRow;
 
 const props = withDefaults(
   defineProps<{ modelValue: boolean; id?: number | null }>(),
@@ -402,8 +398,8 @@ function api(): any {
 }
 
 function caseLabel(c: CaseOption): string {
-  const extra = [c.court_name, c.title].filter(Boolean).join(' · ');
-  return extra ? `${c.case_number}（${extra}）` : c.case_number;
+  // ③b：标签口径转发唯一出口（主案号/「诉前」/court→current_court_name），本组件不再自拼
+  return caseOptionFullLabel(c);
 }
 
 const selectedCase = computed<CaseOption | undefined>(() =>
@@ -413,8 +409,10 @@ const selectedCase = computed<CaseOption | undefined>(() =>
 async function searchCases(kw: string): Promise<void> {
   caseLoading.value = true;
   try {
-    const res = await api().caseList({ keyword: kw || undefined, limit: 30 });
-    const list: CaseOption[] = res?.rows ?? [];
+    // ③b：换源 case:listV2（旧 case:list 随本卡摘除）。api() 是 any 桥，
+    // DomainError 显式判错（按失败处理清空，与录音页同口径），不再裸取 res.rows。
+    const res = await api().caseListV2({ keyword: kw || undefined, limit: 30 });
+    const list: CaseOption[] = res && !('error' in res) ? (res.rows ?? []) : [];
     // 已归入的案件即使不在搜索结果里也要留在选项中，否则下拉会显示空 ID
     const cur = caseId.value;
     if (cur != null && !list.some((c) => c.id === cur) && selectedCase.value) {
@@ -436,7 +434,14 @@ async function ensureCase(): Promise<void> {
   try {
     const created = await api().caseEnsureByNumber(num);
     if (!created?.id) throw new Error(created?.error || '建案失败');
-    if (!caseOptions.value.some((c) => c.id === created.id)) caseOptions.value.unshift(created);
+    // ③b：caseEnsureByNumber 仍回旧 CaseRow 形状，不合成 V2 行——新案必命中
+    // 「按案号搜索」，用远程刷新把它带进选项。搜索失败只让下拉暂缺行（案件已建成，
+    // 保存仍按 id 生效），不得误报「建案失败」，caseId 赋值必须照跑（③b 收口 D-5）。
+    if (!caseOptions.value.some((c) => c.id === created.id)) {
+      try {
+        await searchCases(num);
+      } catch { /* 下拉暂缺行：不影响建案结果 */ }
+    }
     caseId.value = created.id;
     newCaseNumber.value = '';
     createVisible.value = false;

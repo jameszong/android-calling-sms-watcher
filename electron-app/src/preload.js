@@ -93,11 +93,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cancelSync: (target) => ipcRenderer.invoke('cancelSync', target),
 
   // Court PDF documents
-  // T17③a：以下旧读桥返回**行数组**（documents:query 返回 {rows,total} 信封，形状不同），
-  // 故保留调用旧通道——旧通道在 main.js 已是对 queryDocuments/countDocuments 的薄转发，
-  // 全仓行读实现仍唯一；Count/CountBySms/写族旧桥返回形状与新通道一致，内部已改指新通道。
-  getCourtDocuments: (limit) => ipcRenderer.invoke('getCourtDocuments', limit),
-  getCourtDocumentsCount: () => ipcRenderer.invoke('documents:count', {}),
+  // ③b parity 摘除（2026-09-18）：旧读/写桥（getCourtDocuments/Count/Groups/ByCaseNumber/
+  // search…、updateCourtDocumentCaseNumber、autoArchiveCourtDocument、legal 写族五桥）已删；
+  // 文书读写唯一出口是 documents:* 桥（stores/documents）。
+  // 保留的例外：verifyCourtDocumentPaths（documents store 校验位置）、getSubpoenaDocumentsByCaseNumber
+  // （App 传票缓存）、getCourtDocumentsBySms/getCourtDocCountsBySms（短信侧，④ 迁移）。
   verifyCourtDocumentPaths: () => ipcRenderer.invoke('verifyCourtDocumentPaths'),
   repairMissingCourtDocuments: () => ipcRenderer.invoke('repairMissingCourtDocuments'),
   onRepairProgress: (cb) => {
@@ -105,13 +105,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('repair-progress', handler);
     return () => ipcRenderer.removeListener('repair-progress', handler);
   },
-  getCourtDocumentGroups: (limit) => ipcRenderer.invoke('getCourtDocumentGroups', limit),
-  getCourtDocumentsByCaseNumber: (caseNumber, limit) => ipcRenderer.invoke('getCourtDocumentsByCaseNumber', caseNumber, limit),
-  searchCourtDocumentsByCaseNumber: (keyword, limit) => ipcRenderer.invoke('searchCourtDocumentsByCaseNumber', keyword, limit),
   getSubpoenaDocumentsByCaseNumber: (caseNumber, limit) => ipcRenderer.invoke('getSubpoenaDocumentsByCaseNumber', caseNumber, limit),
   getAllCaseNumbers: (limit) => ipcRenderer.invoke('getAllCaseNumbers', limit),
-  updateCourtDocumentCaseNumber: (docId, caseNumber) => ipcRenderer.invoke('documents:assign', docId, caseNumber),
-  autoArchiveCourtDocument: (docId, pdfPath) => ipcRenderer.invoke('documents:autoArchive', docId, pdfPath),
   getCourtDocumentsBySms: (smsId) => ipcRenderer.invoke('getCourtDocumentsBySms', smsId),
   getCourtDocCountsBySms: (smsIds) => ipcRenderer.invoke('documents:smsCounts', { smsIds }),
   openCourtDownloadDir: () => ipcRenderer.invoke('openCourtDownloadDir'),
@@ -135,13 +130,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   pushAllHearingsToWecom: () => ipcRenderer.invoke('pushAllHearingsToWecom'),
 
   // Manual legal document upload (法律文书模块)
-  // T17③a（§4.2 对照表）：旧写桥保留方法名、内部改指 documents:* 新通道（@deprecated 名，
-  // 渲染层零改动；③b/④ 换用新桥后旧方法随 parity 清单摘除）。
-  pickLegalDocFiles: () => ipcRenderer.invoke('documents:pickFiles'),
-  uploadLegalDocuments: (items) => ipcRenderer.invoke('documents:upload', items),
-  deleteLegalDocument: (id, removeFile) => ipcRenderer.invoke('documents:delete', id, removeFile),
-  updateLegalDocument: (id, fields) => ipcRenderer.invoke('documents:update', id, fields),
-  refreshLegalDocumentCaseNumber: (id) => ipcRenderer.invoke('documents:refreshCaseNumber', id),
+  // ③b parity 摘除（2026-09-18）：legal 写族五旧桥（pickLegalDocFiles/uploadLegalDocuments/
+  // deleteLegalDocument/updateLegalDocument/refreshLegalDocumentCaseNumber）已删，
+  // 新桥见下方 documents:* 区段。
 
   // Event listeners
   // T15a：全部事件桥统一返回反订阅函数（样板 = onDeviceEvent）。组件/页面
@@ -216,7 +207,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   // 案件实体（2026-09 文书卷宗能力）
-  caseList: (opts) => ipcRenderer.invoke('case:list', opts), // ①b 保留：录音域 V1 活消费者，见 main.js 注
+  // ③b：caseList 桥随旧 case:list 通道摘除（录音域已换源 caseListV2），见 main.js 注
   caseEnsureByNumber: (caseNumber) => ipcRenderer.invoke('case:ensureByNumber', caseNumber),
   caseUpdate: (id, patch) => ipcRenderer.invoke('case:update', id, patch),
   caseClose: (id, method) => ipcRenderer.invoke('case:close', id, method),

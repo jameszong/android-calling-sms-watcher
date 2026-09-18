@@ -10,8 +10,9 @@
  */
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import type { ArchiveRuleRow, ArchiveTemplate, BuildArchiveResult, DocumentGroup } from '../db/types';
+import type { ArchiveTemplate, BuildArchiveResult, DocumentGroup } from '../db/types';
 import type { ChecklistItem } from '../classifier/checklist';
+import { useDocumentsStore } from './documents';
 // M2 形状（CaseListRowV2 / CaseWorkspaceDetail / CaseCommsResult / CourtRow /
 // PartyLibraryRow / TimelineEventV2 / CaseNumberParts 等）经 src/types.d.ts 的
 // declare global 别名取自唯一出处 caseDomain/caseNumber——渲染层不得 import ../db/*（第五红线）。
@@ -21,18 +22,16 @@ type DomainError = { error: string };
 
 /** 事件载荷形状（types.d.ts 唯一出处，这里只取形状；两层 Parameters = 回调的 data 参数） */
 type CasesChangedData = Parameters<Parameters<typeof window.electronAPI.onCasesChanged>[0]>[0];
-type CourtDocsArrivedData = Parameters<Parameters<typeof window.electronAPI.onCourtDocsArrived>[0]>[0];
-type LegalDocsUploadedData = Parameters<Parameters<typeof window.electronAPI.onLegalDocsUploaded>[0]>[0];
 
 /**
- * T15a：attach() 的 UI 副作用回调（court-docs / legal-docs 双头订阅消除后，
- * 原 App.vue 监听体里的副作用由本回调承载；store 在 loadList() 发起**之后**
- * 同步调用，与旧「CasesPage 监听先注册、App 监听后注册」的触发顺序一致）。
+ * T15a：attach() 的 UI 副作用回调（store 在 loadList() 发起**之后**同步调用，
+ * 与旧「CasesPage 监听先注册、App 监听后注册」的触发顺序一致）。
+ * ③b：court-docs-arrived / legal-docs-uploaded 随文书域迁往 stores/documents
+ * （文书到达属文书数据）；旧行为里文书事件顺带的案件列表刷新由 App 在
+ * documentsStore.attach 回调里编排，不丢。
  */
 export interface CasesEventOptions {
   onCasesChanged?: (data?: CasesChangedData) => void;
-  onCourtDocsArrived?: (data: CourtDocsArrivedData) => void;
-  onLegalDocsUploaded?: (data: LegalDocsUploadedData) => void;
 }
 
 /** caseDomain 写操作归一结果（组件按 ok/error 组织提示，不摸原始返回形状） */
@@ -87,8 +86,8 @@ export const useCasesStore = defineStore('cases', () => {
   const groups = ref<DocumentGroup[]>([]);
   const groupsLoading = ref(false);
 
-  // ---- 学习规则 / 归档清单缓存（沿用 V1） ----
-  const rules = ref<ArchiveRuleRow[]>([]);
+  // ---- 归档清单缓存（沿用 V1；学习规则 rules 已随 ③b 迁往 stores/documents——
+  //      doc:rules:* 的唯一消费面在文书库页，本 store 不再持第二份） ----
   const checklistCache = ref<Partial<Record<Template, ChecklistItem[]>>>({});
 
   const activeCount = computed(() => rows.value.filter((r) => r.status === 'active').length);
@@ -566,13 +565,16 @@ export const useCasesStore = defineStore('cases', () => {
     return (res as { rows: CaseListRowV2[] }).rows.filter((r) => r.id !== currentCaseId.value);
   }
 
-  // ==================== 文书 / 卷宗 / 规则 ====================
+  // ==================== 文书 / 卷宗（学习规则归 ③b documents store） ====================
 
-  /** 人工改判归档项：主进程会同时学习出规则；分组列表按当前选号刷新 */
+  /**
+   * 人工改判归档项：doc:reclassify 的**唯一出口在 stores/documents**（③b 单一读面），
+   * 此处委托给它（写完会刷规则列表），本 store 只顺带刷新案件工作区的文书分组。
+   * 惰性取 store（函数体内调用）——避免 cases/documents 两 store 在 setup 期互相实例化。
+   */
   async function reclassify(docId: number, itemCode: string): Promise<void> {
-    const docReclassify = need('docReclassify');
-    await docReclassify.call(window.electronAPI, docId, itemCode);
-    await Promise.all([loadGroups(), loadRules()]);
+    const doc = useDocumentsStore();
+    await Promise.all([doc.reclassifyDoc(docId, itemCode), loadGroups()]);
   }
 
   async function loadChecklist(template: Template): Promise<ChecklistItem[]> {
@@ -595,27 +597,6 @@ export const useCasesStore = defineStore('cases', () => {
   function subscribeArchiveProgress(cb: (d: ArchiveProgressData) => void): () => void {
     const fn = need('onArchiveProgress');
     return fn.call(window.electronAPI, cb);
-  }
-
-  async function loadRules(): Promise<void> {
-    const fn = need('docRulesList');
-    rules.value = await fn.call(window.electronAPI);
-  }
-
-  /**
-   * T11b：删除学习规则的唯一出口（CasesPage 不再直调 IPC）。
-   * 删除成功后本 store 内 reload 规则列表（旧组件直调路径漏了刷新）。
-   * 返回主进程结果（含 recomputedDocs）供调用方组织提示文案。
-   */
-  async function deleteRule(
-    id: number,
-  ): Promise<{ deleted?: boolean; recomputedDocs?: number }> {
-    const fn = need('docRulesDelete');
-    // 主进程实际返回 {deleted, recomputedDocs}（types.d.ts 旧声明只写了 {success}）——
-    // 透传口径由 test/stores.cases.test.ts 钉死，此处显式按事实形状取。
-    const res = (await fn.call(window.electronAPI, id)) as { deleted?: boolean; recomputedDocs?: number };
-    await loadRules();
-    return res;
   }
 
   /** 手动触发一次全量哈希+分类回填 */
@@ -646,13 +627,14 @@ export const useCasesStore = defineStore('cases', () => {
   // ==================== 事件订阅（T15a 不变量） ====================
 
   /**
-   * T15a：cases-changed / court-docs-arrived / legal-docs-uploaded 的
-   * **唯一 IPC 注册点**（原 CasesPage 循环注册 + App 双头两处监听收口于此）。
-   * 属主判定：案件列表（store.rows）是本域数据，消费刷新归 store；App 的
-   * 文书到达 UI 副作用（事件流 / 文书与仪表盘刷新）走 opts 回调。
+   * T15a：cases-changed 的**唯一 IPC 注册点**（原 CasesPage 循环注册 + App 双头两处监听收口于此）。
+   * 属主判定：案件列表（store.rows）是本域数据，消费刷新归 store；App 的 UI 副作用走 opts 回调。
    * 每频道恰好一个监听器；attach 幂等（先卸再装）；detach() 全量反订阅。
    * 模块顶层不注册任何监听器：只能由组件 onMounted 显式调用。
    * ①b：loadList 内部换 caseListV2 源——注册点、顺序与回调契约一字未动。
+   * ③b：court-docs-arrived / legal-docs-uploaded 的注册点随文书域迁往 stores/documents
+   * （attach 内各自恰好一个监听器，T15a 不变量在新属主处保持）；旧「文书事件也顺带刷
+   * 案件列表」行为由 App 根的 documentsStore.attach 回调里顺带 casesStore.loadList 承接，不丢。
    */
   const eventUnsubscribers: (() => void)[] = [];
 
@@ -667,18 +649,6 @@ export const useCasesStore = defineStore('cases', () => {
       reg(api.onCasesChanged((data) => {
         void loadList();
         opts?.onCasesChanged?.(data);
-      }));
-    }
-    if (typeof api.onCourtDocsArrived === 'function') {
-      reg(api.onCourtDocsArrived((data) => {
-        void loadList();
-        opts?.onCourtDocsArrived?.(data);
-      }));
-    }
-    if (typeof api.onLegalDocsUploaded === 'function') {
-      reg(api.onLegalDocsUploaded((data) => {
-        void loadList();
-        opts?.onLegalDocsUploaded?.(data);
       }));
     }
   }
@@ -719,9 +689,8 @@ export const useCasesStore = defineStore('cases', () => {
     partyList, partySave, partyVerify, partyMerge, partyContactAdd, partyContactRevoke,
     // 法院库
     courtList, courtSave, courtAliasAdd,
-    // 文书 / 卷宗 / 规则
-    rules,
-    reclassify, loadChecklist, buildArchive, subscribeArchiveProgress, loadRules, deleteRule, classifyAll,
+    // 文书 / 卷宗（学习规则 ③b 起归 documents store，本 store 不再暴露 rules/loadRules/deleteRule）
+    reclassify, loadChecklist, buildArchive, subscribeArchiveProgress, classifyAll,
     // shell 薄转发
     openLocalFile, openLocalFolder, openDownloadDir,
     // 事件
