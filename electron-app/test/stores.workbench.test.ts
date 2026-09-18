@@ -307,12 +307,12 @@ describe('workbenchDisplay：todoNavTarget / arrivalNav 跳转目的地', () => 
     expect(todoNavTarget(todo({ kind: 'manual', caseId: 4 }))).toEqual({ tab: 'cases', openCaseId: 4 });
   });
 
-  it('arrivalNav：已归案→开该案；未归案 doc→文书库、recording→录音待确认、mms 无目的地', () => {
+  it('arrivalNav：已归案→开该案；未归案 doc→文书库、recording→录音待确认、mms→彩信页（④b）', () => {
     const item = (over: Record<string, unknown>) =>
       ({ key: 'k', kind: 'doc', linkState: 'unlinked', caseId: null, atMs: 0, ...over }) as never;
     expect(arrivalNav(item({ caseId: 5 }))).toEqual({ tab: 'cases', openCaseId: 5 });
     expect(arrivalNav(item({}))).toEqual({ tab: 'court-docs' });
     expect(arrivalNav(item({ kind: 'recording' }))).toEqual({ tab: 'call-recordings', preset: 'pending' });
-    expect(arrivalNav(item({ kind: 'mms' }))).toBeNull();
+    expect(arrivalNav(item({ kind: 'mms' }))).toEqual({ tab: 'mms' });
   });
 });

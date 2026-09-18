@@ -215,7 +215,7 @@
           </div>
           <div v-else-if="row.asr_status === 'failed'" class="cr-sub cr-err">{{ row.asr_error || '转写失败' }}</div>
           <!-- skipped 有两种原因（未开启 / 没采到语音），后端把原因写在 asr_error 里，这里原样说 -->
-          <div v-else-if="row.asr_status === 'skipped'" class="cr-sub cr-dim">{{ row.asr_error || '转写未开启或未配 key，请到「设置 → 通话录音」处理' }}</div>
+          <div v-else-if="row.asr_status === 'skipped'" class="cr-sub cr-dim">{{ row.asr_error || ASR_SKIPPED_HINT }}</div>
         </template>
       </el-table-column>
 
@@ -282,6 +282,8 @@ import {
   findCaseRowByNumber,
   type CaseOptionRow,
 } from './caseOptionDisplay';
+// T15c：#15 点名手抄口径收编进 rendererUtil/format（本组件只转发）
+import { formatDateTime, formatElapsedMmSs, formatMb, ASR_SKIPPED_HINT } from '../rendererUtil/format';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -522,7 +524,7 @@ function canPlay(row: CallRecordingRow) {
 }
 
 function audioSrc(row: CallRecordingRow) {
-  // 单一来源：见 stores/callRecordings.ts toAudioUrl（盘符不能整体编码）
+  // 单一来源：见 rendererUtil/fileUrl.ts toFileUrl（盘符不能整体编码；store 里是 re-export）
   return toAudioUrl(row.master_path);
 }
 
@@ -543,23 +545,17 @@ function parseIntegrity(row: CallRecordingRow) {
   return store.parseIntegrity(row);
 }
 
-function fmtMs(ms: number) {
-  if (!ms) return '—';
-  const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
 const now = ref(Date.now());
 let tickTimer: ReturnType<typeof setInterval> | null = null;
+// T15c 收编：fmtMs→formatDateTime、elapsed→formatElapsedMmSs、mb→formatMb（单一出处在 rendererUtil/format）
+const fmtMs = formatDateTime;
 function elapsed(startMs: number) {
-  const s = Math.max(0, Math.floor((now.value - startMs) / 1000));
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  return formatElapsedMmSs(startMs, now.value);
 }
 
 const sec = (v: number | null | undefined) => (v == null ? '—' : String(Math.round(v)));
 const sec1 = (v: number | null | undefined) => (v == null ? '—' : v.toFixed(1));
-const mb = (v: number | undefined) => (v ? (v / 1024 / 1024).toFixed(1) : '0.0');
+const mb = formatMb;
 const kb = (v: number | null | undefined) => (v ? Math.round(v / 1024) : 0);
 
 async function copySha(sha: string | null) {

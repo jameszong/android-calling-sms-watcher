@@ -335,6 +335,8 @@ export type WorkbenchNav =
   | { tab: 'court-docs' }
   | { tab: 'call-recordings'; preset?: 'pending' }
   | { tab: 'sms' }
+  /** ④b：新到材料里的彩信 → 导航「通信记录/彩信」（原先无目的地返回 null） */
+  | { tab: 'mms' }
   | { tab: 'court-calendar' }
   | { tab: 'devices' }
   /** openCaseId 省略＝只切到案件页（统计卡点击）；带 id＝直接打开该案件工作区 */
@@ -479,6 +481,7 @@ export function arrivalNav(item: NewArrivalItem): WorkbenchNav | null {
   if (item.caseId != null) return { tab: 'cases', openCaseId: item.caseId };
   if (item.kind === 'doc') return { tab: 'court-docs' };
   if (item.kind === 'recording') return { tab: 'call-recordings', preset: 'pending' };
+  if (item.kind === 'mms') return { tab: 'mms' };
   return null;
 }
 

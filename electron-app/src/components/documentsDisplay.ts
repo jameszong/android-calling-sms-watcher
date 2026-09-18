@@ -16,6 +16,8 @@
  *   生效判定永远在主进程写入侧（casePdfDownloader 的案号解析与 isSubpoenaFile）。
  */
 import { DOC_TYPE_TITLES } from '../classifier/rules';
+// T15c：日期/字节口径上收到 rendererUtil/format（跨域共享），本模块两函数改纯转发保出口名
+import { formatFileSizeKb, formatLocaleDateTime } from '../rendererUtil/format';
 
 /* ==================== 筛选态 ==================== */
 
@@ -157,19 +159,14 @@ export function pagerSummary(total: number, unlinkedCount: number): string {
   return `共 ${total} 份 · 未识别 ${unlinkedCount}`;
 }
 
+/** T15c 转发：KB 口径唯一出处 = rendererUtil/format.formatFileSizeKb（出口名保留） */
 export function formatDocSize(bytes: number | null | undefined): string {
-  if (bytes == null || Number.isNaN(bytes)) return '—';
-  return `${(bytes / 1024).toFixed(1)} KB`;
+  return formatFileSizeKb(bytes);
 }
 
-/** 与旧 App.formatTime 同形的本地时间串（旧页多处使用，迁移后归本模块唯一出口） */
+/** T15c 转发：本地时间串唯一出处 = rendererUtil/format.formatLocaleDateTime（出口名保留） */
 export function formatDocTime(t: string | number | null | undefined): string {
-  if (!t) return '-';
-  try {
-    return new Date(t).toLocaleString();
-  } catch {
-    return String(t);
-  }
+  return formatLocaleDateTime(t);
 }
 
 /* ==================== 上传抽屉：落文件 → 行草稿（自 App.vue 原样迁移，逻辑逐字保持） ==================== */

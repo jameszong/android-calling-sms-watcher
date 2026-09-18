@@ -122,6 +122,8 @@ import { ElMessage } from 'element-plus';
 import { useCallRecordingsStore, type CallAudioListRow as RecentCallRow } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import MirrorModeControl from './MirrorModeControl.vue';
+// T15c：elapsed 收编进 rendererUtil/format（与 CallRecordingsPage 曾是逐字同的两份）
+import { formatElapsedMmSs } from '../rendererUtil/format';
 
 /**
  * 行型**从 bridge 签名推导**，而不是 import `../db/types` 里那份：
@@ -173,10 +175,9 @@ function deviceLabel(serial: string): string {
   return devicesStore.labelFor(serial);
 }
 
-/** 已录时长 mm:ss（多手机逐路各自计时） */
+/** 已录时长 mm:ss（多手机逐路各自计时；口径单一出处 = rendererUtil/format） */
 function elapsed(startMs: number): string {
-  const s = Math.max(0, Math.floor((now.value - startMs) / 1000));
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  return formatElapsedMmSs(startMs, now.value);
 }
 
 function clockOf(r: BridgeRow): string {

@@ -121,6 +121,16 @@ export default tseslint.config(
         SuggestionRow: 'readonly',
         // ③b：文书库行形状别名（唯一事实源 db/documentService.ts，经 types.d.ts 转发进全局）
         DecoratedDocRow: 'readonly',
+        // ④b：通信组行形状别名（唯一事实源 db/types.ts，经 types.d.ts 转发进全局；
+        // MmsPage 等按本文件上方「与 types.d.ts 别名清单同步」义务登记）
+        CommCallRow: 'readonly',
+        CommSmsRow: 'readonly',
+        CommMmsRow: 'readonly',
+        MmsAttachmentRow: 'readonly',
+        CommQueryInput: 'readonly',
+        CommQueryResult: 'readonly',
+        NumberIdentityRow: 'readonly',
+        NumberIdentityBinding: 'readonly',
       },
     },
     plugins: { vue: eslintPluginVue },

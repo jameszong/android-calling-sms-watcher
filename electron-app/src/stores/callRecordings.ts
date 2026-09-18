@@ -38,23 +38,9 @@ import type {
   StorageStats,
 } from '../db/types';
 
-/**
- * 本地绝对路径 → 可供 <audio src> 使用的 file:// URL。
- *
- * 两个易错点（Windows）：
- *  - 整条路径一起 encodeURIComponent 会把盘符 "D:" 变成 "D%3A"，路径失效；
- *  - 不编码又会在中文目录名/空格上崩。
- * 因此逐段编码、盘符段原样保留。单一来源，页面与复核弹窗共用。
- */
-export function toAudioUrl(absolutePath: string | null | undefined): string {
-  if (!absolutePath) return '';
-  const flat = absolutePath.replace(/\\/g, '/');
-  const encoded = flat
-    .split('/')
-    .map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
-    .join('/');
-  return `file:///${encoded}`.replace(/\/+/g, '/');
-}
+// T15c：file:// URL 单一出处已收编到 rendererUtil/fileUrl（旧 App.vue filePathToUrl 一并废弃）。
+// 此处 re-export 保持既有三条 import 路径（Page/ReviewDialog/CaseWorkspace）不变。
+export { toFileUrl as toAudioUrl } from '../rendererUtil/fileUrl';
 
 /**
  * 渲染层视图类型。权威声明在 src/types.d.ts 的 ElectronAPI 里，

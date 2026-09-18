@@ -260,6 +260,8 @@ import { ElMessage } from 'element-plus';
 import { useCallRecordingsStore, type TestCaptureEnvelope } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import { coverageDisplay } from '../callAudio/coverageDisplay';
+// T15c：mb 收编进 rendererUtil/format（与 CallRecordingsPage 曾是守卫不一致的两份）
+import { formatMb } from '../rendererUtil/format';
 import type { CallAudioSettingsView } from '../db/types';
 
 /**
@@ -347,9 +349,7 @@ const dirty = computed(() => {
   return KEYS.some((k) => form[k] !== original.value![k]);
 });
 
-function mb(bytes: number): string {
-  return (bytes / 1024 / 1024).toFixed(1);
-}
+const mb = formatMb;
 
 /** 存储合计：raw 与 master 分开统计，这里相加只为一个总览数字 */
 const totalBytes = computed(() => (store.storage?.rawBytes ?? 0) + (store.storage?.masterBytes ?? 0));

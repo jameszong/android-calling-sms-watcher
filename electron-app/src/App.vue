@@ -9,18 +9,14 @@
         <el-menu-item index="dashboard">
           <span>🏠 首页</span>
         </el-menu-item>
-        <el-menu-item index="calls">
-          <span>📞 通话记录</span>
-        </el-menu-item>
-        <el-menu-item index="call-recordings">
-          <span>🎙️ 通话录音</span>
-        </el-menu-item>
-        <el-menu-item index="sms">
-          <span>💬 短信记录</span>
-        </el-menu-item>
-        <el-menu-item index="mms">
-          <span>📷 彩信记录</span>
-        </el-menu-item>
+        <!-- ④b：通信组导航（原四个平级项收进子菜单；index 值不变，activeTab 语义不动） -->
+        <el-sub-menu index="comm-group">
+          <template #title><span>📡 通信记录</span></template>
+          <el-menu-item index="calls"><span>📞 通话记录</span></el-menu-item>
+          <el-menu-item index="sms"><span>💬 短信记录</span></el-menu-item>
+          <el-menu-item index="mms"><span>📷 彩信记录</span></el-menu-item>
+          <el-menu-item index="call-recordings"><span>🎙️ 通话录音</span></el-menu-item>
+        </el-sub-menu>
         <el-menu-item index="court-docs">
           <!-- ③b：badge＝未识别案号数（documents:count {unlinked:true}，与文书库页/工作台卡同一出处） -->
           <span>⚖️ 文书库
@@ -171,217 +167,21 @@
         </div>
       </div>
 
-      <!-- ===== 通话记录 ===== -->
+      <!-- ===== 通话记录（④b：整屏迁 CallsPage.vue；v-show 包装留属主 App——②b P0 教训。
+           eventHooks＝App 的「通话状态」事件流 UI 副作用注入（取数刷新已在 calls store attach 内）） ===== -->
       <div v-show="activeTab === 'calls'">
-        <div class="page-header">
-          <h2>通话记录</h2>
-          <el-button type="primary" size="small" @click="loadCalls">刷新</el-button>
-        </div>
-        <el-table :data="calls" stripe size="small" style="width: 100%" v-if="calls.length > 0">
-          <el-table-column prop="time" label="时间" width="180">
-            <template #default="{ row }">{{ formatTime(row.time) }}</template>
-          </el-table-column>
-          <el-table-column prop="direction" label="方向" width="80">
-            <template #default="{ row }">
-              <el-tag size="small" :type="directionTagType(row.direction)">{{ row.direction }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="number" label="号码" width="150" />
-          <el-table-column prop="duration" label="时长" width="100" />
-          <el-table-column label="设备" width="160">
-            <template #default="{ row }">{{ physicalDevices.labelFor(row.device_id) }}</template>
-          </el-table-column>
-        </el-table>
-        <el-empty v-else description="暂无通话记录" />
-        <div v-if="callsTotal > PAGE_SIZE" style="margin-top:12px;display:flex;justify-content:center;">
-          <el-pagination
-            v-model:current-page="callsPage"
-            :page-size="PAGE_SIZE"
-            :total="callsTotal"
-            layout="prev, pager, next, total"
-            @current-change="loadCallsPage"
-            size="small"
-          />
-        </div>
+        <CallsPage :event-hooks="{ onCallStateChanged: onCallStateChangedUi }" />
       </div>
 
-      <!-- ===== 短信记录 ===== -->
+      <!-- ===== 短信记录（④b：整屏迁 SmsPage.vue；「本案文书」dialog/搜索/分组/pin/身份卡
+           全部随页面走 stores/sms，取数刷新与 court-docs-arrived/sync-completed 事件亦在 store 内） ===== -->
       <div v-show="activeTab === 'sms'">
-        <div class="page-header">
-          <h2>短信记录</h2>
-          <div style="display:flex;gap:8px;">
-            <el-input
-              v-model="smsSearch"
-              placeholder="搜索短信内容 / 号码..."
-              clearable
-              style="width:260px;"
-              size="small"
-              @keyup.enter="doSmsSearch"
-              @clear="backFromSmsSearch"
-            />
-            <el-button type="primary" size="small" @click="doSmsSearch">搜索</el-button>
-            <el-button size="small" @click="backFromSmsSearch">刷新</el-button>
-          </div>
-        </div>
-
-        <!-- 搜索结果视图 -->
-        <template v-if="smsSearching">
-          <el-table :data="smsSearchResults" stripe size="small" style="width:100%" v-if="smsSearchResults.length > 0">
-            <el-table-column prop="time" label="时间" width="170">
-              <template #default="{ row }">{{ formatTime(row.time) }}</template>
-            </el-table-column>
-            <el-table-column prop="number" label="号码" width="150">
-              <template #default="{ row }">
-                <el-button size="small" link type="primary" @click="openSmsSearchResult(row)">{{ row.number }}</el-button>
-              </template>
-            </el-table-column>
-            <el-table-column prop="direction" label="方向" width="80">
-              <template #default="{ row }">
-                <el-tag size="small" :type="row.direction === '接收' ? 'success' : 'warning'">{{ row.direction }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column prop="content" label="内容" min-width="200" show-overflow-tooltip />
-            <el-table-column label="设备" width="150">
-              <template #default="{ row }">{{ physicalDevices.labelFor(row.device_id) }}</template>
-            </el-table-column>
-          </el-table>
-          <el-empty v-else description="未找到匹配的短信" />
-        </template>
-
-        <!-- 分组会话视图 -->
-        <template v-else>
-          <div class="sms-conversation" v-if="smsGroups.length > 0">
-          <!-- 左侧：号码分组列表 -->
-          <div class="sms-group-list">
-            <div
-              v-for="g in smsGroups"
-              :key="g.number"
-              class="sms-group-item"
-              :class="{ active: currentSmsGroup === g.number }"
-              @click="selectSmsGroup(g)"
-            >
-              <div class="sms-group-avatar">{{ g.number.slice(-4) }}</div>
-              <div class="sms-group-info">
-                <div class="sms-group-top">
-                  <span class="sms-group-number">
-                    <span v-if="g.pinned_at" class="sms-pin-mark" title="已置顶">📌</span>
-                    {{ g.number }}
-                  </span>
-                  <span class="sms-group-time">{{ formatSmsTime(g.last_time) }}</span>
-                </div>
-                <div class="sms-group-preview">
-                  <span class="sms-group-direction" :class="g.last_direction === '接收' ? 'in' : 'out'">
-                    {{ g.last_direction === '接收' ? '收' : '发' }}
-                  </span>
-                  {{ g.last_content || '（无内容）' }}
-                </div>
-              </div>
-              <div class="sms-group-actions">
-                <el-badge :value="g.count" :max="99" class="sms-group-badge" />
-                <el-button
-                  size="small"
-                  link
-                  class="sms-pin-btn"
-                  :class="{ pinned: !!g.pinned_at }"
-                  :title="g.pinned_at ? '取消置顶' : '置顶'"
-                  @click.stop="togglePinSms(g)"
-                >
-                  📌
-                </el-button>
-              </div>
-            </div>
-            <div v-if="smsGroupsTotal > SMS_GROUP_PAGE_SIZE" style="padding:10px;display:flex;justify-content:center;">
-              <el-pagination
-                v-model:current-page="smsGroupsPage"
-                :page-size="SMS_GROUP_PAGE_SIZE"
-                :total="smsGroupsTotal"
-                layout="prev, pager, next"
-                @current-change="loadSmsGroupsPage"
-                size="small"
-              />
-            </div>
-          </div>
-
-          <!-- 右侧：选中号码的消息 -->
-          <div class="sms-message-panel">
-            <div v-if="currentSmsGroup" class="sms-message-header">
-              <div>
-                <span style="font-weight:600;font-size:14px;">{{ currentSmsGroup }}</span>
-                <el-tag v-if="currentSmsMessages.length" size="small" type="info" style="margin-left:8px;">
-                  {{ currentSmsMessages.length }} 条
-                </el-tag>
-              </div>
-              <el-button size="small" @click="loadSmsMessages(currentSmsGroup)">刷新</el-button>
-            </div>
-            <div class="sms-messages" v-if="currentSmsGroup">
-              <div
-                v-for="m in currentSmsMessages"
-                :key="m.id"
-                class="sms-bubble-row"
-                :class="m.direction === '接收' ? 'in' : 'out'"
-              >
-                <div class="sms-bubble" :class="m.direction === '接收' ? 'in' : 'out'">
-                  <div class="sms-bubble-time">{{ formatSmsTime(m.time) }}</div>
-                  <div class="sms-bubble-content">{{ m.content }}</div>
-                  <div v-if="courtDocCounts[m.id] > 0" class="sms-bubble-docs">
-                    <el-button size="small" link type="primary" @click="showCourtDocsForSms(m)">
-                      📄 {{ courtDocCounts[m.id] }} 个法院文书
-                    </el-button>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div v-else class="sms-message-empty">
-              选择左侧号码查看短信对话
-            </div>
-          </div>
-          </div>
-          <el-empty v-else description="暂无短信记录" />
-        </template>
+        <SmsPage :event-hooks="{ onSmsArrived: onSmsArrivedUi }" @navigate="onWbNavigate" />
       </div>
 
-      <!-- ===== 彩信记录 ===== -->
+      <!-- ===== 彩信记录（④b：整屏迁 MmsPage.vue，附件 dialog 随页走 stores/mms 新契约） ===== -->
       <div v-show="activeTab === 'mms'">
-        <div class="page-header">
-          <h2>彩信记录</h2>
-          <el-button type="primary" size="small" @click="loadMms">刷新</el-button>
-        </div>
-        <el-table :data="mmsList" stripe size="small" style="width: 100%" v-if="mmsList.length > 0">
-          <el-table-column prop="time" label="时间" width="180">
-            <template #default="{ row }">{{ formatTime(row.time) }}</template>
-          </el-table-column>
-          <el-table-column prop="direction" label="方向" width="70">
-            <template #default="{ row }">
-              <el-tag size="small" :type="row.direction === '接收' ? 'success' : 'warning'">{{ row.direction }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="number" label="号码" width="140" />
-          <el-table-column prop="subject" label="主题" width="120" show-overflow-tooltip />
-          <el-table-column prop="content" label="内容" min-width="150" show-overflow-tooltip />
-          <el-table-column prop="attachment_count" label="附件" width="80" align="center">
-            <template #default="{ row }">
-              <span v-if="row.attachment_count > 0">
-                <el-tag size="small" type="info">{{ row.attachment_count }}</el-tag>
-                <el-button size="small" link type="primary" @click="showMmsAttachments(row)">查看</el-button>
-              </span>
-              <span v-else>-</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="设备" width="150">
-            <template #default="{ row }">{{ physicalDevices.labelFor(row.device_id) }}</template>
-          </el-table-column>
-        </el-table>
-        <el-empty v-else description="暂无彩信记录" />
-        <div v-if="mmsTotal > PAGE_SIZE" style="margin-top:12px;display:flex;justify-content:center;">
-          <el-pagination
-            v-model:current-page="mmsPage"
-            :page-size="PAGE_SIZE"
-            :total="mmsTotal"
-            layout="prev, pager, next, total"
-            @current-change="loadMmsPage"
-            size="small"
-          />
-        </div>
+        <MmsPage :event-hooks="{ onMmsArrived: onMmsArrivedUi }" />
       </div>
 
       <!-- ===== 文书库（③b：整页迁至 DocumentsPage.vue，App 只留 v-show 包装——②b P0 教训：包装在本属主处） ===== -->
@@ -470,7 +270,7 @@
                         size="small"
                         type="warning"
                         style="cursor:pointer;"
-                        @click="openCourtDocFile(d)"
+                        @click="openFilePath(d.file_path)"
                       >
                         📄 传票 · {{ docFileName(d.file_path) }}
                       </el-tag>
@@ -799,30 +599,6 @@
       </template>
     </el-dialog>
 
-    <!-- 法院文书查看对话框 -->
-    <el-dialog v-model="showCourtDocsDialog" title="法院文书" width="650px">
-      <el-table :data="currentSmsCourtDocs" stripe size="small" style="width: 100%" v-if="currentSmsCourtDocs.length > 0">
-        <el-table-column prop="document_name" label="文档名称" min-width="200" />
-        <el-table-column prop="file_size" label="大小" width="100">
-          <template #default="{ row }">{{ (row.file_size / 1024).toFixed(1) }} KB</template>
-        </el-table-column>
-        <el-table-column prop="download_time" label="下载时间" width="180">
-          <template #default="{ row }">{{ formatTime(row.download_time) }}</template>
-        </el-table-column>
-        <el-table-column label="操作" width="80" align="center">
-          <template #default="{ row }">
-            <el-button size="small" @click="openCourtDocFile(row)">打开</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-      <el-empty v-else description="暂无法院文书" />
-      <template #footer>
-        <el-button @click="showCourtDocsDialog = false">关闭</el-button>
-      </template>
-    </el-dialog>
-
-
-
     <!-- 历史同步进度对话框 -->
     <el-dialog v-model="showSyncDialog" :title="`同步历史记录 - ${physicalDevices.labelFor(currentSyncTarget)}`" width="480px" :close-on-click-modal="false">
       <div v-if="syncProgress[currentSyncTarget]">
@@ -885,32 +661,6 @@
       </template>
     </el-dialog>
 
-    <!-- 彩信附件查看对话框 -->
-    <el-dialog v-model="showAttachmentDialog" title="彩信附件" width="600px">
-      <div v-if="currentMmsAttachments.length === 0" style="text-align:center;padding:20px;color:#999;">
-        暂无附件信息
-      </div>
-      <div v-else style="display:flex;flex-wrap:wrap;gap:12px;">
-        <div v-for="att in currentMmsAttachments" :key="att.id" class="attachment-card">
-          <div v-if="att.content_type && att.content_type.startsWith('image/') && att.filepath">
-            <img :src="filePathToUrl(att.filepath)" style="max-width:200px;max-height:200px;border-radius:4px;" />
-          </div>
-          <div v-else class="attachment-icon">
-            📄
-          </div>
-          <div class="attachment-info">
-            <div class="attachment-name">{{ att.filename || '未知文件' }}</div>
-            <div class="attachment-meta">{{ att.content_type }}</div>
-            <div class="attachment-meta" v-if="att.file_size > 0">{{ (att.file_size / 1024).toFixed(1) }} KB</div>
-            <div class="attachment-meta" v-if="!att.filepath" style="color:#999;">(未下载)</div>
-          </div>
-        </div>
-      </div>
-      <template #footer>
-        <el-button @click="showAttachmentDialog = false">关闭</el-button>
-      </template>
-    </el-dialog>
-
     <!-- 新建/编辑开庭对话框 -->
     <el-dialog v-model="showHearingDialog" :title="editingHearingId ? '编辑开庭' : '新建开庭'" width="500px" @close="resetHearingForm()">
       <el-form label-width="90px" size="small" @submit.prevent>
@@ -955,6 +705,9 @@ import CallRecordingSettings from './components/CallRecordingSettings.vue'
 import CourtLibrary from './components/CourtLibrary.vue'
 import DocumentsPage from './components/DocumentsPage.vue'
 import WorkbenchPage from './components/WorkbenchPage.vue'
+import CallsPage from './components/CallsPage.vue'
+import SmsPage from './components/SmsPage.vue'
+import MmsPage from './components/MmsPage.vue'
 import { useCallRecordingsStore } from './stores/callRecordings'
 import { useCasesStore } from './stores/cases'
 import { useDevicesStore } from './stores/devices'
@@ -962,7 +715,14 @@ import { useDocumentsStore } from './stores/documents'
 import { useHearingsStore } from './stores/hearings'
 import { useWorkbenchStore } from './stores/workbench'
 import { useSettingsFormsStore } from './stores/settingsForms'
+// ④b：通信三 store——App 只在同步/修复等用户动作后调 refresh（页面挂载期
+// 的事件刷新在各自 store attach 内），不再持有任何通信域取数函数
+import { useCallsStore } from './stores/calls'
+import { useSmsStore } from './stores/sms'
+import { useMmsStore } from './stores/mms'
 import { cstDateKey } from './components/workbenchDisplay'
+// T15c：格式化单一出处在 rendererUtil；④b 通信模板搬走后 App 仅剩 iOS 表时间列
+import { formatLocaleDateTime } from './rendererUtil/format'
 
 // --- State ---
 const activeTab = ref('dashboard')
@@ -975,37 +735,19 @@ const physicalDevices = useDevicesStore()
 // ②b：court_hearings 全局读写唯一面（日历页与本文件的一切开庭取数经此 store）
 const hearingsStore = useHearingsStore()
 const workbenchStore = useWorkbenchStore()
+// ④b：通信三 store（事件订阅在页面 attach；App 只在同步/修复等动作后调 refresh）
+const callsStore = useCallsStore()
+const smsStore = useSmsStore()
+const mmsStore = useMmsStore()
 const devices = ref({})
 const deviceNames = ref({})
 const phoneNumber = ref('')
 const monitoredDevices = reactive(new Set())
 const events = ref([])
-const calls = ref([])
-const smsGroups = ref([])
-const smsGroupsTotal = ref(0)
-const smsGroupsPage = ref(1)
-const SMS_GROUP_PAGE_SIZE = 20
-const currentSmsGroup = ref(null)
-const currentSmsMessages = ref([])
-const smsSearch = ref('')
-const smsSearching = ref(false)
-const smsSearchResults = ref([])
-const mmsList = ref([])
+// ④b：通信域 state（calls/smsGroups/mms 分页、搜索、pin、会话、本案文书与彩信附件
+// 对话框共 21 项）整体删除——读面与 UI 态归 stores/{calls,sms,mms} + 三屏组件。
 const rules = ref([])
 
-// Pagination state
-const PAGE_SIZE = 20
-const callsPage = ref(1)
-const callsTotal = ref(0)
-const mmsPage = ref(1)
-const mmsTotal = ref(0)
-const showAttachmentDialog = ref(false)
-const currentMmsAttachments = ref([])
-// ③b：法院文书页状态（courtDocs/分组/搜索/归类/编辑/校验/未识别等 21 项）整体删除——
-// 文书读面与 UI 态归 stores/documents + DocumentsPage；这里只保留短信侧「本案文书」对话框三件套。
-const courtDocCounts = ref({})
-const showCourtDocsDialog = ref(false)
-const currentSmsCourtDocs = ref([])
 const testCourtUrl = ref('')
 const courtTesting = ref(false)
 const courtRepairing = ref(false)
@@ -1298,10 +1040,13 @@ const initClock = () => {
   ntpRefreshTimer = setInterval(syncNtpTime, 600000)
 }
 
-// Auto-expand settings sub-menu when activeTab is a settings child
+// Auto-expand sub-menu when activeTab is a child of one (④b：通信组子菜单同机制)
+const SETTINGS_CHILDREN = ['devices', 'rules', 'settings', 'ai-config', 'call-audio-settings', 'court-library']
+const COMM_CHILDREN = ['calls', 'sms', 'mms', 'call-recordings']
 const settingsOpen = computed(() => {
-  const settingsChildren = ['devices', 'rules', 'settings', 'ai-config', 'call-audio-settings', 'court-library']
-  return settingsChildren.includes(activeTab.value) ? ['settings-group'] : []
+  if (SETTINGS_CHILDREN.includes(activeTab.value)) return ['settings-group']
+  if (COMM_CHILDREN.includes(activeTab.value)) return ['comm-group']
+  return []
 })
 
 // Filtered hearings based on current filter（行集来自 stores/hearings 单读面）
@@ -1354,32 +1099,14 @@ const onWbNavigate = (nav) => {
   // ③b：nav.tab === 'court-docs' 的装载分支删除——切 tab 即可见，DocumentsPage 自刷
 }
 
-const formatTime = (t) => {
-  if (!t) return '-'
-  try {
-    return new Date(t).toLocaleString()
-  } catch { return t }
-}
+// T15c 收编：口径在 rendererUtil/format（通信模板搬走后仅剩 iOS 表行 :135 消费）
+const formatTime = formatLocaleDateTime
 
 const eventTagType = (type) => {
   if (type.includes('短信') || type.includes('SMS')) return 'success'
   if (type.includes('通话') || type.includes('Call')) return 'warning'
   if (type.includes('错误')) return 'danger'
   return 'info'
-}
-
-const directionTagType = (d) => {
-  if (d === '呼入') return 'success'
-  if (d === '呼出') return 'warning'
-  if (d === '未接' || d === '拒接') return 'danger'
-  return 'info'
-}
-
-// Convert Windows file path to valid file:// URL
-// E.g. C:\Users\...\image.jpg → file:///C:/Users/.../image.jpg
-const filePathToUrl = (fp) => {
-  if (!fp) return ''
-  return 'file:///' + fp.replace(/\\/g, '/').replace(/^[a-zA-Z]:\//, (m) => m) // Keep drive letter
 }
 
 const addEvent = (type, serial, data) => {
@@ -1389,6 +1116,19 @@ const addEvent = (type, serial, data) => {
     data: typeof data === 'string' ? data : JSON.stringify(data)
   })
   if (events.value.length > 100) events.value.length = 100
+}
+
+// ④b：通信三事件的 App 侧 UI 副作用（首页事件流展示），经 eventHooks 注入页面 store；
+// 载荷文本口径逐字保持迁移前 listenIpc 回调。
+const onCallStateChangedUi = (data) => {
+  addEvent('通话状态', data.serial, data.state === 0 ? '挂断' : data.state === 1 ? '通话中' : `状态${data.state}`)
+}
+const onSmsArrivedUi = (data) => {
+  addEvent('短信到达', data.serial, '')
+}
+const onMmsArrivedUi = (data) => {
+  const summary = data.number ? `${data.number}${data.subject ? ' [' + data.subject + ']' : ''}` : ''
+  addEvent('彩信到达', data.serial, summary || (data.attachmentCount ? `${data.attachmentCount}个附件` : ''))
 }
 
 // --- Device Management ---
@@ -1482,103 +1222,8 @@ const pairAndConnect = async () => {
 }
 
 // --- Data Loading ---
-const loadCalls = async () => {
-  try {
-    const offset = (callsPage.value - 1) * PAGE_SIZE
-    calls.value = await window.electronAPI.getCalls(PAGE_SIZE, offset)
-    callsTotal.value = await window.electronAPI.getCallsCount()
-  } catch (e) { console.error(e) }
-}
-const loadCallsPage = (page) => { callsPage.value = page; loadCalls() }
-
-const loadSmsGroups = async () => {
-  try {
-    const offset = (smsGroupsPage.value - 1) * SMS_GROUP_PAGE_SIZE
-    smsGroups.value = await window.electronAPI.getSmsGroups(SMS_GROUP_PAGE_SIZE, offset)
-    smsGroupsTotal.value = await window.electronAPI.getSmsGroupsCount()
-  } catch (e) { console.error(e) }
-}
-
-const loadSmsGroupsPage = (page) => { smsGroupsPage.value = page; loadSmsGroups() }
-
-const loadSmsMessages = async (number) => {
-  try {
-    currentSmsMessages.value = await window.electronAPI.getSmsByNumber(number, 500)
-    const smsIds = currentSmsMessages.value.map(s => s.id).filter(Boolean)
-    if (smsIds.length > 0) {
-      courtDocCounts.value = await window.electronAPI.getCourtDocCountsBySms(smsIds)
-    }
-  } catch (e) { console.error(e) }
-}
-
-const selectSmsGroup = (g) => {
-  currentSmsGroup.value = g.number
-  loadSmsMessages(g.number)
-}
-
-const togglePinSms = async (g) => {
-  try {
-    if (g.pinned_at) {
-      await window.electronAPI.unpinSmsNumber(g.number)
-      ElMessage.success(`已取消置顶：${g.number}`)
-    } else {
-      await window.electronAPI.pinSmsNumber(g.number)
-      ElMessage.success(`已置顶：${g.number}`)
-    }
-    loadSmsGroups()
-  } catch (e) { console.error(e) }
-}
-
-const doSmsSearch = async () => {
-  const kw = smsSearch.value.trim()
-  if (!kw) { backFromSmsSearch(); return }
-  smsSearching.value = true
-  try {
-    smsSearchResults.value = await window.electronAPI.searchSms(kw, 500)
-  } catch (e) { console.error(e) }
-}
-
-const backFromSmsSearch = () => {
-  smsSearching.value = false
-  smsSearchResults.value = []
-  loadSmsGroups()
-}
-
-const openSmsSearchResult = (row) => {
-  smsSearch.value = ''
-  smsSearching.value = false
-  smsSearchResults.value = []
-  selectSmsGroup({ number: row.number })
-}
-
-const formatSmsTime = (t) => {
-  if (!t) return ''
-  try {
-    const d = new Date(t)
-    const now = new Date()
-    if (d.toDateString() === now.toDateString()) {
-      return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-    }
-    return d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
-  } catch { return t }
-}
-
-const loadMms = async () => {
-  try {
-    const offset = (mmsPage.value - 1) * PAGE_SIZE
-    mmsList.value = await window.electronAPI.getMms(PAGE_SIZE, offset)
-    mmsTotal.value = await window.electronAPI.getMmsCount()
-  } catch (e) { console.error(e) }
-}
-const loadMmsPage = (page) => { mmsPage.value = page; loadMms() }
-
-const showMmsAttachments = async (row) => {
-  try {
-    const atts = await window.electronAPI.getMmsAttachments(row.id)
-    currentMmsAttachments.value = atts || []
-    showAttachmentDialog.value = true
-  } catch (e) { console.error(e) }
-}
+// ④b：通信段装载器（loadCalls/loadSmsGroups/loadSmsMessages/loadMms/pin/搜索/附件
+// 共 12 个函数）整体删除——取数与会话状态归 stores/{calls,sms,mms}，页面挂载自拉。
 
 const loadRules = async () => {
   try { rules.value = await window.electronAPI.getRules() } catch (e) { console.error(e) }
@@ -1971,21 +1616,9 @@ const testTelegram = async () => {
   } catch (e) { ElMessage.error(e.message) }
 }
 
-// --- 短信侧「本案法院文书」对话框（③b：法院文书页函数群 loadCourtDocs/分组/搜索/
-//     归类/编辑/删除/校验、批量下载 doBatchDownload、手动上传 stage/confirm/drag 全套已删——
-//     读写面归 stores/documents + DocumentsPage；下面只留短信对话框与 shell 薄helper） ---
-const showCourtDocsForSms = async (row) => {
-  try {
-    currentSmsCourtDocs.value = await window.electronAPI.getCourtDocumentsBySms(row.id)
-    showCourtDocsDialog.value = true
-  } catch (e) { console.error(e) }
-}
-
-const openCourtDocFile = async (row) => {
-  const res = await window.electronAPI.openFilePath(row.file_path)
-  if (res && !res.success) ElMessage.error('打开失败：' + (res.error || '未知错误'))
-}
-
+// --- shell 薄 helper（③b 删文书页函数群；④b 删短信侧「本案法院文书」对话框
+//     showCourtDocsForSms/openCourtDocFile——dialog 与打开逻辑随短信页归 SmsPage
+//     （其「打开」复用 documents store 的 openLocalPath，不在此留第二出处）） ---
 const openCourtDocFolder = async (row) => {
   const res = await window.electronAPI.openFilePathInFolder(row.file_path)
   if (res && !res.success) ElMessage.error('无法定位文件：' + (res.error || '未知错误'))
@@ -2030,10 +1663,11 @@ const cancelSyncDevice = async (target) => {
 
 const closeSyncDialog = () => {
   showSyncDialog.value = false
-  // Refresh data after sync dialog closes
-  loadCalls()
-  loadSmsGroups()
-  loadMms()
+  // Refresh data after sync dialog closes（④b：通信三域换 store 统一刷新入口；
+  // sync-completed 事件本身已由三 store 各自订阅刷新，这里是关窗时的兜底重读）
+  void callsStore.refresh()
+  void smsStore.refresh()
+  void mmsStore.refresh()
   // ③b：文书读面唯一在 documents store（旧 loadCourtDocs 已删）
   void documentsStore.refreshPage()
   // 切片②b：同步可能经传票短信生成开庭 → 重读单读面；旧仪表盘计数刷新由工作台可见性承担
@@ -2052,7 +1686,7 @@ const testCourtDownload = async () => {
     if (res.success) {
       ElMessage.success(`成功下载 ${res.count} 个 PDF 文件`)
       void documentsStore.refreshPage() // ③b：文书读面唯一在 documents store
-      loadSmsGroups()
+      void smsStore.refresh() // ④b：新文书改变短信「本案文书」角标 → 短信 store 刷新
     } else {
       ElMessage.error(`下载失败: ${res.message}`)
     }
@@ -2085,7 +1719,7 @@ const repairMissingCourtDocs = async () => {
       } else {
         ElMessage.success(`修复完成: ${res.downloaded}/${res.count} 成功下载，${res.failed} 失败`)
         void documentsStore.refreshPage() // ③b
-        loadSmsGroups()
+        void smsStore.refresh() // ④b：角标/会话重读归短信 store
       }
     } else {
       ElMessage.error(res.error || '修复失败')
@@ -2102,10 +1736,10 @@ const repairMissingCourtDocs = async () => {
 // （casesStore.attach/detach，消除 App+CasesPage 双头）；③b：court-docs /
 // legal-docs 随文书域归 documents store（documentsStore.attach/detach，App 根
 // 挂载时注入 UI 副作用回调）；call-recording-event 归 callRecordings store。
-// 以下 6 个频道暂无对应域 store
-// （通话/短信/彩信/批量下载-AI 队列/iOS 导入/窗口生命周期，属后续切片），
-// 暂留 App 但一律经 listenIpc 收口：unsubscribe 存本地数组，onBeforeUnmount
-// 全量调用，结构上可退订。App 对任何频道不再有第二处 `electronAPI.on*` 直调。
+// ④b：通话/短信/彩信三频道随通信域迁往各自 store（页面 attach/detach），以下仅剩
+// 3 个暂无对应域 store 的频道（iOS 导入/窗口生命周期/传票下载），一律经 listenIpc 收口：
+// unsubscribe 存本地数组，onBeforeUnmount 全量调用，结构上可退订。App 对任何频道
+// 不再有第二处 `electronAPI.on*` 直调。
 const ipcEventOffs = []
 function listenIpc(onMethod, handler) {
   const off = window.electronAPI[onMethod]?.(handler)
@@ -2133,22 +1767,9 @@ onMounted(() => {
     }
   })
 
-  listenIpc('onCallStateChanged', (data) => {
-    addEvent('通话状态', data.serial, data.state === 0 ? '挂断' : data.state === 1 ? '通话中' : `状态${data.state}`)
-    if (data.state === 0) loadCalls()
-  })
-
-  listenIpc('onSmsArrived', (data) => {
-    addEvent('短信到达', data.serial, '')
-    loadSmsGroups()
-    if (currentSmsGroup.value) loadSmsMessages(currentSmsGroup.value)
-  })
-
-  listenIpc('onMmsArrived', (data) => {
-    const summary = data.number ? `${data.number}${data.subject ? ' ['+data.subject+']' : ''}` : ''
-    addEvent('彩信到达', data.serial, summary || (data.attachmentCount ? `${data.attachmentCount}个附件` : ''))
-    loadMms()
-  })
+  // ④b：通话/短信/彩信事件的**取数刷新**已在各域 store attach 内（页面挂载即订阅）；
+  // 以下三个函数只剩旧监听回调里的 App UI 副作用（事件流 addEvent），
+  // 经 eventHooks prop 注入对应页面 store（语义与时序逐字保持迁移前状态）。
 
   // Sync events — T11a：syncProgress 状态写入唯一入口在 devices store 的
   // handleSyncEvent；T15a：IPC 注册点也搬进 store（attach 在状态写后同步
@@ -2164,9 +1785,7 @@ onMounted(() => {
     },
     onSyncCompleted: (data, key) => {
       addEvent('同步完成', key, `通话${data.calls?.inserted || 0} 短信${data.sms?.inserted || 0} 彩信${data.mms?.inserted || 0}`)
-      loadCalls()
-      loadSmsGroups()
-      loadMms()
+      // ④b：通信三域的 sync-completed 数据刷新已由各自 store attach 订阅（此处不留第二调用点）
       void documentsStore.refreshPage() // ③b：文书读面唯一在 documents store
       // 切片②b：同步链路可能生成开庭（传票短信）→ 单读面重读；工作台统计可见时自刷
       void hearingsStore.refresh()
@@ -2189,7 +1808,7 @@ onMounted(() => {
   documentsStore.attach({
     onCourtDocsArrived: (data) => {
       addEvent('法院文书', data.serial, `下载了 ${data.count} 个PDF`)
-      loadSmsGroups()
+      // ④b：短信组/角标刷新归 sms store（其 attach 自订 court-docs-arrived，不留第二调用点）
       loadHearingSubpoenas() // 旧回调逐字保留（新下载可能含传票 → 日历挂附变化）
       void casesStore.loadList()
     },
@@ -2239,9 +1858,7 @@ onMounted(() => {
 
   // Initial load
   getDevices()
-  loadCalls()
-  loadSmsGroups()
-  loadMms()
+  // ④b：通信三域首拉不在这里——三页（v-show 常驻挂载）的 onMounted 自 attach+自拉，App 不留第二调用点。
   // ③b：文书首拉不在这里——DocumentsPage（v-show 常驻挂载）的 watch(visible, immediate)
   // 自管：冷启动先带计数+到达缓存（badge/工作台），转可见再全量 refreshPage；App 不留第二调用点。
   loadRules()
@@ -2349,220 +1966,13 @@ html, body {
   color: #303133;
 }
 
-/* ===== 短信会话视图 ===== */
-.sms-conversation {
-  display: flex;
-  height: calc(100vh - 160px);
-  border: 1px solid #ebeef5;
-  border-radius: 8px;
-  overflow: hidden;
-  background: #fff;
-}
-.sms-group-list {
-  width: 300px;
-  flex-shrink: 0;
-  border-right: 1px solid #ebeef5;
-  overflow-y: auto;
-  background: #fafafa;
-}
-.sms-group-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 12px;
-  cursor: pointer;
-  border-bottom: 1px solid #f0f0f0;
-  transition: background .15s;
-}
-.sms-group-item:hover {
-  background: #f0f2f5;
-}
-.sms-group-item.active {
-  background: #ecf5ff;
-}
-.sms-group-avatar {
-  width: 38px;
-  height: 38px;
-  border-radius: 50%;
-  background: #409eff;
-  color: #fff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  font-weight: 600;
-  flex-shrink: 0;
-}
-.sms-group-info {
-  flex: 1;
-  min-width: 0;
-}
-.sms-group-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 8px;
-}
-.sms-group-number {
-  font-size: 13px;
-  font-weight: 600;
-  color: #303133;
-}
-.sms-group-time {
-  font-size: 11px;
-  color: #c0c4cc;
-  flex-shrink: 0;
-}
-.sms-group-preview {
-  font-size: 12px;
-  color: #909399;
-  margin-top: 3px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sms-group-direction {
-  display: inline-block;
-  width: 14px;
-  height: 14px;
-  border-radius: 3px;
-  font-size: 10px;
-  text-align: center;
-  line-height: 14px;
-  margin-right: 4px;
-  vertical-align: middle;
-}
-.sms-group-direction.in {
-  background: #e1f3d8;
-  color: #67c23a;
-}
-.sms-group-direction.out {
-  background: #ecf5ff;
-  color: #409eff;
-}
-.sms-group-badge {
-  flex-shrink: 0;
-}
+/* ④b：短信会话视图 `.sms-*` 与彩信附件 `.attachment-*` 全段随页面迁往
+   SmsPage.vue / MmsPage.vue 的 scoped style（逐字搬家，新增 .sms-group-identity 一行）。
+   侧栏角标留此——属主是 App 菜单而非短信页。 */
 /* ③b 侧栏「文书库」未识别角标（数值出处 documents:count，单一读面） */
 .menu-badge {
   margin-left: 6px;
   vertical-align: 2px;
-}
-.sms-message-panel {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  background: #f5f7fa;
-}
-.sms-message-header {
-  padding: 10px 16px;
-  border-bottom: 1px solid #ebeef5;
-  background: #fff;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-.sms-messages {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px;
-}
-.sms-bubble-row {
-  display: flex;
-  margin-bottom: 10px;
-}
-.sms-bubble-row.in {
-  justify-content: flex-start;
-}
-.sms-bubble-row.out {
-  justify-content: flex-end;
-}
-.sms-bubble {
-  max-width: 72%;
-  padding: 8px 12px;
-  border-radius: 10px;
-  font-size: 13px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
-}
-.sms-bubble.in {
-  background: #fff;
-  border: 1px solid #ebeef5;
-}
-.sms-bubble.out {
-  background: #409eff;
-  color: #fff;
-}
-.sms-bubble-time {
-  font-size: 10px;
-  color: #c0c4cc;
-  margin-bottom: 3px;
-}
-.sms-bubble.out .sms-bubble-time {
-  color: rgba(255, 255, 255, 0.75);
-  text-align: right;
-}
-.sms-bubble-content {
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-.sms-bubble-docs {
-  margin-top: 4px;
-}
-.sms-bubble.out .sms-bubble-docs :deep(.el-button) {
-  color: #fff;
-}
-.sms-message-empty {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #909399;
-}
-.sms-pin-mark {
-  margin-right: 2px;
-}
-.sms-group-actions {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-}
-.sms-pin-btn {
-  font-size: 13px;
-  color: #c0c4cc;
-  padding: 0;
-}
-.sms-pin-btn.pinned {
-  color: #e6a23c;
-}
-
-
-.attachment-card {
-  border: 1px solid #e0e0e0;
-  border-radius: 6px;
-  padding: 10px;
-  width: 220px;
-  text-align: center;
-  background: #fafafa;
-}
-.attachment-icon {
-  font-size: 48px;
-  padding: 20px;
-}
-.attachment-info {
-  margin-top: 6px;
-}
-.attachment-name {
-  font-size: 13px;
-  font-weight: 600;
-  word-break: break-all;
-}
-.attachment-meta {
-  font-size: 11px;
-  color: #888;
-  margin-top: 2px;
 }
 
 /* Prevent el-calendar table overflow */

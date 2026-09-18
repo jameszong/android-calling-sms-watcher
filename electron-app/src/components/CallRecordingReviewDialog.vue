@@ -147,7 +147,7 @@
               {{ row.asr_error }}
             </span>
             <span v-if="row.asr_status === 'skipped'">
-              {{ row.asr_error || '转写未开启或未配 key，请到「设置 → 通话录音」处理' }}
+              {{ row.asr_error || ASR_SKIPPED_HINT }}
             </span>
           </div>
 
@@ -204,6 +204,8 @@ import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import { caseOptionFullLabel, type CaseOptionRow } from './caseOptionDisplay';
+// T15c：skipped 兜底文案收编进 rendererUtil/format（与 CallRecordingsPage 曾是逐字同的两份）
+import { ASR_SKIPPED_HINT } from '../rendererUtil/format';
 import type { CallRecordingRow } from '../db/types';
 
 /** 案件下拉行（③b 换源 case:listV2）：最小形状与标签/匹配口径唯一出处在 caseOptionDisplay，
