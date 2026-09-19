@@ -148,10 +148,14 @@ const onlyRule = (msgs: Linter.LintMessage[], rule: RuleName) =>
  * ④ parity 收口（2026-09-19）：getCalls / getCallsCount / getMmsCount / getMmsAttachments
  * 四通道随 handler/preload 桥/types 声明整链删除（本清单四条均不含——四旧名皆有 types 成员，
  * 一致性由 @deprecated 双向守卫覆盖，删声明与删 handler 同步即绿）。
+ * ⑤ parity 收口（2026-09-19）：pushAllHearingsToWecom 随 handler/preload 桥整链删除
+ * （渲染层零消费，唯一出口 hearing:pushNow），本清单摘除。磁盘复数（④ parity 先例）：
+ * 摘除前实数 7 条（⑤a 注记「9→8」为历史口算漂移，本条如实更正）→ 现值 6 条。
+ * 其余 17 个被删旧名均有 types 成员（随 @deprecated 双向守卫同步删除，不入本清单）。
  */
 const UNBOUND_LEGACY_CHANNELS: readonly string[] = [
   'getNtpTime',
-  'pushAllHearingsToWecom', 'pushCourtHearingToWecom',
+  'pushCourtHearingToWecom',
   'testLocalNotification',
   'testPush', 'testTelegram', 'testWecomWebhook',
 ];

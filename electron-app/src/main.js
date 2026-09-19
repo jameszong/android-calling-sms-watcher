@@ -3,7 +3,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import dgram from 'node:dgram';
 import started from 'electron-squirrel-startup';
-import { runAdbCommand, getAdbDevices, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
+// ⑤ parity：getAdbDevices 随旧 getDevices 通道摘除（device:list / device:refresh 走 registryHost 读口）。
+import { runAdbCommand, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
 import { DeviceMonitorManager } from './deviceMonitor.js';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
 // T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
@@ -412,34 +413,10 @@ app.on('before-quit', async (e) => {
   app.quit();
 });
 
-// IPC Handlers for ADB operations
-// ⑤a：以下旧通道全标 @deprecated（types.d.ts 成员标注 + preload 桥注释同步；
-// handler/桥保留至 ⑤ parity 整链取证删除）。替代通道在紧随其后的 device:* 新段。
-/** @deprecated 旧通道（⑤a）：新代码用 device:list（物理设备折叠视图） */
-ipcMain.handle('getDevices', async () => {
-  return await getAdbDevices();
-});
-
-/** @deprecated 旧通道（⑤a）：新代码用 device:connect（结构化返回，判定已移主进程） */
-ipcMain.handle('connectDevice', async (_event, target) => {
-  return await connectDevice(target);
-});
-
-/** @deprecated 旧通道（⑤a）：新代码用 device:pair（结构化返回） */
-ipcMain.handle('pairDevice', async (_event, ip, port, code) => {
-  return await pairDevice(ip, port, code);
-});
-
-/** @deprecated 旧通道（⑤a）：新代码用 device:disconnect（结构化返回） */
-ipcMain.handle('disconnectDevice', async (_event, target) => {
-  return await disconnectDevice(target);
-});
-
-/** @deprecated 旧通道（⑤a）：新代码用 device:phoneNumber（envelope 形态） */
-ipcMain.handle('getDevicePhoneNumber', async (_event, serial) => {
-  return await getDevicePhoneNumber(serial);
-});
-
+// ⑤ parity 收口（2026-09-19）：旧 ADB 操作通道 getDevices / connectDevice / pairDevice /
+// disconnectDevice / getDevicePhoneNumber 整链删除（handler + preload 桥 + types.d.ts 成员 +
+// LEGACY_WHITELIST 条目；渲染层零消费者，四层取证见 parity 回报单）。读口/操作口唯一
+// 出口 = 紧随其后的 device:* 新段。
 // ─── ⑤a device:* 新通道（任务书 §4.1；O 裁决：无线连接/配对**成功判定移主进程**，
 //     渲染层零字符串嗅探。判定口径逐字移植自 App.vue connectDev/pairAndConnect 旧嗅探：
 //     connect ⇒ output 含 'connected' 且不含 'failed'（大小写不敏感）+ success；
@@ -511,7 +488,7 @@ ipcMain.handle('device:pair', async (_e, input) => devicePairChannel(input));
 ipcMain.handle('device:disconnect', async (_e, input) => deviceDisconnectChannel(input));
 ipcMain.handle('device:phoneNumber', async (_e, input) => devicePhoneNumberChannel(input));
 
-// T4 设备身份归一 IPC（与旧 getDevices/监控 IPC 共存，D4 旧 IPC 保留）。
+// T4 设备身份归一 IPC（⑤ parity 后旧 getDevices/监控 IPC 已删净，本段为设备读唯一出口）。
 // 一律返回结构化结果，读库异常由 registryHost 兜底为 { ok:false,error }，不向渲染层抛。
 ipcMain.handle('device:list', async () => {
   return getPhysicalDevices();
@@ -628,11 +605,10 @@ function startMonitoringInternal(target) {
   return { success: true };
 }
 
-/** @deprecated 旧通道（⑤a）：新代码用 device:monitorStart（envelope {ok} 形态） */
-ipcMain.handle('startMonitoring', async (_event, target) => startMonitoringInternal(target));
-
-// ⑤a：停监控本体抽为共享函数（旧 stopMonitoring 与新 device:monitorStop 同一实现，
-// 禁止复制逻辑）。T5b2：新 UI 传 canonical id → 停物理设备实例（同机唯一一个，含保活态）。
+// ⑤ parity 收口（2026-09-19）：旧通道 startMonitoring 随整链删除（操作口唯一出口 =
+// device:monitorStart，包下方 startMonitoringInternal；渲染层零消费取证见 parity 回报单）。
+// ⑤a：停监控本体抽为共享函数（device:monitorStop 唯一实现，禁止复制逻辑）。
+// T5b2：新 UI 传 canonical id → 停物理设备实例（同机唯一一个，含保活态）。
 // 旧 UI 传裸 serial 维持 legacy（stopDevice 内部若命中 canonical 实例的当前
 // active serial，也按停物理设备处理，避免“停不掉”）。
 async function stopMonitoringInternal(target) {
@@ -661,8 +637,8 @@ async function stopMonitoringInternal(target) {
   return { success: true };
 }
 
-/** @deprecated 旧通道（⑤a）：新代码用 device:monitorStop */
-ipcMain.handle('stopMonitoring', async (_event, target) => stopMonitoringInternal(target));
+// ⑤ parity 收口（2026-09-19）：旧通道 stopMonitoring 随整链删除（操作口唯一出口 =
+// device:monitorStop；取证见 parity 回报单）。
 
 // ⑤a：监控内部结果 {success,error?} → 统一 envelope（映射唯一处，两个新通道共用）
 function monitorResultToEnvelope(r) {
@@ -719,19 +695,11 @@ async function reconcileStaleMonitors(reason) {
   }
 }
 
-/** @deprecated 旧通道（⑤a）：新代码用 device:monitored（envelope {rows} 形态） */
-ipcMain.handle('getMonitoredDevices', async () => {
-  // legacy 兼容：legacy serial + canonical 实例当前 active serial（保活态不入列）
-  return monitorManager.getMonitoredDevices();
-});
-
-// T5b2：监控灯按物理设备工作。返回 [{canonicalId, available}]
-/** @deprecated 旧通道（⑤a）：新代码用 device:monitoredPhysical */
-ipcMain.handle('getMonitoredPhysicalDevices', async () => {
-  return monitorManager.getMonitoredPhysicalDevices();
-});
-
-// ⑤a 新通道（薄包装既有 manager 读，rows 元素形状与旧通道逐字一致）
+// ⑤ parity 收口（2026-09-19）：旧通道 getMonitoredDevices / getMonitoredPhysicalDevices
+// 随整链删除（读口唯一出口 = 下方 device:monitored / device:monitoredPhysical；
+// manager 同名方法本体保留——deviceMonitor.js 内部实现与单测直引，非 IPC 消费）。
+// T5b2：监控灯按物理设备工作。device:monitoredPhysical rows = [{canonicalId, available}]。
+// ⑤a 新通道（薄包装既有 manager 读；rows 元素形状沿用被删旧通道的返回值原样）
 ipcMain.handle('device:monitored', async () => ({ rows: monitorManager.getMonitoredDevices() }));
 ipcMain.handle('device:monitoredPhysical', async () => ({ rows: monitorManager.getMonitoredPhysicalDevices() }));
 
@@ -810,8 +778,10 @@ function syncChannelReady(target) {
 // T5-sync-relax：决策流本体在 syncStartFlow.ts（纯函数、假件可测），这里只做接线。
 // 无监控实例不再直接拒绝：设备在线 ⇒ 自动代开监控（同一内部流程）→ 等通道（~10s）
 // → 照常同步；完全离线维持原拒绝语义。同步完成后监控保持运行（不自动 stop）。
-// ⑤a：手动同步决策流调用体抽为共享函数（旧 startSync 与新 device:syncStart 同一实现；
+// ⑤a：手动同步决策流调用体抽为共享函数（device:syncStart 唯一实现；
 // sync-progress/sync-completed/sync-error 事件频道名与 payload 不变——不变量 7）。
+// ⑤ parity 收口（2026-09-19）：旧通道 startSync / cancelSync 随整链删除
+// （下方两个 device:sync* handler 为唯一出口；渲染层零消费取证见 parity 回报单）。
 function manualSyncInternal(target) {
   return runManualSync({
     getMonitor: resolveSyncMonitor,
@@ -824,16 +794,14 @@ function manualSyncInternal(target) {
 
 // ⑤a：sync 结果 {success,message?,error?,summary?} → 统一 envelope（映射唯一处）。
 // 成功保留 summary 透传：⑤b devices store「事件缺失时以 summary 落终态」的既有兜底
-// 语义依赖它（types.d.ts startSync 注释原口径）——任务表 {ok:true}|{error} 的最小面
+// 语义依赖它（口径原出 types.d.ts 旧 startSync 注释，⑤ parity 后以 deviceSyncStart
+// 声明注释为准）——任务表 {ok:true}|{error} 的最小面
 // 不含 summary，此处按「行为零回退」超集返回（偏差自报 §5b）。
 function manualSyncResultToEnvelope(r) {
   if (r && r.success) return { ok: true, summary: r.summary };
   const reason = String((r && (r.message || r.error)) || '同步启动失败');
   return { ok: false, error: reason, message: (r && r.message) || undefined };
 }
-
-/** @deprecated 旧通道（⑤a）：新代码用 device:syncStart（envelope {ok,summary?} 形态） */
-ipcMain.handle('startSync', async (_event, target) => manualSyncInternal(target));
 
 ipcMain.handle('device:syncStart', async (_e, input) => manualSyncResultToEnvelope(await manualSyncInternal(input && input.target)));
 
@@ -844,8 +812,6 @@ function cancelSyncInternal(target) {
   return { success: true };
 }
 
-/** @deprecated 旧通道（⑤a）：新代码用 device:syncCancel */
-ipcMain.handle('cancelSync', async (_event, target) => cancelSyncInternal(target));
 
 // ⑤a 收口 F-4：cancel 结果 → envelope 的映射与文案收为命名 helper（对齐
 // manualSyncResultToEnvelope 形态），注册点一行直通；行为零变（文案逐字保留）。
@@ -992,17 +958,12 @@ monitorManager.on('deviceError', (serial, error) => {
 });
 
 // IPC Handlers for database operations
-// ⚠ 旧通道：返回全表原始 KV（含密钥）。T12 统一标 @deprecated 并迁往 settings:get；
-// 本卡按任务书原样保留（渲染层设置页仍消费）。
-/**
- * @deprecated 旧通道（⑤a，T 裁决）：返回全表原始 KV（含密钥），新代码用 settingsGet
- * （masked 快照）；⑤ parity 取证删除（database.getAllSettings 函数体保留 =
- * readSettingsMasked 内部消费，D-1 先例）。
- */
-ipcMain.handle('getSettings', async () => {
-  return getAllSettings();
-});
-
+// ⑤ parity 收口（2026-09-19，T 裁决）：旧通道 getSettings（全表原始 KV 含密钥）整链删除
+// （handler + preload 桥 + types.d.ts 成员 + LEGACY_WHITELIST 条目；⑤b S 裁决后渲染层
+// 设置回读已全走 settings:get，零消费取证见 parity 回报单）。database.getAllSettings
+// 导出**保留**——其唯一活消费者 = 上方 initSettingsService DI 接线（settingsService 为
+// 零 import DI 设计，main.js:76 具名注入；摘 export 即断 build，D-1 先例形态在本名不成立，
+// 偏差自报见 parity 回报单）。
 // T10 新通道（domain:action + envelope）：masked 设置快照。
 // 默认全部键掩码（••••+后4位，格式同 callAudio 链路），仅 SETTINGS_PLAIN_WHITELIST
 // （设置表单需回显原值的键，出处注释见 settingsService.ts）保持原值。
@@ -1015,18 +976,9 @@ ipcMain.handle('settings:get', async () => {
   }
 });
 
-/**
- * @deprecated 旧通道（⑤a）：**无键白名单/无值校验**（可写任意键，含 ios_password_*），
- * 新代码一律用 settings:save（键白名单唯一出处 SETTING_SAVABLE_KEYS，P 裁决）。
- * 保留至 ⑤ parity 取证删除。
- */
-ipcMain.handle('saveSettings', async (_event, settings) => {
-  for (const [key, value] of Object.entries(settings)) {
-    setSetting(key, value);
-  }
-  return { success: true };
-});
-
+// ⑤ parity 收口（2026-09-19，P 裁决）：旧通道 saveSettings（无键白名单/无值校验，
+// 可写任意键含 ios_password_*）整链删除——写口唯一出口 = 下方 settings:save
+// （键白名单 SETTING_SAVABLE_KEYS，零消费取证见 parity 回报单）。
 // ⑤a settings:save（P 裁决）：envelope {ok,saved}|{ok:false,error}；
 // 白名单校验 + 逐键写入唯一实现体 = settingsService.saveSettingsKv。
 // ⑤a 收口 F-2：saveSettingsKv 的**抛错路径**（setSetting 未接线 NOT_INITIALIZED_WRITE /
@@ -1083,29 +1035,10 @@ ipcMain.handle('mms:query', async (_e, input = {}) => queryMms(input));
 
 ipcMain.handle('mms:attachments', async (_e, input = {}) => queryMmsAttachments(input));
 
-/** @deprecated 旧通道（⑤a）：新代码用 rule:add（wecom_users 数组形态 + envelope） */
-ipcMain.handle('addRule', async (_event, rule) => {
-  const id = addRule(rule);
-  return { success: true, id };
-});
-
-/** @deprecated 旧通道（⑤a）：新代码用 rule:update */
-ipcMain.handle('updateRule', async (_event, id, rule) => {
-  updateRule(id, rule);
-  return { success: true };
-});
-
-/** @deprecated 旧通道（⑤a）：新代码用 rule:delete */
-ipcMain.handle('deleteRule', async (_event, id) => {
-  deleteRule(id);
-  return { success: true };
-});
-
-/** @deprecated 旧通道（⑤a）：新代码用 rule:list（wecom_users 解析为 string[]|null） */
-ipcMain.handle('getRules', async () => {
-  return getRules();
-});
-
+// ⑤ parity 收口（2026-09-19）：旧转发规则通道 addRule / updateRule / deleteRule /
+// getRules 整链删除（envelope 四通道 rule:add|update|delete|list 为唯一 IPC 出口，
+// 零消费取证见 parity 回报单；database.js 同名四函数仍由下方 initRuleService DI
+// 注入消费，导出不动——不变量 5：pusher 转发链零改）。
 // ⑤a rule:* 新通道（任务书 §4.1/§4.2）：array⇄JSON 转换与入参校验唯一出处 =
 // src/ruleService.ts（DB 仍存 JSON 字符串；pusher 转发消费链零改，不变量 5）。
 // schema 零变更（Q 裁决：不加 enabled 列）。本注册点一行直通。
@@ -1116,9 +1049,11 @@ ipcMain.handle('rule:delete', async (_e, input) => deleteRuleSafe(input));
 
 // T9a 写侧收敛：双写删除。映射命中（Android serial / ip:port）→ 只写
 // devices.display_name 并清同名旧 device_names 行；未命中（iOS udid 等，
-// 暂无 ios: canonical 族）→ 有据例外照旧写旧表（App.vue 有 setDeviceName(udid,…)
-// 活调用）。全部写口径唯一出处 = deviceRepository.setDeviceAlias。返回形状不变。
-/** @deprecated 旧通道（⑤a）：新代码用 device:setDisplayName（canonical 唯一写口，T9a/T11-B1） */
+// 暂无 ios: canonical 族）→ 有据例外照旧写旧表（stores/iosImport.ts:302 有
+// setDeviceName(udid,…) 活调用，⑤ parity 取证确认保留）。全部写口径唯一出处 =
+// deviceRepository.setDeviceAlias。返回形状不变。
+/** @deprecated 旧通道（⑤a）：新代码用 device:setDisplayName（canonical 唯一写口，T9a/T11-B1）；
+ *  ⑤ parity 零消费取证未通过（iOS rename/alias 仍经 IosBridge 活消费）→ 本通道保留 */
 ipcMain.handle('setDeviceName', async (_event, serial, displayName) => {
   return deviceRepository.setDeviceAlias(serial, displayName);
 });
@@ -1126,7 +1061,8 @@ ipcMain.handle('setDeviceName', async (_event, serial, displayName) => {
 // T9a 读侧收敛：键集 = 旧 device_names 全部键 ∪ device_transports 全部 serial
 // ∪ devices 全部 canonicalId；值 = resolveDeviceLabel(键)，null 剔除。
 // Record<string,string> 契约不变（preload/types.d.ts 未动）。
-/** @deprecated 旧通道（⑤a）：⑤ parity 取证删除候选；别名展示读口 = device:list 行内 label */
+/** @deprecated 旧通道（⑤a）：别名展示读口 = device:list 行内 label；
+ *  ⑤ parity 零消费取证未通过（stores/iosImport.ts:285 活消费）→ 本通道保留 */
 ipcMain.handle('getAllDeviceNames', async () => {
   return resolveAllDeviceLabels();
 });
@@ -1378,13 +1314,16 @@ ipcMain.handle('getUpcomingHearings', async (_event, limit = 50) => {
 });
 
 // IPC: Push court hearing to WeCom Smart Sheet
+// ⑤ parity 取证定夺（2026-09-19）：pushCourtHearingToWecom / getNtpTime 渲染层仍有活消费
+// （App.vue 逐条推送重试 / NTP 时钟校验），无 domain:action 替代通道 → 保留，不删。
 ipcMain.handle('pushCourtHearingToWecom', async (_event, hearingData) => {
   return pushHearingToWecom(hearingData);
 });
 
-// ⑤a（K 裁决）：「立即同步全部开庭到企微」实现体抽为共享函数——旧
-// pushAllHearingsToWecom 通道（@deprecated 留 parity 取证，preload 桥在 :132）与新
-// hearing:pushNow 同一实现，禁止复制逻辑。T7c 语义原样：配置缺失一次性拦截、
+// ⑤a（K 裁决）：「立即同步全部开庭到企微」实现体抽为共享函数——hearing:pushNow
+// 唯一 IPC 出口。⑤ parity 收口（2026-09-19）：旧 pushAllHearingsToWecom 通道
+// （handler + preload 桥）整链删除，渲染层零消费取证见 parity 回报单。
+// T7c 语义原样：配置缺失一次性拦截、
 // 逐条推送计数汇总（计数改循环内累加，注册点/handler 零内存查询形态）。
 async function pushAllHearingsCore() {
   if (!isSmartSheetConfigured()) {
@@ -1407,9 +1346,6 @@ async function pushAllHearingsCore() {
   }
   return { success: failed === 0, total: results.length, succeeded, failed, details: results };
 }
-
-/** @deprecated 旧通道（⑤a）：新代码用 hearing:pushNow（envelope {ok,pushed} 形态） */
-ipcMain.handle('pushAllHearingsToWecom', async (_event) => pushAllHearingsCore());
 
 // ⑤a hearing:pushNow（K 裁决）：包装既有全量推送实现，返回 {ok,pushed}|{ok:false,error,pushed}。
 // pushed = 成功条数；失败原因优先取 core.message（配置缺失拦截语），否则汇总计数。

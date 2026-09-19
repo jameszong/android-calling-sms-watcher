@@ -118,7 +118,7 @@ export const useDevicesStore = defineStore('devices', () => {
    *
    * T11a：状态写侧收口到本 store 的 handleSyncEvent（App.vue 监听只剩
    * 一行转发 + 自身 UI 副作用：事件流 / 列表刷新 / 对话框自动开 / toast）。
-   * 时序不变量（types.d.ts startSync 注释钉死）：事件在 promise resolve
+   * 时序不变量（types.d.ts deviceSyncStart 注释钉死，⑤ parity 后唯一出处）：事件在 promise resolve
    * **之前**发出 ⇒ 事件终态是权威；syncHistory 只对「无记录/进行中」的
    * target 条件初始化，**不得**用 promise 结果覆写 handleSyncEvent 已写入
    * 的 completed/error 终态；事件缺失（多窗口迟注册）才用 res.summary 落

@@ -65,30 +65,11 @@ import type {
 } from './ruleService';
 
 interface ElectronAPI {
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getDevices: () => Promise<Record<string, string>>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  connectDevice: (target: string) => Promise<{ success: boolean; output: string }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  pairDevice: (ip: string, port: number, code: string) => Promise<{ success: boolean; output: string }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  disconnectDevice: (target: string) => Promise<{ success: boolean; output: string }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getDevicePhoneNumber: (serial: string) => Promise<string>;
-  /**
-   * T4：可传 canonical id（主进程适配为 active transport）或旧裸 serial；离线拒绝时 success:false
-   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
-   */
-  startMonitoring: (serial: string) => Promise<{ success: boolean; error?: string }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  stopMonitoring: (serial: string) => Promise<{ success: boolean }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getMonitoredDevices: () => Promise<string[]>;
-  /**
-   * T5b2：物理设备监控态（available=false = 无通道保活中）
-   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
-   */
-  getMonitoredPhysicalDevices: () => Promise<Array<{ canonicalId: string; available: boolean }>>;
+  // ⑤ parity 收口（2026-09-19）：旧成员 getDevices / connectDevice / pairDevice /
+  // disconnectDevice / getDevicePhoneNumber / startMonitoring / stopMonitoring /
+  // getMonitoredDevices / getMonitoredPhysicalDevices 随通道整链删除（handler/preload 桥/
+  // 本声明/LEGACY_WHITELIST 四处同步；渲染层零消费取证见 parity 回报单）。
+  // 设备域唯一出口 = device:* 成员块（下方 ⑤a/T4/T5b2 声明，rows/success 形状原样承接）。
   // ④ parity 收口（2026-09-19）：getCalls / getCallsCount / getMmsCount / getMmsAttachments
   // 四通道整链删净（handler + preload 桥 + 本声明 + T12-B 白名单条目；渲染层零消费，
   // 读口=callQuery / mmsQuery / mmsAttachments）。database.js 侧同名函数中仅
@@ -127,11 +108,9 @@ interface ElectronAPI {
    * 冒泡成 rejected promise），调用方按 `'error' in res` 判别。
    */
   mmsAttachments: (input: { mmsId: number }) => Promise<CommQueryResult<MmsAttachmentRow> | CaseDomainError>;
-  /**
-   * ⚠ 旧通道（返回全表原始 KV 含密钥）：T12 统一标 @deprecated，新代码用 settingsGet
-   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
-   */
-  getSettings: () => Promise<Record<string, string>>;
+  // ⑤ parity 收口（2026-09-19，T 裁决）：旧成员 getSettings（全表原始 KV 含密钥）与
+  // getRules / saveSettings / addRule / updateRule / deleteRule 随通道整链删除
+  // （回读唯一出口 settingsGet、写入 settingsSave、规则 CRUD rule* 成员；取证见 parity 回报单）。
   /**
    * T10 新通道（domain:action + envelope）：masked 设置快照。
    * 非白名单键一律掩码（`••••`+后4位，格式同 callAudio 链路 maskKey）；
@@ -139,19 +118,13 @@ interface ElectronAPI {
    * src/settingsService.ts）保留原值。失败时 ok=false + error，settings 为 {}。
    */
   settingsGet: () => Promise<{ ok: boolean; settings: Record<string, string>; error?: string }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getRules: () => Promise<any[]>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  saveSettings: (settings: Record<string, string>) => Promise<void>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  addRule: (rule: any) => Promise<{ success: boolean; id: number }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  updateRule: (id: number, rule: any) => Promise<{ success: boolean }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  deleteRule: (id: number) => Promise<{ success: boolean }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  /**
+   * ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
+   * （iOS udid 无 canonical 族，stores/iosImport.ts 经 IosBridge 活消费）→ 保留 @deprecated。
+   * @deprecated 旧通道（T12 守卫标注）：canonical 域新代码用 deviceSetDisplayName / deviceList 行内 label
+   */
   setDeviceName: (serial: string, displayName: string) => Promise<{ success: boolean }>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  /** @deprecated 旧通道（T12 守卫标注）：canonical 域别名读口 = deviceList 行内 label */
   getAllDeviceNames: () => Promise<Record<string, string>>;
   /** T15a：返回反订阅函数 */
   onCallStateChanged: (callback: (data: { state: number; serial: string }) => void) => () => void;
@@ -164,47 +137,10 @@ interface ElectronAPI {
   onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => () => void;
   /** T15a：返回反订阅函数 */
   onWindowShown: (callback: () => void) => () => void;
-  /**
-   * 启动（并等待）一轮历史同步。target = canonicalId（物理设备，新 UI）|
-   * legacy 裸 serial（旧裸表）；主进程 resolveSyncMonitor 双支持。T5c-1 起
-   * promise 在同步**完成后**才 resolve，返回 `{ success, summary }`；实时
-   * 进度/终态仍走 onSyncProgress / onSyncCompleted / onSyncError 事件，且这
-   * 些事件在 promise resolve **之前**就已发出（syncManager 在 syncAll 返回前
-   * emit）。消费端（stores/devices.ts syncHistory）因此不得用 promise 结果
-   * 覆写 syncProgress 里事件已写入的 completed/error 终态，只能对无记录/
-   * 进行中的 target 条件初始化；事件缺失时（多窗口迟注册）用 res.summary
-   * 直接落终态（T1，交接文档:184 边角）。
-   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
-   */
-  startSync: (target: string) => Promise<{
-    success: boolean;
-    /**
-     * 失败原因（可直接展示）。T5-sync-relax：目标无监控实例时不再一律拒绝——
-     * 设备在线 ⇒ 自动代开监控并等通道（~10s 预算，超时给具体原因，代开的监控
-     * 保持运行）；完全离线（无 transport）维持原「设备未处于监控状态」拒绝。
-     */
-    message?: string;
-    /** T5c-1：canonical 目标早退（无可用通道 / 同步已在进行）时的原因 */
-    error?: string;
-    /**
-     * T5c-1：IPC 现在等本轮同步完成再返。只含**实际跑过**的阶段（按缺失水位裁剪），
-     * 每阶段 `{ inserted, skipped, queryFailed }`（sms 另有 pdfCount）；
-     * queryFailed=true ⇒ 该类本轮没采成，不写水位，下次恢复/重启只补该类。
-     * 形状与 deviceIdentity/syncProgress.ts 的 SyncCompletedSummary 对齐。
-     */
-    summary?: {
-      calls?: { inserted?: number; skipped?: number; queryFailed?: boolean };
-      sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean };
-      mms?: { inserted?: number; skipped?: number; queryFailed?: boolean };
-      cancelled?: boolean;
-      error?: string;
-    };
-  }>;
-  /**
-   * target = canonicalId（物理设备）或 legacy 裸 serial（与 startSync 同口径）
-   * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
-   */
-  cancelSync: (target: string) => Promise<{ success: boolean }>;
+  // ⑤ parity 收口（2026-09-19）：旧成员 startSync / cancelSync 随通道整链删除。
+  // 原 startSync JSDoc 钉死的时序/兜底口径（T5c-1/T5-sync-relax/T1：事件先于 promise
+  // resolve 发出、消费端不得用 promise 结果覆写已写入终态、事件缺失时用 summary
+  // 落终态、代开监控保持运行）**语义不变**，唯一出处迁至 deviceSyncStart 成员注释。
   /**
    * T1：同步事件载荷。serial = 事件发出瞬间的 active 裸 serial；canonicalId =
    * 物理设备键（legacy 实例为 null）。渲染层进度键统一为 canonicalId || serial
@@ -566,7 +502,7 @@ interface ElectronAPI {
   callAudioMirrorStop: () => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState }>;
   onCallRecordingEvent: (callback: (ev: CallRecordingEvent) => void) => () => void;
 
-  // ===== T4 设备身份归一（物理设备折叠视图；旧 getDevices 保留共存，D4）=====
+  // ===== T4 设备身份归一（物理设备折叠视图；⑤ parity 后旧 getDevices 已删，本块为设备读唯一出口）=====
   /** 物理设备 + pending transport 合成视图；读库失败回 ok:false，不抛 */
   deviceList: () => Promise<{
     ok: boolean;
@@ -610,9 +546,15 @@ interface ElectronAPI {
   /** 物理设备监控态 [{canonicalId, available}]；available=false=无通道保活中 */
   deviceMonitoredPhysical: () => Promise<{ rows: Array<{ canonicalId: string; available: boolean }> }>;
   /**
-   * 启动一轮历史同步（等完成后 resolve；sync 三事件频道名与 payload 不变=不变量 7）。
-   * summary 透传保留：事件缺失时（多窗口迟注册）以 summary 落终态的既有兜底语义
-   * （types 旧 startSync 注释原口径，⑤ parity 前不得变）。
+   * 启动（并等待）一轮历史同步。target = canonicalId（物理设备）| legacy 裸 serial；
+   * 主进程 resolveSyncMonitor 双支持。promise 在同步**完成后**才 resolve；实时进度/终态
+   * 仍走 onSyncProgress / onSyncCompleted / onSyncError 事件（sync 三事件频道名与 payload
+   * 不变=不变量 7），且这些事件在 promise resolve **之前**就已发出。消费端
+   *（stores/devices.ts syncHistory）因此不得用 promise 结果覆写 syncProgress 里事件已写入的
+   * completed/error 终态，只能对无记录/进行中的 target 条件初始化；事件缺失时（多窗口迟
+   * 注册）用 summary 直接落终态（T1，交接文档:184 边角）。目标无监控实例但设备在线 ⇒
+   * 自动代开监控并等通道（~10s 预算，代开的监控保持运行）；完全离线维持拒绝语义。
+   * ⑤ parity：本注释 = 上述口径唯一出处（原旧 startSync 成员 JSDoc 随通道删除迁入，语义不变）。
    */
   deviceSyncStart: (input: { target: string }) => Promise<{
     ok: boolean;

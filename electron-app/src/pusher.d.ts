@@ -106,7 +106,8 @@ export function markCallAsRead(serial: string, number: string): Promise<void>;
 
 export function markSmsAsRead(serial: string, number: string): Promise<void>;
 
-/** sendWecomSmartSheet 的便捷包装（pushAllHearingsToWecom IPC 的实际出口）。 */
+/** sendWecomSmartSheet 的便捷包装（hearing:pushNow / pushCourtHearingToWecom 的实际出口；
+ *  ⑤ parity：旧 pushAllHearingsToWecom 通道已整链删除）。 */
 export function pushHearingToWecom(hearingData: HearingPushRow | null | undefined): Promise<PushMessageResult>;
 
 /** 企微智能表格 webhook 是否已配置（配置判定唯一出处，判定=非空字符串）。 */

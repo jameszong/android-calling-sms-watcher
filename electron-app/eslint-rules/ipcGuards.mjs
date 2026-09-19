@@ -24,22 +24,25 @@
 
 /**
  * 旧 IPC 通道白名单（T12 卡时点由 `grep -oE "ipcMain\.handle\(\s*'[^']*'" src/main.js`
- * 生成，取不含 `:` 者，共 73 条）。新代码禁止新增不含 `:` 的通道；
+ * 生成，取不含 `:` 者；生成时点 73 条，随各卡 parity 删除递减，**现值 35 条**
+ * ——以本数组磁盘实数为准，勿信历史计数）。新代码禁止新增不含 `:` 的通道；
  * 存量按后续卡片逐个换 domain:action 薄转发后从这里摘除
  * （types.d.ts 中同名方法已标 @deprecated，双向漂移由守卫测试拦）。
  */
 export const LEGACY_WHITELIST = Object.freeze([
   'addCourtHearing',                  // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'addRule',                          // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'batchDownloadCourtPdfs',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'cancelSync',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'connectDevice',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'deleteCourtHearing',               // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'deleteRule',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'disconnectDevice',                 // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'extractHearingFromPdf',            // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getAllCaseNumbers',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getAllDeviceNames',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
+  // ⑤ parity 收口（2026-09-19）：旧设备/监控/同步/规则/设置通道 17 名（getDevices /
+  // connectDevice / pairDevice / disconnectDevice / getDevicePhoneNumber / startMonitoring /
+  // stopMonitoring / getMonitoredDevices / getMonitoredPhysicalDevices / startSync /
+  // cancelSync / getRules / addRule / updateRule / deleteRule / saveSettings / getSettings）
+  // + pushAllHearingsToWecom（K 裁决，hearing:pushNow 接替）随 handler/preload 桥/types
+  // 声明整链删除，白名单同步摘除 18 条；setDeviceName / getAllDeviceNames 取证命中
+  // iOS 活消费（stores/iosImport.ts）**保留**（⑤b 偏差 2 有据例外）。
+  'getAllDeviceNames',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道；⑤ parity 取证保留）
   // ④ parity 收口（2026-09-19）：'getCalls' / 'getCallsCount' / 'getMmsCount' /
   // 'getMmsAttachments' 四通道随 handler/preload 桥/types 声明整链删除（渲染层零消费，
   // 读口=call:query / mms:query / mms:attachments），白名单同步摘除。
@@ -50,14 +53,8 @@ export const LEGACY_WHITELIST = Object.freeze([
   'getCourtHearings',                 // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCourtHearingsByMonth',          // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getCourtHearingsCount',            // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getDevicePhoneNumber',             // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getDevices',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getMms',                           // 白名单来源：T12 卡时点 main.js grep（存量旧通道；workbench 消费，永留）
-  'getMonitoredDevices',              // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getMonitoredPhysicalDevices',      // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getNtpTime',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getRules',                         // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getSettings',                      // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
+  'getNtpTime',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道；⑤ parity 取证 App.vue 活消费，保留）
   // ④a 终裁（D-1）：'getSms' / 'getSmsCount' 通道三层（handler/preload 桥/types 声明）
   // 整体删除（渲染层零消费，database.js 同名函数仅 importer.test 直引），白名单同步摘除。
   'getSmsByNumber',                   // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
@@ -72,17 +69,14 @@ export const LEGACY_WHITELIST = Object.freeze([
   'openFilePathInFolder',             // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'openFolderPath',                   // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'openPdfPicker',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'pairDevice',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'pinSmsNumber',                     // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'pushAllHearingsToWecom',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'pushCourtHearingToWecom',          // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
+  'pushCourtHearingToWecom',          // 白名单来源：T12 卡时点 main.js grep（存量旧通道；⑤ parity 取证 App.vue 活消费，保留）
   'repairMissingCourtDocuments',      // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'saveSettings',                     // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'searchSms',                        // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'setDeviceName',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'startMonitoring',                  // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'startSync',                        // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'stopMonitoring',                   // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
+  'setDeviceName',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道；⑤ parity 取证 iOS 别名活消费，保留）
+  // testCourtDownload / testLocalNotification / testTelegram / testWecomWebhook：
+  // ⑤ parity 禁删确认（设置页测试按钮活消费，stores/settingsForms.ts LegacyTestBridge /
+  // testCourtDownload 直调；testPush 亦在册=僵尸通道，⑤ parity 未列入候选，留待另卡）。
   'testCourtDownload',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'testLocalNotification',            // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'testPush',                         // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
@@ -90,7 +84,6 @@ export const LEGACY_WHITELIST = Object.freeze([
   'testWecomWebhook',                 // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'unpinSmsNumber',                   // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'updateCourtHearing',               // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'updateRule',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'verifyCourtDocumentPaths',         // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
 ]);
 

@@ -786,6 +786,10 @@ function setSetting(key, value) {
   db.close();
 }
 
+// ⑤ parity（2026-09-19，T 裁决）：旧 getSettings IPC handler 已删，本函数**导出保留**——
+// 唯一活消费者 = main.js initSettingsService DI 注入（settingsService 为零 import DI 设计，
+// readSettingsMasked 经注入读本表；摘 export 即断启动，与 ④ parity queryMmsAttachments
+// 「同文件内部消费降级」形态不同，偏差自报见 parity 回报单）。函数体不动。
 function getAllSettings() {
   const db = getDb();
   const stmt = db.prepare('SELECT key, value FROM settings');

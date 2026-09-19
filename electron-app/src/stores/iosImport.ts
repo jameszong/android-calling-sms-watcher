@@ -8,9 +8,9 @@
  *  - `ios:*` 是新 domain:action 通道，但 preload 桥在 types.d.ts 无成员声明
  *    （App.vue 是 JS 从未触发 tsc）；补声明会牵动 ⑤b 清单外面（parity 取证域），
  *    故此处**单点受控转型**（非 `(window as any)`），逐签名对齐 preload.js:113-121；
- *  - `setDeviceName` / `getAllDeviceNames` 两旧桥**必须留用**：iOS 设备以 udid
- *    为键、无 canonicalId，`device:setDisplayName` 不适用于 udid（main.js:1117
- *    注释点名的有据例外，⑤a 报告偏差 2 同源）——去留归 ⑤ parity 取证。
+ *  - `setDeviceName` / `getAllDeviceNames` 两旧桥**必须留用**（⑤ parity 取证保留，
+ *    本文件 :285/:302 活消费）：iOS 设备以 udid 为键、无 canonicalId，
+ *    `device:setDisplayName` 不适用（main.js:1050 有据例外注释，⑤a 偏差 2 同源）。
  *
  * 事件订阅不在此文件：`onIosImportProgress` 留 App 根（listenIpc 架构），
  * 回调一行转发 `handleProgress(data)`（可退订纪律已在 App 侧成立）。

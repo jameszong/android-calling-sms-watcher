@@ -410,7 +410,7 @@ const WECOM_SMARTSHEET_FIELDS = {
  */
 /**
  * 是否已配置企微智能表格 webhook —— 配置判定的唯一出处
- * （sendWecomSmartSheet 早退与 main.js pushAllHearingsToWecom 一次性拦截共用，禁止两处各写一遍）。
+ * （sendWecomSmartSheet 早退与 main.js pushAllHearingsCore 一次性拦截共用，禁止两处各写一遍）。
  * 判定口径 = settings 值为非空字符串（与原 `if (!smartSheetWebhook)` 真值语义一致，不做 trim）。
  * @returns {boolean}
  */

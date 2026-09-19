@@ -9,20 +9,10 @@ import { contextBridge, ipcRenderer } from 'electron';
 
 contextBridge.exposeInMainWorld('electronAPI', {
   // Device management
-  // ⑤a：以下旧桥全标 @deprecated（与 main.js handler / types.d.ts 成员标注同步，
-  // 保留至 ⑤ parity 整链取证删除；新 device:* 桥见本段末尾）。
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceList / deviceConnect 等 domain:action 桥 */
-  getDevices: () => ipcRenderer.invoke('getDevices'),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceConnect */
-  connectDevice: (target) => ipcRenderer.invoke('connectDevice', target),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 devicePair */
-  pairDevice: (ip, port, code) => ipcRenderer.invoke('pairDevice', ip, port, code),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceDisconnect */
-  disconnectDevice: (target) => ipcRenderer.invoke('disconnectDevice', target),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 devicePhoneNumber */
-  getDevicePhoneNumber: (serial) => ipcRenderer.invoke('getDevicePhoneNumber', serial),
-
-  // T4 设备身份归一（物理设备折叠视图；与旧 getDevices 共存，D4）
+  // ⑤ parity 收口（2026-09-19）：旧桥 getDevices / connectDevice / pairDevice /
+  // disconnectDevice / getDevicePhoneNumber 随通道整链删除（渲染层零消费，取证见
+  // parity 回报单）；设备域唯一出口 = 下方 device:* 桥。
+  // T4 设备身份归一（物理设备折叠视图，D4）
   deviceList: () => ipcRenderer.invoke('device:list'),
   deviceRefresh: () => ipcRenderer.invoke('device:refresh'),
   deviceSetRoutePreference: (canonicalId, preference) =>
@@ -52,16 +42,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('device:event', listener);
   },
 
-  // Device monitoring
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceMonitorStart */
-  startMonitoring: (serial) => ipcRenderer.invoke('startMonitoring', serial),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceMonitorStop */
-  stopMonitoring: (serial) => ipcRenderer.invoke('stopMonitoring', serial),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceMonitored */
-  getMonitoredDevices: () => ipcRenderer.invoke('getMonitoredDevices'),
-  // T5b2：按物理设备查监控态 [{canonicalId, available}]
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceMonitoredPhysical */
-  getMonitoredPhysicalDevices: () => ipcRenderer.invoke('getMonitoredPhysicalDevices'),
+  // ⑤ parity 收口（2026-09-19）：旧监控桥 startMonitoring / stopMonitoring /
+  // getMonitoredDevices / getMonitoredPhysicalDevices 随通道整链删除
+  // （唯一出口 = 上方 deviceMonitor* / deviceMonitored* 桥；T5b2 物理设备监控态
+  // rows=[{canonicalId, available}] 形状由 deviceMonitoredPhysical 原样承接）。
 
   // Data queries
   // ④ parity 收口（2026-09-19）：getCalls / getCallsCount / getMmsCount / getMmsAttachments
@@ -79,24 +63,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   callQuery: (input) => ipcRenderer.invoke('call:query', input),
   mmsQuery: (input) => ipcRenderer.invoke('mms:query', input),
   mmsAttachments: (input) => ipcRenderer.invoke('mms:attachments', input),
-  /** @deprecated 旧通道桥（⑤a，T 裁决）：全表原始 KV，新代码用 settingsGet */
-  getSettings: () => ipcRenderer.invoke('getSettings'),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 ruleList */
-  getRules: () => ipcRenderer.invoke('getRules'),
-
+  // ⑤ parity 收口（2026-09-19）：旧设置/规则桥 getSettings / saveSettings（T/P 裁决）与
+  // getRules / addRule / updateRule / deleteRule 随通道整链删除（渲染层零消费，
+  // 回读= settingsGet、写入= settingsSave、规则 CRUD = rule* 桥；取证见 parity 回报单）。
   // Settings
-  /** @deprecated 旧通道桥（⑤a）：无键白名单/无值校验，新代码用 settingsSave（P 裁决） */
-  saveSettings: (settings) => ipcRenderer.invoke('saveSettings', settings),
   // ⑤a：白名单保存（12 键，整批拒绝语义；实现唯一处 settingsService.saveSettingsKv）
   settingsSave: (input) => ipcRenderer.invoke('settings:save', input),
   // T10：masked 设置快照（白名单键保留原值；其余键 ••••+后4位）
   settingsGet: () => ipcRenderer.invoke('settings:get'),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 ruleAdd（wecom_users 数组形态 + envelope） */
-  addRule: (rule) => ipcRenderer.invoke('addRule', rule),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 ruleUpdate */
-  updateRule: (id, rule) => ipcRenderer.invoke('updateRule', id, rule),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 ruleDelete */
-  deleteRule: (id) => ipcRenderer.invoke('deleteRule', id),
   // ⑤a 转发规则域（array⇄JSON 转换唯一出处 = src/ruleService.ts，store 边界只做逗号串⇄array）
   ruleList: () => ipcRenderer.invoke('rule:list'),
   ruleAdd: (rule) => ipcRenderer.invoke('rule:add', rule),
@@ -104,9 +78,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   ruleDelete: (input) => ipcRenderer.invoke('rule:delete', input),
 
   // Device names
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceSetDisplayName */
+  // ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
+  // （iOS udid 无 canonical 族，stores/iosImport.ts:285/:302 经 IosBridge 活消费，
+  // ⑤b 偏差 2 有据例外）→ 两桥保留 @deprecated，不删。
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceSetDisplayName（canonical 域） */
   setDeviceName: (serial, displayName) => ipcRenderer.invoke('setDeviceName', serial, displayName),
-  /** @deprecated 旧通道桥（⑤a）：别名展示读口 = deviceList 行内 label */
+  /** @deprecated 旧通道桥（⑤a）：别名展示读口 = deviceList 行内 label（canonical 域） */
   getAllDeviceNames: () => ipcRenderer.invoke('getAllDeviceNames'),
 
   // iOS (iPhone) backup import
@@ -121,19 +98,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
   iosRemoveDevice: (udid) => ipcRenderer.invoke('ios:removeDevice', udid),
 
   // Push notifications
+  // ⑤ parity 取证定夺（2026-09-19）：testLocalNotification / testWecomWebhook / testTelegram /
+  // testCourtDownload（设置页测试按钮，stores/settingsForms.ts 活消费）与 getNtpTime
+  // （App.vue 活消费，无 domain:action 替代通道）均保留，不删。
   testLocalNotification: () => ipcRenderer.invoke('testLocalNotification'),
   getNtpTime: () => ipcRenderer.invoke('getNtpTime'),
   testWecomWebhook: (url) => ipcRenderer.invoke('testWecomWebhook', url),
   testTelegram: (botToken, chatId) => ipcRenderer.invoke('testTelegram', botToken, chatId),
 
   // Historical sync
-  // T1：target = canonicalId（物理设备，新 UI）| legacy 裸 serial（旧裸表）；
-  // 主进程 resolveSyncMonitor 双支持，渲染层进度键统一为 canonicalId || serial。
+  // ⑤ parity 收口（2026-09-19）：旧桥 startSync / cancelSync 随通道整链删除
+  // （唯一出口 = 上方 deviceSyncStart / deviceSyncCancel）。
+  // T1：target = canonicalId（物理设备）| legacy 裸 serial；主进程 resolveSyncMonitor
+  // 双支持，渲染层进度键统一为 canonicalId || serial。
   // ⑤a：sync 三事件（onSyncProgress/Completed/Error）频道名与 payload 不变（不变量 7）。
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceSyncStart（envelope {ok,summary?} 形态） */
-  startSync: (target) => ipcRenderer.invoke('startSync', target),
-  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceSyncCancel */
-  cancelSync: (target) => ipcRenderer.invoke('cancelSync', target),
 
   // Court PDF documents
   // ③b parity 摘除（2026-09-18）：旧读/写桥（getCourtDocuments/Count/Groups/ByCaseNumber/
@@ -169,9 +147,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getUpcomingHearings: (limit) => ipcRenderer.invoke('getUpcomingHearings', limit),
   openPdfPicker: () => ipcRenderer.invoke('openPdfPicker'),
   extractHearingFromPdf: (pdfPath) => ipcRenderer.invoke('extractHearingFromPdf', pdfPath),
+  // ⑤ parity 取证定夺（2026-09-19）：pushCourtHearingToWecom 渲染层活消费（App.vue）保留；
+  // 旧桥 pushAllHearingsToWecom（K 裁决）零消费取证通过，随通道整链删除（唯一出口 = hearingPushNow）。
   pushCourtHearingToWecom: (hearingData) => ipcRenderer.invoke('pushCourtHearingToWecom', hearingData),
-  /** @deprecated 旧通道桥（⑤a，K 裁决）：新代码用 hearingPushNow */
-  pushAllHearingsToWecom: () => ipcRenderer.invoke('pushAllHearingsToWecom'),
   // ⑤a（K 裁决）：「立即同步全部开庭到企微」——envelope {ok,pushed}|{ok:false,error,pushed}
   hearingPushNow: () => ipcRenderer.invoke('hearing:pushNow'),
 
