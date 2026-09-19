@@ -82,12 +82,18 @@ function requireDeps(): RuleServiceDeps {
 /* ===================== 转换唯一出处 ===================== */
 
 /**
- * DB 存储态 → 视图态：**解析失败一律 null，绝不抛**（任务书 §4.1 rule:list 要点）。
- *  - null/undefined → null；
+ * DB 存储态 → 视图态：**任何输入绝不抛**（任务书 §4.1 rule:list 要点）。
+ *  - null/undefined/非 string 非数组 → null；空串/纯空白 → null；
  *  - JSON 数组 → string[]（元素逐个 String()，脏数字不逃逸类型）；
- *  - 空串/纯空白/非法 JSON/合法但非数组的 JSON（对象、数字、字符串标量）→ null。
- * 「历史逗号串」等旧脏值因此统一显示为 null（⑤b store 边界自行决定编辑时的兜底），
- * pusher 转发读路径不经本函数（getRulesByDevice 的 JSON.parse 兜单串语义保持）。
+ *  - 其余「string 但非 JSON 数组」的输入（JSON.parse 失败 **或** 合法但非数组的
+ *    标量/对象）= 历史逗号串，一律逗号切分兜底：
+ *    `text.split(',').map(trim).filter(Boolean)`，非空 → string[]，切分后为空 → null。
+ * 逗号切分兜底（⑤b 收口 C-3，James 授权覆写 ⑤a 口径）：恢复基线 editRule/saveRule
+ * 的修复通道——pusher 对非 JSON 值有 `[String(users)]` 兜底，单用户历史脏串**当前
+ * 可转发**；若此处返回 null，新 UI openEdit 显示 []，用户改任意字段保存即写 "[]"
+ * 静默清空收件人 = 断转发真实回归。对象/标量 JSON 按其**原文本**切分属脏数据边角，
+ * 测试如实改钉。pusher 转发读路径不经本函数（getRulesByDevice 的 JSON.parse
+ * 兜单串语义保持）。
  */
 export function parseWecomUsers(raw: unknown): string[] | null {
   if (raw === null || raw === undefined) return null;
@@ -98,10 +104,14 @@ export function parseWecomUsers(raw: unknown): string[] | null {
   try {
     const v: unknown = JSON.parse(text);
     if (Array.isArray(v)) return v.map((x) => String(x));
-    return null;
   } catch {
-    return null;
+    // 非法 JSON = 历史逗号串，落到下方切分兜底
   }
+  const parts = text
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length ? parts : null;
 }
 
 /**

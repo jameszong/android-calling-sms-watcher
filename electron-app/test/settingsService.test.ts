@@ -3,7 +3,8 @@
  * 覆盖：① resolveCourtDownloadDir（口径逐字等价）；② maskSettings/maskSecretValue
  * （masked 格式与 callAudio 链路 maskKey 等价、白名单透传、空值/非字符串/未知键）；
  * ③ loadVisionApiConfig（#94/#95 重复段，返回形状逐字不变）；
- * ④ 白名单常量 ↔ App.vue 设置表单键的对应守卫（漂移即红，逼 T11d 同步复核）。
+ * ④ 白名单常量 ↔ SettingsPage 设置表单键的对应守卫（漂移即红；⑤b 起 v-model
+ * 源从 App.vue 换到 components/SettingsPage.vue，App.vue 侧反向守卫「不得复活」）。
  */
 import { describe, it, expect, beforeEach } from 'vitest';
 import fs from 'node:fs';
@@ -237,38 +238,50 @@ describe('loadVisionApiConfig（#94/#95 重复段收敛）', () => {
 /* ---------------- ④ 白名单 ↔ 设置表单 对应守卫 ---------------- */
 
 /**
- * T11d 起设置区拆为三个域表单（stores/settingsForms.ts 持状态，App.vue 模板 v-model）：
- * pushForm（推送/通知 6 键）/ courtForm（法院送达 2 键）/ aiConfigForm（3 键）。
- * 守卫从 App.vue grep 三个表单名的 v-model 推导键集合，白名单漂移即红。
- * ⑤a 收口 F-1：白名单额外收录 `hearing_reminder_enabled`（12 键）——布尔开关非密钥，
- * 掩码回显会让 ⑤b 表单把 '••••' 静默存回（腐蚀回路）；该键在 ⑤b 挂进通知仓表单，
- * 属「表单尚未落地、键先行」的唯一豁免，钉死在下方 derived 集合里。
+ * T11d 起设置区拆为三个域表单（stores/settingsForms.ts 持状态）；⑤b 起模板 v-model
+ * 在 **components/SettingsPage.vue**（屏 9 五仓；App.vue 设置模板已 parity 删除，
+ * 守卫随之换源——④b 规则库测试换源 SettingsPage 同款先例）：
+ * pushForm（推送/通知 6 键，含 ⑤a J 键 hearing_reminder_enabled）/
+ * courtForm（法院送达 2 键）/ aiConfigForm（4 键，G 裁决 smartsheet 属 AI 域）。
+ * ⑤a 收口 F-1 的「键先行唯一豁免」自本卡起**并入 pushForm 推导并删除显式项**
+ * （⑤a 执行注记 D-1 点名 ⑤b 的动作）。白名单漂移即红。
  */
-describe('SETTINGS_PLAIN_WHITELIST 与 App.vue 设置区三表单键一一对应', () => {
-  const appVue = fs.readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8');
-  // T11d：各域写回映射（aiConfigForm.api_url → ai_api_url 等）挪进 store 文件
+describe('SETTINGS_PLAIN_WHITELIST 与 SettingsPage 设置区三表单键一一对应', () => {
+  const settingsVue = fs.readFileSync(
+    new URL('../src/components/SettingsPage.vue', import.meta.url),
+    'utf8',
+  );
+  // T11d：各域写回映射（api_url → ai_api_url 等）在 store 载荷纯函数内
   const formsFile = fs.readFileSync(
     new URL('../src/stores/settingsForms.ts', import.meta.url),
     'utf8',
   );
+  const appVue = fs.readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8');
 
-  const pushKeys = [...appVue.matchAll(/v-model="pushForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
-  const courtKeys = [...appVue.matchAll(/v-model="courtForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
-  const aiFormKeys = [...appVue.matchAll(/v-model="aiConfigForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
+  const pushKeys = [...settingsVue.matchAll(/v-model="pushForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
+  const courtKeys = [...settingsVue.matchAll(/v-model="courtForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
+  const aiFormKeys = [...settingsVue.matchAll(/v-model="aiConfigForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
 
-  it('三个表单键集合钉死：push 6 键 / court 2 键 / ai 3 键（增删键必须同步本守卫与白名单）', () => {
+  it('三个表单键集合钉死：push 6 键 / court 2 键 / ai 4 键（增删键必须同步本守卫与白名单）', () => {
     expect([...new Set(pushKeys)].sort()).toEqual([
+      'hearing_reminder_enabled',
       'local_notification_enabled',
       'notification_type',
       'tg_bot_token',
       'tg_chat_id',
-      'wecom_smartsheet_webhook',
       'wecom_webhook',
     ]);
     expect([...new Set(courtKeys)].sort()).toEqual(['court_download_dir', 'court_enabled']);
-    expect([...new Set(aiFormKeys)].sort()).toEqual(['api_key', 'api_url', 'model']);
-    // 旧单表单名不得复活（拆分后 App.vue 不允许再有 settingsForm.* 的 v-model）
-    expect([...appVue.matchAll(/v-model="settingsForm\./g)].length).toBe(0);
+    expect([...new Set(aiFormKeys)].sort()).toEqual([
+      'api_key',
+      'api_url',
+      'model',
+      'wecom_smartsheet_webhook',
+    ]);
+    // 旧单表单名不得复活（拆分后设置区不允许再有 settingsForm.* 的 v-model）
+    expect([...settingsVue.matchAll(/v-model="settingsForm\./g)].length).toBe(0);
+    // ⑤b parity：App.vue 设置模板已删净，三表单名 v-model 不得在根壳复活
+    expect(appVue).not.toMatch(/v-model="(pushForm|courtForm|aiConfigForm)\./);
   });
 
   it('pushForm / courtForm 每个输入字段都在白名单（否则迁移后表单回显残缺）', () => {
@@ -279,26 +292,26 @@ describe('SETTINGS_PLAIN_WHITELIST 与 App.vue 设置区三表单键一一对应
     }
   });
 
-  it('AI 配置三键在 store 侧 saveAiConfigForm 映射后落在白名单', () => {
-    // aiConfigForm.api_url/api_key/model 写回时映射为 ai_api_url/ai_api_key/ai_model
-    // （T11d 起映射在 stores/settingsForms.ts，不再是 App.vue）
-    expect(aiFormKeys.sort()).toEqual(['api_key', 'api_url', 'model']);
-    expect(formsFile).toMatch(/ai_api_url:\s*aiConfigForm\.api_url/);
-    expect(formsFile).toMatch(/ai_api_key:\s*aiConfigForm\.api_key/);
-    expect(formsFile).toMatch(/ai_model:\s*aiConfigForm\.model/);
-    for (const k of ['ai_api_url', 'ai_api_key', 'ai_model']) {
+  it('AI 配置四键在 store 侧载荷纯函数映射后落在白名单（smartsheet 同名直传）', () => {
+    // aiConfigFormToKv：api_url/api_key/model → ai_api_url/ai_api_key/ai_model；
+    // wecom_smartsheet_webhook 表单名=settings 键名（G 裁决搬域**不改键名**=不变量 4）
+    expect(formsFile).toMatch(/ai_api_url:\s*form\.api_url/);
+    expect(formsFile).toMatch(/ai_api_key:\s*form\.api_key/);
+    expect(formsFile).toMatch(/ai_model:\s*form\.model/);
+    expect(formsFile).toMatch(/wecom_smartsheet_webhook:\s*form\.wecom_smartsheet_webhook/);
+    for (const k of ['ai_api_url', 'ai_api_key', 'ai_model', 'wecom_smartsheet_webhook']) {
       expect(SETTINGS_PLAIN_WHITELIST).toContain(k);
     }
   });
 
-  it('白名单恰好 = 三表单键集合 + hearing_reminder_enabled（F-1 唯一豁免，键先行）', () => {
+  it('白名单恰好 = 三表单键推导集合（F-1 显式豁免已按 ⑤a 注记并入 pushForm 推导删除）', () => {
     const derived = new Set([
       ...pushKeys,
       ...courtKeys,
       'ai_api_url',
       'ai_api_key',
       'ai_model',
-      'hearing_reminder_enabled',
+      'wecom_smartsheet_webhook',
     ]);
     expect(new Set(SETTINGS_PLAIN_WHITELIST)).toEqual(derived);
     expect(SETTINGS_PLAIN_WHITELIST.length).toBe(new Set(SETTINGS_PLAIN_WHITELIST).size);

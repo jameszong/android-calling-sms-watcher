@@ -3,6 +3,14 @@
  *
  * 纪律（CLAUDE.md 第 4 节）：store 只转发 IPC 与事件、持有物理设备视图，
  * 不放任何文案/徽标口径（那些在 src/deviceIdentity/display.ts，纯函数可单测）。
+ *
+ * ⑤b（任务书 §5.1.3）：
+ *  - monitor / sync / monitored 全部换 `device:*` 新通道（旧名 @deprecated 停调，
+ *    envelope 直接用 ok 字段，零字符串嗅探=O 裁决）；
+ *  - connect / pairAndConnect / disconnect / renameDevice 自 App.vue 迁入；
+ *    （fetchPhoneNumber 未迁：原型屏 8 无手机号动作列，device:phoneNumber
+ *      渲染层零消费 → 任务书 §4.1 预授权的 parity 降级候选，偏差已自报）；
+ *  - 采集事件日志 events/addEvent（M 裁决，>100 截断语义不变）。
  */
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
@@ -38,6 +46,28 @@ export type SyncErrorEventData = Parameters<
 type DeviceErrorEventData = Parameters<Parameters<typeof window.electronAPI.onDeviceError>[0]>[0];
 
 /**
+ * ⑤b（M 裁决）：采集事件日志迁入本 store（原 App.vue :746/:1105-1119）。
+ * 条目形状与迁移前逐字一致（time=toLocaleString 串 / type / serial / data 字符串化）。
+ */
+export interface CollectionEvent {
+  time: string;
+  type: string;
+  serial: string;
+  data: string;
+}
+
+/**
+ * 事件类型 → el-tag type（原 App.vue eventTagType 逐字搬入，导出纯函数供
+ * DevicePage import；主进程 emit 侧 '短信'/'SMS' 混写不动=不变量，M 裁决）。
+ */
+export function eventTagType(type: string): 'success' | 'warning' | 'danger' | 'info' {
+  if (type.includes('短信') || type.includes('SMS')) return 'success';
+  if (type.includes('通话') || type.includes('Call')) return 'warning';
+  if (type.includes('错误')) return 'danger';
+  return 'info';
+}
+
+/**
  * T15a：attach() 的 UI 副作用回调（store 只做状态写 + 事件注册，
  * App.vue 传入自持副作用：事件流 / 列表刷新 / 对话框自动开 / toast）。
  * store 在 handleSyncEvent 状态写**之后**同步调用，时序与 T11a 逐字一致。
@@ -59,6 +89,26 @@ export const useDevicesStore = defineStore('devices', () => {
   const monitoredSerials = ref<Set<string>>(new Set());
   /** T5b2：按物理设备记账的监控态（canonicalId → available） */
   const monitoredPhysical = ref<Map<string, boolean>>(new Map());
+
+  /**
+   * ⑤b（M 裁决）：采集事件日志（原 App.vue `events`，逐字语义：unshift + >100 截断）。
+   * 展示位在 DevicePage；写入方＝App 根挂载的 attach 回调与通信 eventHooks。
+   */
+  const events = ref<CollectionEvent[]>([]);
+
+  function addEvent(type: string, serial: string, data: unknown): void {
+    events.value.unshift({
+      time: new Date().toLocaleString(),
+      type,
+      serial,
+      data: typeof data === 'string' ? data : JSON.stringify(data),
+    });
+    if (events.value.length > 100) events.value.length = 100;
+  }
+
+  function clearEvents(): void {
+    events.value = [];
+  }
 
   /**
    * T1：历史同步进度（单一出处；App.vue 对话框与 DeviceListPanel 共享）。
@@ -206,20 +256,21 @@ export const useDevicesStore = defineStore('devices', () => {
     return r.ok;
   }
 
+  /** ⑤b：换 device:monitorStart（O 裁决 envelope.ok 直用；target=canonicalId 口径不变） */
   async function startMonitoring(canonicalId: string): Promise<{ ok: boolean; error?: string }> {
-    const r = await window.electronAPI.startMonitoring(canonicalId);
-    if (r.success) {
+    const r = await window.electronAPI.deviceMonitorStart({ target: canonicalId });
+    if (r.ok) {
       await syncMonitored();
       return { ok: true };
     }
     return { ok: false, error: r.error ?? '启动监控失败' };
   }
 
+  /** ⑤b：换 device:monitorStop（T5b2 按 canonicalId 停 + rejection 落 lastError 语义不变） */
   async function stopMonitoring(canonicalId: string): Promise<void> {
-    // T5b2：停监控按 canonicalId（保活态 activeSerial 可能为 null，旧签名会直接
-    // return 导致停不掉）；主进程内部自行回收当前 active serial 上的录音跟踪。
-    // rejection 落 lastError 兜住，避免冒出 unhandledrejection。
-    await window.electronAPI.stopMonitoring(canonicalId).catch((err) => {
+    // T5b2：保活态 activeSerial 可能为 null，停监控一律按 canonicalId；
+    // 主进程内部自行回收当前 active serial 上的录音跟踪。
+    await window.electronAPI.deviceMonitorStop({ target: canonicalId }).catch((err) => {
       lastError.value = String((err && err.message) || err);
     });
     await syncMonitored().catch((err) => {
@@ -227,13 +278,89 @@ export const useDevicesStore = defineStore('devices', () => {
     });
   }
 
+  /** ⑤b：换 device:monitored / device:monitoredPhysical（{rows} 信封解包） */
   async function syncMonitored(): Promise<void> {
     const [list, physical] = await Promise.all([
-      window.electronAPI.getMonitoredDevices(),
-      window.electronAPI.getMonitoredPhysicalDevices(),
+      window.electronAPI.deviceMonitored(),
+      window.electronAPI.deviceMonitoredPhysical(),
     ]);
-    monitoredSerials.value = new Set(list);
-    monitoredPhysical.value = new Map(physical.map((p) => [p.canonicalId, p.available]));
+    monitoredSerials.value = new Set(list.rows);
+    monitoredPhysical.value = new Map(physical.rows.map((p) => [p.canonicalId, p.available]));
+  }
+
+  /* ===== ⑤b 设备操作（原 App.vue :1179-1222 迁入；O 裁决：成功判定在主进程，
+     本 store 直接用 envelope.ok，零字符串嗅探；成功后 refreshNow 对齐旧
+     getDevices() 刷新语义。ElMessage 反馈留组件层。） ===== */
+
+  /** 无线直连：address = 'ip:port' */
+  async function connect(address: string): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const r = await window.electronAPI.deviceConnect({ address });
+      if (r.ok) await refreshNow();
+      return r;
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
+   * 「配对并连接」组合（main.js :507-508 注释点名交给 ⑤b store）：
+   * devicePair(ip, **配对端口**, code) 成功 → deviceConnect(ip:连接端口)。
+   * stage 区分失败位置：'pair'=配对即败；'connect'=配对成功但连接失败
+   * （组件据此 warning vs error，对齐旧 UI 两种文案）。
+   */
+  async function pairAndConnect(input: {
+    ip: string;
+    port: string;
+    pairPort: string;
+    pairCode: string;
+  }): Promise<{ ok: boolean; error?: string; stage?: 'pair' | 'connect' }> {
+    try {
+      const pair = await window.electronAPI.devicePair({
+        ip: input.ip,
+        port: input.pairPort,
+        code: input.pairCode,
+      });
+      if (!pair.ok) return { ok: false, error: pair.error ?? '配对失败', stage: 'pair' };
+      const conn = await window.electronAPI.deviceConnect({ address: `${input.ip}:${input.port}` });
+      if (!conn.ok) {
+        return { ok: false, error: conn.error ?? 'adb connect 失败', stage: 'connect' };
+      }
+      await refreshNow();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err), stage: 'pair' };
+    }
+  }
+
+  /** 断开无线 transport：target = 行的 activeTransportSerial（离线行不发起） */
+  async function disconnect(target: string): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const r = await window.electronAPI.deviceDisconnect({ target });
+      if (r.ok) await refreshNow();
+      return r;
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
+   * N 裁决（红线修复）：别名写入唯一 store 路径（原 DeviceListPanel 直调
+   * electronAPI.deviceSetDisplayName 收编）。displayName=null = 恢复默认
+   * （主进程读时回落型号兜底，T11-B2 语义不变）；成功后 refreshList。
+   */
+  async function renameDevice(
+    canonicalId: string,
+    displayName: string | null,
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const r = await window.electronAPI.deviceSetDisplayName(canonicalId, displayName);
+      if (!r.ok) return { ok: false, error: r.error ?? '别名保存失败' };
+      await refreshList();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
   }
 
   /**
@@ -244,14 +371,16 @@ export const useDevicesStore = defineStore('devices', () => {
    * 交接文档:184 边角）才用 res.summary 直接落 completed 终态，保证按钮
    * 一定能从 loading 复原。rejection 不冒出，统一 {ok:false,error}。
    */
+  // ⑤b：换 device:syncStart（envelope {ok,error?,message?,summary?}；失败时主进程
+  // 已把 message||error 归并进 error，D-1 追认 summary 超集不得丢——兜底依赖它）。
   async function syncHistory(target: string): Promise<{ ok: boolean; error?: string }> {
-    let r: { success: boolean; message?: string; error?: string; summary?: SyncCompletedSummary };
+    let r: { ok: boolean; error?: string; summary?: SyncCompletedSummary };
     try {
-      r = await window.electronAPI.startSync(target);
+      r = await window.electronAPI.deviceSyncStart({ target });
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
     }
-    if (r.success) {
+    if (r.ok) {
       const cur = syncProgress.value[target];
       if (!isSyncTerminal(cur)) {
         syncProgress.value[target] = r.summary
@@ -260,14 +389,14 @@ export const useDevicesStore = defineStore('devices', () => {
       }
       return { ok: true };
     }
-    return { ok: false, error: r.message || r.error || '启动同步失败' };
+    return { ok: false, error: r.error || '启动同步失败' };
   }
 
-  /** T1：取消同步（与 syncHistory 同口径 target） */
+  /** T1：取消同步（与 syncHistory 同口径 target；⑤b 换 device:syncCancel） */
   async function cancelSync(target: string): Promise<{ ok: boolean }> {
     try {
-      const r = await window.electronAPI.cancelSync(target);
-      return { ok: r.success };
+      const r = await window.electronAPI.deviceSyncCancel({ target });
+      return { ok: r.ok };
     } catch {
       return { ok: false };
     }
@@ -400,6 +529,14 @@ export const useDevicesStore = defineStore('devices', () => {
     stopMonitoring,
     syncMonitored,
     monitoredPhysical,
+    // ⑤b：设备操作与采集事件日志
+    connect,
+    pairAndConnect,
+    disconnect,
+    renameDevice,
+    events,
+    addEvent,
+    clearEvents,
     deviceLabelMap,
     labelFor,
     syncProgress,

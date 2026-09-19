@@ -2,8 +2,9 @@
  * ⑤a ruleService.ts 表驱动单测（任务书《开发任务书-设备设置组-切片⑤.md》§4.2 第 1 条）。
  *
  * 覆盖：
- *  - parseWecomUsers / serializeWecomUsers（array⇄JSON 唯一出处；损坏 JSON→null 不抛、
- *    空数组、null 三态；任务书点名用例）；
+ *  - parseWecomUsers / serializeWecomUsers（array⇄JSON 唯一出处；绝不抛；
+ *    收口 C-3：JSON 数组原语义，其余「string 非 JSON 数组」= 历史逗号串逗号切分兜底，
+ *    切分为空才 null；空数组、null 三态；任务书点名用例）；
  *  - listRules（视图解析 + device_serial null 原样回 + total）；
  *  - addRuleSafe（校验分支：wecom_users 非数组拒写；成功回 {ok,id}）；
  *  - updateRuleSafe / deleteRuleSafe（changed 语义：行存在=true / 不存在=false；
@@ -82,16 +83,23 @@ beforeEach(wire);
 
 /* ---------------- 转换纯函数 ---------------- */
 
-describe('parseWecomUsers（DB 存储态 → 视图态，损坏不抛）', () => {
+describe('parseWecomUsers（DB 存储态 → 视图态，绝不抛；C-3 逗号切分兜底）', () => {
+  // C-3（James 授权覆写 ⑤a 口径）：兜底面=所有「string 但非 JSON 数组」输入，
+  // 含 JSON.parse 成功但非数组者（注意裸手机号 "13800138000" 是合法 JSON number，
+  // 走「非数组」分支而非 catch）。脏数据边角按新语义如实改钉。
   const TABLE: Array<[unknown, string[] | null, string]> = [
     ['["alice","bob"]', ['alice', 'bob'], '合法 JSON 数组'],
     ['[]', [], '空数组（显式清空收件人）'],
     ['["x", 42, null]', ['x', '42', 'null'], '元素逐个 String()'],
-    ['null', null, '字符串 "null"（合法 JSON 非标量数组）→ null'],
-    ['{"a":1}', null, '合法 JSON 对象 → null'],
-    ['42', null, '合法 JSON 数字 → null'],
-    ['"just-a-string"', null, '合法 JSON 字符串标量 → null'],
-    ['not-json, legacy-comma', null, '历史逗号脏串（非法 JSON）→ null'],
+    ['null', ['null'], '"null"（合法 JSON 非标量数组）→ 按原文切分（C-3 改钉）'],
+    ['{"a":1}', ['{"a":1}'], '合法 JSON 对象 → 按原文切分（脏数据边角，C-3 如实改钉）'],
+    ['42', ['42'], '合法 JSON 数字标量 → ["42"]（C-3 改钉）'],
+    ['"just-a-string"', ['"just-a-string"'], '合法 JSON 字符串标量 → 按原文（含引号）切分（C-3 改钉）'],
+    ['not-json, legacy-comma', ['not-json', 'legacy-comma'], '历史逗号脏串（非法 JSON）→ 切分兜底（C-3 修复通道）'],
+    ['13800138000', ['13800138000'], '单用户裸手机号脏串（合法 JSON number 分支）→ 保住转发收件人'],
+    ['13800138000,13900139000', ['13800138000', '13900139000'], '多用户逗号脏串 → 两个收件人'],
+    [' 138 , 139 ', ['138', '139'], '逗号串带空白 → trim 后两个'],
+    ['138,,139', ['138', '139'], '连续逗号 → 滤空后两个'],
     ['', null, '空串 → null'],
     ['   ', null, '纯空白 → null'],
     [null, null, 'null → null'],
@@ -135,9 +143,9 @@ describe('listRules（rule:list 实现体）', () => {
     expect(res.total).toBe(6);
     expect(res.rows.map((r) => r.wecom_users)).toEqual([
       ['alice', 'bob'],
-      null, // 损坏脏串 → null 不抛
+      ['not-json', 'legacy-comma'], // 历史逗号脏串 → 切分兜底（C-3：编辑保存不再清空收件人）
       [],
-      null, // JSON 对象 → null
+      ['{"a":1}'], // JSON 对象脏数据 → 按原文切分（C-3 改钉）
       null,
       null, // 空串 → null
     ]);

@@ -35,13 +35,12 @@
         <el-menu-item index="court-calendar">
           <span>📅 开庭日历</span>
         </el-menu-item>
+        <!-- ⑤b（§5.2.4）：子菜单 6→3；rules/ai-config/call-audio-settings 收进
+             SettingsPage 分仓（F/G/B 裁决），录音设置经设置页仓进入 -->
         <el-sub-menu index="settings-group">
           <template #title><span>⚙️ 设置</span></template>
           <el-menu-item index="devices"><span>📱 设备管理</span></el-menu-item>
-          <el-menu-item index="rules"><span>📋 转发规则</span></el-menu-item>
-          <el-menu-item index="settings"><span>⚙️ 推送设置</span></el-menu-item>
-          <el-menu-item index="ai-config"><span>🤖 AI配置</span></el-menu-item>
-          <el-menu-item index="call-audio-settings"><span>🎙️ 录音设置</span></el-menu-item>
+          <el-menu-item index="settings"><span>⚙️ 设置</span></el-menu-item>
           <el-menu-item index="court-library"><span>🏛️ 法院库</span></el-menu-item>
         </el-sub-menu>
       </el-menu>
@@ -62,109 +61,11 @@
         />
       </div>
 
-      <!-- ===== 设备管理 ===== -->
+      <!-- ===== 设备管理（⑤b：整屏迁 DevicePage.vue——屏 8 topbar/DeviceListPanel/
+           iPhone 导入卡/事件日志卡；legacy 裸 serial 表按 A 裁决删除不迁。
+           同步对话框编排留本文件（L 裁决），DevicePage 只上抛 @sync/@cancel-sync） ===== -->
       <div v-show="activeTab === 'devices'">
-        <div class="page-header">
-          <h2>设备管理</h2>
-          <div>
-            <el-button size="small" @click="getDevices">刷新原始列表</el-button>
-            <el-button size="small" @click="showConnectDialog = true">添加设备</el-button>
-          </div>
-        </div>
-
-        <!-- T4：物理设备折叠视图（主视图，自动识别；监控仍手动，D6）
-             T1：同步入口随迁（面板 emit canonicalId，对话框编排留在本文件） -->
-        <DeviceListPanel @sync="startSyncDevice" @cancel-sync="cancelSyncDevice" />
-
-        <!-- 旧裸 transport 列表保留（D4：旧 IPC 数据共存一版，调试/过渡期用） -->
-        <el-table :data="deviceList" stripe size="small" style="width: 100%">
-          <el-table-column prop="serial" label="设备序列号" min-width="200"></el-table-column>
-          <el-table-column prop="state" label="连接状态" width="100">
-            <template #default="{ row }">
-              <el-tag size="small" :type="row.state === 'device' ? 'success' : 'danger'">{{ row.state }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="显示名称" width="150">
-            <template #default="{ row }">
-              <!-- 此列语义是"备注/别名"：T9b 单一出处 = deviceNames 字典（主进程 resolveAllDeviceLabels
-                   统一解析：display_name → 型号 → 旧 device_names 别名链），字典无值（无任何备注口径）
-                   即显示 '-'，不再回显裸 serial -->
-              <span>{{ deviceNames[row.serial] || '-' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="监控" width="80" align="center">
-            <template #default="{ row }">
-              <el-switch :model-value="monitoredDevices.has(row.serial)" @change="toggleMonitoring(row.serial)" size="small" />
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="380" align="center">
-            <template #default="{ row }">
-              <el-button size="small" @click="getPhoneNumber(row.serial)">手机号</el-button>
-              <el-button size="small" @click="editDeviceName(row.serial)">命名</el-button>
-              <el-button size="small" type="success" :loading="physicalDevices.syncingDevices.has(row.serial)" @click="startSyncDevice(row.serial)">同步历史</el-button>
-              <el-button size="small" type="danger" @click="disconnectDev(row.serial)">断开</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-
-        <div v-if="phoneNumber" style="margin-top: 12px;">
-          <el-alert :title="`设备手机号: ${phoneNumber}`" type="success" :closable="true" @close="phoneNumber = ''" />
-        </div>
-
-        <!-- iPhone 备份导入 -->
-        <div style="margin-top: 20px;">
-          <div class="page-header">
-            <h3>📱 iPhone 备份导入</h3>
-            <el-button type="primary" size="small" @click="openIosWizard">添加 iPhone 备份</el-button>
-          </div>
-          <el-table v-if="iosDevices.length > 0" :data="iosDevices" stripe size="small" style="width: 100%">
-            <el-table-column label="设备" width="180">
-              <template #default="{ row }">
-                <span v-if="!renamingIosUdid || renamingIosUdid !== row.udid">{{ deviceNames[row.udid] || row.device_name || row.udid.slice(0, 12) + '…' }}</span>
-                <el-input v-else v-model="renamingIosName" size="small" @keyup.enter="saveIosRename(row)" @blur="saveIosRename(row)" />
-              </template>
-            </el-table-column>
-            <el-table-column label="iOS 版本" width="90">
-              <template #default="{ row }">{{ row.ios_version || '-' }}</template>
-            </el-table-column>
-            <el-table-column label="上次导入" width="160">
-              <template #default="{ row }">{{ formatTime(row.last_import_at) }}</template>
-            </el-table-column>
-            <el-table-column label="短信 / 通话" width="110">
-              <template #default="{ row }">{{ row.last_sms_count ?? '-' }} / {{ row.last_call_count ?? '-' }}</template>
-            </el-table-column>
-            <el-table-column label="操作" min-width="280" align="center">
-              <template #default="{ row }">
-                <el-button size="small" type="primary" :loading="iosImportingUdid === row.udid" @click="openIosWizardForDevice(row)">导入备份</el-button>
-                <el-button size="small" v-if="renamingIosUdid !== row.udid" @click="startIosRename(row)">改名</el-button>
-                <el-button size="small" type="danger" @click="removeIosDevice(row)">移除</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-          <div v-else style="color:#909399;font-size:13px;padding:8px 0;">
-            尚未添加 iPhone 备份。iPhone 不支持实时监听，请在电脑上用 Finder/iTunes 完成备份后，在这里导入。
-          </div>
-        </div>
-
-        <!-- 事件日志 -->
-        <div style="margin-top: 20px;">
-          <div class="page-header">
-            <h3>实时事件</h3>
-            <el-button size="small" @click="events = []" v-if="events.length">清空</el-button>
-          </div>
-          <el-table :data="events" stripe size="small" max-height="250" style="width: 100%">
-            <el-table-column prop="time" label="时间" width="170" />
-            <el-table-column prop="type" label="类型" width="110">
-              <template #default="{ row }">
-                <el-tag size="small" :type="eventTagType(row.type)">{{ row.type }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="设备" width="160">
-              <template #default="{ row }">{{ physicalDevices.labelFor(row.serial) }}</template>
-            </el-table-column>
-            <el-table-column prop="data" label="数据" show-overflow-tooltip />
-          </el-table>
-        </div>
+        <DevicePage @sync="startSyncDevice" @cancel-sync="cancelSyncDevice" />
       </div>
 
       <!-- ===== 通话记录（④b：整屏迁 CallsPage.vue；v-show 包装留属主 App——②b P0 教训。
@@ -194,16 +95,13 @@
         <CasesPage />
       </div>
 
-      <!-- ===== 通话录音（ADB 采集 + 云端转写 + 人工归案）===== -->
-      <!-- ===== 录音设置 ===== -->
-      <div v-show="activeTab === 'call-audio-settings'">
-        <CallRecordingSettings />
-      </div>
-
+      <!-- ===== 法院库（C 裁决：保持独立子菜单，不进 SettingsPage） ===== -->
       <div v-show="activeTab === 'court-library'">
         <CourtLibrary />
       </div>
 
+      <!-- ===== 通话录音（ADB 采集 + 云端转写 + 人工归案）；录音设置已并入
+           SettingsPage「通话录音采集」仓（B 裁决，call-audio-settings tab 删） ===== -->
       <div v-show="activeTab === 'call-recordings'">
         <CallRecordingsPage />
       </div>
@@ -296,308 +194,18 @@
         </div>
       </div>
 
-      <!-- ===== 转发规则 ===== -->
-      <div v-show="activeTab === 'rules'">
-        <div class="page-header">
-          <h2>短信转发规则</h2>
-          <el-button type="primary" size="small" @click="openAddRule">添加规则</el-button>
-        </div>
-        <el-table :data="rules" stripe size="small" style="width: 100%" v-if="rules.length > 0">
-          <el-table-column label="设备" width="160">
-            <!-- 存储键不动：NULL（全部设备语义）此前渲染为空，保持一致不过 labelFor -->
-            <template #default="{ row }">{{ row.device_serial ? physicalDevices.labelFor(row.device_serial) : '' }}</template>
-          </el-table-column>
-          <el-table-column prop="sender_number" label="发件人" width="140" />
-          <el-table-column prop="wecom_name" label="应用名称" width="120" />
-          <el-table-column prop="wecom_agentid" label="AgentID" width="100" />
-          <el-table-column prop="wecom_users" label="接收人" width="120" />
-          <el-table-column label="操作" width="180" align="center">
-            <template #default="{ row }">
-              <el-button size="small" @click="editRule(row)">编辑</el-button>
-              <el-button size="small" type="danger" @click="removeRule(row.id)">删除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-        <el-empty v-else description="暂无转发规则" />
-      </div>
-
-      <!-- ===== 设置 ===== -->
+      <!-- ===== 设置（⑤b：原型屏 9「按域分仓」整屏迁 SettingsPage.vue——
+           通知与推送/短信转发规则/AI 模型与识别/通话录音采集/文书下载与存储
+           五仓 v-show 常驻 + 每仓独立保存；rules/ai-config/call-audio-settings
+           三个旧 tab 随迁删除） ===== -->
       <div v-show="activeTab === 'settings'">
-        <div class="page-header">
-          <h2>推送设置</h2>
-        </div>
-
-        <el-form label-width="140px" style="max-width: 600px;" size="small">
-          <!-- Local notification toggle -->
-          <el-form-item label="本地桌面通知">
-            <div style="display:flex;align-items:center;gap:8px;">
-              <el-switch v-model="pushForm.local_notification_enabled" active-value="true" inactive-value="false" />
-              <span style="font-size:12px;color:#909399;">收到新的通话/短信时弹出 Windows 通知</span>
-            </div>
-          </el-form-item>
-          <el-form-item>
-            <el-button size="small" @click="testLocalNotify">测试本地通知</el-button>
-          </el-form-item>
-
-          <el-divider />
-
-          <el-form-item label="远程推送方式">
-            <el-select v-model="pushForm.notification_type">
-              <el-option label="企业微信 (WeCom)" value="WeCom" />
-              <el-option label="Telegram Bot" value="Telegram" />
-            </el-select>
-          </el-form-item>
-
-          <!-- WeCom -->
-          <template v-if="pushForm.notification_type !== 'Telegram'">
-            <el-form-item label="Webhook URL">
-              <el-input v-model="pushForm.wecom_webhook" placeholder="https://qyapi.weixin.qq.com/..." />
-            </el-form-item>
-            <el-form-item>
-              <el-button size="small" @click="testWecom">测试 WeCom 推送</el-button>
-            </el-form-item>
-          </template>
-
-          <!-- Telegram -->
-          <template v-else>
-            <el-form-item label="Bot Token">
-              <el-input v-model="pushForm.tg_bot_token" placeholder="123456:ABC-DEF..." />
-            </el-form-item>
-            <el-form-item label="Chat ID">
-              <el-input v-model="pushForm.tg_chat_id" placeholder="12345678" />
-            </el-form-item>
-            <el-form-item>
-              <el-button size="small" @click="testTelegram">测试 Telegram 推送</el-button>
-            </el-form-item>
-          </template>
-
-          <el-divider />
-
-          <div class="page-header">
-            <h2>法院文书 PDF 设置</h2>
-          </div>
-
-          <el-form-item label="启用法院文书下载">
-            <el-switch v-model="courtForm.court_enabled" active-value="true" inactive-value="false" />
-          </el-form-item>
-          <el-form-item label="下载目录">
-            <div style="display:flex;gap:8px;width:100%;">
-              <el-input v-model="courtForm.court_download_dir" placeholder="默认为应用数据目录/court_downloads" style="flex:1;" />
-              <el-button size="small" @click="browseCourtDownloadDir">选择目录</el-button>
-            </div>
-          </el-form-item>
-          <el-form-item label="测试下载">
-            <div style="display:flex;flex-direction:column;gap:8px;width:100%;">
-              <el-input v-model="testCourtUrl" placeholder="输入法院 URL 测试下载" />
-              <el-button size="small" type="primary" @click="testCourtDownload" :loading="courtTesting">测试下载</el-button>
-            </div>
-          </el-form-item>
-          <el-form-item label="修复历史文件">
-            <div style="display:flex;flex-direction:column;gap:8px;width:100%;">
-              <div style="font-size:12px;color:#909399;line-height:1.5;">
-                从 12368 短信重新下载数据库中“文件丢失”的法院文书到当前下载目录。
-                <br>适用于：修改过下载目录、文件被移动到其他位置等场景。
-              </div>
-              <el-button size="small" type="warning" @click="repairMissingCourtDocs" :loading="courtRepairing">
-                重新下载丢失的法院文书
-              </el-button>
-              <div v-if="courtRepairResult" class="court-repair-result">
-                <div>扫描: <b>{{ courtRepairResult.count }}</b>　成功: <b style="color:#67c23a">{{ courtRepairResult.downloaded }}</b>　失败: <b style="color:#f56c6c">{{ courtRepairResult.failed }}</b></div>
-                <div v-if="courtRepairResult.verifyResult">路径已修复: <b>{{ courtRepairResult.verifyResult.repaired }}</b>　仍缺失: <b style="color:#e6a23c">{{ courtRepairResult.verifyResult.missing }}</b></div>
-                <el-button v-if="courtRepairResult.results && courtRepairResult.results.length" size="mini" type="text" @click="showRepairDetail = !showRepairDetail">
-                  {{ showRepairDetail ? '收起' : '查看' }}详情
-                </el-button>
-                <div v-if="showRepairDetail" class="court-repair-detail">
-                  <div v-for="(r, idx) in courtRepairResult.results" :key="idx" class="court-repair-row">
-                    <el-tag size="mini" :type="r.status === 'ok' ? 'success' : (r.status === 'no-files' ? 'warning' : 'danger')">
-                      {{ r.status }}
-                    </el-tag>
-                    <span class="court-repair-name">{{ r.document_name }}</span>
-                    <span v-if="r.reason" class="court-repair-reason">{{ r.reason }}</span>
-                    <span v-if="r.error" class="court-repair-reason">{{ r.error }}</span>
-                    <span v-if="r.files && r.files.length" class="court-repair-files">→ {{ r.files.length }}个文件</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </el-form-item>
-
-          <el-divider />
-
-          <el-form-item>
-            <el-button type="primary" @click="saveAllSettings">保存设置</el-button>
-          </el-form-item>
-        </el-form>
-      </div>
-
-      <!-- ===== AI配置 ===== -->
-      <div v-show="activeTab === 'ai-config'">
-        <div class="page-header">
-          <h2>AI 配置</h2>
-        </div>
-        <el-form label-width="120px" style="max-width: 600px;" size="small">
-          <el-form-item label="接口地址">
-            <el-input v-model="aiConfigForm.api_url" placeholder="https://ark.cn-beijing.volces.com/api/v3/chat/completions" />
-          </el-form-item>
-          <el-form-item label="API Key">
-            <el-input v-model="aiConfigForm.api_key" type="password" show-password placeholder="火山引擎 API Key" />
-          </el-form-item>
-          <el-form-item label="模型名称">
-            <el-input v-model="aiConfigForm.model" placeholder="doubao-vision-pro-32k" />
-          </el-form-item>
-          <el-form-item label="智能表格 webhook">
-            <el-input v-model="pushForm.wecom_smartsheet_webhook" placeholder="企微智能表格 webhook（开庭记录推送用，仅本机保存）" />
-          </el-form-item>
-          <el-form-item label="提示词说明">
-            <span style="font-size:12px;color:#909399;">
-              AI 将自动解析传票 PDF 图片，提取：法院名称、案号、开庭时间、开庭地点。<br/>
-              使用火山引擎豆包视觉模型，需先在火山引擎控制台开通模型服务并获取 API Key。
-            </span>
-          </el-form-item>
-          <el-form-item>
-            <el-button type="primary" @click="saveAiConfig">保存 AI 配置</el-button>
-          </el-form-item>
-        </el-form>
+        <SettingsPage />
       </div>
 
     </el-main>
 
-    <!-- 连接设备对话框 -->
-    <el-dialog v-model="showConnectDialog" title="添加设备" width="450px">
-      <el-form label-width="100px" size="small">
-        <el-divider content-position="left">直接连接</el-divider>
-        <el-form-item label="IP 地址">
-          <el-input v-model="connectForm.ip" placeholder="192.168.1.xxx" />
-        </el-form-item>
-        <el-form-item label="连接端口">
-          <el-input v-model="connectForm.port" placeholder="5555" />
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" @click="connectDev" :loading="connecting">连接</el-button>
-        </el-form-item>
-
-        <el-divider content-position="left">无线配对</el-divider>
-        <el-form-item label="配对端口">
-          <el-input v-model="connectForm.pairPort" placeholder="xxxxx" />
-        </el-form-item>
-        <el-form-item label="配对码">
-          <el-input v-model="connectForm.pairCode" placeholder="xxxxxx" />
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" @click="pairAndConnect" :loading="connecting">配对并连接</el-button>
-        </el-form-item>
-      </el-form>
-    </el-dialog>
-
-    <!-- iPhone 备份导入向导 -->
-    <el-dialog v-model="showIosWizard" title="导入 iPhone 备份" width="640px" :close-on-click-modal="false">
-      <el-steps :active="iosStep" finish-status="success" simple style="margin-bottom:18px;">
-        <el-step title="定位备份" />
-        <el-step title="确认范围" />
-        <el-step title="导入进度" />
-      </el-steps>
-
-      <div v-if="iosStep === 0">
-        <el-form label-width="110px">
-          <el-form-item label="备份位置">
-            <el-select v-model="iosBackupDir" filterable placeholder="从扫描结果选择，或手动选择文件夹" style="width:100%;">
-              <el-option v-for="opt in iosBackupOptions" :key="opt.dir" :label="opt.label" :value="opt.dir" />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="扫描">
-            <el-button size="small" :loading="iosScanning" @click="loadIosBackupOptions">重新扫描默认目录</el-button>
-            <el-button size="small" @click="selectIosBackupDir">手动选择文件夹…</el-button>
-          </el-form-item>
-          <el-form-item v-if="!iosBackupOptions.length && !iosBackupDir" label="找不到备份？">
-            <div style="color:#909399;font-size:12px;line-height:1.8;">
-              1) 先用 <b>Finder（macOS）/ iTunes 或 Windows 资源管理器</b> 对 iPhone 做一次备份（建议加密备份）；<br />
-              2) 备份默认在 <b>%LOCALAPPDATA%\Apple\MobileSync\Backup</b>，每个 40 位十六进制文件夹是一台设备的备份；<br />
-              3) 点“手动选择文件夹”选中那个 40 位设备码文件夹（里面有 Manifest.plist）。
-            </div>
-          </el-form-item>
-          <el-form-item label="备份密码">
-            <el-input v-model="iosPassword" type="password" show-password placeholder="加密备份时设置的密码" style="width:260px;" />
-            <el-checkbox v-model="iosRememberPw" style="margin-left:12px;">记住密码</el-checkbox>
-          </el-form-item>
-        </el-form>
-        <el-alert v-if="iosVerifyError" :title="iosVerifyError" type="error" :closable="false" style="margin-bottom:8px;" />
-        <el-alert v-if="iosVerifyInfo" :title="iosVerifyInfo" type="success" :closable="false" style="margin-bottom:8px;" />
-      </div>
-
-      <div v-if="iosStep === 1">
-        <el-descriptions :column="1" size="small" border style="margin-bottom:16px;">
-          <el-descriptions-item label="备份目录">{{ iosBackupDir }}</el-descriptions-item>
-          <el-descriptions-item v-if="iosVerifyInfo" label="数据预览">{{ iosVerifyInfo }}</el-descriptions-item>
-        </el-descriptions>
-        <el-checkbox v-model="iosOpts.importSms">导入短信 / iMessage（含 MMS 附件）</el-checkbox>
-        <div style="height:8px;" />
-        <el-checkbox v-model="iosOpts.importCalls">导入通话记录</el-checkbox>
-        <div style="height:8px;" />
-        <el-checkbox v-model="iosOpts.processCourtLinks">处理短信中的法院文书链接（下载 PDF、识别案号、开庭提醒）</el-checkbox>
-        <div style="color:#909399;font-size:12px;margin-top:14px;line-height:1.7;">
-          重复数据会自动跳过（按 GUID + 设备去重），可随吋对同一备份重复导入实现增量补导。
-        </div>
-      </div>
-
-      <div v-if="iosStep === 2">
-        <div v-if="!iosReport">
-          <el-progress :percentage="iosProgressPct" />
-          <div style="color:#909399;font-size:13px;margin-top:10px;">{{ iosProgressText }}</div>
-          <el-button type="danger" size="small" style="margin-top:14px;" @click="cancelIosImport">取消导入</el-button>
-        </div>
-        <div v-else>
-          <el-descriptions :column="1" size="small" border>
-            <el-descriptions-item label="新导入通话">{{ iosReport.calls.inserted }} 条（跳过重复 {{ iosReport.calls.skipped }}）</el-descriptions-item>
-            <el-descriptions-item label="新导入短信">{{ iosReport.sms.inserted }} 条（跳过重复 {{ iosReport.sms.skipped }}）</el-descriptions-item>
-            <el-descriptions-item label="新导入 MMS">{{ iosReport.mms.inserted }} 条（附件 {{ iosReport.mms.attachments }} 个）</el-descriptions-item>
-            <el-descriptions-item v-if="iosReport.cancelled" label="状态">已取消（部分数据已导入）</el-descriptions-item>
-            <el-descriptions-item v-if="iosReport.errors && iosReport.errors.length" label="问题">
-              <div v-for="(e, i) in iosReport.errors" :key="i" style="color:#f56c6c;">{{ e }}</div>
-            </el-descriptions-item>
-          </el-descriptions>
-        </div>
-      </div>
-
-      <template #footer>
-        <el-button v-if="iosStep === 1" @click="iosStep = 0">上一步</el-button>
-        <el-button v-if="iosStep === 0" type="primary" :disabled="!iosBackupDir || !iosPassword" :loading="iosVerifying" @click="verifyIosBackup">验证并继续</el-button>
-        <el-button v-if="iosStep === 1" type="primary" @click="startIosImport">开始导入</el-button>
-        <el-button v-if="iosStep === 2 && iosReport" type="primary" @click="closeIosWizard">完成</el-button>
-      </template>
-    </el-dialog>
-
-    <!-- 添加/编辑转发规则对话框 -->
-    <el-dialog v-model="showRuleDialog" :title="editingRuleId ? '编辑转发规则' : '添加转发规则'" width="500px" @close="editingRuleId = null; resetRuleForm()">
-      <el-form label-width="100px" size="small" @submit.prevent>
-        <el-form-item label="设备序列号">
-          <el-select v-model="ruleForm.device_serial" placeholder="选择设备" style="width: 100%">
-            <el-option v-for="d in deviceList" :key="d.serial" :label="physicalDevices.labelFor(d.serial)" :value="d.serial" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="发件人号码">
-          <el-input v-model="ruleForm.sender_number" placeholder="留空匹配所有号码" />
-        </el-form-item>
-        <el-form-item label="AgentID">
-          <el-input v-model="ruleForm.wecom_agentid" />
-        </el-form-item>
-        <el-form-item label="Secret">
-          <el-input v-model="ruleForm.wecom_secret" />
-        </el-form-item>
-        <el-form-item label="应用名称">
-          <el-input v-model="ruleForm.wecom_name" />
-        </el-form-item>
-        <el-form-item label="CorpID">
-          <el-input v-model="ruleForm.wecom_corpid" />
-        </el-form-item>
-        <el-form-item label="接收人">
-          <el-input v-model="ruleForm.wecom_users" placeholder="用户ID,多个逗号分隔" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="showRuleDialog = false">取消</el-button>
-        <el-button type="primary" @click="submitRule">{{ editingRuleId ? '保存' : '确定' }}</el-button>
-      </template>
-    </el-dialog>
+    <!-- ⑤b：连接设备 / iPhone 导入向导 / 转发规则三个对话框随页面迁往
+         DevicePage.vue 与 SettingsPage.vue（组件本地弹层态），此处不留第二份 -->
 
     <!-- 历史同步进度对话框 -->
     <el-dialog v-model="showSyncDialog" :title="`同步历史记录 - ${physicalDevices.labelFor(currentSyncTarget)}`" width="480px" :close-on-click-modal="false">
@@ -697,11 +305,14 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import DeviceListPanel from './components/DeviceListPanel.vue'
+// ⑤b：ElMessageBox 随改名 prompt / iOS 移除确认 / 修复确认迁往各属主组件
+import { ElMessage } from 'element-plus'
 import CasesPage from './components/CasesPage.vue'
 import CallRecordingsPage from './components/CallRecordingsPage.vue'
-import CallRecordingSettings from './components/CallRecordingSettings.vue'
+// ⑤b：设备管理整屏迁 DevicePage.vue、设置五仓迁 SettingsPage.vue（含 CallRecordingSettings
+// 嵌入与 DeviceListPanel 子挂载），App 不再直接引这两者
+import DevicePage from './components/DevicePage.vue'
+import SettingsPage from './components/SettingsPage.vue'
 import CourtLibrary from './components/CourtLibrary.vue'
 import DocumentsPage from './components/DocumentsPage.vue'
 import WorkbenchPage from './components/WorkbenchPage.vue'
@@ -715,14 +326,18 @@ import { useDocumentsStore } from './stores/documents'
 import { useHearingsStore } from './stores/hearings'
 import { useWorkbenchStore } from './stores/workbench'
 import { useSettingsFormsStore } from './stores/settingsForms'
+// ⑤b：iOS 导入状态机归 iosImport store；App 根保留 onIosImportProgress 唯一订阅
+// （导入跨页面存续，退订在 onBeforeUnmount），回调只转发 store.handleProgress
+import { useIosImportStore } from './stores/iosImport'
+import { pushNowOutcome } from './rendererUtil/hearingPushDisplay'
 // ④b：通信三 store——App 只在同步/修复等用户动作后调 refresh（页面挂载期
 // 的事件刷新在各自 store attach 内），不再持有任何通信域取数函数
 import { useCallsStore } from './stores/calls'
 import { useSmsStore } from './stores/sms'
 import { useMmsStore } from './stores/mms'
 import { cstDateKey } from './components/workbenchDisplay'
-// T15c：格式化单一出处在 rendererUtil；④b 通信模板搬走后 App 仅剩 iOS 表时间列
-import { formatLocaleDateTime } from './rendererUtil/format'
+// ⑤b：iOS 表时间列随导入卡迁 DevicePage（formatLocaleDateTime 唯一出处在
+// rendererUtil/format，那边 import），App 内已无消费者，import 收掉
 
 // --- State ---
 const activeTab = ref('dashboard')
@@ -739,20 +354,11 @@ const workbenchStore = useWorkbenchStore()
 const callsStore = useCallsStore()
 const smsStore = useSmsStore()
 const mmsStore = useMmsStore()
-const devices = ref({})
-const deviceNames = ref({})
-const phoneNumber = ref('')
-const monitoredDevices = reactive(new Set())
-const events = ref([])
-// ④b：通信域 state（calls/smsGroups/mms 分页、搜索、pin、会话、本案文书与彩信附件
-// 对话框共 21 项）整体删除——读面与 UI 态归 stores/{calls,sms,mms} + 三屏组件。
-const rules = ref([])
-
-const testCourtUrl = ref('')
-const courtTesting = ref(false)
-const courtRepairing = ref(false)
-const courtRepairResult = ref(null)
-const showRepairDetail = ref(false)
+// ⑤b：设备裸表 state（devices/deviceNames/phoneNumber/monitoredDevices）、事件流
+// events、转发规则 rules、设置页法院修复态（testCourtUrl/courtTesting/courtRepairing/
+// courtRepairResult/showRepairDetail）整体删除——分别归 stores/devices（events/addEvent）、
+// stores/forwardRules、stores/iosImport、SettingsPage 组件本地态与 store。
+const iosImport = useIosImportStore()
 
 // Court hearing (开庭日历) state —— 行数据本体在 stores/hearings（②b 单读面），这里只留 UI 态
 const calendarDate = ref(new Date())
@@ -804,210 +410,12 @@ const syncOverallPercentage = computed(() => {
   return Math.min(Math.round(pct * 100), 99);
 })
 
-const showConnectDialog = ref(false)
-
-// ===== iPhone 备份导入状态 =====
-const showIosWizard = ref(false)
-const iosStep = ref(0)
-const iosScanning = ref(false)
-const iosVerifying = ref(false)
-const iosBackupOptions = ref([])
-const iosBackupDir = ref('')
-const iosUdid = ref('')
-const iosPassword = ref('')
-const iosRememberPw = ref(false)
-const iosVerifyInfo = ref('')
-const iosVerifyError = ref('')
-const iosOpts = reactive({ importSms: true, importCalls: true, processCourtLinks: true })
-const iosImportingUdid = ref('')
-const iosProgressPct = ref(0)
-const iosProgressText = ref('')
-const iosReport = ref(null)
-const iosDevices = ref([])
-const renamingIosUdid = ref('')
-const renamingIosName = ref('')
-
-function resetIosWizard() {
-  iosStep.value = 0
-  iosBackupDir.value = ''
-  iosUdid.value = ''
-  iosPassword.value = ''
-  iosRememberPw.value = false
-  iosVerifyInfo.value = ''
-  iosVerifyError.value = ''
-  iosReport.value = null
-  iosProgressPct.value = 0
-  iosProgressText.value = ''
-  iosOpts.importSms = true
-  iosOpts.importCalls = true
-  iosOpts.processCourtLinks = true
-}
-
-async function openIosWizard() {
-  resetIosWizard()
-  showIosWizard.value = true
-  await loadIosBackupOptions()
-}
-
-async function openIosWizardForDevice(row) {
-  resetIosWizard()
-  showIosWizard.value = true
-  iosBackupDir.value = row.backup_dir || ''
-  iosUdid.value = row.udid
-  const stored = await window.electronAPI.iosGetStoredPassword(row.udid).catch(() => '')
-  if (stored) {
-    iosPassword.value = stored
-    iosVerifyInfo.value = '已找到记住的密码，点“验证并继续”即可。'
-  }
-  if (!row.backup_dir) await loadIosBackupOptions()
-}
-
-async function loadIosBackupOptions() {
-  iosScanning.value = true
-  try {
-    const roots = await window.electronAPI.iosListBackupRoots()
-    const opts = []
-    for (const r of roots || []) {
-      if (!r.exists) continue
-      for (const d of r.devices || []) {
-        opts.push({ dir: d.path, label: `${d.udid.slice(0, 8)}…（${d.path}）` })
-      }
-    }
-    iosBackupOptions.value = opts
-  } finally {
-    iosScanning.value = false
-  }
-}
-
-async function selectIosBackupDir() {
-  const dir = await window.electronAPI.iosSelectBackupDir()
-  if (!dir) return
-  const udid = dir.split(/[\\/]/).pop() || ''
-  iosBackupDir.value = dir
-  iosUdid.value = udid
-}
-
-async function verifyIosBackup() {
-  iosVerifying.value = true
-  iosVerifyError.value = ''
-  iosVerifyInfo.value = ''
-  try {
-    const r = await window.electronAPI.iosVerifyBackup(iosBackupDir.value, iosPassword.value)
-    if (r.ok) {
-      if (!iosUdid.value) iosUdid.value = iosBackupDir.value.split(/[\\/]/).pop() || ''
-      const ver = r.iosVersion ? `，iOS ${r.iosVersion}` : ''
-      iosVerifyInfo.value = `验证成功：短信 ${r.smsCount} 条、通话 ${r.callCount} 条${ver}`
-      iosStep.value = 1
-    } else {
-      iosVerifyError.value = r.error || '验证失败'
-    }
-  } catch (e) {
-    iosVerifyError.value = String(e.message || e)
-  } finally {
-    iosVerifying.value = false
-  }
-}
-
-async function startIosImport() {
-  iosStep.value = 2
-  iosReport.value = null
-  iosProgressPct.value = 0
-  iosProgressText.value = '准备中…'
-  iosImportingUdid.value = iosUdid.value
-  try {
-    const res = await window.electronAPI.iosImport({
-      backupDir: iosBackupDir.value,
-      udid: iosUdid.value,
-      password: iosPassword.value,
-      options: { ...iosOpts },
-      rememberPassword: iosRememberPw.value,
-    })
-    if (res.success) {
-      iosReport.value = res.report
-      iosProgressPct.value = 100
-      iosProgressText.value = '导入完成'
-      loadIosDevices()
-      // iPhone 备份导入会走法院文书后处理管线（可能新增文书/开庭/派生待办）→ 整体刷新工作台一次
-      void workbenchStore.refreshAll(nowEpochMs.value)
-    } else {
-      iosReport.value = { errors: [res.error || '导入失败'], calls: { inserted: 0, skipped: 0 }, sms: { inserted: 0, skipped: 0 }, mms: { inserted: 0, skipped: 0, attachments: 0 } }
-      iosProgressText.value = '导入失败'
-    }
-  } catch (e) {
-    iosReport.value = { errors: [String(e.message || e)], calls: { inserted: 0, skipped: 0 }, sms: { inserted: 0, skipped: 0 }, mms: { inserted: 0, skipped: 0, attachments: 0 } }
-    iosProgressText.value = '导入失败'
-  } finally {
-    iosImportingUdid.value = ''
-  }
-}
-
-function cancelIosImport() {
-  if (iosUdid.value) window.electronAPI.iosCancelImport(iosUdid.value)
-}
-
-function onIosImportProgress(p) {
-  if (p.udid !== iosUdid.value) return
-  const total = p.total || 1
-  const done = p.done || 0
-  iosProgressPct.value = Math.min(99, Math.round((done / total) * 100))
-  const names = { sms: '正在导入短信', mms: '正在处理 MMS 附件', calls: '正在导入通话记录', court: '正在处理法院文书链接' }
-  iosProgressText.value = `${names[p.phase] || p.phase} ${done}/${total}`
-}
-
-function closeIosWizard() {
-  showIosWizard.value = false
-  iosReport.value = null
-}
-
-async function loadIosDevices() {
-  iosDevices.value = (await window.electronAPI.iosGetDevices().catch(() => [])) || []
-}
-
-function startIosRename(row) {
-  renamingIosUdid.value = row.udid
-  renamingIosName.value = deviceNames.value[row.udid] || row.device_name || ''
-}
-
-async function saveIosRename(row) {
-  if (renamingIosUdid.value !== row.udid) return
-  renamingIosUdid.value = ''
-  const name = (renamingIosName.value || '').trim()
-  if (!name || name === row.device_name) return
-  await window.electronAPI.setDeviceName(row.udid, name)
-  deviceNames.value[row.udid] = name
-  loadIosDevices()
-}
-
-async function removeIosDevice(row) {
-  try {
-    await ElMessageBox.confirm(
-      `确定移除 iPhone 设备 ${deviceNames.value[row.udid] || row.device_name || row.udid.slice(0, 12) + '…'}？已导入的通话/短信数据不会被删除。`,
-      '移除设备', { type: 'warning' })
-  } catch { return }
-  await window.electronAPI.iosRemoveDevice(row.udid)
-  loadIosDevices()
-}
-const showRuleDialog = ref(false)
-const editingRuleId = ref(null)
-const connecting = ref(false)
-
-const connectForm = reactive({ ip: '', port: '5555', pairPort: '', pairCode: '' })
-const ruleForm = reactive({ device_serial: '', sender_number: '', wecom_agentid: '', wecom_secret: '', wecom_name: '', wecom_corpid: '', wecom_users: '' })
-// T11d：设置区表单按域拆分进 settingsForms store（pushForm 6 键 / courtForm 2 键 /
-// aiConfigForm 3 键，各域 save 只提交本域字段；DeepSeek→Volcano 读侧归一在 store.init）。
-// 这里只留稳定引用别名，供模板 v-model 绑定（对象本身是 store 状态，写回 store）。
+// ⑤b：连接对话框态（showConnectDialog/connecting/connectForm）、iPhone 导入向导
+// 全部状态与 13 个函数（resetIosWizard…removeIosDevice）、规则对话框态与 ruleForm、
+// deviceList computed（legacy 裸表源）整体删除——归 DevicePage.vue（对话框本地态）
+// + stores/iosImport + stores/forwardRules；设置表单模板已随 SettingsPage 迁出，
+// pushForm/courtForm/aiConfigForm 三个别名无消费者，仅留 store 稳定引用。
 const settingsForms = useSettingsFormsStore()
-const pushForm = settingsForms.pushForm
-const courtForm = settingsForms.courtForm
-const aiConfigForm = settingsForms.aiConfigForm
-
-// --- Computed ---
-const deviceList = computed(() => {
-  return Object.keys(devices.value).map(serial => ({
-    serial,
-    state: devices.value[serial]
-  }))
-})
 
 // ---- 仪表盘时钟：NTP 同步 + 写死东八区 ----
 const nowEpochMs = ref(Date.now())
@@ -1041,7 +449,8 @@ const initClock = () => {
 }
 
 // Auto-expand sub-menu when activeTab is a child of one (④b：通信组子菜单同机制)
-const SETTINGS_CHILDREN = ['devices', 'rules', 'settings', 'ai-config', 'call-audio-settings', 'court-library']
+// ⑤b（§5.2.4）：设置子菜单 6→3，rules/ai-config/call-audio-settings 随迁 SettingsPage 分仓
+const SETTINGS_CHILDREN = ['devices', 'settings', 'court-library']
 const COMM_CHILDREN = ['calls', 'sms', 'mms', 'call-recordings']
 const settingsOpen = computed(() => {
   if (SETTINGS_CHILDREN.includes(activeTab.value)) return ['settings-group']
@@ -1099,203 +508,25 @@ const onWbNavigate = (nav) => {
   // ③b：nav.tab === 'court-docs' 的装载分支删除——切 tab 即可见，DocumentsPage 自刷
 }
 
-// T15c 收编：口径在 rendererUtil/format（通信模板搬走后仅剩 iOS 表行 :135 消费）
-const formatTime = formatLocaleDateTime
+// ⑤b：formatTime 别名（iOS 表消费）、eventTagType/addEvent（事件流）、设备管理函数群
+// （getDevices/getPhoneNumber/toggleMonitoring/editDeviceName/disconnectDev/connectDev/
+// pairAndConnect）、规则 CRUD 群（loadRules/addNewRule/openAddRule/editRule/saveRule/
+// submitRule/resetRuleForm/removeRule）整体删除——事件账本与 tag 口径归 stores/devices
+// （addEvent/eventTagType），设备动作归其 connect/pairAndConnect/disconnect/renameDevice
+// （新契约通道），规则归 stores/forwardRules + SettingsPage。
 
-const eventTagType = (type) => {
-  if (type.includes('短信') || type.includes('SMS')) return 'success'
-  if (type.includes('通话') || type.includes('Call')) return 'warning'
-  if (type.includes('错误')) return 'danger'
-  return 'info'
-}
-
-const addEvent = (type, serial, data) => {
-  events.value.unshift({
-    time: new Date().toLocaleString(),
-    type, serial,
-    data: typeof data === 'string' ? data : JSON.stringify(data)
-  })
-  if (events.value.length > 100) events.value.length = 100
-}
-
-// ④b：通信三事件的 App 侧 UI 副作用（首页事件流展示），经 eventHooks 注入页面 store；
-// 载荷文本口径逐字保持迁移前 listenIpc 回调。
+// ④b：通信三事件的 App 侧 UI 副作用（事件流展示），经 eventHooks 注入页面 store；
+// 载荷文本口径逐字保持迁移前 listenIpc 回调。⑤b：账本换 devices store（DevicePage
+// 「实时事件」卡同一出处），此处只做注入转发。
 const onCallStateChangedUi = (data) => {
-  addEvent('通话状态', data.serial, data.state === 0 ? '挂断' : data.state === 1 ? '通话中' : `状态${data.state}`)
+  physicalDevices.addEvent('通话状态', data.serial, data.state === 0 ? '挂断' : data.state === 1 ? '通话中' : `状态${data.state}`)
 }
 const onSmsArrivedUi = (data) => {
-  addEvent('短信到达', data.serial, '')
+  physicalDevices.addEvent('短信到达', data.serial, '')
 }
 const onMmsArrivedUi = (data) => {
   const summary = data.number ? `${data.number}${data.subject ? ' [' + data.subject + ']' : ''}` : ''
-  addEvent('彩信到达', data.serial, summary || (data.attachmentCount ? `${data.attachmentCount}个附件` : ''))
-}
-
-// --- Device Management ---
-const getDevices = async () => {
-  try {
-    devices.value = await window.electronAPI.getDevices()
-    deviceNames.value = await window.electronAPI.getAllDeviceNames()
-  } catch (e) { console.error(e) }
-}
-
-const getPhoneNumber = async (serial) => {
-  try {
-    phoneNumber.value = await window.electronAPI.getDevicePhoneNumber(serial)
-  } catch (e) { console.error(e) }
-}
-
-// 切片②b：旧首页设备卡的 isPhysicalMonitored / togglePhysicalMonitoring 已对等删除
-// （零引用取证：grep 仅命中定义行；采集状态卡用 WorkbenchPage 自己的 store 行投影，
-//   监控开关语义唯一出处仍是 DeviceListPanel.toggleMonitor）
-const toggleMonitoring = async (serial) => {
-  try {
-    if (monitoredDevices.has(serial)) {
-      await window.electronAPI.stopMonitoring(serial)
-      monitoredDevices.delete(serial)
-      addEvent('监控停止', serial, '')
-    } else {
-      await window.electronAPI.startMonitoring(serial)
-      monitoredDevices.add(serial)
-      addEvent('监控开始', serial, '')
-    }
-  } catch (e) { console.error(e) }
-}
-
-const editDeviceName = async (serial) => {
-  const { ElMessageBox } = await import('element-plus')
-  try {
-    const { value } = await ElMessageBox.prompt('输入设备显示名称', '命名设备', {
-      inputValue: deviceNames.value[serial] || '',
-      confirmButtonText: '保存',
-      cancelButtonText: '取消'
-    })
-    await window.electronAPI.setDeviceName(serial, value)
-    deviceNames.value[serial] = value
-    ElMessage.success('已保存')
-  } catch { /* cancelled */ }
-}
-
-const disconnectDev = async (serial) => {
-  try {
-    await window.electronAPI.disconnectDevice(serial)
-    ElMessage.success('已断开')
-    getDevices()
-  } catch (e) { console.error(e) }
-}
-
-const connectDev = async () => {
-  connecting.value = true
-  try {
-    const target = `${connectForm.ip}:${connectForm.port}`
-    const res = await window.electronAPI.connectDevice(target)
-    if (res.success && res.output.toLowerCase().includes('connected') && !res.output.toLowerCase().includes('failed')) {
-      ElMessage.success('连接成功')
-      showConnectDialog.value = false
-      getDevices()
-    } else {
-      ElMessage.error(`连接失败: ${res.output}`)
-    }
-  } catch (e) { ElMessage.error(e.message) }
-  connecting.value = false
-}
-
-const pairAndConnect = async () => {
-  connecting.value = true
-  try {
-    const pairRes = await window.electronAPI.pairDevice(connectForm.ip, connectForm.pairPort, connectForm.pairCode)
-    if (pairRes.success && pairRes.output.includes('Successfully paired')) {
-      const target = `${connectForm.ip}:${connectForm.port}`
-      const connRes = await window.electronAPI.connectDevice(target)
-      if (connRes.success) {
-        ElMessage.success('配对并连接成功')
-        showConnectDialog.value = false
-        getDevices()
-      } else {
-        ElMessage.warning(`配对成功但连接失败: ${connRes.output}`)
-      }
-    } else {
-      ElMessage.error(`配对失败: ${pairRes.output}`)
-    }
-  } catch (e) { ElMessage.error(e.message) }
-  connecting.value = false
-}
-
-// --- Data Loading ---
-// ④b：通信段装载器（loadCalls/loadSmsGroups/loadSmsMessages/loadMms/pin/搜索/附件
-// 共 12 个函数）整体删除——取数与会话状态归 stores/{calls,sms,mms}，页面挂载自拉。
-
-const loadRules = async () => {
-  try { rules.value = await window.electronAPI.getRules() } catch (e) { console.error(e) }
-}
-
-// --- Rules ---
-const addNewRule = async () => {
-  try {
-    const usersStr = JSON.stringify(ruleForm.wecom_users.split(',').map(s => s.trim()).filter(Boolean))
-    await window.electronAPI.addRule({ ...ruleForm, wecom_users: usersStr })
-    ElMessage.success('规则已添加')
-    showRuleDialog.value = false
-    editingRuleId.value = null
-    resetRuleForm()
-    loadRules()
-  } catch (e) { ElMessage.error(e.message) }
-}
-
-const openAddRule = () => {
-  editingRuleId.value = null
-  resetRuleForm()
-  showRuleDialog.value = true
-}
-
-const editRule = (row) => {
-  editingRuleId.value = row.id
-  ruleForm.device_serial = row.device_serial
-  ruleForm.sender_number = row.sender_number
-  ruleForm.wecom_agentid = row.wecom_agentid
-  ruleForm.wecom_secret = row.wecom_secret
-  ruleForm.wecom_name = row.wecom_name
-  ruleForm.wecom_corpid = row.wecom_corpid
-  // Convert JSON array back to comma-separated string for editing
-  try {
-    const users = JSON.parse(row.wecom_users)
-    ruleForm.wecom_users = Array.isArray(users) ? users.join(',') : row.wecom_users
-  } catch {
-    ruleForm.wecom_users = row.wecom_users
-  }
-  showRuleDialog.value = true
-}
-
-const saveRule = async () => {
-  try {
-    const usersStr = JSON.stringify(ruleForm.wecom_users.split(',').map(s => s.trim()).filter(Boolean))
-    await window.electronAPI.updateRule(editingRuleId.value, { ...ruleForm, wecom_users: usersStr })
-    ElMessage.success('规则已更新')
-    showRuleDialog.value = false
-    editingRuleId.value = null
-    resetRuleForm()
-    loadRules()
-  } catch (e) { ElMessage.error(e.message) }
-}
-
-const submitRule = () => {
-  if (editingRuleId.value) {
-    saveRule()
-  } else {
-    addNewRule()
-  }
-}
-
-const resetRuleForm = () => {
-  Object.assign(ruleForm, { device_serial: '', sender_number: '', wecom_agentid: '', wecom_secret: '', wecom_name: '', wecom_corpid: '', wecom_users: '' })
-}
-
-const removeRule = async (id) => {
-  try {
-    await window.electronAPI.deleteRule(id)
-    ElMessage.success('已删除')
-    loadRules()
-  } catch (e) { ElMessage.error(e.message) }
+  physicalDevices.addEvent('彩信到达', data.serial, summary || (data.attachmentCount ? `${data.attachmentCount}个附件` : ''))
 }
 
 // --- Court Hearings (开庭日历) ---
@@ -1552,91 +783,29 @@ const pushSingleHearing = async (hearingData) => {
   }
 }
 
+// ⑤b（K 裁决）：换 hearing:pushNow 契约（settingsForms.pushNow 转发），三态文案
+// 唯一出处 rendererUtil/hearingPushDisplay（与 SettingsPage 通知仓按钮共享同一口径）
 const pushAllHearings = async () => {
   pushingAll.value = true
-  try {
-    const res = await window.electronAPI.pushAllHearingsToWecom()
-    if (res.message) {
-      // 主进程一次性说明（如配置缺失未执行推送）：如实告知，不弹误导性的计数汇总
-      ElMessage.warning(res.message)
-    } else if (res.success) {
-      ElMessage.success(`全部推送成功（${res.succeeded} 条）`)
-    } else {
-      ElMessage.warning(`推送完成：成功 ${res.succeeded} 条，失败 ${res.failed} 条`)
-    }
-    console.log('[WeCom Push All] Results:', res)
-  } catch (e) {
-    ElMessage.error('推送失败：' + e.message)
-  }
+  const out = pushNowOutcome(await settingsForms.pushNow())
+  ElMessage[out.type](out.message)
   pushingAll.value = false
 }
 
-// --- Settings ---（T11d：表单状态与各域写回逻辑归 settingsForms store；
-// ③b：仪表盘展示位 downloadDir 已无消费方，随文书页状态删除）
-const loadSettings = async () => {
-  try {
-    await settingsForms.init()
-  } catch (e) { console.error(e) }
-}
-
-const saveAllSettings = async () => {
-  try {
-    // 推送域 + 法院域各自只提交本域字段（合计键集合与拆分前整包写回一致）
-    await settingsForms.savePushForm()
-    await settingsForms.saveCourtForm()
-    ElMessage.success('设置已保存')
-  } catch (e) { ElMessage.error(e.message) }
-}
-
-const saveAiConfig = async () => {
-  try {
-    await settingsForms.saveAiConfigForm()
-    ElMessage.success('AI 配置已保存')
-  } catch (e) { ElMessage.error(e.message) }
-}
-
-const testLocalNotify = async () => {
-  try {
-    await window.electronAPI.testLocalNotification()
-    ElMessage.success('已发送本地通知，请查看屏幕右下角')
-  } catch (e) { ElMessage.error(e.message) }
-}
-
-const testWecom = async () => {
-  try {
-    const res = await window.electronAPI.testWecomWebhook(pushForm.wecom_webhook)
-    res.success ? ElMessage.success('推送成功') : ElMessage.error(`推送失败: ${res.message}`)
-  } catch (e) { ElMessage.error(e.message) }
-}
-
-const testTelegram = async () => {
-  try {
-    const res = await window.electronAPI.testTelegram(pushForm.tg_bot_token, pushForm.tg_chat_id)
-    res.success ? ElMessage.success('推送成功') : ElMessage.error(`推送失败: ${res.message}`)
-  } catch (e) { ElMessage.error(e.message) }
-}
+// ⑤b：设置装载/保存/测试函数群（loadSettings/saveAllSettings/saveAiConfig/
+// testLocalNotify/testWecom/testTelegram）整体删除——init 与三域 save、测试按钮
+// 归 settingsForms store（组件零直调 IPC），调用点随屏迁 SettingsPage.vue。
 
 // --- shell 薄 helper（③b 删文书页函数群；④b 删短信侧「本案法院文书」对话框
 //     showCourtDocsForSms/openCourtDocFile——dialog 与打开逻辑随短信页归 SmsPage
 //     （其「打开」复用 documents store 的 openLocalPath，不在此留第二出处）） ---
-const openCourtDocFolder = async (row) => {
-  const res = await window.electronAPI.openFilePathInFolder(row.file_path)
-  if (res && !res.success) ElMessage.error('无法定位文件：' + (res.error || '未知错误'))
-}
-
+// ⑤b：openCourtDocFolder 对等删除（HEAD 即零引用死 helper，取证 git show 仅命中定义行，
+// 同 ②b isPhysicalMonitored 先例）；browseCourtDownloadDir 随法院仓迁 SettingsPage
+// （目录选择动作归 settingsForms.selectCourtDownloadDir，store 内走新契约）。
 const openFilePath = async (fp) => {
   if (!fp) return
   const res = await window.electronAPI.openFilePath(fp)
   if (res && !res.success) ElMessage.error('打开失败：' + (res.error || '未知错误'))
-}
-
-const browseCourtDownloadDir = async () => {
-  try {
-    const dir = await window.electronAPI.openCourtDownloadDir()
-    if (dir) {
-      courtForm.court_download_dir = dir
-    }
-  } catch (e) { console.error(e) }
 }
 
 // --- Sync Operations ---
@@ -1674,61 +843,9 @@ const closeSyncDialog = () => {
   void hearingsStore.refresh()
 }
 
-const testCourtDownload = async () => {
-  const url = testCourtUrl.value.trim()
-  if (!url) {
-    ElMessage.warning('请输入法院 URL 链接')
-    return
-  }
-  courtTesting.value = true
-  try {
-    const res = await window.electronAPI.testCourtDownload(url)
-    if (res.success) {
-      ElMessage.success(`成功下载 ${res.count} 个 PDF 文件`)
-      void documentsStore.refreshPage() // ③b：文书读面唯一在 documents store
-      void smsStore.refresh() // ④b：新文书改变短信「本案文书」角标 → 短信 store 刷新
-    } else {
-      ElMessage.error(`下载失败: ${res.message}`)
-    }
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
-  courtTesting.value = false
-}
-
-const repairMissingCourtDocs = async () => {
-  if (courtRepairing.value) return
-  try {
-    await ElMessageBox.confirm(
-      '将扫描数据库中所有“文件不存在”的法院文书记录，从对应的 12368 短信中重新下载到当前下载目录。\n\n下载完成后会自动更新数据库中的文件路径。\n链接可能已过期。是否继续？',
-      '修复历史法院文书',
-      { confirmButtonText: '开始修复', cancelButtonText: '取消', type: 'warning' }
-    )
-  } catch {
-    return  // user cancelled
-  }
-  courtRepairing.value = true
-  courtRepairResult.value = null
-  showRepairDetail.value = false
-  try {
-    const res = await window.electronAPI.repairMissingCourtDocuments()
-    courtRepairResult.value = res
-    if (res.success) {
-      if (res.count === 0) {
-        ElMessage.info('未发现文件丢失的记录')
-      } else {
-        ElMessage.success(`修复完成: ${res.downloaded}/${res.count} 成功下载，${res.failed} 失败`)
-        void documentsStore.refreshPage() // ③b
-        void smsStore.refresh() // ④b：角标/会话重读归短信 store
-      }
-    } else {
-      ElMessage.error(res.error || '修复失败')
-    }
-  } catch (e) {
-    ElMessage.error(e.message)
-  }
-  courtRepairing.value = false
-}
+// ⑤b：testCourtDownload / repairMissingCourtDocs 随法院仓迁 SettingsPage.vue——
+// 动作本体归 settingsForms.testCourtDownload / repairMissingCourtDocuments（store
+// 内走契约通道），成功后的 documentsStore/smsStore 联动刷新编排在组件层（屏 9 法院仓）。
 
 // --- Event Listeners ---
 // T15a：全部 IPC 事件订阅已结构性收口——同步三事件 + device-error 归 devices
@@ -1749,8 +866,10 @@ function listenIpc(onMethod, handler) {
 onMounted(() => {
   // 通话录音：主进程事件走 store 订阅，页面只做展示（卸载时解除）
   callRecordings.attach()
-  loadIosDevices()
-  listenIpc('onIosImportProgress', (data) => onIosImportProgress(data))
+  // ⑤b：iOS 导入进度——订阅点留根（导入跨页面存续），状态机与展示归 iosImport store
+  // + DevicePage 向导；设备列表/iOS 设备表/规则/设置首拉删除——各归 devices store
+  // init（下方）、DevicePage onMounted、SettingsPage onMounted、store 自拉（页面常驻）。
+  listenIpc('onIosImportProgress', (data) => iosImport.handleProgress(data))
   // BrowserWindow.hide()/show() is used by the system tray. Reload the
   // calendar and dashboard on every show so edits made while hidden are
   // reflected immediately.
@@ -1784,19 +903,19 @@ onMounted(() => {
       }
     },
     onSyncCompleted: (data, key) => {
-      addEvent('同步完成', key, `通话${data.calls?.inserted || 0} 短信${data.sms?.inserted || 0} 彩信${data.mms?.inserted || 0}`)
+      physicalDevices.addEvent('同步完成', key, `通话${data.calls?.inserted || 0} 短信${data.sms?.inserted || 0} 彩信${data.mms?.inserted || 0}`)
       // ④b：通信三域的 sync-completed 数据刷新已由各自 store attach 订阅（此处不留第二调用点）
       void documentsStore.refreshPage() // ③b：文书读面唯一在 documents store
       // 切片②b：同步链路可能生成开庭（传票短信）→ 单读面重读；工作台统计可见时自刷
       void hearingsStore.refresh()
     },
     onSyncError: (data, key) => {
-      addEvent('同步错误', key, data.error)
+      physicalDevices.addEvent('同步错误', key, data.error)
       ElMessage.error(`设备 ${physicalDevices.labelFor(key)} 同步出错: ${data.error}`)
     },
     // 设备族：device-error 只做事件流展示（副作用即 addEvent，逐字保留）
     onDeviceError: (data) => {
-      addEvent('设备错误', data.serial, data.error)
+      physicalDevices.addEvent('设备错误', data.serial, data.error)
     },
   })
 
@@ -1807,7 +926,7 @@ onMounted(() => {
   // 案件列表」（原实现在 cases store attach 内 loadList，随注册点迁移编排于此）。
   documentsStore.attach({
     onCourtDocsArrived: (data) => {
-      addEvent('法院文书', data.serial, `下载了 ${data.count} 个PDF`)
+      physicalDevices.addEvent('法院文书', data.serial, `下载了 ${data.count} 个PDF`)
       // ④b：短信组/角标刷新归 sms store（其 attach 自订 court-docs-arrived，不留第二调用点）
       loadHearingSubpoenas() // 旧回调逐字保留（新下载可能含传票 → 日历挂附变化）
       void casesStore.loadList()
@@ -1857,12 +976,11 @@ onMounted(() => {
   physicalDevices.init()
 
   // Initial load
-  getDevices()
   // ④b：通信三域首拉不在这里——三页（v-show 常驻挂载）的 onMounted 自 attach+自拉，App 不留第二调用点。
   // ③b：文书首拉不在这里——DocumentsPage（v-show 常驻挂载）的 watch(visible, immediate)
   // 自管：冷启动先带计数+到达缓存（badge/工作台），转可见再全量 refreshPage；App 不留第二调用点。
-  loadRules()
-  loadSettings()
+  // ⑤b：getDevices/loadRules/loadSettings 删除——设备裸表随 A 裁决死；规则/设置回读
+  // 归 SettingsPage onMounted（forwardRules.load / settingsForms.init），不留第二调用点。
   // 切片②b：日历角标/列表首拉走单读面；工作台（dashboard）首刷由 WorkbenchPage 的
   // watch(visible, immediate) 触发，不在 App 挂载序列里双写
   void hearingsStore.refresh()
@@ -1983,46 +1101,6 @@ html, body {
   overflow: hidden;
 }
 
-
-/* ===== 修复历史法院文书 结果面板 ===== */
-.court-repair-result {
-  background: #f5f7fa;
-  border: 1px solid #e4e7ed;
-  border-radius: 4px;
-  padding: 10px 12px;
-  font-size: 13px;
-  line-height: 1.8;
-  color: #606266;
-  width: 100%;
-}
-.court-repair-detail {
-  margin-top: 8px;
-  max-height: 240px;
-  overflow-y: auto;
-  border-top: 1px solid #e4e7ed;
-  padding-top: 6px;
-}
-.court-repair-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 0;
-  font-size: 12px;
-}
-.court-repair-name {
-  flex: 1;
-  color: #303133;
-  word-break: break-all;
-}
-.court-repair-reason {
-  color: #909399;
-  font-size: 11px;
-  max-width: 220px;
-  text-align: right;
-}
-.court-repair-files {
-  color: #67c23a;
-  font-size: 11px;
-  white-space: nowrap;
-}
+/* ⑤b：「修复历史法院文书 结果面板」.court-repair-* 全段随法院仓逐字迁往
+   SettingsPage.vue scoped style，此处不留第二份 */
 </style>

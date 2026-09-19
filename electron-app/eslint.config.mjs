@@ -131,6 +131,10 @@ export default tseslint.config(
         CommQueryResult: 'readonly',
         NumberIdentityRow: 'readonly',
         NumberIdentityBinding: 'readonly',
+        // ⑤b：转发规则行形状别名（types.d.ts:784-785，唯一事实源 ruleService.ts；
+        // 按本文件「与 types.d.ts 别名清单同步」义务登记）
+        ForwardRuleView: 'readonly',
+        ForwardRuleInput: 'readonly',
       },
     },
     plugins: { vue: eslintPluginVue },

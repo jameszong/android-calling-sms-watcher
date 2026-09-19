@@ -117,13 +117,16 @@ describe('buildCompletedEntry（res.summary 直接落终态，交接文档:184�
 describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', () => {
   let prevWindow: unknown;
 
+  // ⑤b 换装（清单外扩授权自报，D-2.3 先例）：store 的 sync/cancel 已走 device:syncStart /
+  // device:syncCancel（参数对象 {target}，envelope {ok,summary?} 取代 {success}）；
+  // 本守卫钉的是**时序不变量与 summary 兜底语义**，与桥名无关——mock 同步换名，断言一字不动。
   function mockElectronAPI(overrides: Record<string, unknown> = {}) {
     (globalThis as Record<string, unknown>).window = {
       electronAPI: {
-        getMonitoredDevices: async () => [],
-        getMonitoredPhysicalDevices: async () => [],
-        startSync: async (target: string) => ({ success: true, summary: { calls: { inserted: 2, skipped: 1 } } }),
-        cancelSync: async (_target: string) => ({ success: true }),
+        deviceMonitored: async () => ({ rows: [] }),
+        deviceMonitoredPhysical: async () => ({ rows: [] }),
+        deviceSyncStart: async (_p: { target: string }) => ({ ok: true, summary: { calls: { inserted: 2, skipped: 1 } } }),
+        deviceSyncCancel: async (_p: { target: string }) => ({ ok: true }),
         ...overrides,
       },
     };
@@ -178,7 +181,8 @@ describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', ()
   it('IPC 失败（无通道/未监控）：ok:false + error，不写进度条目', async () => {
     const store = useDevicesStore();
     mockElectronAPI({
-      startSync: async (_target: string) => ({ success: false, message: '设备未处于监控状态' }),
+      // ⑤a 主进程失败语义：message||error 已归并进 error（④a D-3 三层删除后唯一字段）
+      deviceSyncStart: async (_p: { target: string }) => ({ ok: false, error: '设备未处于监控状态' }),
     });
     const r = await store.syncHistory('candev_1');
     expect(r).toEqual({ ok: false, error: '设备未处于监控状态' });
@@ -188,7 +192,7 @@ describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', ()
   it('IPC 抛错（context 异常）：捕获为 {ok:false,error}，不冒出 rejection', async () => {
     const store = useDevicesStore();
     mockElectronAPI({
-      startSync: async () => {
+      deviceSyncStart: async () => {
         throw new Error('ipc blown');
       },
     });
@@ -200,9 +204,9 @@ describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', ()
   it('cancelSync 转发 target', async () => {
     const calls: string[] = [];
     mockElectronAPI({
-      cancelSync: async (t: string) => {
-        calls.push(t);
-        return { success: true };
+      deviceSyncCancel: async (p: { target: string }) => {
+        calls.push(p.target);
+        return { ok: true };
       },
     });
     const store = useDevicesStore();
@@ -243,13 +247,14 @@ describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', ()
 describe('devices store：handleSyncEvent（T11a 单写入点 + 时序不变量）', () => {
   let prevWindow: unknown;
 
+  // ⑤b 换装：桥名同步更新（见上一 describe 注释；断言语义一字不动）
   function mockElectronAPI(overrides: Record<string, unknown> = {}) {
     (globalThis as Record<string, unknown>).window = {
       electronAPI: {
-        getMonitoredDevices: async () => [],
-        getMonitoredPhysicalDevices: async () => [],
-        startSync: async (_target: string) => ({ success: true, summary: { calls: { inserted: 2, skipped: 1 } } }),
-        cancelSync: async (_target: string) => ({ success: true }),
+        deviceMonitored: async () => ({ rows: [] }),
+        deviceMonitoredPhysical: async () => ({ rows: [] }),
+        deviceSyncStart: async (_p: { target: string }) => ({ ok: true, summary: { calls: { inserted: 2, skipped: 1 } } }),
+        deviceSyncCancel: async (_p: { target: string }) => ({ ok: true }),
         ...overrides,
       },
     };
@@ -404,8 +409,8 @@ describe('devices store：handleSyncEvent（T11a 单写入点 + 时序不变量�
   it('不变量：completed 事件先到，syncHistory 后 resolve ⇒ 事件数据原样保留', async () => {
     const store = useDevicesStore();
     mockElectronAPI({
-      startSync: async (_target: string) => ({
-        success: true,
+      deviceSyncStart: async (_p: { target: string }) => ({
+        ok: true,
         summary: { calls: { inserted: 999, skipped: 0 } }, // 与事件不一致的“陷阱”数据
       }),
     });
@@ -426,8 +431,8 @@ describe('devices store：handleSyncEvent（T11a 单写入点 + 时序不变量�
   it('不变量：error 事件先到，syncHistory 后 resolve ⇒ 不被 summary 翻成 completed', async () => {
     const store = useDevicesStore();
     mockElectronAPI({
-      startSync: async (_target: string) => ({
-        success: true,
+      deviceSyncStart: async (_p: { target: string }) => ({
+        ok: true,
         summary: { calls: { inserted: 1, skipped: 0 } },
       }),
     });
@@ -442,8 +447,8 @@ describe('devices store：handleSyncEvent（T11a 单写入点 + 时序不变量�
   it('事件缺失（多窗口迟注册）：progress/completed 都没到 ⇒ syncHistory 用 res.summary 直接落终态', async () => {
     const store = useDevicesStore();
     mockElectronAPI({
-      startSync: async (_target: string) => ({
-        success: true,
+      deviceSyncStart: async (_p: { target: string }) => ({
+        ok: true,
         summary: { calls: { inserted: 3, skipped: 2 }, cancelled: false },
       }),
     });
