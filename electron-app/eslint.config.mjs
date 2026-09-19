@@ -154,18 +154,6 @@ export default tseslint.config(
     },
   },
   {
-    // 历史遗留 App.vue（约 3.5k 行、JS SFC）先以 warn 暴露，拆分后再收紧；
-    // 新组件（src/components/**）走严格门禁。
-    files: ['src/App.vue'],
-    rules: {
-      'no-undef': 'warn',
-      'vue/no-mutating-props': 'warn',
-      // App.vue 的模板文案里用全角空格（U+3000）作中文视觉分隔，属有意排版；
-      // 核心规则的 skipTemplates 对 vue-eslint-parser 的 template 节点不生效，故在此文件关闭。
-      'no-irregular-whitespace': 'off',
-    },
-  },
-  {
     // TS 解析器必须覆盖 **/*.ts（包含 test/**），否则测试里的类型注解会报 Parsing error
     files: ['**/*.ts'],
     extends: [tseslint.configs.recommended],

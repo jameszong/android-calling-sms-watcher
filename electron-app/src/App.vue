@@ -108,7 +108,7 @@ import { useDevicesStore, syncOverallPercentage as calcSyncOverallPercentage } f
 import { useDocumentsStore } from './stores/documents'
 import { useHearingsStore } from './stores/hearings'
 import { useIosImportStore } from './stores/iosImport'
-import { useMmsStore, type MmsEventOptions } from './stores/mms'
+import { useMmsStore } from './stores/mms'
 import { useSmsStore, type SmsEventOptions } from './stores/sms'
 import { useWorkbenchStore } from './stores/workbench'
 import { describeExtractOutcome, type HearingToast } from './rendererUtil/hearingExtractDisplay'
@@ -164,15 +164,15 @@ const onWbNavigate = (nav: WorkbenchNav) => {
   }
 }
 
-// ④b：通信三事件的 App 侧 UI 副作用（到达展示账本），经 eventHooks 注入页面 store；
-// 载荷文本口径逐字保持迁移前回调
+// ④b：通信三事件的 App 侧 UI 副作用（到达展示账本），经 eventHooks 注入页面 store；载荷文本口径逐字保持
 const onCallStateChangedUi: NonNullable<CallsEventOptions['onCallStateChanged']> = (data) => {
   physicalDevices.addEvent('通话状态', data.serial, data.state === 0 ? '挂断' : data.state === 1 ? '通话中' : `状态${data.state}`)
 }
 const onSmsArrivedUi: NonNullable<SmsEventOptions['onSmsArrived']> = (data) => {
   physicalDevices.addEvent('短信到达', data.serial, '')
 }
-const onMmsArrivedUi: NonNullable<MmsEventOptions['onMmsArrived']> = (data) => {
+// 彩信载荷运行时为 main.js:893 `{serial,...data}` 摊平（types.d.ts 声明 {serial,data} 系历史失实、D-2 禁改）：窄接口=账本消费面，零漂移
+const onMmsArrivedUi = (data: { serial: string; number?: string; subject?: string; attachmentCount?: number }) => {
   const summary = data.number ? `${data.number}${data.subject ? ' [' + data.subject + ']' : ''}` : ''
   physicalDevices.addEvent('彩信到达', data.serial, summary || (data.attachmentCount ? `${data.attachmentCount}个附件` : ''))
 }

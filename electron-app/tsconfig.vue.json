@@ -11,6 +11,7 @@
     "src/db/better-sqlite3-multiple-ciphers.d.ts",
     "src/stores/**/*.ts",
     "src/components/**/*.vue",
+    "src/App.vue",
     "src/db/types.ts",
     "src/classifier/checklist.ts"
   ]

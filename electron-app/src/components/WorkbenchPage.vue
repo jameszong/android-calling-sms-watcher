@@ -48,7 +48,7 @@ import {
 
 const props = defineProps<{
   visible: boolean;
-  /** NTP 同步的东八区时钟（App.vue 唯一持有；原语值，满足 watch 源红线） */
+  /** NTP 同步的东八区时钟（单一出处 stores/clock，收尾卡 §2-G；App 只转发；原语值，满足 watch 源红线） */
   nowEpochMs: number;
   /** 时钟来源标注（'local' / NTP 源名） */
   clockSource?: string;
