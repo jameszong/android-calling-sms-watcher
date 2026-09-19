@@ -6,7 +6,8 @@
  * documents:suggestions / 写族 + doc:* 规则），组件零直调 IPC（第五红线）。
  * 例外（有意保留、各有出处注释）：
  *  - 短信页「本组文书」getCourtDocumentsBySms / getCourtDocCountsBySms（④ 通信组接手，③a §5a）；
- *  - App 传票缓存 loadHearingSubpoenas（日历用，随开庭切片收编）。
+ *  - 旧桥 getSubpoenaDocumentsByCaseNumber 的渲染层唯一出口＝本 store
+ *    subpoenaDocsByCaseNumber（收尾卡 §2-E 落点兑现；日历传票缓存由 stores/hearings 消费）。
  *
  * 展示口径与文案一律在 components/documentsDisplay.ts（唯一出口），本 store 只
  * 「取数 + 状态 + 结果归一 + 写后自动刷新」；「未识别」badge 与页内计数共用
@@ -43,7 +44,8 @@ export interface DocumentsEventOptions {
   /** 法院文书自动下载到达（含 iOS 复用管线的到达；载荷形状从声明提取） */
   onCourtDocsArrived?: (data: CourtDocsArrivedData) => void;
   /**
-   * 手动上传完成。传票 → 开庭日历的 AI 提取编排仍在 App（载荷里的 subpoenas 即入口），
+   * 手动上传完成。传票 → 开庭日历的 AI 提取管线在 stores/hearings（aiExtractAndFill，
+   * 收尾卡 §2-C③），App 只做事件到达通知与逐份 await 编排（载荷里的 subpoenas 即入口），
    * 本 store 只负责文书数据刷新。
    */
   onLegalDocsUploaded?: (data: LegalDocsUploadedData) => void;
@@ -454,6 +456,25 @@ export const useDocumentsStore = defineStore('documents', () => {
     return { ok: true };
   }
 
+  // ==================== 传票按案号读（旧桥唯一渲染层出口，收尾卡 §2-E） ====================
+
+  /**
+   * 某案号的传票文书（getSubpoenaDocumentsByCaseNumber 薄转发；`limit` 逐字默认 20，
+   * 与旧 App 传票缓存同参）。文书域读面唯一出处（③b 不变量；②b 注释
+   * 「getSubpoenaDocumentsByCaseNumber 是文书读，不属 hearing 全局面」落点兑现）。
+   */
+  async function subpoenaDocsByCaseNumber(
+    caseNumber: string,
+    limit = 20,
+  ): Promise<DecoratedDocRow[]> {
+    const api = el();
+    if (!api) return [];
+    // 异常原样上抛（由消费方 loadHearingSubpoenas 的外层 catch 承接，
+    // 与迁移前 App 内直调时的失败语义一致——不在转发层吞错改形）
+    const docs = await api.getSubpoenaDocumentsByCaseNumber(caseNumber, limit);
+    return docs || [];
+  }
+
   // ==================== 本机 shell 薄转发（组件零直调 IPC） ====================
 
   async function openLocalPath(p: string): Promise<OpResult> {
@@ -580,6 +601,8 @@ export const useDocumentsStore = defineStore('documents', () => {
     pickFiles,
     verifyPositions,
     batchDownload,
+    // 传票按案号读（旧桥唯一渲染层出口）
+    subpoenaDocsByCaseNumber,
     // shell 转发
     openLocalPath,
     revealFile,

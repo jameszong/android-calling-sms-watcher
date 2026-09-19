@@ -273,6 +273,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
 import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
@@ -354,18 +355,14 @@ onMounted(async () => {
   enabledSw.value = store.enabled;
 });
 
-/** 案件号映射：自己取一份无 keyword 的列表，不用 casesStore.rows——
- * 后者带的是「案件页」上次的搜索/状态过滤，会让批量归案的下拉被无关页面掉空。
- * ③b：换源 case:listV2（旧 case:list 随本卡摘除）；DomainError 按失败处理（清空保交互），
- * 展示/匹配口径一律走 caseOptionDisplay（主案号，无号→「诉前」）。 */
+/* 案件号映射：无过滤全量读取归 cases store（收尾卡 §2-F——不用 casesStore.rows 的
+ * 过滤污染理由注释已逐字随 loadCaseSelectRows 搬入 stores/cases.ts；④ 遗留组件级
+ * electronAPI 直调在此归零）。展示/匹配口径仍走 caseOptionDisplay（唯一出口）。 */
+const casesStore = useCasesStore();
 const caseOptions = ref<CaseOptionRow[]>([]);
 async function loadCaseOptions(): Promise<void> {
-  try {
-    const res = await window.electronAPI.caseListV2({ limit: 300 });
-    caseOptions.value = 'error' in res ? [] : res.rows;
-  } catch {
-    caseOptions.value = [];
-  }
+  await casesStore.loadCaseSelectRows(300);
+  caseOptions.value = casesStore.caseSelectRows;
 }
 
 /* 表格勾选与 store.selectedIds 必须同进退：Element Plus 带 row-key 时会按 id

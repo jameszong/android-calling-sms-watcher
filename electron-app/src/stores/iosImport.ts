@@ -12,8 +12,9 @@
  *    本文件 :285/:302 活消费）：iOS 设备以 udid 为键、无 canonicalId，
  *    `device:setDisplayName` 不适用（main.js:1050 有据例外注释，⑤a 偏差 2 同源）。
  *
- * 事件订阅不在此文件：`onIosImportProgress` 留 App 根（listenIpc 架构），
- * 回调一行转发 `handleProgress(data)`（可退订纪律已在 App 侧成立）。
+ * 收尾卡 §2-H：`onIosImportProgress` 订阅点归队本 store（attach/detach，T15a attach
+ * 家族第 6 个）；App 根 onMounted attach / onBeforeUnmount detach，回调转发
+ * `handleProgress(data)` 语义不变。
  */
 import { defineStore } from 'pinia';
 import { reactive, ref } from 'vue';
@@ -94,6 +95,8 @@ interface IosBridge {
   /** 旧桥（udid 别名唯一可用写口，见文件头 ⚠） */
   setDeviceName(serial: string, displayName: string): Promise<unknown>;
   getAllDeviceNames(): Promise<Record<string, string>>;
+  /** ⑤ parity 取证保留的 UNBOUND 桥：导入进度事件（签名对齐 preload.js:169，返回反订阅函数） */
+  onIosImportProgress(cb: (data: IosProgressPayload) => void): (() => void) | undefined;
 }
 const bridge = (): IosBridge => window.electronAPI as unknown as IosBridge;
 
@@ -315,6 +318,33 @@ export const useIosImportStore = defineStore('iosImport', () => {
     }
   }
 
+  // ==================== 事件订阅（收尾卡 §2-H：T15a attach 家族归队） ====================
+
+  const iosEventOffs: Array<() => void> = [];
+
+  /**
+   * onIosImportProgress 唯一 IPC 注册点（导入跨页面存续 ⇒ App 根挂载期常驻）。
+   * attach 幂等（先卸再装）、模块顶层零注册——cases/documents attach 既有纪律；
+   * 回调本体不变：一行转发 handleProgress（udid 不匹配早退语义在转发口）。
+   */
+  function attach(): void {
+    detach();
+    if (typeof window === 'undefined' || !window.electronAPI) return;
+    const off = bridge().onIosImportProgress?.((data) => handleProgress(data));
+    if (typeof off === 'function') iosEventOffs.push(off);
+  }
+
+  /** 配对 attach()：全量反订阅（App onBeforeUnmount 调用，结构上可退订） */
+  function detach(): void {
+    for (const off of iosEventOffs.splice(0)) {
+      try {
+        off();
+      } catch {
+        /* detach 时的反订阅异常可忽略（与其余 store 同口径） */
+      }
+    }
+  }
+
   return {
     step,
     scanning,
@@ -348,5 +378,8 @@ export const useIosImportStore = defineStore('iosImport', () => {
     startRename,
     saveRename,
     removeDevice,
+    // 事件（收尾卡 §2-H）
+    attach,
+    detach,
   };
 });

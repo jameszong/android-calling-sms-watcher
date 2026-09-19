@@ -79,6 +79,30 @@ export interface DevicesEventOptions {
   onDeviceError?: (data: DeviceErrorEventData) => void;
 }
 
+/**
+ * 收尾卡 §2-J：同步总体进度百分比（各 phase 33% 权重 / 初始 5% / cap 99，
+ * 原 App.vue :392-411 算术逐字搬入）。devices store 拥有 syncProgress 状态 →
+ * 派生同文件（单一出处）；纯函数、表驱动测试（test/stores.closingCard.test.ts describe「syncOverallPercentage」）。
+ * 入参 = 单设备进度记录（syncProgress[目标键]，可能尚未有首帧 ⇒ undefined）。
+ */
+export function syncOverallPercentage(s: SyncProgressEntry | undefined): number {
+  if (!s) return 0;
+  // Each phase contributes 33% (calls, sms, mms)
+  let pct = 0;
+  const phases = ['calls', 'sms', 'mms'] as const;
+  for (const ph of phases) {
+    const phaseData = s[ph];
+    if (phaseData && phaseData.total > 0) {
+      pct += (phaseData.current / phaseData.total) * (1 / 3);
+    }
+  }
+  // If no phases have data yet, but a phase is in progress
+  if (pct === 0 && s.phase) {
+    return 5; // Show initial progress
+  }
+  return Math.min(Math.round(pct * 100), 99);
+}
+
 export const useDevicesStore = defineStore('devices', () => {
   const devices = ref<PhysicalDeviceView[]>([]);
   const pending = ref<PendingTransportView[]>([]);

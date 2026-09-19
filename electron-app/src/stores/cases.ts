@@ -143,6 +143,28 @@ export const useCasesStore = defineStore('cases', () => {
     courtFilterId.value = null;
   }
 
+  // ==================== 选择器全量读（收尾卡 §2-F；原 CallRecordingsPage 直调收编） ====================
+
+  /**
+   * 案件号映射：自己取一份无 keyword 的列表，不用 casesStore.rows——
+   * 后者带的是「案件页」上次的搜索/状态过滤，会让批量归案的下拉被无关页面掉空。
+   * ③b：换源 case:listV2（旧 case:list 随本卡摘除）；DomainError 按失败处理（清空保交互），
+   * 展示/匹配口径一律走 caseOptionDisplay（主案号，无号→「诉前」）。
+   * ——以上理由注释自 CallRecordingsPage.vue :357-360 逐字搬入（④ 遗留收编，交接文档 :93）。
+   * 独立于 rows/loadList（过滤语义不混）。
+   */
+  const caseSelectRows = ref<CaseListRowV2[]>([]);
+
+  async function loadCaseSelectRows(limit = 300): Promise<void> {
+    const caseListV2 = need('caseListV2');
+    try {
+      const res = await caseListV2.call(window.electronAPI, { limit });
+      caseSelectRows.value = 'error' in res ? [] : res.rows;
+    } catch {
+      caseSelectRows.value = [];
+    }
+  }
+
   async function loadCourts(force = false): Promise<void> {
     if (courts.value.length && !force) return;
     const courtList = need('courtList');
@@ -669,6 +691,8 @@ export const useCasesStore = defineStore('cases', () => {
     rows, total, keyword, statusFilter, stageFilter, courtFilterId,
     listLoading, listError, courts, activeCount,
     loadList, resetFilters, loadCourts,
+    // 选择器全量读（收尾卡 §2-F；录音页批量归案下拉专用，独立于 rows 过滤集）
+    caseSelectRows, loadCaseSelectRows,
     // 工作区
     workspaceVisible, currentCaseId, workspace, workspaceLoading, workspaceError,
     currentNumberId, currentNumberStr, activeTab,
