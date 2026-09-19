@@ -41,8 +41,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getMonitoredPhysicalDevices: () => ipcRenderer.invoke('getMonitoredPhysicalDevices'),
 
   // Data queries
-  getCalls: (limit, offset) => ipcRenderer.invoke('getCalls', limit, offset),
-  getCallsCount: () => ipcRenderer.invoke('getCallsCount'),
+  // ④ parity 收口（2026-09-19）：getCalls / getCallsCount / getMmsCount / getMmsAttachments
+  // 四旧桥随通道整体删除（渲染层零消费，读口=下方 callQuery/smsQuery/mmsQuery/mmsAttachments）。
   getSmsGroups: (limit, offset) => ipcRenderer.invoke('getSmsGroups', limit, offset),
   getSmsGroupsCount: () => ipcRenderer.invoke('getSmsGroupsCount'),
   getSmsByNumber: (number, limit) => ipcRenderer.invoke('getSmsByNumber', number, limit),
@@ -50,8 +50,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   pinSmsNumber: (number) => ipcRenderer.invoke('pinSmsNumber', number),
   unpinSmsNumber: (number) => ipcRenderer.invoke('unpinSmsNumber', number),
   getMms: (limit, offset) => ipcRenderer.invoke('getMms', limit, offset),
-  getMmsCount: () => ipcRenderer.invoke('getMmsCount'),
-  getMmsAttachments: (mmsId) => ipcRenderer.invoke('getMmsAttachments', mmsId),
   // T13 ④a 通信域统一读（任务书 §4.1）：入参一律对象形态
   // { limit?=200, offset?=0, number?, q? }，返回信封 { rows, total }（非法分页回 { error }）。
   smsQuery: (input) => ipcRenderer.invoke('sms:query', input),

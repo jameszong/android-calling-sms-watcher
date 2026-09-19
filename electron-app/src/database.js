@@ -30,10 +30,12 @@ function extractCaseNumber(text) {
 }
 
 // T13 ④a 通信读排序**唯一出处**（任务书《开发任务书-通信组-M3.md》§3.3）：
-// 新 query 族（querySms/queryCalls/queryMms）与旧读通道 getCalls/getMms/
-// getSmsByNumber/searchSms 一律引用本常量。getCalls/getMms 由 `id DESC`
+// 新 query 族（querySms/queryCalls/queryMms）与旧读通道 getMms/
+// getSmsByNumber/searchSms 一律引用本常量。getMms 由 `id DESC`
 // 改为本口径是 H 裁决的 B2 行为变更（iOS 导入/批量回填后时间序才正确），
 // vitest 用「id 序 ≠ time 序」样本钉死防回退（任务书 §8.10）。
+// ④ parity 收口（2026-09-19）：旧通道 getCalls/getCallsCount/getMmsCount 三层删净、
+// 同名 database 函数一并删除（call:query / mms 计数唯一读口=query 族）。
 // 不适用：getSmsGroups 的 pin 优先排序（不同语义，§3.3 明示不套）；
 // by-device 族与 getSms（④a 终裁后 getSms 通道已删，函数仅 importer.test 消费，不动）。
 const COMM_QUERY_ORDER = 'time DESC, id DESC';
@@ -879,25 +881,8 @@ function addCall(callData) {
   }
 }
 
-function getCalls(limit = 100, offset = 0) {
-  const db = getDb();
-  // ④a H 裁决：id DESC → COMM_QUERY_ORDER（行为变更，见常量注释）
-  const stmt = db.prepare(`
-    SELECT * FROM calls
-    ORDER BY ${COMM_QUERY_ORDER}
-    LIMIT ? OFFSET ?
-  `);
-  const rows = stmt.all(limit, offset);
-  db.close();
-  return rows;
-}
-
-function getCallsCount() {
-  const db = getDb();
-  const row = db.prepare('SELECT COUNT(*) as total FROM calls').get();
-  db.close();
-  return row ? row.total : 0;
-}
+// ④ parity 收口（2026-09-19）：旧 getCalls / getCallsCount 函数随通道三层一并删除
+// （渲染层零消费，通话唯一读口 call:query=queryCalls，排序同 COMM_QUERY_ORDER 口径）。
 
 function getCallsByDevice(deviceId, limit = 100) {
   const db = getDb();
@@ -1188,12 +1173,8 @@ function getMms(limit = 100, offset = 0) {
   return rows;
 }
 
-function getMmsCount() {
-  const db = getDb();
-  const row = db.prepare('SELECT COUNT(*) as total FROM mms').get();
-  db.close();
-  return row ? row.total : 0;
-}
+// ④ parity 收口（2026-09-19）：旧 getMmsCount 函数随通道三层一并删除
+// （渲染层零消费，彩信计数唯一读口 mms:query=queryMms 的 total）。
 
 function getMmsByDevice(deviceId, limit = 100) {
   const db = getDb();
@@ -1246,10 +1227,13 @@ function addMmsAttachment(attData) {
   return result.lastInsertRowid;
 }
 
+// ④ parity 收口（2026-09-19）：旧 IPC 通道（main handler + preload 桥 + types 声明 + 白名单）
+// 已删净；本函数降级为 queryMmsAttachments（mms:attachments 信封）唯一实现体，
+// 不再对外 export（存活消费者取证：仅 database.js 内部 queryMmsAttachments 直调）。
 function getMmsAttachments(mmsId) {
   const db = getDb();
   // ④a T13 缺口就地修：原无 ORDER BY（附件无顺序语义 → id 升序=自然序，行为变更可接受）。
-  // 旧通道 getMmsAttachments 与新 mms:attachments 信封共用本 SQL（排序唯一实现点）。
+  // mms:attachments 信封经本 SQL 取得排序唯一实现点。
   const stmt = db.prepare('SELECT * FROM mms_attachments WHERE mms_id = ? ORDER BY id');
   const rows = stmt.all(mmsId);
   db.close();
@@ -2213,8 +2197,6 @@ export {
   setSetting,
   getAllSettings,
   addCall,
-  getCalls,
-  getCallsCount,
   getCallsByDevice,
   updateCallRecordingFile,
   addSms,
@@ -2229,11 +2211,9 @@ export {
   getSmsByDevice,
   addMms,
   getMms,
-  getMmsCount,
   getMmsByDevice,
   updateMmsDetails,
   addMmsAttachment,
-  getMmsAttachments,
   updateMmsAttachmentFilepath,
   // T13 ④a 统一通信查询（sms:query/call:query/mms:query/mms:attachments 的实现体）
   // 与排序/默认值常量（测试钉死用，消费方勿另抄字面量）

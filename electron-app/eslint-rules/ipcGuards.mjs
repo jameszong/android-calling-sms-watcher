@@ -40,8 +40,10 @@ export const LEGACY_WHITELIST = Object.freeze([
   'extractHearingFromPdf',            // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getAllCaseNumbers',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getAllDeviceNames',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getCalls',                         // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getCallsCount',                    // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
+  // ④ parity 收口（2026-09-19）：'getCalls' / 'getCallsCount' / 'getMmsCount' /
+  // 'getMmsAttachments' 四通道随 handler/preload 桥/types 声明整链删除（渲染层零消费，
+  // 读口=call:query / mms:query / mms:attachments），白名单同步摘除。
+  // database.js 侧仅 getMmsAttachments 函数体保留为 queryMmsAttachments 内部实现（不 export）。
   // ④a parity（2026-09-18）：'getCourtDocCountsBySms' 死同名通道随 main.js handler 一并摘除
   // （通道级零 invoke，取证见 ④a 回报；preload 同名桥现指 documents:smsCounts，保留）。
   'getCourtDocumentsBySms',           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
@@ -50,9 +52,7 @@ export const LEGACY_WHITELIST = Object.freeze([
   'getCourtHearingsCount',            // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getDevicePhoneNumber',             // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getDevices',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getMms',                           // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getMmsAttachments',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'getMmsCount',                      // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
+  'getMms',                           // 白名单来源：T12 卡时点 main.js grep（存量旧通道；workbench 消费，永留）
   'getMonitoredDevices',              // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getMonitoredPhysicalDevices',      // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getNtpTime',                       // 白名单来源：T12 卡时点 main.js grep（存量旧通道）

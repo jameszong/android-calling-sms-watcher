@@ -9,7 +9,7 @@ import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encry
 // T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
 // 已改由 src/db/documentService.queryDocuments/countDocuments 唯一出口薄转发，database.js 侧
 // 同名查询函数留作存量导出不再被本文件引用（与 T8 的 *BySource 留待后续卡收编同模式）。
-import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, querySms, queryCalls, queryMms, queryMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
+import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, addSms, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, querySms, queryCalls, queryMms, queryMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
@@ -688,13 +688,8 @@ ipcMain.handle('getMms', async (_event, limit = 100, offset = 0) => {
   return getMms(limit, offset);
 });
 
-ipcMain.handle('getMmsCount', async () => {
-  return getMmsCount();
-});
-
-ipcMain.handle('getMmsAttachments', async (_event, mmsId) => {
-  return getMmsAttachments(mmsId);
-});
+// ④ parity 收口（2026-09-19）：getMmsCount / getMmsAttachments 死通道随 handler 删除
+// （渲染层零消费取证见 ④ parity 回报；计数/附件唯一读口 mms:query / mms:attachments）。
 
 // Forward monitor events to renderer
 monitorManager.on('callStateChanged', (state, serial, callData) => {
@@ -849,13 +844,8 @@ ipcMain.handle('saveSettings', async (_event, settings) => {
   return { success: true };
 });
 
-ipcMain.handle('getCalls', async (_event, limit = 100, offset = 0) => {
-  return getCalls(limit, offset);
-});
-
-ipcMain.handle('getCallsCount', async () => {
-  return getCallsCount();
-});
+// ④ parity 收口（2026-09-19）：getCalls / getCallsCount 死通道随 handler 删除
+// （渲染层零消费取证见 ④ parity 回报；通话唯一读口 call:query）。
 
 ipcMain.handle('getSmsGroups', async (_event, limit = 100, offset = 0) => {
   return getSmsGroups(limit, offset);

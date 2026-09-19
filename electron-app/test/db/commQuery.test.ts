@@ -11,8 +11,10 @@
  *  - 分页 offset（翻页无重叠无遗漏）；
  *  - 非法 limit/offset → { error }（queryDocuments 同口径）；
  *  - 常量钉死：COMM_QUERY_ORDER === 'time DESC, id DESC'、默认 limit 200；
- *  - **H 裁决行为变更回归**：旧 getCalls/getMms 排序由 id DESC 改为 COMM_QUERY_ORDER，
+ *  - **H 裁决行为变更回归**：旧 getMms 排序由 id DESC 改为 COMM_QUERY_ORDER，
  *    用同款 id 序 ≠ time 序样本钉死；getSmsByNumber/searchSms 值不变仅出处归一。
+ *    （④ parity 收口 2026-09-19：旧 getCalls 通道与同名函数已删净，其对应用例随删；
+ *    getMms 永留【workbench 消费】，本段回归钉继续有效。）
  *
  * 模式 = test/ios/importer.test.js：vi.mock('electron') + 真 initDb + 临时库直插，
  * 零真实网络/设备。显式 id 插入（不依赖 AUTOINCREMENT 起点）。
@@ -40,7 +42,6 @@ type DbJs = {
   queryCalls: (input?: Record<string, unknown>) => Envelope | { error: string };
   queryMms: (input?: Record<string, unknown>) => Envelope | { error: string };
   queryMmsAttachments: (input?: { mmsId?: number }) => Envelope | { error: string };
-  getCalls: (limit?: number, offset?: number) => AnyRow[];
   getMms: (limit?: number, offset?: number) => AnyRow[];
   getSmsByNumber: (number: string, limit?: number) => AnyRow[];
   searchSms: (keyword: string, limit?: number) => AnyRow[];
@@ -269,11 +270,6 @@ describe('mms:attachments queryMmsAttachments', () => {
 /* ==================== H 裁决：旧通道排序统一（行为变更回归） ==================== */
 
 describe('④a H 裁决 · 旧读通道排序统一（B2 行为变更钉死）', () => {
-  it('getCalls：id DESC → time DESC, id DESC（新行为钉死）', () => {
-    seedOrderSample('calls');
-    expect(idSeq(dbJs.getCalls(10, 0))).toEqual(ORDER_EXPECT);
-  });
-
   it('getMms：id DESC → time DESC, id DESC（新行为钉死）', () => {
     seedOrderSample('mms');
     expect(idSeq(dbJs.getMms(10, 0))).toEqual(ORDER_EXPECT);

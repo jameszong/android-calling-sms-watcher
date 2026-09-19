@@ -83,18 +83,15 @@ interface ElectronAPI {
    * @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除
    */
   getMonitoredPhysicalDevices: () => Promise<Array<{ canonicalId: string; available: boolean }>>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getCalls: (limit?: number, offset?: number) => Promise<any[]>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getCallsCount: () => Promise<number>;
+  // ④ parity 收口（2026-09-19）：getCalls / getCallsCount / getMmsCount / getMmsAttachments
+  // 四通道整链删净（handler + preload 桥 + 本声明 + T12-B 白名单条目；渲染层零消费，
+  // 读口=callQuery / mmsQuery / mmsAttachments）。database.js 侧同名函数中仅
+  // getMmsAttachments 保留为 queryMmsAttachments（mms:attachments）内部实现体（不 export）；
+  // getCalls / getCallsCount / getMmsCount 函数体一并删除。
   // ④a 终裁（D-1）：getSms / getSmsCount 通道三层（preload 桥 + handler + 本声明）已删；
   // database.js 同名函数仅 test/ios/importer.test.js 直引消费（随测试卡收编）。
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getMms: (limit?: number, offset?: number) => Promise<any[]>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getMmsCount: () => Promise<number>;
-  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  getMmsAttachments: (mmsId: number) => Promise<any[]>;
   // —— ④a K 裁决：通信族既有 6 桥补声明（原 preload 有桥、types 无成员；④b SmsPage 仍是
   //    消费者，通道保留为 T13 薄转发地位）。行为与 preload 现状一字不差，仅收编守卫。——
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
