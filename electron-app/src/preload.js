@@ -9,10 +9,17 @@ import { contextBridge, ipcRenderer } from 'electron';
 
 contextBridge.exposeInMainWorld('electronAPI', {
   // Device management
+  // ⑤a：以下旧桥全标 @deprecated（与 main.js handler / types.d.ts 成员标注同步，
+  // 保留至 ⑤ parity 整链取证删除；新 device:* 桥见本段末尾）。
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceList / deviceConnect 等 domain:action 桥 */
   getDevices: () => ipcRenderer.invoke('getDevices'),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceConnect */
   connectDevice: (target) => ipcRenderer.invoke('connectDevice', target),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 devicePair */
   pairDevice: (ip, port, code) => ipcRenderer.invoke('pairDevice', ip, port, code),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceDisconnect */
   disconnectDevice: (target) => ipcRenderer.invoke('disconnectDevice', target),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 devicePhoneNumber */
   getDevicePhoneNumber: (serial) => ipcRenderer.invoke('getDevicePhoneNumber', serial),
 
   // T4 设备身份归一（物理设备折叠视图；与旧 getDevices 共存，D4）
@@ -26,6 +33,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // T2-adb-rescan：ADB 服务诊断快照（null=正常）与手动「重启 ADB 服务」
   deviceAdbStatus: () => ipcRenderer.invoke('device:adbStatus'),
   deviceAdbRescan: () => ipcRenderer.invoke('device:adbRescan'),
+  // ⑤a 设备域新通道（domain:action + 对象入参 + envelope；判定/校验全在主进程）
+  deviceConnect: (input) => ipcRenderer.invoke('device:connect', input),
+  devicePair: (input) => ipcRenderer.invoke('device:pair', input),
+  deviceDisconnect: (input) => ipcRenderer.invoke('device:disconnect', input),
+  devicePhoneNumber: (input) => ipcRenderer.invoke('device:phoneNumber', input),
+  deviceMonitorStart: (input) => ipcRenderer.invoke('device:monitorStart', input),
+  deviceMonitorStop: (input) => ipcRenderer.invoke('device:monitorStop', input),
+  deviceMonitored: () => ipcRenderer.invoke('device:monitored'),
+  deviceMonitoredPhysical: () => ipcRenderer.invoke('device:monitoredPhysical'),
+  deviceSyncStart: (input) => ipcRenderer.invoke('device:syncStart', input),
+  deviceSyncCancel: (input) => ipcRenderer.invoke('device:syncCancel', input),
+
   // registry 全事件一条通道（载荷自带 type 自分发）；返回反订阅函数
   onDeviceEvent: (callback) => {
     const listener = (_event, data) => callback(data);
@@ -34,10 +53,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   // Device monitoring
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceMonitorStart */
   startMonitoring: (serial) => ipcRenderer.invoke('startMonitoring', serial),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceMonitorStop */
   stopMonitoring: (serial) => ipcRenderer.invoke('stopMonitoring', serial),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceMonitored */
   getMonitoredDevices: () => ipcRenderer.invoke('getMonitoredDevices'),
   // T5b2：按物理设备查监控态 [{canonicalId, available}]
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceMonitoredPhysical */
   getMonitoredPhysicalDevices: () => ipcRenderer.invoke('getMonitoredPhysicalDevices'),
 
   // Data queries
@@ -56,19 +79,34 @@ contextBridge.exposeInMainWorld('electronAPI', {
   callQuery: (input) => ipcRenderer.invoke('call:query', input),
   mmsQuery: (input) => ipcRenderer.invoke('mms:query', input),
   mmsAttachments: (input) => ipcRenderer.invoke('mms:attachments', input),
+  /** @deprecated 旧通道桥（⑤a，T 裁决）：全表原始 KV，新代码用 settingsGet */
   getSettings: () => ipcRenderer.invoke('getSettings'),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 ruleList */
   getRules: () => ipcRenderer.invoke('getRules'),
 
   // Settings
+  /** @deprecated 旧通道桥（⑤a）：无键白名单/无值校验，新代码用 settingsSave（P 裁决） */
   saveSettings: (settings) => ipcRenderer.invoke('saveSettings', settings),
+  // ⑤a：白名单保存（12 键，整批拒绝语义；实现唯一处 settingsService.saveSettingsKv）
+  settingsSave: (input) => ipcRenderer.invoke('settings:save', input),
   // T10：masked 设置快照（白名单键保留原值；其余键 ••••+后4位）
   settingsGet: () => ipcRenderer.invoke('settings:get'),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 ruleAdd（wecom_users 数组形态 + envelope） */
   addRule: (rule) => ipcRenderer.invoke('addRule', rule),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 ruleUpdate */
   updateRule: (id, rule) => ipcRenderer.invoke('updateRule', id, rule),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 ruleDelete */
   deleteRule: (id) => ipcRenderer.invoke('deleteRule', id),
+  // ⑤a 转发规则域（array⇄JSON 转换唯一出处 = src/ruleService.ts，store 边界只做逗号串⇄array）
+  ruleList: () => ipcRenderer.invoke('rule:list'),
+  ruleAdd: (rule) => ipcRenderer.invoke('rule:add', rule),
+  ruleUpdate: (input) => ipcRenderer.invoke('rule:update', input),
+  ruleDelete: (input) => ipcRenderer.invoke('rule:delete', input),
 
   // Device names
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceSetDisplayName */
   setDeviceName: (serial, displayName) => ipcRenderer.invoke('setDeviceName', serial, displayName),
+  /** @deprecated 旧通道桥（⑤a）：别名展示读口 = deviceList 行内 label */
   getAllDeviceNames: () => ipcRenderer.invoke('getAllDeviceNames'),
 
   // iOS (iPhone) backup import
@@ -91,7 +129,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Historical sync
   // T1：target = canonicalId（物理设备，新 UI）| legacy 裸 serial（旧裸表）；
   // 主进程 resolveSyncMonitor 双支持，渲染层进度键统一为 canonicalId || serial。
+  // ⑤a：sync 三事件（onSyncProgress/Completed/Error）频道名与 payload 不变（不变量 7）。
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceSyncStart（envelope {ok,summary?} 形态） */
   startSync: (target) => ipcRenderer.invoke('startSync', target),
+  /** @deprecated 旧通道桥（⑤a）：新代码用 deviceSyncCancel */
   cancelSync: (target) => ipcRenderer.invoke('cancelSync', target),
 
   // Court PDF documents
@@ -129,7 +170,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openPdfPicker: () => ipcRenderer.invoke('openPdfPicker'),
   extractHearingFromPdf: (pdfPath) => ipcRenderer.invoke('extractHearingFromPdf', pdfPath),
   pushCourtHearingToWecom: (hearingData) => ipcRenderer.invoke('pushCourtHearingToWecom', hearingData),
+  /** @deprecated 旧通道桥（⑤a，K 裁决）：新代码用 hearingPushNow */
   pushAllHearingsToWecom: () => ipcRenderer.invoke('pushAllHearingsToWecom'),
+  // ⑤a（K 裁决）：「立即同步全部开庭到企微」——envelope {ok,pushed}|{ok:false,error,pushed}
+  hearingPushNow: () => ipcRenderer.invoke('hearing:pushNow'),
 
   // Manual legal document upload (法律文书模块)
   // ③b parity 摘除（2026-09-18）：legal 写族五旧桥（pickLegalDocFiles/uploadLegalDocuments/

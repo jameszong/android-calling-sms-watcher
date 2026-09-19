@@ -57,6 +57,12 @@ import type {
   DocumentCountOptions as _DocumentCountOptions,
   DecoratedDocRow as _DecoratedDocRow,
 } from './db/documentService';
+// ⑤a 转发规则形状（第五红线同口径）：唯一事实源＝src/ruleService.ts，
+// 这里只做别名转发进全局，渲染层不得 import ../ruleService。
+import type {
+  ForwardRuleView as _ForwardRuleView,
+  ForwardRuleInput as _ForwardRuleInput,
+} from './ruleService';
 
 interface ElectronAPI {
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
@@ -129,7 +135,7 @@ interface ElectronAPI {
   /**
    * T10 新通道（domain:action + envelope）：masked 设置快照。
    * 非白名单键一律掩码（`••••`+后4位，格式同 callAudio 链路 maskKey）；
-   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 11 键，定义与逐键来源见
+   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 12 键，⑤a F-1 读写同集；定义与逐键来源见
    * src/settingsService.ts）保留原值。失败时 ok=false + error，settings 为 {}。
    */
   settingsGet: () => Promise<{ ok: boolean; settings: Record<string, string>; error?: string }>;
@@ -584,6 +590,64 @@ interface ElectronAPI {
   deviceAdbStatus: () => Promise<{ ok: boolean; diagnostic: DiAdbDiagnostic | null }>;
   /** T2-adb-rescan：手动「重启 ADB 服务」（kill-server → start-server → 立即 tick） */
   deviceAdbRescan: () => Promise<DiAdbRescanOutcome>;
+
+  // ===== ⑤a 设备/设置组后端契约（任务书 §4.1；O/P/J/K/F 裁决）=====
+  // 入参一律对象形态；envelope 统一 {ok}/{error}。成功判定/白名单校验全在主进程。
+
+  // —— 设备域（O 裁决：无线连接/配对成功判定移主进程，渲染层零字符串嗅探）——
+  /** 无线连接 adb connect（address='ip:port'）；ok=false 时 error=adb 输出 */
+  deviceConnect: (input: { address: string }) => Promise<{ ok: boolean; error?: string }>;
+  /** 无线配对 adb pair（port=配对端口！「配对并连接」= 本通道成功后再 deviceConnect(连接端口)） */
+  devicePair: (input: { ip: string; port: string | number; code: string }) => Promise<{ ok: boolean; error?: string }>;
+  deviceDisconnect: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+  /** adb 取本机号码；取不到时主进程回退返回 serial 本身（现状语义） */
+  devicePhoneNumber: (input: { serial: string }) => Promise<{ phone?: string; ok?: false; error?: string }>;
+  /** target = canonicalId（对齐 devices store 现有入参） */
+  deviceMonitorStart: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+  deviceMonitorStop: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+  /** 监控中的 serial 列表（legacy serial + canonical 实例当前 active serial；保活态不入列） */
+  deviceMonitored: () => Promise<{ rows: string[] }>;
+  /** 物理设备监控态 [{canonicalId, available}]；available=false=无通道保活中 */
+  deviceMonitoredPhysical: () => Promise<{ rows: Array<{ canonicalId: string; available: boolean }> }>;
+  /**
+   * 启动一轮历史同步（等完成后 resolve；sync 三事件频道名与 payload 不变=不变量 7）。
+   * summary 透传保留：事件缺失时（多窗口迟注册）以 summary 落终态的既有兜底语义
+   * （types 旧 startSync 注释原口径，⑤ parity 前不得变）。
+   */
+  deviceSyncStart: (input: { target: string }) => Promise<{
+    ok: boolean;
+    error?: string;
+    message?: string;
+    summary?: {
+      calls?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+      sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean };
+      mms?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+      cancelled?: boolean;
+      error?: string;
+    };
+  }>;
+  deviceSyncCancel: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+
+  // —— 设置域（P 裁决：键白名单 12 键 + 值必须 string，整批拒绝不部分写）——
+  /** 返回键 = 实际写入键序；非白名单键/非 string 值 ⇒ {ok:false,error}（零写入） */
+  settingsSave: (input: { kv: Record<string, string> }) => Promise<
+    { ok: true; saved: string[] } | { ok: false; error: string }
+  >;
+
+  // —— 转发规则域（F/Q 裁决：wecom_users 数组⇄JSON 唯一出处 ruleService；schema 零变更）——
+  /** rows.wecom_users 已解析 string[]|null（损坏→null）；device_serial null=全部设备（显示逻辑在渲染层） */
+  ruleList: () => Promise<{ rows: ForwardRuleView[]; total: number }>;
+  ruleAdd: (rule: ForwardRuleInput) => Promise<{ ok: true; id: number } | { ok: false; error: string }>;
+  ruleUpdate: (input: ForwardRuleInput & { id: number }) => Promise<
+    { ok: true; changed: boolean } | { ok: false; changed?: false; error: string }
+  >;
+  ruleDelete: (input: { id: number }) => Promise<
+    { ok: true; changed: boolean } | { ok: false; changed?: false; error: string }
+  >;
+
+  // —— 开庭提醒 / 立即推送（J/K 裁决）——
+  /** 「立即同步全部开庭到企微」：pushed=成功条数；未配置智能表格 webhook 时 ok=false */
+  hearingPushNow: () => Promise<{ ok: boolean; pushed: number; error?: string; total?: number; failed?: number }>;
 }
 
 
@@ -716,6 +780,9 @@ declare global {
   //（归一唯一出处 src/db/partyContact.ts，渲染层零归一逻辑）。
   type NumberIdentityRow = _NumberIdentityRow;
   type NumberIdentityBinding = _NumberIdentityBinding;
+  // ---- ⑤a 转发规则渲染层全局形状别名（唯一出处 src/ruleService.ts，纯转发）----
+  type ForwardRuleView = _ForwardRuleView;
+  type ForwardRuleInput = _ForwardRuleInput;
 }
 
 export {};

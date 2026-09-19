@@ -191,13 +191,25 @@ async function sendTelegramDocument(botToken, chatId, filePath) {
 
 /**
  * Push notification based on current settings
+ *
+ * ⑤a（H 裁决，行为变更 B-1）：远程渠道**路由实际生效**——读 `notification_type`
+ * 决定推哪个远程渠道（此前该设置项纯装饰，按配置存在性全推）：
+ *   'WeCom'    → 仅企微 webhook；'Telegram' → 仅 Telegram；'None' → 不远程推；
+ *   缺失/空/其他旧值 → 维持现行为（全推已配置渠道）——用户从未保存过的旧库零突变。
+ * 远程渠道选择唯一出处 = 本函数（设置页 select 值域与这里一一对应）。
+ * 本地桌面通知分支（showLocalNotification 读 local_notification_enabled）不经此函数，不受影响。
  */
 async function pushNotification(title, contentDict) {
   const results = [];
 
+  // ⑤a：远程路由三态（'WeCom'/'Telegram'/'None'），其余值兜底=双渠道都试（旧行为）
+  const notifType = getSetting('notification_type', '');
+  const tryWecom = notifType !== 'Telegram' && notifType !== 'None';
+  const tryTelegram = notifType !== 'WeCom' && notifType !== 'None';
+
   // Try WeCom webhook if configured
   const webhookUrl = getSetting('wecom_webhook', '');
-  if (webhookUrl) {
+  if (tryWecom && webhookUrl) {
     try {
       const res = await sendWecomWebhook(webhookUrl, title, contentDict);
       results.push({ channel: 'WeCom', ...res });
@@ -209,7 +221,7 @@ async function pushNotification(title, contentDict) {
   // Try Telegram if configured
   const botToken = getSetting('tg_bot_token', '');
   const chatId = getSetting('tg_chat_id', '');
-  if (botToken && chatId) {
+  if (tryTelegram && botToken && chatId) {
     try {
       const res = await sendTelegramMessage(botToken, chatId, title, contentDict);
       results.push({ channel: 'Telegram', ...res });

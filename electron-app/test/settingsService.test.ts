@@ -18,6 +18,8 @@ import {
   readSettingsMasked,
   loadVisionApiConfig,
   SETTINGS_PLAIN_WHITELIST,
+  SETTING_SAVABLE_KEYS,
+  saveSettingsKv,
 } from '../src/settingsService';
 // 既有掩码实现（被逐字照搬的出处），用于等价性对照
 import { maskKey } from '../src/callAudio/mimoAsr';
@@ -238,6 +240,9 @@ describe('loadVisionApiConfig（#94/#95 重复段收敛）', () => {
  * T11d 起设置区拆为三个域表单（stores/settingsForms.ts 持状态，App.vue 模板 v-model）：
  * pushForm（推送/通知 6 键）/ courtForm（法院送达 2 键）/ aiConfigForm（3 键）。
  * 守卫从 App.vue grep 三个表单名的 v-model 推导键集合，白名单漂移即红。
+ * ⑤a 收口 F-1：白名单额外收录 `hearing_reminder_enabled`（12 键）——布尔开关非密钥，
+ * 掩码回显会让 ⑤b 表单把 '••••' 静默存回（腐蚀回路）；该键在 ⑤b 挂进通知仓表单，
+ * 属「表单尚未落地、键先行」的唯一豁免，钉死在下方 derived 集合里。
  */
 describe('SETTINGS_PLAIN_WHITELIST 与 App.vue 设置区三表单键一一对应', () => {
   const appVue = fs.readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8');
@@ -286,10 +291,33 @@ describe('SETTINGS_PLAIN_WHITELIST 与 App.vue 设置区三表单键一一对应
     }
   });
 
-  it('白名单恰好 = 三表单键集合（新增键必须先补表单来源并复核敏感性）', () => {
-    const derived = new Set([...pushKeys, ...courtKeys, 'ai_api_url', 'ai_api_key', 'ai_model']);
+  it('白名单恰好 = 三表单键集合 + hearing_reminder_enabled（F-1 唯一豁免，键先行）', () => {
+    const derived = new Set([
+      ...pushKeys,
+      ...courtKeys,
+      'ai_api_url',
+      'ai_api_key',
+      'ai_model',
+      'hearing_reminder_enabled',
+    ]);
     expect(new Set(SETTINGS_PLAIN_WHITELIST)).toEqual(derived);
     expect(SETTINGS_PLAIN_WHITELIST.length).toBe(new Set(SETTINGS_PLAIN_WHITELIST).size);
+    expect(SETTINGS_PLAIN_WHITELIST.length).toBe(12);
+    expect(SETTINGS_PLAIN_WHITELIST).toContain('hearing_reminder_enabled');
+  });
+
+  it('⑤a F-1 SETTING_SAVABLE_KEYS ≡ SETTINGS_PLAIN_WHITELIST（12 键读写同集，单一出处）', () => {
+    expect([...SETTING_SAVABLE_KEYS].sort()).toEqual([...SETTINGS_PLAIN_WHITELIST].sort());
+    expect(SETTING_SAVABLE_KEYS.length).toBe(12);
+    expect(new Set(SETTING_SAVABLE_KEYS).size).toBe(12);
+  });
+
+  it('不变量 10：当日幂等内部键 hearing_reminder_last_fired 双白名单皆不入（渲染层不可写不可见）', () => {
+    expect(SETTING_SAVABLE_KEYS).not.toContain('hearing_reminder_last_fired');
+    expect(SETTINGS_PLAIN_WHITELIST).not.toContain('hearing_reminder_last_fired');
+    // 内部键即便被塞进 masked 快照也只会以掩码现身——但读侧根本不该出现在设置表单消费面
+    expect(SETTING_SAVABLE_KEYS).not.toContain('ios_password_x');
+    expect(SETTING_SAVABLE_KEYS).not.toContain('callAudio.asrApiKey');
   });
 
   it('敏感键不得静默进入白名单（变更需 James 终审）', () => {
@@ -304,5 +332,90 @@ describe('SETTINGS_PLAIN_WHITELIST 与 App.vue 设置区三表单键一一对应
       /webhook|token|api_key|password/.test(k),
     );
     expect(actual.sort()).toEqual(sensitiveExpectedPlain.sort());
+  });
+});
+
+/* ---------------- ⑤（⑤a） saveSettingsKv —— settings:save 实现体 ---------------- */
+
+describe('saveSettingsKv（白名单整批拒绝 + 值必须 string + saved 键序）', () => {
+  let writes: Array<{ key: string; value: string }>;
+
+  function wireSave() {
+    writes = [];
+    initSettingsService({
+      getSetting: (_k, def = '') => def,
+      getAllSettings: () => ({}),
+      userDataDir: () => USER_DATA,
+      setSetting: (key, value) => {
+        writes.push({ key, value });
+      },
+    });
+  }
+
+  beforeEach(wireSave);
+
+  it('空 kv（{} / kv 缺省…仅 {} 合法）→ {ok:true,saved:[]}', () => {
+    expect(saveSettingsKv({})).toEqual({ ok: true, saved: [] });
+    expect(writes).toHaveLength(0);
+  });
+
+  it('白名单内多键 → 逐键写入，saved=入参键序', () => {
+    const res = saveSettingsKv({ notification_type: 'WeCom', hearing_reminder_enabled: 'true' });
+    expect(res).toEqual({ ok: true, saved: ['notification_type', 'hearing_reminder_enabled'] });
+    expect(writes).toEqual([
+      { key: 'notification_type', value: 'WeCom' },
+      { key: 'hearing_reminder_enabled', value: 'true' },
+    ]);
+  });
+
+  it('非白名单键 → 整批拒绝（零写入），error 指名违规键', () => {
+    const res = saveSettingsKv({ court_enabled: 'true', 'ios_password_abc': 'leak' });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error).toContain('ios_password_abc');
+    expect(writes).toHaveLength(0); // **合法键也不写**（不部分写）
+  });
+
+  it('值非 string（数字/布尔/null/对象/数组）→ 整批拒绝并指名违规键', () => {
+    const BAD: Array<[unknown, string]> = [
+      [1, 'number'],
+      [true, 'boolean'],
+      [null, 'null'],
+      [{}, 'object'],
+      [[], 'array'],
+    ];
+    for (const [value] of BAD) {
+      writes.length = 0;
+      const res = saveSettingsKv({ tg_chat_id: 'ok-but-paired', court_enabled: value });
+      expect(res.ok).toBe(false);
+      if (res.ok) continue;
+      expect(res.error).toContain('court_enabled');
+      expect(writes).toHaveLength(0);
+    }
+    // 单列非 string 指名
+    const res2 = saveSettingsKv({ ai_model: 42 as unknown as string });
+    expect(res2.ok).toBe(false);
+    if (res2.ok) return;
+    expect(res2.error).toContain('ai_model');
+  });
+
+  it('非白名单键与值类型错误同时存在 → 报键违规优先（先面后值）', () => {
+    const res = saveSettingsKv({ evil_key: 1 });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error).toContain('evil_key');
+    expect(res.error).toContain('白名单');
+  });
+
+  it('入参非对象（null/数组/字符串）→ {ok:false,error}', () => {
+    expect(saveSettingsKv(null)).toEqual({ ok: false, error: 'kv 必须是对象' });
+    expect(saveSettingsKv([])).toEqual({ ok: false, error: 'kv 必须是对象' });
+    expect(saveSettingsKv('x')).toEqual({ ok: false, error: 'kv 必须是对象' });
+  });
+
+  it('内部键 hearing_reminder_last_fired 拒写（不变量 10 的写侧防线）', () => {
+    const res = saveSettingsKv({ hearing_reminder_last_fired: '2026-09-19' });
+    expect(res.ok).toBe(false);
+    expect(writes).toHaveLength(0);
   });
 });

@@ -78,7 +78,11 @@ export function sendTelegramDocument(
   filePath: string,
 ): Promise<PushMessageResult>;
 
-/** 按 settings 依次跑 WeCom webhook + Telegram（两者共用各自的渠道队列）。 */
+/**
+ * 按 settings 跑 WeCom webhook + Telegram（各自渠道队列）。
+ * ⑤a（H 裁决）：远程路由读 notification_type——'WeCom' 仅企微 / 'Telegram' 仅 TG /
+ * 'None' 不远程推 / 缺失、空或其他值全推已配置渠道（旧行为兜底）。
+ */
 export function pushNotification(
   title: string,
   contentDict: Record<string, unknown>,

@@ -65,7 +65,8 @@ export const LEGACY_WHITELIST = Object.freeze([
   'getSmsGroupsCount',                // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getSubpoenaDocumentsByCaseNumber', // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'getUpcomingHearings',              // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
-  'isMonitoring',                     // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
+  // ⑤a（R 裁决，2026-09-19）：'isMonitoring' 死契约随 main.js handler 直删
+  // （preload 无桥、types.d.ts 无成员、渲染层零调用；UNBOUND 名单同步摘除，④a G 先例）。
   'openCourtDownloadDir',             // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'openFilePath',                     // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
   'openFilePathInFolder',             // 白名单来源：T12 卡时点 main.js grep（存量旧通道）
@@ -108,7 +109,8 @@ export const MEMORY_QUERY_GRANDFATHER = Object.freeze({
   // —— 审计未点名的存量出现点：待裁决 ——
   repairMissingCourtDocuments: { count: 1, removalCard: '待裁决' }, // main.js:1054 .map(（结果整形）
   updateCourtHearing: { count: 2, removalCard: '待裁决' }, // main.js:1142 .filter( + 1145 new Set(
-  pushAllHearingsToWecom: { count: 2, removalCard: '待裁决' }, // main.js:1201/1202 .filter(
+  // ⑤a（K 裁决，2026-09-19）：pushAllHearingsToWecom 两条 .filter 计数随实现体抽为
+  // 模块级 pushAllHearingsCore（循环内累加，注册点零内存查询形态），grandfather 登记摘除。
   testCourtDownload: { count: 2, removalCard: '待裁决' }, // main.js:1369/1372 .map(
   batchDownloadCourtPdfs: { count: 3, removalCard: '待裁决' }, // main.js:1408 new Set( + 1446/1455 .map(
   'ios:listBackupRoots': { count: 1, removalCard: '待裁决' }, // main.js:1466 .map(（备份根目录整形）

@@ -256,3 +256,63 @@ describe('pushHearingToWecom（smartSheet 500ms 渠道）/ isSmartSheetConfigure
     expect(http.state.starts).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 5. pushNotification 远程路由（⑤a H 裁决，行为变更 B-1；三态 + 缺失/空/旧值兜底）
+//    双渠道均有配置时观察 notification_type 的路由效果；本地通知分支不在此路径。
+// ---------------------------------------------------------------------------
+describe('pushNotification 远程路由（notification_type 实际生效，⑤a）', () => {
+  const BOTH = {
+    wecom_webhook: 'https://example.invalid/hook/route',
+    tg_bot_token: 'token',
+    tg_chat_id: '123',
+  };
+
+  async function runOnce(notificationType: string | undefined) {
+    settings.values = { ...BOTH };
+    if (notificationType !== undefined) settings.values.notification_type = notificationType;
+    const results = await pusher.pushNotification('标题', { a: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    return results;
+  }
+
+  it("'WeCom' → 仅企微：TG 端点零发起，results 只含 WeCom", async () => {
+    const results = await runOnce('WeCom');
+    expect(http.state.urls.some((u) => u.includes('api.telegram.org'))).toBe(false);
+    expect(http.state.urls.some((u) => u.includes('/hook/route'))).toBe(true);
+    expect(results.map((r) => r.channel)).toEqual(['WeCom']);
+  });
+
+  it("'Telegram' → 仅 TG：webhook 端点零发起，results 只含 Telegram", async () => {
+    const results = await runOnce('Telegram');
+    expect(http.state.urls.filter((u) => u.includes('/hook/route'))).toHaveLength(0);
+    expect(http.state.urls.some((u) => u.includes('api.telegram.org'))).toBe(true);
+    expect(results.map((r) => r.channel)).toEqual(['Telegram']);
+  });
+
+  it("'None' → 不远程推：零网络发起、results 为空", async () => {
+    const results = await runOnce('None');
+    expect(http.state.starts).toHaveLength(0);
+    expect(results).toEqual([]);
+  });
+
+  const FALLBACK: Array<[string | undefined, string]> = [
+    [undefined, '键缺失（从未保存过的旧库）'],
+    ['', '空串'],
+    ['Local', '其他旧值（未知枚举）'],
+    ['wecom', '小写非枚举值（精确匹配，不误伤兜底）'],
+  ];
+  it.each(FALLBACK)('%s → 兜底=全推已配置（旧行为零突变）', async (type, _label) => {
+    const results = await runOnce(type);
+    expect(results.map((r) => r.channel).sort()).toEqual(['Telegram', 'WeCom']);
+    expect(http.state.urls.some((u) => u.includes('/hook/route'))).toBe(true);
+    expect(http.state.urls.some((u) => u.includes('api.telegram.org'))).toBe(true);
+  });
+
+  it("路由只影响渠道选择：'WeCom' 且企微未配置 → 零发起零结果（不因路由新增发送）", async () => {
+    settings.values = { notification_type: 'WeCom', tg_bot_token: 't', tg_chat_id: '1' };
+    const results = await pusher.pushNotification('标题', {});
+    expect(http.state.starts).toHaveLength(0);
+    expect(results).toEqual([]);
+  });
+});

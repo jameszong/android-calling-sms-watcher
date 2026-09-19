@@ -131,7 +131,9 @@ const onlyRule = (msgs: Linter.LintMessage[], rule: RuleName) =>
  * main.js 注册但 types.d.ts 无同名 ElectronAPI 成员的旧通道（T12 卡时点 23 条，
  * 按任务书「不标、报 James」处理）。新增/消失即红——逼后续卡片同步演进：
  * 给方法补 types.d.ts 声明（随后必须标 @deprecated）或随 handler 一起摘除。
- * 其中 isMonitoring / testPush 连 preload 桥都没有（纯僵尸通道，已在完成报告列给 James）。
+ * 其中 testPush 连 preload 桥都没有（纯僵尸通道，已在完成报告列给 James）。
+ * ⑤a（R 裁决，2026-09-19）：isMonitoring 死契约（无桥无声明无调用）随 handler 直删，
+ * 从本清单摘除（9→8）。
  * T17③a：getCourtDocumentsCount / getSubpoenaDocumentsByCaseNumber 已按任务书 §4.3 补声明
  * （标 @deprecated），从本清单移出（23→21）。
  * T17③b：verifyCourtDocumentPaths / getAllCaseNumbers 因 DocumentsPage（校验文件位置/案号候选）
@@ -149,7 +151,6 @@ const onlyRule = (msgs: Linter.LintMessage[], rule: RuleName) =>
  */
 const UNBOUND_LEGACY_CHANNELS: readonly string[] = [
   'getNtpTime',
-  'isMonitoring',
   'pushAllHearingsToWecom', 'pushCourtHearingToWecom',
   'testLocalNotification',
   'testPush', 'testTelegram', 'testWecomWebhook',

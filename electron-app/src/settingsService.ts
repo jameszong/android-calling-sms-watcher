@@ -10,6 +10,10 @@
  *     掩码格式与 callAudio 链路既有实现（callAudio/mimoAsr.ts:190 `maskKey`）逐字一致。
  *  3. `loadVisionApiConfig()` —— #94 extractHearingFromPdf / #95 autoArchiveCourtDocument
  *     两个 handler 各自的 DeepSeek→Volcano 迁移 + apiConfig 组装重复段。
+ *  4. （⑤a 收编）`SETTING_SAVABLE_KEYS` / `saveSettingsKv()` —— `settings:save` 的
+ *     保存键白名单唯一出处 + 整批校验写入（旧 `saveSettings` 无键校验的洞就此封死）。
+ *     ⑤a 收口 F-1：读写键集合合一——`SETTING_SAVABLE_KEYS ≡ SETTINGS_PLAIN_WHITELIST`
+ *     （12 键，见下），不再各自维护一份键清单。
  *
  * 依赖注入（同 quitCleanup/syncStartFlow 既有口径，main.js 启动时接线一次）：
  * 本模块**不 import database.js / electron**——
@@ -23,9 +27,13 @@ import path from 'node:path';
 type SettingReader = (key: string, defaultValue?: string) => string;
 /** 与 database.js getAllSettings 同签名的全表读函数 */
 type SettingTableReader = () => Record<string, unknown>;
+/** 与 database.js setSetting 同签名的写单键函数（⑤a settings:save） */
+type SettingWriter = (key: string, value: string) => void;
 
 const NOT_INITIALIZED =
   'settingsService 未初始化：main.js 需在模块顶层调用 initSettingsService 接线（T10）';
+const NOT_INITIALIZED_WRITE =
+  'settingsService.setSetting 未接线：main.js 需在 initSettingsService deps 中提供 setSetting（⑤a settings:save）';
 
 let getSetting: SettingReader = () => {
   throw new Error(NOT_INITIALIZED);
@@ -36,12 +44,16 @@ let getAllSettings: SettingTableReader = () => {
 let userDataDir: () => string = () => {
   throw new Error(NOT_INITIALIZED);
 };
+// ⑤a 前既有测试只接三个读依赖 ⇒ setSetting 保持可选位，saveSettingsKv 调用期校验。
+let setSetting: SettingWriter | null = null;
 
 export interface SettingsServiceDeps {
   getSetting: SettingReader;
   getAllSettings: SettingTableReader;
   /** electron `app.getPath('userData')` 的注入位（测试给临时目录） */
   userDataDir: () => string;
+  /** ⑤a：settings:save 写键实现注入位（database.js setSetting；旧接线可不提供） */
+  setSetting?: SettingWriter;
 }
 
 /** 启动接线（main.js 模块顶层调用一次；各函数在调用期才取实现，无时序陷阱） */
@@ -49,6 +61,7 @@ export function initSettingsService(deps: SettingsServiceDeps): void {
   getSetting = deps.getSetting;
   getAllSettings = deps.getAllSettings;
   userDataDir = deps.userDataDir;
+  if (deps.setSetting) setSetting = deps.setSetting;
 }
 
 /* ===================== ① 法院文书下载目录 ===================== */
@@ -108,6 +121,9 @@ export function maskSecretValue(value: string | null | undefined): string {
  *  - AI 配置区 `aiConfigForm`（声明 App.vue:1748；saveAiConfig App.vue:2573-2575 写
  *      ai_api_url/ai_api_key/ai_model 三键）：
  *      ai_api_url / ai_api_key ⚠敏感 / ai_model
+ *  - （⑤a 收口 F-1）`hearing_reminder_enabled`（开庭提醒开关，J 裁决新键，⑤b 设置页
+ *      通知仓将挂 v-model）：布尔开关非密钥，若走掩码回显则 ⑤b 表单无解，
+ *      且「保存本仓」会把 `'••••'` 静默落库（腐蚀回路）——入读侧白名单即修复。
  *
  * **不在**白名单的已知敏感键（保持 masked）：
  *  - `ios_password_*`（前缀）——回显走专用通道 ios:getStoredPassword（safeStorage 解密，
@@ -128,7 +144,55 @@ export const SETTINGS_PLAIN_WHITELIST: readonly string[] = [
   'ai_api_url',
   'ai_api_key',
   'ai_model',
+  'hearing_reminder_enabled',
 ];
+
+/* ---------- ⑤a settings:save 白名单（P 裁决，保存键集唯一出处） ---------- */
+
+/**
+ * `settings:save` 允许写入的键（保存白名单唯一出处 = 本数组；旧 `saveSettings`
+ * 可写任意键——含 `ios_password_*`——的洞就此封死，安全改进 P 裁决）。
+ * ⑤a 收口 F-1（读写键集合合一，单一出处）：**12 键读写同集** =
+ * `[...SETTINGS_PLAIN_WHITELIST]`，不再独立追加键——能回显原值的键即可保存，
+ * 反之掩码键不可保存（保存 `'••••'` 即腐蚀数据，正是 F-1 要封的回路）。
+ * **`hearing_reminder_last_fired` 绝不在内**（当日幂等内部键，仅主进程
+ * hearingReminder.ts 可写，渲染层不可写不可见——不变量 10）。
+ */
+export const SETTING_SAVABLE_KEYS: readonly string[] = [...SETTINGS_PLAIN_WHITELIST];
+
+export type SaveSettingsKvResult = { ok: true; saved: string[] } | { ok: false; error: string };
+
+/**
+ * `settings:save` 的实现体（main.js handler 一行直通）：
+ *  - 整批校验、整批拒绝（**非白名单键 / 非 string 值 → {ok:false,error}，不部分写**）；
+ *  - 值必须 string（数字/布尔/null/对象一律拒，指名违规键）；
+ *  - 空 kv → { ok: true, saved: [] }（无害幂等）；
+ *  - 键名去重交给对象语义（重复键天然合并）；saved 返回实际写入键序 = 入参键序。
+ * 保存只提交本域字段（不变量 2）由渲染层分仓 store 保证，本函数是**最后防线**（键面）。
+ */
+export function saveSettingsKv(kv: unknown): SaveSettingsKvResult {
+  if (kv === null || typeof kv !== 'object' || Array.isArray(kv)) {
+    return { ok: false, error: 'kv 必须是对象' };
+  }
+  const entries = Object.entries(kv as Record<string, unknown>);
+  if (entries.length === 0) return { ok: true, saved: [] };
+  const allowed = new Set(SETTING_SAVABLE_KEYS);
+  const badKeys = entries.filter(([k]) => !allowed.has(k)).map(([k]) => k);
+  if (badKeys.length > 0) {
+    return { ok: false, error: `键不在保存白名单: ${badKeys.join(', ')}` };
+  }
+  const badTypes = entries.filter(([, v]) => typeof v !== 'string').map(([k]) => k);
+  if (badTypes.length > 0) {
+    return { ok: false, error: `值必须是 string，违规键: ${badTypes.join(', ')}` };
+  }
+  if (!setSetting) throw new Error(NOT_INITIALIZED_WRITE);
+  const saved: string[] = [];
+  for (const [key, value] of entries) {
+    setSetting(key, value as string);
+    saved.push(key);
+  }
+  return { ok: true, saved };
+}
 
 /**
  * 纯函数：对全表 KV 产出 masked 快照。**默认 masked**——白名单外的键值一律掩码；
