@@ -30,6 +30,7 @@ import {
   stageFromTypeCode,
   type CaseTypeCode,
 } from './caseNumber';
+import { COURT_SEED_DATA } from './courtSeedData';
 
 /* ========================= cases 一次性重建（PRD D7 例外） ========================= */
 
@@ -144,6 +145,75 @@ export function applyDomainSchema(db: DB): void {
   // 派生计算不落缓存）。读写唯一出处 caseDomain.ts（todo:* / link:* / documents:suggestions）。
   db.exec(CREATE_TODO_TABLE);
   for (const sql of TODO_INDEXES) db.exec(sql);
+  // ⑦-2（2026-09-20 任务书裁决 H）：法院主数据种子（docs/法院信息.xlsx → courtSeedData.ts）。
+  // 放在尾部（court 表建表之后）；幂等、手工行不覆盖，详见 seedCourtsFromData。
+  seedCourtsFromData(db);
+}
+
+/* ========================= 法院库种子（⑦-2，裁决 H） ========================= */
+
+export interface CourtSeedResult {
+  inserted: number;
+  /** 与既有行同名冲突（含手工行/二跑）而被 DO NOTHING 跳过的行数 */
+  nameConflict: number;
+  /** 代字与既有**异名**行 standard_code 冲突而预跳过的行数 */
+  codeConflict: number;
+}
+
+/**
+ * 将 COURT_SEED_DATA（name, standard_code, level, region, address）幂等写入 court 主数据表。
+ *
+ * 语义（任务书 ⑥⑦ 裁决 H）：
+ *  - 单事务逐行 `INSERT … ON CONFLICT(name) DO NOTHING`：同名既有行（手工 'manual' /
+ *    'legacy-migration' / 'court_seed' 等）一律原样保留、不覆盖；二跑 = 全冲突零写入。
+ *  - 预查 standard_code 冲突跳过（偏差 ⑦-b1，报 James 终裁）：裁决 H 的 SQL 只挡 name
+ *    冲突，但 idx_court_standard_code 是**部分唯一索引**——若库内已有异名行占用某代字
+ *    （用户曾在法院库手工建过同名代字的法院），ON CONFLICT(name) 挡不住 ⇒
+ *    SQLITE_CONSTRAINT 炸整个种子事务 ⇒ initDb 抛错、启动崩溃。预检把该死角转成
+ *    「跳过该行」（种子内部代字已首见保留=3598 唯一，同事务内无自撞，只需防撞既有行）。
+ *  - 3710 行单事务实测数十 ms 级，initDb 同步段安全（无 IO、无网络）。
+ */
+export function seedCourtsFromData(db: DB): CourtSeedResult {
+  // code → 占用行 name：仅被**异名**行占用才算冲突（同名行占用交给 ON CONFLICT(name)
+  // 记 nameConflict，二跑幂等计数不失真）。
+  const codeOwners = new Map<string, string>(
+    (
+      db
+        .prepare('SELECT standard_code, name FROM court WHERE standard_code IS NOT NULL')
+        .all() as Array<{ standard_code: string; name: string }>
+    ).map((r) => [r.standard_code, r.name]),
+  );
+  const insert = db.prepare(
+    `INSERT INTO court (name, level, standard_code, region, address, created_source)
+     VALUES (?, ?, ?, ?, ?, 'court_seed') ON CONFLICT(name) DO NOTHING`,
+  );
+  const runAll = db.transaction(() => {
+    const res = { inserted: 0, nameConflict: 0, codeConflict: 0 };
+    for (const [name, code, level, region, address] of COURT_SEED_DATA) {
+      if (code !== null) {
+        const owner = codeOwners.get(code);
+        if (owner !== undefined && owner !== name) {
+          res.codeConflict += 1;
+          continue;
+        }
+      }
+      const info = insert.run(name, level, code, region, address);
+      if (info.changes > 0) {
+        res.inserted += 1;
+        if (code !== null) codeOwners.set(code, name);
+      } else {
+        res.nameConflict += 1;
+      }
+    }
+    return res;
+  });
+  const out = runAll();
+  if (out.inserted > 0 || out.codeConflict > 0) {
+    console.log(
+      `[DB] ⑦ 法院库种子：新增 ${out.inserted} 行（同名跳过 ${out.nameConflict}，代字冲突跳过 ${out.codeConflict}）`,
+    );
+  }
+  return out;
 }
 
 /* ========================= 存量迁移 migrateCasesToDomain ========================= */

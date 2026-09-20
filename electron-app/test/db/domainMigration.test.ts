@@ -182,7 +182,10 @@ describe('旧库迁移：case_number / party / membership / court / 回填 + 单
     expect(s.partiesReused).toBe(0); // 首轮同名走本轮内存缓存（case2 张某），不经 DB 查询故不计；
     // 跨案件复用由下面 party_id 唯一性断言钉死
     expect(s.membershipsCreated).toBe(5);
-    expect(s.courtsCreated).toBe(3);
+    // ⑦ 种子起效后：昆明官渡/北京朝阳两名已在 3710 行种子中 → 迁移复用不新建；
+    // 仅「佛山市中级人民法院」非种子名（种子里是全称「广东省佛山市中级人民法院」）→ 新建 1 行。
+    // 旧值钉（F-6）：原断言 courtsCreated 3 → 1（种子前 court 主数据为空，三旧名全新建）。
+    expect(s.courtsCreated).toBe(1);
     expect(s.caseCourtsCreated).toBe(3);
     expect(s.docBackfilled).toBe(1); // 半角写法归一后命中
     expect(s.hearingBackfilled).toBe(1);
@@ -206,7 +209,15 @@ describe('旧库迁移：case_number / party / membership / court / 回填 + 单
       stage: 'first',
       is_primary: 1,
     });
-    expect(cn[0].court_id).toBeNull(); // legacy court 无 standard_code → 代字解析不命中（M2 补）
+    // ⑦ 种子起效前本断言为 toBeNull（旧注释：legacy court 无 standard_code→不命中，M2 补）；
+    // 种子后「云0111」在 court 主数据唯一命中（昆明市官渡区人民法院，created_source='court_seed'）
+    // → M1 迁移即挂 court_id（migrateOnDb 步骤 1 既有逻辑，非本卡新代码）。
+    const guanduId = (
+      db2
+        .prepare("SELECT id FROM court WHERE name = '昆明市官渡区人民法院'")
+        .get() as { id: number }
+    ).id;
+    expect(cn[0].court_id).toBe(guanduId);
 
     // party：未验证主体口径（kind=NULL、无证件号、created_source）
     const parties = allRows(db2, 'SELECT * FROM party ORDER BY id');
@@ -227,14 +238,15 @@ describe('旧库迁移：case_number / party / membership / court / 回填 + 单
     const zhangIds = new Set(memberships.filter((m) => m.name === '张某').map((m) => m.party_id));
     expect(zhangIds.size).toBe(1);
 
-    // court + case_court
-    const courts = allRows(db2, 'SELECT * FROM court ORDER BY id');
-    expect(courts.map((c) => c.name)).toEqual([
-      '昆明市官渡区人民法院',
-      '北京市朝阳区人民法院',
-      '佛山市中级人民法院',
-    ]);
-    expect(courts.every((c) => c.created_source === 'legacy-migration')).toBe(true);
+    // court + case_court（⑦ 起 court 主表预置 3710 行种子：同名 legacy 行被种子名复用，
+    // 原「court 恰为 3 行 legacy-migration」断言按新口径拆分——种子面由 courtSeed.test.ts 钉）
+    const seedRows = allRows(db2, "SELECT id FROM court WHERE created_source = 'court_seed'");
+    expect(seedRows.length).toBe(3710);
+    const legacyCourts = allRows(
+      db2,
+      "SELECT * FROM court WHERE created_source = 'legacy-migration' ORDER BY id",
+    );
+    expect(legacyCourts.map((c) => c.name)).toEqual(['佛山市中级人民法院']);
     const caseCourts = allRows(db2, 'SELECT * FROM case_court ORDER BY id');
     expect(caseCourts.length).toBe(3);
     expect(caseCourts.every((cc) => cc.is_current === 1 && cc.source === 'legacy-migration')).toBe(
@@ -386,12 +398,14 @@ describe('13 新表关键约束（部分唯一语义钉死）', () => {
   });
 
   it('court：name 唯一、standard_code 非空才唯一（NULL 随便多行）', () => {
-    db.prepare(`INSERT INTO court (name, standard_code) VALUES ('A法院','云0111')`).run();
+    // 代字用合成值 '测A0001'：⑦ 种子后真实代字（如 云0111）已被主数据占用，首插即撞部分唯一索引
+    // 旧值钉（F-6）：原 stub 代字 云0111 → 测A0001（云0111 已被种子占用）
+    db.prepare(`INSERT INTO court (name, standard_code) VALUES ('A法院','测A0001')`).run();
     db.prepare(`INSERT INTO court (name) VALUES ('B法院')`).run();
     db.prepare(`INSERT INTO court (name) VALUES ('C法院')`).run(); // code 均 NULL：允许
     expect(() => db.prepare(`INSERT INTO court (name) VALUES ('A法院')`).run()).toThrow(/UNIQUE/i);
     expect(() =>
-      db.prepare(`INSERT INTO court (name, standard_code) VALUES ('D法院','云0111')`).run(),
+      db.prepare(`INSERT INTO court (name, standard_code) VALUES ('D法院','测A0001')`).run(),
     ).toThrow(/UNIQUE/i);
   });
 
