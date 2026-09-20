@@ -3,7 +3,9 @@
  *  - 空库 / 旧库（存量 cases+parties_json+court_name）/ 重跑 三态；
  *  - cases 一次性重建的数据等价断言（行数 / case_number 集合 / 每行 id，§2.3）；
  *  - 13 新表关键约束钉桩（部分唯一语义，§1）；
- *  - 旧 cases 读路径在新形状上的行为回归（红线 5）。
+ *  - 旧 cases 读路径在新形状上的行为回归（红线 5）；
+ *  - P0 回归护栏（@5057f8c）：FK=ON + call_recordings 引用 cases 的重建路径
+ *    （既有夹具从未含该引用行 ⇒ 用户真库启动崩溃在单测里零复现，本块钉死）。
  * 零 electron / 零网络：全部走临时库。
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -508,5 +510,165 @@ describe('legacyRoleToSide（映射依据见 LEGACY_ROLE_TO_SIDE 注释）', () 
     expect(legacyRoleToSide('   ')).toBeNull();
     expect(legacyRoleToSide(null)).toBeNull();
     expect(legacyRoleToSide(undefined)).toBeNull();
+  });
+});
+
+/* ============================ P0 回归护栏（@5057f8c） ============================ */
+
+/**
+ * 2026-09-20 用户真实库 npm start 抛 SQLITE_CONSTRAINT_FOREIGNKEY：
+ * 本驱动（better-sqlite3-multiple-ciphers）foreign_keys 默认 ON（实测=1，
+ * 下方前提用例钉死），而 call_recordings.case_id REFERENCES cases(id)
+ * （schema.ts:136，全仓唯一 cases 外键子表）拦截 rebuildCasesTableIfLegacy
+ * 事务里的 DROP TABLE cases。修复=事务外 fkPrev 捕获 → FK=OFF →
+ * try{run()}finally{恢复原值}。既有测试零复现的原因是夹具**没有**
+ * call_recordings 引用行——本块连同夹具补种（legacyFixture.ts）一起钉死：
+ *  前提（默认 FK=ON + 引用行俱在）→ (a) 裸 DROP 必崩 → (b) 修复后重建不抛
+ *  且数据等价 → (c) FK 真复位（非恒 OFF、非恒 ON 两向都验）→
+ *  (d) foreign_key_check 干净 → (e) 幂等 → (f) 启动链 applyDomainSchema 全链。
+ */
+describe('P0 回归护栏（@5057f8c：FK=ON + call_recordings 引用 cases 的重建路径）', () => {
+  /** 旧形状 + 录音引用行（seedDemoLegacyRows 含 case#1 引用行与 NULL 行）。 */
+  function openGuardFixture(): Database {
+    const legacy = createLegacyDb(dbFile);
+    seedDemoLegacyRows(legacy);
+    legacy.close();
+    return new Database(dbFile);
+  }
+  function guardCrRows(db: Database): Record<string, unknown>[] {
+    return allRows(db, 'SELECT id, case_id, device_serial, status FROM call_recordings ORDER BY id');
+  }
+  function casesDdl(db: Database): string {
+    return String(
+      (
+        db
+          .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cases'")
+          .get() as { sql: string }
+      ).sql,
+    );
+  }
+  function fk(db: Database): number {
+    return db.pragma('foreign_keys', { simple: true }) as number;
+  }
+  /** better-sqlite3 的错误码在 .code 上（message 无 code 字符串，必须单独钉）。 */
+  function captureCode(fn: () => unknown): string | undefined {
+    try {
+      fn();
+    } catch (e) {
+      return (e as { code?: string }).code;
+    }
+    return undefined;
+  }
+
+  it('前提钉桩：本驱动 foreign_keys 默认 ON，夹具含 call_recordings→cases 引用行', () => {
+    const db = openGuardFixture();
+    expect(fk(db)).toBe(1); // @5057f8c 前提实测（vanilla 驱动默认 0，此驱动默认 1）
+    const crDdl = String(
+      (
+        db
+          .prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'call_recordings'",
+          )
+          .get() as { sql: string }
+      ).sql,
+    );
+    expect(crDdl).toMatch(/case_id\s+INTEGER\s+REFERENCES\s+cases\s*\(\s*id\s*\)/i);
+    const rows = guardCrRows(db);
+    expect(rows.some((r) => r.case_id === 1)).toBe(true); // 引用行存在
+    expect(rows.some((r) => r.case_id === null)).toBe(true); // 未挂案行存在
+    db.close();
+  });
+
+  it('(a) 崩溃复现：FK=ON 下裸 DROP TABLE cases ⇒ SQLITE_CONSTRAINT_FOREIGNKEY', () => {
+    const db = openGuardFixture();
+    const code = captureCode(() => db.exec('DROP TABLE cases'));
+    expect(code).toBe('SQLITE_CONSTRAINT_FOREIGNKEY'); // 错误码精确钉（用户真库同款）
+    // 失败即整体不生效：表与数据无损（对应真库「该步已安全回滚」的事实）
+    const casesRow = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cases'")
+      .get() as { name: string } | undefined;
+    expect(casesRow?.name).toBe('cases');
+    expect(count(db, 'cases')).toBe(4);
+    db.close();
+  });
+
+  it('(b) 护栏：同形状重建不抛 + 新形状无 UNIQUE + 数据等价 + 录音行完好', () => {
+    const db = openGuardFixture();
+    const crBefore = guardCrRows(db);
+    const casesBefore = allRows(
+      db,
+      'SELECT id, case_number, court_name, parties_json, status FROM cases ORDER BY id',
+    );
+    expect(rebuildCasesTableIfLegacy(db)).toBe(true); // 修复前这里整段抛 FK 崩溃
+    expect(/UNIQUE/i.test(casesDdl(db))).toBe(false); // 新形状（既有 :162 no-op 判据）
+    const casesAfter = allRows(
+      db,
+      'SELECT id, case_number, court_name, parties_json, status FROM cases ORDER BY id',
+    );
+    expect(casesAfter).toEqual(casesBefore); // 行内容 + id 全保留
+    expect(guardCrRows(db)).toEqual(crBefore); // 引用行不丢、case_id 不悬空不篡改
+    db.close();
+  });
+
+  it('(c) FK 复位指纹：ON 库重建后仍 ON（孤儿引用仍被拒）；OFF 库重建后仍 OFF（非恒 ON）', () => {
+    const db = openGuardFixture();
+    expect(fk(db)).toBe(1);
+    rebuildCasesTableIfLegacy(db);
+    expect(fk(db)).toBe(1); // finally 恢复原值，不是恒 OFF
+    // 「真恢复」的行为证据：孤儿引用在重建后的库上仍被 FK 拒绝
+    expect(
+      captureCode(() =>
+        db
+          .prepare(
+            `INSERT INTO call_recordings (device_serial, call_start_ms, status, case_id)
+             VALUES ('X', 1, 'finalized', 999999)`,
+          )
+          .run(),
+      ),
+    ).toBe('SQLITE_CONSTRAINT_FOREIGNKEY');
+    // no-op 分支（新形状）早退：不触碰 FK 状态
+    expect(rebuildCasesTableIfLegacy(db)).toBe(false);
+    expect(fk(db)).toBe(1);
+    db.close();
+
+    // fkPrev 捕获的另一向：调用前就 OFF 的库，重建后恢复的是 OFF（防「恒 ON」写死）
+    const file2 = path.join(tmpDir, 'fk-off-before.db');
+    const legacy2 = createLegacyDb(file2);
+    seedDemoLegacyRows(legacy2);
+    legacy2.close();
+    const db2 = new Database(file2);
+    db2.pragma('foreign_keys = OFF');
+    expect(fk(db2)).toBe(0);
+    expect(rebuildCasesTableIfLegacy(db2)).toBe(true);
+    expect(fk(db2)).toBe(0); // 恢复的是**原值**，与修复代码 fkPrev ? 1 : 0 语义对齐
+    db2.close();
+  });
+
+  it('(d) 重建后 PRAGMA foreign_key_check = 0 行（引用链物理完好）', () => {
+    const db = openGuardFixture();
+    rebuildCasesTableIfLegacy(db);
+    expect(allRows(db, 'PRAGMA foreign_key_check')).toEqual([]);
+    db.close();
+  });
+
+  it('(e) 幂等：二跑 false 且 cases/call_recordings 全列内容不变', () => {
+    const db = openGuardFixture();
+    rebuildCasesTableIfLegacy(db);
+    const cases1 = allRows(db, 'SELECT * FROM cases ORDER BY id');
+    const cr1 = allRows(db, 'SELECT * FROM call_recordings ORDER BY id');
+    expect(rebuildCasesTableIfLegacy(db)).toBe(false);
+    expect(allRows(db, 'SELECT * FROM cases ORDER BY id')).toEqual(cases1);
+    expect(allRows(db, 'SELECT * FROM call_recordings ORDER BY id')).toEqual(cr1);
+    expect(fk(db)).toBe(1);
+    db.close();
+  });
+
+  it('(f) 启动链端到端：带录音引用的旧形状库过 applyDomainSchema 不抛（用户 npm start 实际路径）', () => {
+    const db = openGuardFixture();
+    expect(() => applyDomainSchema(db)).not.toThrow(); // 崩溃发生在 initDb 的这一步
+    expect(/UNIQUE/i.test(casesDdl(db))).toBe(false);
+    expect(guardCrRows(db)).toHaveLength(2); // 重建段在 applyDomainSchema 内部走完后录音仍在
+    expect(fk(db)).toBe(1);
+    db.close();
   });
 });
