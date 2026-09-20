@@ -9,7 +9,9 @@ import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
 // src/db/domainMigration.ts（可单测），此处只做接线；存量迁移挂 boot 后
 // runPostSchemaMigrations（见下）。重建例外说明见 domainMigration 头注释与 CLAUDE.md 第 4 节。
 import { applyDomainSchema, migrateCasesToDomain } from './db/domainMigration';
-import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash } from './db/documentService';
+import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash, findDocumentByHash, dedupCourtDocumentsByHash } from './db/documentService';
+// 卡⑥（2026-09-20）：入库哈希去重用的同步分块哈希（hashUtil 注释即为此用途预留）。
+import { sha256FileSync } from './hashUtil';
 // 通话录音（2026-09-11）：call_recordings 的 DDL 单一事实源在 src/db/schema.ts，此处只做幂等执行。
 import { ensureCallRecordingSchema } from './db/callRecordingService';
 // 设备身份归一 T5b1：写入路径 canonical 两列与内容级孪生判定的纯函数事实源
@@ -610,7 +612,8 @@ function initDb() {
 /**
  * 存量数据迁移（重 IO，必须在窗口创建后调）：
  *  a. 从 court_documents.case_number 生成/关联 cases（含案号归一与分裂案件合并）；
- *  b. 回填 content_hash 与内置分类。
+ *  b. 回填 content_hash 与内置分类；
+ *  c. 存量文书哈希去重（卡⑥，须在 b 之后：哈希补齐才能判重）。
  * 可重入；完成与否在 settings 落标记，便于诊断。
  */
 async function runPostSchemaMigrations() {
@@ -621,6 +624,8 @@ async function runPostSchemaMigrations() {
     mergedCases: 0,
     hashed: 0,
     classified: 0,
+    dedupGroups: 0,
+    dedupRemoved: 0,
     errors: [],
   };
   try {
@@ -661,6 +666,21 @@ async function runPostSchemaMigrations() {
   } catch (e) {
     report.errors.push('document backfill: ' + (e && e.message ? e.message : String(e)));
     console.error('[DB] document backfill failed:', e && e.message ? e.message : e);
+  }
+  // 卡⑥（2026-09-20 裁决 E）：存量文书哈希去重——同（规范 case_number, content_hash）
+  // 双非空分组保 MIN(id)、删其余行；保留行分类为空时从被删兄弟行回填五字段。
+  // **只删库行，绝不删磁盘文件**（用户证据目录，自动删文件越权）。
+  // 每启动执行（幂等自愈、无 settings 标志）；必须在 backfill 之后（哈希先补齐才能判重）。
+  try {
+    const dedup = dedupCourtDocumentsByHash();
+    report.dedupGroups = dedup.groups;
+    report.dedupRemoved = dedup.removed;
+    if (dedup.removed > 0) {
+      console.log('[DB] 文书哈希去重：清理 ' + dedup.removed + ' 行（' + dedup.groups + ' 组）');
+    }
+  } catch (e) {
+    report.errors.push('document dedup: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] document dedup failed:', e && e.message ? e.message : e);
   }
   return report;
 }
@@ -1493,6 +1513,47 @@ function addCourtDocument(docData) {
   // 写入即规范化：下游所有读取（时间线/分组/卷宗取料）都是规范值精确匹配，
   // 这里不规范化会让半角括号/带空格的文书在案件页与卷宗里永久隐身。
   const caseNumber = normalizeCaseNumber(rawCaseNumber);
+  // 卡⑥（2026-09-20 裁决 C/D）：入库哈希去重——**规范 case_number + 文件内容 SHA-256**
+  // 双键命中既有行则不再 INSERT，直接返回既有 id（12368 重复推送/手动重复上传同文件）。
+  // 仅当案号非空且文件存在时判重（无案号或文件缺失的行交给写后异步哈希链兜底）。
+  // 查重复用 findDocumentByHash（唯一口径出处，禁在本文件另写 hash+case_number 查询）。
+  if (caseNumber && docData.file_path && fs.existsSync(docData.file_path)) {
+    const hash = sha256FileSync(docData.file_path);
+    const existing = hash ? findDocumentByHash(hash, caseNumber) : null;
+    if (existing) {
+      console.log('[DB] 文书哈希去重：跳过入库，已有 id=' + existing.id + '（同案号同哈希，新文件=' + docData.file_path + '）');
+      // 新文件与既有行落盘路径不同 → 删除刚落盘的新副本，防孤儿文件。
+      // 安全条件（卡⑥ 偏差报告 D-1）：既有行 file_path 为空或已不在盘上时**不删**——
+      // 此时新文件是唯一实拷贝，删之等于销毁用户证据（既有行反而是失效引用）。
+      if (existing.file_path !== docData.file_path) {
+        if (existing.file_path && fs.existsSync(existing.file_path)) {
+          // 卡⑥ 收口修复 2：同一物理文件（大小写/短名/分隔符差异）不得 unlink 唯一实拷贝
+          let samePhysical = false;
+          try {
+            samePhysical = fs.realpathSync(existing.file_path) === fs.realpathSync(docData.file_path);
+            if (!samePhysical) {
+              // 实测（本机 NTFS）：realpathSync 与 .native 均不归一末段大小写，
+              // 「DD-x.pdf ↔ dd-x.pdf」同物理异串拦不住 → 再用 stat 的 dev+ino 物理身份兜底。
+              const stOld = fs.statSync(existing.file_path);
+              const stNew = fs.statSync(docData.file_path);
+              samePhysical = stOld.ino > 0 && stOld.ino === stNew.ino && stOld.dev === stNew.dev;
+            }
+          } catch { /* realpath/stat 失败退回字符串比较口径（现状行为） */ }
+          if (!samePhysical) {
+            try {
+              fs.unlinkSync(docData.file_path);
+            } catch (e) {
+              console.error('[DB] 文书哈希去重：删除重复新文件失败（孤儿文件留存，不阻断返回）:', docData.file_path, e && e.message ? e.message : e);
+            }
+          }
+        } else {
+          console.log('[DB] 文书哈希去重：既有行 id=' + existing.id + ' 文件缺失或路径为空，保留新副本 ' + docData.file_path + ' 为唯一实拷贝（不删不修，路径修复归 verifyAndRepairCourtDocumentPaths 启动链）');
+        }
+      }
+      db.close();
+      return existing.id;
+    }
+  }
   const stmt = db.prepare(`
     INSERT INTO court_documents (sms_id, original_url, document_name, file_path, file_size, download_time, status, case_number, source_type)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)

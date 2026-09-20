@@ -330,6 +330,74 @@ export function findDocumentByHash(
   }
 }
 
+/**
+ * 存量文书哈希去重（卡⑥ 裁决 E，2026-09-20）。
+ *
+ * 键口径与 `addCourtDocument` 入库判重完全一致：**（规范 case_number, content_hash）
+ * 双非空**分组，保 `MIN(id)`、删其余行。若保留行 `doc_type` 为空，从被删兄弟行中
+ * 取 id 最小且 `doc_type` 非空的一行，回填其分类五字段（doc_type/doc_title/
+ * archive_item/classifier_src/case_id），防手动/学习分类随去重丢失
+ * （保留行 classifier_src='manual' 时不覆盖，沿用 enrichDocumentOnInsert 的手动行保护不变量）。
+ *
+ * **只删库行，绝不删磁盘文件**（用户证据目录，自动删文件越权）。
+ * 幂等自愈：由 runPostSchemaMigrations 每启动调用，removed>0 才由调用方打日志。
+ */
+export interface CourtDocDedupResult {
+  groups: number;
+  removed: number;
+}
+
+export function dedupCourtDocumentsByHash(dbPath?: string): CourtDocDedupResult {
+  const db = openDb(dbPath);
+  try {
+    const run = db.transaction((): CourtDocDedupResult => {
+      const dupGroups = db
+        .prepare(
+          `SELECT case_number AS case_number, content_hash AS content_hash, MIN(id) AS keep_id
+             FROM court_documents
+            WHERE content_hash IS NOT NULL AND content_hash != '' AND case_number IS NOT NULL AND case_number != ''
+            GROUP BY case_number, content_hash
+           HAVING COUNT(*) > 1`,
+        )
+        .all() as Array<{ case_number: string; content_hash: string; keep_id: number }>;
+      let removed = 0;
+      for (const grp of dupGroups) {
+        const keep = db
+          .prepare('SELECT doc_type, classifier_src FROM court_documents WHERE id = ?')
+          .get(grp.keep_id) as { doc_type: string | null; classifier_src: string | null } | undefined;
+        if (keep && !keep.doc_type && keep.classifier_src !== 'manual') {
+          const sibling = db
+            .prepare(
+              `SELECT doc_type, doc_title, archive_item, classifier_src, case_id
+                 FROM court_documents
+                WHERE case_number = ? AND content_hash = ? AND id != ?
+                  AND doc_type IS NOT NULL AND doc_type != ''
+                ORDER BY id ASC LIMIT 1`,
+            )
+            .get(grp.case_number, grp.content_hash, grp.keep_id) as
+            | { doc_type: string; doc_title: string | null; archive_item: string | null; classifier_src: string | null; case_id: number | null }
+            | undefined;
+          if (sibling) {
+            db.prepare(
+              `UPDATE court_documents
+                  SET doc_type = ?, doc_title = ?, archive_item = ?, classifier_src = ?, case_id = ?
+                WHERE id = ?`,
+            ).run(sibling.doc_type, sibling.doc_title, sibling.archive_item, sibling.classifier_src, sibling.case_id, grp.keep_id);
+          }
+        }
+        const del = db
+          .prepare('DELETE FROM court_documents WHERE case_number = ? AND content_hash = ? AND id != ?')
+          .run(grp.case_number, grp.content_hash, grp.keep_id);
+        removed += del.changes;
+      }
+      return { groups: dupGroups.length, removed };
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
 /* --------------------------- 学习规则 --------------------------- */
 
 /**

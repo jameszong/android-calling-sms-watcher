@@ -2194,7 +2194,8 @@ export function addCourtAlias(
  * 本案统一时间线三源事件（§4 口径，正序返回；无时间的事件排末尾）：
  *  - documents：case_id 直挂 OR case_number_id IN 本案号 OR 旧串匹配（未回填行兜底）；
  *  - hearings：case_number_id IN OR 旧串匹配；
- *  - sms：正文 LIKE 本案任一规范案号 OR id IN 本案文书的 sms_id。
+ *  - sms：**单径**——正文 LIKE 本案任一规范案号（2026-09-20 卡⑥ 裁决 A：
+ *    linkedSms（被本案文书 sms_id 引用）径整径移除，见下方注释）。
  * 通话/录音/彩信上轴 = M3（§7），此函数零引用。
  */
 function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]): TimelineEventV2[] {
@@ -2218,7 +2219,7 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
   // 1) 文书
   const docRows = db
     .prepare(
-      `SELECT id, document_name, doc_title, download_time, sms_id, case_number_id, case_number
+      `SELECT id, document_name, doc_title, download_time, case_number_id, case_number
          FROM court_documents
         WHERE case_id = ?${orNums('case_number_id')}${serials.length ? ` OR case_number IN (${serials.map(() => '?').join(',')})` : ''}`,
     )
@@ -2227,7 +2228,6 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
     document_name: string | null;
     doc_title: string | null;
     download_time: string | null;
-    sms_id: number | null;
     case_number_id: number | null;
     case_number: string | null;
   }>;
@@ -2247,14 +2247,9 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
     return serialOwnId.get(s) ?? null; // 本案行命中才补；否则维持 null（「诉前」）
   };
 
-  const linkedSms = new Map<number, number | null>(); // sms_id → 引用它的文书解析后的归属（P2-2：非空优先）
   const courtByNumberId = new Map<number, string | null>();
   for (const d of docRows) {
     const cnid = resolveDocCnid(d);
-    if (d.sms_id != null) {
-      const prev = linkedSms.get(d.sms_id);
-      if (prev === undefined || (prev === null && cnid != null)) linkedSms.set(d.sms_id, cnid);
-    }
     let courtName: string | null = null;
     if (cnid != null) {
       if (!courtByNumberId.has(cnid)) {
@@ -2305,11 +2300,13 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
     });
   }
 
-  // 3) 短信：正文含案号，或被本案文书引用
-  if (ids.length > 0 || serials.length > 0) {
-    // P2-2 三径回填：① 正文命中本案某规范串 → 该案号行 id；② 被本案文书引用 →
-    // 该文书（P2-3 解析后）的 case_number_id；③ 两径皆无 → null 标「诉前」。
-    // 「短信」标废止（任务书校准：短信事件与文书/开庭同一套案号标口径）。
+  // 3) 短信：单径＝正文含本案任一规范案号
+  // 2026-09-20 卡⑥ 裁决 A：linkedSms 径（旧 P2-2「被本案文书 sms_id 引用即上轴」）整径移除。
+  // 原因=用户复测：12368 重发/多链接通知短信正文无案号，但其内文书行归属本案，
+  // 整条无关短信被拖上本案时间线。文书事件本身仍上轴，「来自哪条短信」可追溯
+  // 不再是上轴要求。归属口径：正文命中本案某规范串 → 该案号行 id；
+  // 「诉前」兜底标（labelForCnid）文书/开庭路径仍用，保留。
+  if (serials.length > 0) {
     const smsRows: Array<{ id: number; time: string | null; content: string | null; cnid: number | null }> = [];
     const seen = new Set<number>();
     for (const s of serials) {
@@ -2317,20 +2314,10 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
         .prepare('SELECT id, time, content FROM sms WHERE content LIKE ?')
         .all(`%${s}%`) as Array<{ id: number; time: string | null; content: string | null }>;
       for (const r of hits) {
+        // seen：同一短信正文含本案多个案号（如一审+二审两串）时只上轴 1 行
         if (!seen.has(r.id)) {
           seen.add(r.id);
           smsRows.push({ ...r, cnid: serialOwnId.get(s) ?? null });
-        }
-      }
-    }
-    if (linkedSms.size > 0) {
-      const refs = db
-        .prepare(`SELECT id, time, content FROM sms WHERE id IN (${[...linkedSms.keys()].map(() => '?').join(',')})`)
-        .all(...linkedSms.keys()) as Array<{ id: number; time: string | null; content: string | null }>;
-      for (const r of refs) {
-        if (!seen.has(r.id)) {
-          seen.add(r.id);
-          smsRows.push({ ...r, cnid: linkedSms.get(r.id) ?? null });
         }
       }
     }

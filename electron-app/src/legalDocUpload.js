@@ -180,9 +180,13 @@ async function ingestOne(sourcePath, displayName, caseNumberOverride) {
     source_type: 'manual_upload',
   });
 
+  // 卡⑥ 收口修复 4：addCourtDocument 判重命中时 finalPath（新副本）可能已被删，
+  // 载荷必须指向库行记录的存活文件；行不存在/路径为空时退回 finalPath（此时新副本未被删，仍在盘）。
+  const row = getCourtDocument(id);
+
   return {
     id,
-    file_path: finalPath,
+    file_path: (row && row.file_path) || finalPath,
     document_name: documentName,
     case_number: caseNumber,
     is_subpoena: isSubpoena,

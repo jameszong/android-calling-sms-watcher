@@ -16,7 +16,7 @@
  *    （三表迁移 + merged_into + 已并再并报错）；
  *  ⑥ contactAdd 服务号拒绑 / 同号复用 contact / contactRevoke 只置 valid_to 不删行；
  *  ⑦ court:save name/standard_code 两类冲突 / aliasAdd / courtSet 移转 + 缓存；
- *  ⑧ timelineV2：case_id 键同轴 / 双维筛选 / 诉前材料标「诉前」/ sms 双路径 /
+ *  ⑧ timelineV2：case_id 键同轴 / 双维筛选 / 诉前材料标「诉前」/ sms 单径（卡⑥）/
  *    **时区 8 小时回归**（对齐 db.test.ts:395 口径）；
  *  ⑨ comms：绑/未绑/服务号三态 / 录音行带 asr 字段 / limit；
  *  ⑩ hearings：case_number_id 聚合 + 旧串兜底、time DESC；
@@ -822,7 +822,7 @@ describe('法院库：court:save / aliasAdd / case:courtSet', () => {
 /* ==================== ⑧ timelineV2 ==================== */
 
 describe('case:timelineV2', () => {
-  it('case_id 键同轴：两案号的文书+开庭合并一条轴；诉前材料标「诉前」；sms 三径回填归属', () => {
+  it('case_id 键同轴：两案号的文书+开庭合并一条轴；诉前材料标「诉前」；sms 单径（卡⑥：仅正文含案号上轴）', () => {
     const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
     cd.addCaseNumber({ caseId: ca.id, rawNumber: NUM_B }, dbFile);
     const nA = g<{ id: number }>('SELECT id FROM case_number WHERE case_number = ?', NUM_A)!.id;
@@ -837,12 +837,12 @@ describe('case:timelineV2', () => {
     x("INSERT INTO court_documents (document_name, case_number, case_id, case_number_id, download_time) VALUES ('d.pdf', ?, ?, NULL, '2026-03-05T00:00:00.000Z')", NUM_A, ca.id);
     // 他案串（NUM_C 不属本案）→ 不跨案反查 → 维持 null 标「诉前」
     x("INSERT INTO court_documents (document_name, case_number, case_id, case_number_id, download_time) VALUES ('d2.pdf', ?, ?, NULL, '2026-03-05T12:00:00.000Z')", NUM_C, ca.id);
-    // sms 路径 1：正文含案号
+    // sms 单径：正文含案号才上轴
     x("INSERT INTO sms (time, direction, number, content) VALUES ('2026-03-02T00:00:00.000Z','received','1068123',?)", `您的文书已送达：${NUM_B}`);
-    // sms 路径 2：被本案文书引用（文书已归 nA → 短信继承 nA）
+    // 卡⑥ 反例 fixture：被本案文书 sms_id 引用但正文无案号 → 不再上轴（linkedSms 径已移除）
     x("INSERT INTO sms (id, time, direction, number, content) VALUES (900001,'2026-03-03T00:00:00.000Z','received','1068123','无案号但有链接的送达短信')");
     x("INSERT INTO court_documents (document_name, case_number, case_id, case_number_id, sms_id, download_time) VALUES ('c.pdf', ?, ?, ?, 900001, '2026-03-04T00:00:00.000Z')", NUM_A, ca.id, nA);
-    // sms 路径 2 之诉前分支：引用它的文书本身无号 → 短信也维持 null「诉前」
+    // 卡⑥ 反例 fixture 之诉前文书：引用它的文书本身无号，短信同样不上轴
     x("INSERT INTO sms (id, time, direction, number, content) VALUES (900002,'2026-03-03T06:00:00.000Z','received','1068123','诉前材料链接短信')");
     x("INSERT INTO court_documents (document_name, case_number, case_id, case_number_id, sms_id, download_time) VALUES ('pre2.pdf', NULL, ?, NULL, 900002, '2026-03-04T06:00:00.000Z')", ca.id);
 
@@ -850,7 +850,7 @@ describe('case:timelineV2', () => {
     const kinds = events.map((e) => e.kind);
     expect(kinds.filter((k) => k === 'document')).toHaveLength(7); // a/b/pre/d/d2/c/pre2 七份文书同轴
     expect(kinds.filter((k) => k === 'hearing')).toHaveLength(2);
-    expect(kinds.filter((k) => k === 'sms')).toHaveLength(3);
+    expect(kinds.filter((k) => k === 'sms')).toHaveLength(1);
     const pre = events.find((e) => e.text.includes('pre.pdf'));
     expect(pre).toMatchObject({ case_number_id: null, case_number_label: '诉前' });
     const labB = events.find((e) => e.case_number_id === nB && e.kind === 'document');
@@ -860,19 +860,45 @@ describe('case:timelineV2', () => {
     // P2-3 正/反两路
     expect(events.find((e) => e.text.includes('d.pdf'))).toMatchObject({ case_number_id: nA, case_number_label: '民初2841' });
     expect(events.find((e) => e.text.includes('d2.pdf'))).toMatchObject({ case_number_id: null, case_number_label: '诉前' });
-    // P2-2：短信「短信」标废止，三径回填
+    // 卡⑥ 裁决 A：sms 单径回填——正文命中本案某规范串 → 该案号行 id；
+    // 「被本案文书引用」的 linkedSms 径已移除（原因=12368 无案号通知短信误入轴）。
     expect(events.find((e) => e.kind === 'sms' && (e.text as string).includes(NUM_B))).toMatchObject({
       case_number_id: nB,
       case_number_label: '民终66',
     });
-    expect(events.find((e) => e.kind === 'sms' && e.ref_id === 900001)).toMatchObject({
+    expect(events.find((e) => e.kind === 'sms' && e.ref_id === 900001)).toBeUndefined();
+    expect(events.find((e) => e.kind === 'sms' && e.ref_id === 900002)).toBeUndefined();
+    // 引用短信不上轴，但引用它的文书（c.pdf / pre2.pdf）仍上轴 → 送达痕迹可追溯
+    expect(events.find((e) => e.kind === 'document' && (e.text as string).includes('c.pdf'))).toMatchObject({
       case_number_id: nA,
       case_number_label: '民初2841',
     });
-    expect(events.find((e) => e.kind === 'sms' && e.ref_id === 900002)).toMatchObject({
+    expect(events.find((e) => e.kind === 'document' && (e.text as string).includes('pre2.pdf'))).toMatchObject({
       case_number_id: null,
       case_number_label: '诉前',
     });
+  });
+
+  it('卡⑥ sms 单径四例：文书引用不上轴 / 正文含本案案号上轴 / 仅他案案号不上轴 / 含本案两案号单行', () => {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    cd.addCaseNumber({ caseId: ca.id, rawNumber: NUM_B }, dbFile);
+    const nA = g<{ id: number }>('SELECT id FROM case_number WHERE case_number = ?', NUM_A)!.id;
+    // (a) 被本案文书 sms_id 引用但正文无案号 → 不在轴
+    x("INSERT INTO sms (id, time, direction, number, content) VALUES (910001,'2026-04-01T00:00:00.000Z','received','1068123','12368 通知：您有 3 份文书已送达，请点击链接查看')");
+    x("INSERT INTO court_documents (document_name, case_number, case_id, case_number_id, sms_id, download_time) VALUES ('ref.pdf', ?, ?, ?, 910001, '2026-04-02T00:00:00.000Z')", NUM_A, ca.id, nA);
+    // (b) 正文含本案案号 → 在轴且归属/短标正确
+    x("INSERT INTO sms (id, time, direction, number, content) VALUES (910002,'2026-04-03T00:00:00.000Z','received','1068123',?)", `案号 ${NUM_A} 已排期，开庭时间见传票`);
+    // (c) 正文仅含他案案号 → 不在轴
+    x("INSERT INTO sms (id, time, direction, number, content) VALUES (910003,'2026-04-04T00:00:00.000Z','received','1068123',?)", `案号 ${NUM_C} 判决已送达`);
+    // (d) 正文含本案两个案号（一审+二审）→ seen 去重只出 1 行，归属首个命中串（serials 序=NUM_A）
+    x("INSERT INTO sms (id, time, direction, number, content) VALUES (910004,'2026-04-05T00:00:00.000Z','received','1068123',?)", `${NUM_A}（二审 ${NUM_B}）文书已送达`);
+    const events = cd.getCaseTimelineV2({ caseId: ca.id }, dbFile) as TimelineEventV2[];
+    const smss = events.filter((e) => e.kind === 'sms');
+    expect(smss.map((e) => e.ref_id).sort((a, b) => a - b)).toEqual([910002, 910004]);
+    const b = smss.find((e) => e.ref_id === 910002);
+    expect(b).toMatchObject({ case_number_id: nA, case_number_label: '民初2841' });
+    const d = smss.find((e) => e.ref_id === 910004);
+    expect(d).toMatchObject({ case_number_id: nA, case_number_label: '民初2841' });
   });
 
   it('双维筛选：objectType × caseNumberId', () => {
