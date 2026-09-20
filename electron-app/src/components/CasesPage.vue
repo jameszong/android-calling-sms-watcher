@@ -29,6 +29,7 @@
           >
             <el-option v-for="s in STAGE_OPTIONS" :key="s.value" :label="s.label" :value="s.value" />
           </el-select>
+          <!-- ⑦-3 裁决 J：remote 搜索（3710 全量 option 卡顿）；选中值/绑定契约不动 -->
           <el-select
             v-model="store.courtFilterId"
             size="small"
@@ -36,9 +37,13 @@
             placeholder="法院：全部"
             clearable
             filterable
+            remote
+            reserve-keyword
+            :remote-method="searchCourts"
+            :loading="courtSearching"
             @change="store.loadList()"
           >
-            <el-option v-for="c in store.courts" :key="c.id" :label="c.name" :value="c.id" />
+            <el-option v-for="c in courtOptions" :key="c.id" :label="c.name" :value="c.id" />
           </el-select>
           <el-button size="small" :loading="store.listLoading" @click="store.loadList()">刷新</el-button>
           <!-- ③b：「学习规则」管理入口随文书域迁往文书库页（DocumentsPage），此处不再放第二入口 -->
@@ -189,7 +194,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue';
+import { ref, reactive, onMounted, onBeforeUnmount } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCasesStore } from '../stores/cases';
 // CaseListRowV2 / CaseNumberBrief 为全局形状别名（types.d.ts 声明，第五红线：组件零 ../db/* import）
@@ -214,6 +219,40 @@ const createForm = reactive({ title: '', cause: '', ourRole: '', subjectAmount: 
 
 const showArchive = ref(false);
 const archiveCaseNumber = ref('');
+
+/* ==================== ⑦-3 裁决 J：法院筛选 remote 搜索 ====================
+ * 全量 3710 行不再直接渲染为 option；options 只放当前搜索结果（截前 50）
+ * 与已选行（常驻，防 el-select 选中项 label 退化为 id 数字）。
+ * 防抖 250ms 对齐仓库既有写法（CasePartyDialog.vue 的 searchTimer 先例）。 */
+const COURT_OPTION_LIMIT = 50;
+const courtOptions = ref<CourtRow[]>([]);
+const courtSearching = ref(false);
+
+let courtSearchTimer: ReturnType<typeof setTimeout> | null = null;
+function searchCourts(kw: string): void {
+  if (courtSearchTimer) clearTimeout(courtSearchTimer);
+  courtSearchTimer = setTimeout(() => void loadCourtOptions(kw), 250);
+}
+
+/** 搜索结果 + 已选行合并去重（按 id；先例 CallRecordingReviewDialog.searchCases） */
+function withSelectedRow(list: CourtRow[]): CourtRow[] {
+  const cur = store.courtFilterId;
+  if (cur == null || list.some((c) => c.id === cur)) return list;
+  const selected = store.courts.find((c) => c.id === cur);
+  return selected ? [selected, ...list] : list;
+}
+
+async function loadCourtOptions(kw: string): Promise<void> {
+  const k = kw.trim();
+  courtSearching.value = true;
+  try {
+    // 空词（打开下拉/清空）→ 取回全量后客户端取前 50；有词 → 后端 keyword 过滤后同样截 50
+    const all = await store.courtList(k ? { keyword: k } : {});
+    courtOptions.value = withSelectedRow(all.slice(0, COURT_OPTION_LIMIT));
+  } finally {
+    courtSearching.value = false;
+  }
+}
 
 /**
  * 清单仅从主进程取（archive:checklist，缓存在 cases store）——③b：本页只保留
@@ -295,7 +334,15 @@ async function reclassifyAll() {
 // ①b：cases-changed 的监听收口在 cases store 的 attach（App.vue 根挂载时注册一次；
 // T15a 不变量）。③b：文书两事件的监听改收口在 documents store 的 attach。本组件不注册监听。
 onMounted(() => {
-  void Promise.all([store.loadList(), store.loadCourts()]);
+  void Promise.all([store.loadList(), store.loadCourts()]).then(() => {
+    // 初始 options = 全量前 50（loadCourts 内部即 courtList({}) 取回全量，
+    // 直接切片免二次 0.5MB IPC；后续空词/清空走 loadCourtOptions('') 刷新）
+    courtOptions.value = withSelectedRow(store.courts.slice(0, COURT_OPTION_LIMIT));
+  });
+});
+
+onBeforeUnmount(() => {
+  if (courtSearchTimer) clearTimeout(courtSearchTimer);
 });
 </script>
 

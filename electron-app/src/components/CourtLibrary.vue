@@ -1,6 +1,8 @@
 <!--
   法院库页（原型屏 9 · ①b；新页挂 settings-group 菜单，App.vue 增量 ≤8 行）
   - court:list 搜索 + 表（名称/级别/代字/区划/电话/别名/来源）。
+  - ⑦-3（裁决 I）：客户端分页——3710 行一次取回（IPC ≈0.5MB 可接受，裁决 F），
+    表格绑当前页切片；搜索/重载回第 1 页。
   - 新建/编辑对话框走 court:save（名称与代字冲突由 store 翻译提示）。
   - 级别不做固定枚举下拉（值域=库内 distinct 值，可自由输入）——COURT_LEVELS 仅是展示参照。
   - 别名添加：court:aliasAdd（供文书/短信模糊匹配回填主数据）。
@@ -23,7 +25,7 @@
       <span class="dim">共 {{ rows.length }} 条（同名人/代字全局唯一，冲突会提示）</span>
     </div>
 
-    <el-table :data="rows" size="small" v-loading="loading" max-height="560">
+    <el-table :data="pagedRows" size="small" v-loading="loading" max-height="560" :empty-text="emptyText">
       <el-table-column prop="name" label="名称" min-width="180" />
       <el-table-column prop="level" label="级别" width="110">
         <template #default="{ row }">{{ row.level || '—' }}</template>
@@ -57,6 +59,18 @@
         </template>
       </el-table-column>
     </el-table>
+
+    <!-- ⑦-3 裁决 I：客户端分页（页码布局对齐通话/彩信页既有惯例） -->
+    <div v-if="rows.length > PAGE_SIZE" class="court-pager">
+      <el-pagination
+        :current-page="page"
+        :page-size="PAGE_SIZE"
+        :total="rows.length"
+        layout="prev, pager, next, total"
+        size="small"
+        @current-change="onPageChange"
+      />
+    </div>
 
     <el-dialog v-model="editVisible" :title="edit.id ? '编辑法院' : '新建法院'" width="520px" append-to-body>
       <el-form label-width="80px" size="small">
@@ -98,7 +112,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCasesStore } from '../stores/cases';
 
@@ -109,10 +123,26 @@ const rows = ref<CourtRow[]>([]);
 const loading = ref(false);
 const busy = ref(false);
 
+/* ==================== ⑦-3 裁决 I：客户端分页 ==================== */
+/** 数据一次取回（后端不动，裁决 F：3710 行 IPC ≈0.5MB 可接受），表格只绑当前页切片 */
+const PAGE_SIZE = 50;
+const page = ref(1);
+
+const pagedRows = computed(() => rows.value.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE));
+
+/** 页码状态用原始值 ref + 事件回调管理，不引入返回新数组的 watch 源（CLAUDE.md watch 纪律） */
+function onPageChange(p: number): void {
+  page.value = p;
+}
+
+const emptyText = computed(() => (kw.value.trim() ? '未找到匹配的法院' : '暂无法院数据'));
+
 async function reload(): Promise<void> {
   loading.value = true;
   try {
     rows.value = await store.courtList({ keyword: kw.value.trim() || undefined });
+    // 搜索/清空/重载一律回第 1 页（总数由过滤后行数决定）
+    page.value = 1;
   } finally {
     loading.value = false;
   }
@@ -222,6 +252,11 @@ async function addAlias(row: CourtRow): Promise<void> {
 .dim {
   color: #909399;
   font-size: 12px;
+}
+.court-pager {
+  margin-top: 12px;
+  display: flex;
+  justify-content: center;
 }
 .err {
   color: #f56c6c;
