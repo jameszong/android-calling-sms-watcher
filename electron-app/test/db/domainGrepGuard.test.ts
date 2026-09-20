@@ -5,6 +5,10 @@
  * M4（五切片②a）：todo 物化表并入表名清单 13→14（任务书 M4 §3.6）；
  * todo/link_suggestion 的读写唯一出处仍是 caseDomain.ts（任务书 §5.1 校准：
  * todoService.ts 撤销，白名单不扩，保持 4 处）。
+ * 卡⑨（2026-09-20 夜终裁，任务书 §4-4 正式预裁）：法院回填 src/db/courtBackfill.ts
+ * 并入白名单（4→5）= 域表 SQL 的合法第五出处；其写面仅 case_number.court_id
+ * 一列，case_court/cases.court_name 仍经 caseDomain export 的
+ * transferCaseCourtOnDb/syncLegacyCachesOnDb 复用（§2-F，不另写第二套）。
  * 任何 UI 组件 / IPC 注册 / 其他服务摸到新表 = 有人提前接线，CI 红。
  *
  * 检测 SQL 用法（FROM/INTO/UPDATE/JOIN/TABLE/INDEX ON <表名>）。
@@ -34,12 +38,15 @@ const TABLES = [
   // M4（五切片②a）：todo 物化表并入（13→14）；读写唯一出处仍是 caseDomain.ts
   'todo',
 ];
-/** 白名单 = DDL 三处 + M2 起案件域读写服务（域表 SQL 的合法第四出处；M4 不扩） */
+/** 白名单 = DDL 三处 + M2 起案件域读写服务（第四出处）+ 卡⑨ 法院回填（第五出处，§4-4 预裁） */
 const WHITELIST = new Set([
   path.join('database.js'),
   path.join('db', 'schema.ts'),
   path.join('db', 'domainMigration.ts'),
   path.join('db', 'caseDomain.ts'),
+  // 卡⑨（2026-09-20）：scope 交集谓词/两 Map 构建/UPDATE case_number.court_id
+  // 均需域表 SQL；case_court/court_name 写面复用 caseDomain export 三连（不单设第二套）。
+  path.join('db', 'courtBackfill.ts'),
 ]);
 
 function walk(dir: string): string[] {

@@ -10,6 +10,8 @@ import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
 // runPostSchemaMigrations（见下）。重建例外说明见 domainMigration 头注释与 CLAUDE.md 第 4 节。
 import { applyDomainSchema, migrateCasesToDomain } from './db/domainMigration';
 import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash, findDocumentByHash, dedupCourtDocumentsByHash, backfillSmsDocCaseNumbers } from './db/documentService';
+// 卡⑨（2026-09-20 夜终裁）：案件法院短信回填（启动自愈链第 6 块）；口径出处 src/db/courtBackfill.ts。
+import { backfillCaseCourtsFromSms } from './db/courtBackfill';
 // 卡⑥（2026-09-20）：入库哈希去重用的同步分块哈希（hashUtil 注释即为此用途预留）。
 import { sha256FileSync } from './hashUtil';
 // 通话录音（2026-09-11）：call_recordings 的 DDL 单一事实源在 src/db/schema.ts，此处只做幂等执行。
@@ -698,6 +700,26 @@ async function runPostSchemaMigrations() {
   } catch (e) {
     report.errors.push('case number inheritance backfill: ' + (e && e.message ? e.message : String(e)));
     console.error('[DB] case number inheritance backfill failed:', e && e.message ? e.message : e);
+  }
+  // 卡⑨（2026-09-20 夜终裁 + 裁决 C-⑨）：案件法院两级回填——只补「案号法院与
+  // 案件法院双无」的案件（交集谓词，保护手动/legacy/代字三类既有法院设置）：
+  // 一级=主案号代字精确匹配 court.standard_code（确定性，恒 ≤1 命中，
+  // source='case-number'，补 ⑦ 导入前写空的历史欠账）；一级未命中才走
+  // 二级=关联短信（court_documents 的 DISTINCT sms_id）正文宽松抽取法院名 →
+  // 严格解析**只连既有 court 行（绝不造行）**→ 案件级恰 1 个 distinct 才写
+  // 域三连（source='sms-backfill'，禁直写 cases.court_name）。每启动执行
+  // （幂等自愈，二跑 updated=0）；须在第 5 块⑧归案之后——先归案再补法院。
+  // 日志每次启动恒打一行（§2-G 终裁：复测自证，二跑 N=0 属预期）。
+  // 口径出处：src/db/courtBackfill.ts。
+  try {
+    const courtBackfill = backfillCaseCourtsFromSms();
+    report.caseCourtBackfill = courtBackfill;
+    console.log(
+      `[DB] 法院回填: 关联 ${courtBackfill.updated} 案（代字 ${courtBackfill.updatedByCode} / 短信 ${courtBackfill.updatedBySms}；扫描 ${courtBackfill.casesScanned} 案 / 歧义跳过 ${courtBackfill.ambiguous} / 无来源 ${courtBackfill.noSource} / 未匹配候选 ${courtBackfill.unmatchedCandidates}）`
+    );
+  } catch (e) {
+    report.errors.push('case court backfill: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] case court backfill failed:', e && e.message ? e.message : e);
   }
   return report;
 }

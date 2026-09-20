@@ -408,7 +408,9 @@ class LinkAcceptAbortError extends Error {}
  *    没有任何行 → 保留现值（旧库/旧 upsert 直接写 court_name  extras 的行为等价所需）；
  *  - 两列都无变化时不写（不 bump updated_at，保住列表「最近更新」排序信号）。
  */
-function syncLegacyCachesOnDb(db: DB, caseId: number): void {
+// export 按卡⑨ §2-F 终裁开放（courtBackfill 组装域三连复用；零行为变化，
+// 本体不动——「一件事只允许一个出处」，link:accept 内联三连收敛挂账另卡）。
+export function syncLegacyCachesOnDb(db: DB, caseId: number): void {
   const nums = db
     .prepare('SELECT case_number, is_primary FROM case_number WHERE case_id = ?')
     .all(caseId) as { case_number: string; is_primary: number }[];
@@ -466,8 +468,11 @@ export function syncLegacyCaches(caseId: number, dbPath?: string): void {
 
 /* ==================== 案号行幂等确保 + 法院移转 ==================== */
 
-/** 单当前法院移转：旧 current 置 valid_to/is_current=0，新行置 current（§3.3） */
-function transferCaseCourtOnDb(
+/**
+ * 单当前法院移转：旧 current 置 valid_to/is_current=0，新行置 current（§3.3）。
+ * export 按卡⑨ §2-F 终裁开放（courtBackfill 域三连复用；零行为变化，本体不动）。
+ */
+export function transferCaseCourtOnDb(
   db: DB,
   caseId: number,
   courtId: number,
@@ -2191,7 +2196,8 @@ export function addCourtAlias(
 /* ==================== 读投影：统一时间线 ==================== */
 
 /**
- * 本案统一时间线三源事件（§4 口径，正序返回；无时间的事件排末尾）：
+ * 本案统一时间线三源事件（§4 口径，从近到远返回（2026-09-20 卡⑨ 裁决 H 翻序）；
+ * 无时间的事件仍排末尾）：
  *  - documents：case_id 直挂 OR case_number_id IN 本案号 OR 旧串匹配（未回填行兜底）；
  *  - hearings：case_number_id IN OR 旧串匹配；
  *  - sms：**单径**——正文 LIKE 本案任一规范案号（2026-09-20 卡⑥ 裁决 A：
@@ -2337,10 +2343,12 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
   }
 
   events.sort((a, b) => {
+    // 从近到远（2026-09-20 用户指令）；无时间事件仍垫尾（null 分支与
+    // 同 epoch tie-break 均不动=未知时间不霸占头部、确定性保序）。
     if (a.epoch_ms == null && b.epoch_ms == null) return a.ref_id - b.ref_id;
     if (a.epoch_ms == null) return 1;
     if (b.epoch_ms == null) return -1;
-    return a.epoch_ms - b.epoch_ms;
+    return b.epoch_ms - a.epoch_ms;
   });
   for (const e of events) if (e.epoch_ms != null) e.at = fromEpochMsCst(e.epoch_ms);
   return events;

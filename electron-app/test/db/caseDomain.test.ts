@@ -917,17 +917,38 @@ describe('case:timelineV2', () => {
     expect(cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'call' }, dbFile)).toHaveProperty('error');
   });
 
-  it('时区 8 小时回归（db.test.ts:395 口径）：naive CST 开庭不与 ISO-Z 文书字典序错排', () => {
+  it('时区 8 小时回归（db.test.ts:395 口径）：naive CST 开庭不与 ISO-Z 文书字典序错排（卡⑨ 裁决 H：轴序翻为从近到远，时区口径不变）', () => {
     const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
     const nA = g<{ id: number }>('SELECT id FROM case_number WHERE case_number = ?', NUM_A)!.id;
     // 文书：UTC 01:00 ⇒ 东八区 09:00；开庭：naive 09:30 ⇒ 东八区 09:30。
-    // 若按字符串混排（' ' < 'T'），开庭会被错排到文书前且差 8 小时。
+    // 若按字符串混排（' ' < 'T'），DESC 下文书会错排到开庭前且差 8 小时
+    // （旧 ASC 版的错排方向相反）——epoch 数值序对两种时间格式都成立才算对。
     x("INSERT INTO court_documents (document_name, case_number, case_id, case_number_id, download_time) VALUES ('doc.pdf', ?, ?, ?, '2026-03-05T01:00:00.000Z')", NUM_A, ca.id, nA);
     x("INSERT INTO court_hearings (case_number, case_number_id, court_name, hearing_time) VALUES (?, ?, '宣威市人民法院', '2026-03-05 09:30:00')", NUM_A, nA);
     const events = cd.getCaseTimelineV2({ caseId: ca.id }, dbFile) as Array<{ kind: string; at: string }>;
-    expect(events.map((e) => e.kind)).toEqual(['document', 'hearing']);
+    // DESC（从近到远）：09:30 开庭在头，09:00 文书在后
+    expect(events.map((e) => e.kind)).toEqual(['hearing', 'document']);
+    expect(events[0].at).toBe('2026-03-05 09:30:00');
+    expect(events[1].at).toBe('2026-03-05 09:00:00');
+  });
+
+  it('卡⑨ 裁决 H：DESC 下无时间事件（epoch null）仍垫尾，null 之间按 ref_id 保序', () => {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    const nA = g<{ id: number }>('SELECT id FROM case_number WHERE case_number = ?', NUM_A)!.id;
+    // 有时间文书（晚于一切 null）+ 两张无时间文书（download_time NULL → epoch null）
+    x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (301, 'timed.pdf', ?, ?, ?, '2026-03-05T01:00:00.000Z')", NUM_A, ca.id, nA);
+    x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (302, 'nullA.pdf', ?, ?, ?, NULL)", NUM_A, ca.id, nA);
+    x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (303, 'nullB.pdf', ?, ?, ?, NULL)", NUM_A, ca.id, nA);
+    const events = cd.getCaseTimelineV2({ caseId: ca.id }, dbFile) as Array<{ text: string; at: string; epoch_ms: number | null }>;
+    expect(events).toHaveLength(3);
+    // 头 = 有时间的最近事件；尾部两条 null 垫后且按 ref_id 升序（确定性保序，不霸占头部）
+    expect(events[0].text).toContain('timed.pdf');
     expect(events[0].at).toBe('2026-03-05 09:00:00');
-    expect(events[1].at).toBe('2026-03-05 09:30:00');
+    expect(events[1].text).toContain('nullA.pdf');
+    expect(events[1].epoch_ms).toBeNull();
+    expect(events[1].at).toBe('');
+    expect(events[2].text).toContain('nullB.pdf');
+    expect(events[2].epoch_ms).toBeNull();
   });
 });
 
