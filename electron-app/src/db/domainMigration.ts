@@ -49,9 +49,14 @@ import {
  *   建 cases_m1（新形状）→ 全量拷贝（列一一对应、id 保留、新列 NULL）→
  *   删旧 → 改名 → 恢复索引。行数校验不等则抛错回滚。
  *
- * ⚠ 前提：全仓 foreign_keys pragma 为 OFF（connection.ts 只设 WAL+busy_timeout）。
- *   call_recordings 有 `REFERENCES cases(id)`，FK 开启时 DROP 旧表会整体失败；
- *   若未来任何卡开启外键，必须先 `PRAGMA foreign_keys=OFF` 包裹本函数再执行。
+ * ⚠ 外键（2026-09-20 实测修正）：本驱动 better-sqlite3-multiple-ciphers 默认
+ *   foreign_keys=ON（与 vanilla better-sqlite3 默认 OFF 不同；connection.ts
+ *   只设 WAL+busy_timeout、从不开关 ⇒ 实际一直是 ON）。
+ *   call_recordings 有 `REFERENCES cases(id)`，FK 开启时 DROP 旧表整体失败
+ *   （用户真实库已触发 SQLITE_CONSTRAINT_FOREIGNKEY，启动崩溃）。
+ *   故本函数在事务外显式 `PRAGMA foreign_keys=OFF` 包裹 DROP/RENAME，
+ *   finally 恢复原值（PRAGMA foreign_keys 在事务内是 no-op，必须包在
+ *   run() 开事务之前/之后）；id 全量保留、子表引用不受影响（受控复现已验证）。
  *
  * 回滚思路（不实现，仅说明）：重建是纯形状变化、数据全量保留；
  * 如需回退，按旧 DDL（NOT NULL UNIQUE）以同样的重建步骤反向拷贝即可，
@@ -92,7 +97,16 @@ export function rebuildCasesTableIfLegacy(db: DB): boolean {
     db.exec('ALTER TABLE cases_m1 RENAME TO cases');
     for (const sql of CASES_M1_INDEXES) db.exec(sql);
   });
-  run();
+  // FK=ON（本驱动默认）时 DROP TABLE cases 会被 call_recordings 的外键引用整体
+  // 拦截；PRAGMA foreign_keys 事务内为 no-op，必须在 run() 开事务之外关闭，
+  // finally 恢复原值（正常路径恢复 ON，不做全局行为变更）。
+  const fkPrev = db.pragma('foreign_keys', { simple: true }) as number;
+  db.pragma('foreign_keys = OFF');
+  try {
+    run();
+  } finally {
+    db.pragma('foreign_keys = ' + (fkPrev ? 1 : 0));
+  }
   console.log(`[DB] T18/M1：cases 表已按 PRD D7 一次性重建（${before} 行，id/数据保留）`);
   return true;
 }
