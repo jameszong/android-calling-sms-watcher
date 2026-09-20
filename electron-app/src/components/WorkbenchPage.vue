@@ -33,6 +33,7 @@ import {
   hearingMonthDay,
   hearingWeekday,
   isMultiCandidate,
+  latestTodos,
   mbText,
   singletonSuggestions,
   stageBuckets,
@@ -138,6 +139,9 @@ const onlineCount = computed(() => store.onlineDeviceCount);
 
 const todoGroups = computed(() => suggestionGroups(store.suggestions));
 const todoSingles = computed(() => singletonSuggestions(store.suggestions));
+/** 待办卡截断（⑨b §2-J：「最近」=createdAt 新→旧，唯一出处 latestTodos；卡头总数不截断；
+ *  建议组不纳入截断。§1.9 防回归：本行是纯函数唯一消费点，删除=截断静默失效 */
+const displayTodos = computed(() => latestTodos(store.todos, 10));
 
 const expandedReasons = ref(new Set<number>());
 function toggleReason(id: number): void {
@@ -320,8 +324,8 @@ function onArrival(item: NewArrivalItem): void {
             {{ windowLabel(store.window) }}没有待办。规则只提醒可行动的事，处理完会自动消失。
           </div>
           <template v-else>
-            <!-- 派生/手动待办行 -->
-            <div v-for="t in store.todos" :key="t.todoKey" class="wb-todo" :class="'wb-todo-' + t.status">
+            <!-- 派生/手动待办行（最近 10 条投影，⑨b §2-J） -->
+            <div v-for="t in displayTodos" :key="t.todoKey" class="wb-todo" :class="'wb-todo-' + t.status">
               <div class="wb-todo-main">
                 <div class="wb-todo-title">
                   {{ t.title }}
@@ -346,6 +350,10 @@ function onArrival(item: NewArrivalItem): void {
                 <el-button v-if="t.status === 'open'" size="small" link type="info" @click="onDismiss(t)">{{ ACT.dismiss }}</el-button>
                 <el-button v-if="t.source === 'manual'" size="small" link type="danger" @click="onDeleteManual(t)">{{ ACT.delete }}</el-button>
               </div>
+            </div>
+            <!-- >10 条时的卡尾提示（⑨b §2-J 文案钉死；样式仿空态行） -->
+            <div v-if="displayTodos.length < store.todos.length" style="color:#909399;padding:18px 0;text-align:center;">
+              显示最近 10 条 / 共 {{ store.todos.length }} 条，其余请在对应模块处理
             </div>
             <!-- 建议：成组（全部采纳） -->
             <div v-for="g in todoGroups" :key="'g' + g.caseId" class="wb-group">

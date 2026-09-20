@@ -263,6 +263,29 @@ export function todosForCase(todos: TodoRow[], caseId: number): TodoRow[] {
   return todos.filter((t) => t.status === 'open' && t.caseId === caseId);
 }
 
+/**
+ * 首页待办卡「最近 N 条」投影（⑨b §2-J，2026-09-20 用户指令「只显示最近10条」）。
+ * **「最近」显式定义 = createdAt 新→旧**（字符串字典序倒序；实态 = SQLite
+ * `datetime('now')` 的 'YYYY-MM-DD HH:MM:SS'，字典序即时间序，schema.ts:446）。
+ * **不是** todo:list 现行返回序（sortTodoRows 是 due 优先，§2-J 点名红线：不得取现行序前 10）。
+ * null/undefined createdAt（派生行恒 null，caseDomain.ts:2594）按最旧垫尾；
+ * 同 createdAt 以 todoKey 升序 tie-break（确定性）。store/IPC 契约零动，纯展示层截断。
+ *
+ * ⚠️ 防回归（②b NEW-1 先例：纯函数存在但组件未接线 = 五门禁抓不到的静默失效）：
+ * **接线点 = WorkbenchPage.vue `displayTodos` computed（v-for="t in displayTodos"）**，
+ * 由 test/stores.workbench.test.ts 的表驱动 + 模板 grep 守卫双向钉住。
+ */
+export function latestTodos(rows: TodoRow[], limit = 10): TodoRow[] {
+  return [...rows]
+    .sort((a, b) => {
+      const ca = String(a.createdAt ?? '');
+      const cb = String(b.createdAt ?? '');
+      if (ca !== cb) return cb.localeCompare(ca); // 新→旧；'' 自然垫尾
+      return a.todoKey.localeCompare(b.todoKey);
+    })
+    .slice(0, limit);
+}
+
 /** 建议行过滤（建议指向该案） */
 export function suggestionsForCase(sugs: SuggestionRow[], caseId: number): SuggestionRow[] {
   return sugs.filter((s) => s.suggestedCaseId === caseId);

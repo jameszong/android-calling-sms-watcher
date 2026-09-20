@@ -14,9 +14,11 @@
           <el-menu-item index="call-recordings"><span>🎙️ 通话录音</span></el-menu-item>
         </el-sub-menu>
         <el-menu-item index="court-docs">
-          <!-- badge＝未识别案号数（documents:count unlinked，与文书库页/工作台同一出处） -->
+          <!-- badge＝未识别案号数（documents:count unlinked，与文书库页/工作台同一出处）；anchor 插槽触发 EP is-fixed=absolute → 文字与气泡同行（⑨b §2-I） -->
           <span>⚖️ 文书库
-            <el-badge v-if="documentsStore.badgeUnlinked" :value="documentsStore.badgeUnlinked" :max="999" class="menu-badge" />
+            <el-badge v-if="documentsStore.badgeUnlinked" :value="documentsStore.badgeUnlinked" :max="999" class="menu-badge">
+              <span class="menu-badge-anchor" />
+            </el-badge>
           </span>
         </el-menu-item>
         <el-menu-item index="cases"><span>📁 案件</span></el-menu-item>
@@ -392,8 +394,7 @@ onBeforeUnmount(() => {
 }
 /* .page-header/.el-calendar-table 深选择器随开庭日历页迁 CourtCalendarPage scoped；全局
    style 块按 §2-K 删除（index.css 唯一出处）；`.sms-*`/`.attachment-*` 已随页迁出（④b）。 */
-.menu-badge {
-  margin-left: 6px;
-  vertical-align: 2px;
-}
+/* 定位全交 EP is-fixed（absolute）；旧 vertical-align 带 px 为非法声明已删（⑨b §2-I） */
+.menu-badge { margin-left: 6px; }
+.menu-badge-anchor { display: inline-block; width: 0; height: 14px; }
 </style>

@@ -12,6 +12,9 @@
  * mock window.electronAPI（environment=node），零真实 IPC。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setActivePinia, createPinia } from 'pinia';
 import { useWorkbenchStore } from '../src/stores/workbench';
 import { useHearingsStore } from '../src/stores/hearings';
@@ -30,6 +33,7 @@ import {
   todosForCase,
   windowDays,
   hearingDaysUntil,
+  latestTodos,
   upcomingHearings,
 } from '../src/components/workbenchDisplay';
 
@@ -314,5 +318,86 @@ describe('workbenchDisplay：todoNavTarget / arrivalNav 跳转目的地', () => 
     expect(arrivalNav(item({}))).toEqual({ tab: 'court-docs' });
     expect(arrivalNav(item({ kind: 'recording' }))).toEqual({ tab: 'call-recordings', preset: 'pending' });
     expect(arrivalNav(item({ kind: 'mms' }))).toEqual({ tab: 'mms' });
+  });
+});
+
+/* ==================== 7. ⑨b §2-J：首页待办「最近 10 条」投影 ==================== */
+
+const SRC_ROOT = fileURLToPath(new URL('../src', import.meta.url));
+const readSrc = (rel: string) => fs.readFileSync(path.join(SRC_ROOT, rel), 'utf8');
+
+describe('workbenchDisplay：latestTodos（⑨b §2-J「最近」=createdAt 新→旧）', () => {
+  /** TodoRow 最小形状（渲染只用 todoKey/createdAt；表驱动其余字段占位） */
+  const row = (over: Record<string, unknown>) =>
+    ({ todoKey: 'k', status: 'open', kind: 'derived', caseId: null, createdAt: null, ...over }) as never;
+
+  it('createdAt 形态钉：手动行 = SQLite datetime(\'now\') 的 \'YYYY-MM-DD HH:MM:SS\'（schema.ts:446），字典序即时间序', () => {
+    const fixture = ['2026-09-20 08:30:00', '2026-09-19 23:59:59', '2025-12-01 00:00:00'];
+    for (const s of fixture) expect(s).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    const out = latestTodos(fixture.map((c, i) => row({ todoKey: `m${i}`, createdAt: c })), 10);
+    // 倒序=新→旧（跨日与秒级粒度均按字典序正确）
+    expect(out.map((t) => t.createdAt)).toEqual([
+      '2026-09-20 08:30:00', '2026-09-19 23:59:59', '2025-12-01 00:00:00',
+    ]);
+  });
+
+  it('恰 10：11 行取 10（末位 createdAt 最小者被截），返回序=createdAt 倒序（≠输入序，红线=不得取现行序前 10）', () => {
+    // 输入序故意打乱（最新放最后）——若实现偷用「现行序 slice(0,10)」此断言必红
+    const rows = [
+      row({ todoKey: 'a', createdAt: '2026-01-05 10:00:00' }),
+      row({ todoKey: 'b', createdAt: '2026-01-01 10:00:00' }),
+      row({ todoKey: 'c', createdAt: '2026-01-04 10:00:00' }),
+      row({ todoKey: 'd', createdAt: '2026-01-03 10:00:00' }),
+      row({ todoKey: 'e', createdAt: '2026-01-02 10:00:00' }),
+      row({ todoKey: 'f', createdAt: '2026-01-06 10:00:00' }),
+      row({ todoKey: 'g', createdAt: '2026-01-07 10:00:00' }),
+      row({ todoKey: 'h', createdAt: '2026-01-08 10:00:00' }),
+      row({ todoKey: 'i', createdAt: '2026-01-09 10:00:00' }),
+      row({ todoKey: 'j', createdAt: '2026-01-10 10:00:00' }),
+      row({ todoKey: 'k', createdAt: '2025-12-31 23:00:00' }),
+    ];
+    const out = latestTodos(rows, 10);
+    expect(out).toHaveLength(10);
+    expect(out[0].todoKey).toBe('j');
+    expect(out[1].todoKey).toBe('i');
+    expect(out[4].todoKey).toBe('f');
+    expect(out[9].todoKey).toBe('b'); // 第 10 名=01-01；仅 01-05 之前的…全部保留到 b，k(2025-12-31) 被截
+    expect(out.some((t) => t.todoKey === 'k')).toBe(false);
+  });
+
+  it('<10 全返；同 createdAt tie-break=todoKey 升序；null createdAt（派生行恒 null）按最旧垫尾', () => {
+    const out = latestTodos(
+      [
+        row({ todoKey: 'manual:2', createdAt: '2026-09-20 08:00:00' }),
+        row({ todoKey: 'doc:9', createdAt: null }),
+        row({ todoKey: 'manual:1', createdAt: '2026-09-20 08:00:00' }),
+        row({ todoKey: 'doc:3', createdAt: null }),
+      ],
+      10,
+    );
+    expect(out.map((t) => t.todoKey)).toEqual([
+      'manual:1', 'manual:2', // 同刻 → todoKey 升序；有 createdAt 在前
+      'doc:3', 'doc:9', // null → String('') 倒序自然垫尾，彼此 todoKey 升序确定
+    ]);
+  });
+
+  it('空数组 → 空；不修改入参数组（纯函数）', () => {
+    expect(latestTodos([], 10)).toEqual([]);
+    const rows: TodoRow[] = [row({ todoKey: 'x', createdAt: '2026-09-20 08:00:00' }), row({ todoKey: 'y', createdAt: null })];
+    const snapshot = rows.map((t) => t.todoKey);
+    latestTodos(rows, 1);
+    expect(rows.map((t) => t.todoKey)).toEqual(snapshot);
+  });
+
+  it('模板接线守卫（②b NEW-1 教训：纯函数在而未接线=五门禁抓不到的静默失效）', () => {
+    const wb = readSrc('components/WorkbenchPage.vue');
+    expect(wb).toContain('latestTodos(store.todos');
+    expect(wb).toContain('v-for="t in displayTodos"');
+    // 卡尾提示行（文案钉死 §2-J）
+    expect(wb).toContain('显示最近 10 条 / 共 {{ store.todos.length }} 条，其余请在对应模块处理');
+    // 徽标修复（§2-I）：el-badge 空插槽 anchor 存在 + 非法值声明已删
+    const app = readSrc('App.vue');
+    expect(app).toContain('<span class="menu-badge-anchor" />');
+    expect(app).not.toContain('vertical-align: 2px');
   });
 });
