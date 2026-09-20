@@ -9,7 +9,7 @@ import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
 // src/db/domainMigration.ts（可单测），此处只做接线；存量迁移挂 boot 后
 // runPostSchemaMigrations（见下）。重建例外说明见 domainMigration 头注释与 CLAUDE.md 第 4 节。
 import { applyDomainSchema, migrateCasesToDomain } from './db/domainMigration';
-import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash, findDocumentByHash, dedupCourtDocumentsByHash } from './db/documentService';
+import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash, findDocumentByHash, dedupCourtDocumentsByHash, backfillSmsDocCaseNumbers } from './db/documentService';
 // 卡⑥（2026-09-20）：入库哈希去重用的同步分块哈希（hashUtil 注释即为此用途预留）。
 import { sha256FileSync } from './hashUtil';
 // 通话录音（2026-09-11）：call_recordings 的 DDL 单一事实源在 src/db/schema.ts，此处只做幂等执行。
@@ -681,6 +681,23 @@ async function runPostSchemaMigrations() {
   } catch (e) {
     report.errors.push('document dedup: ' + (e && e.message ? e.message : String(e)));
     console.error('[DB] document dedup failed:', e && e.message ? e.message : e);
+  }
+  // 卡⑧（2026-09-20 裁决 E）：案号继承存量回填——case_id IS NULL 的文书按批
+  // （sms_id 分组/单文档组）抽取，批内案号集唯一 ⇒ UPDATE case_number(若空)+case_id
+  // （经 upsertCaseOnDb，与入库富化同一语义）。**只改库行、不碰文件、无 DELETE**；
+  // 每启动执行（幂等自愈，只触未归案行，二跑 linked=0）。须在 ⑥ dedup 之后：
+  // 重复行先收敛，继承结果不复发。口径出处：src/db/batchCaseNumber.ts。
+  try {
+    const inherit = backfillSmsDocCaseNumbers();
+    report.caseNumberInheritance = inherit;
+    if (inherit.linked > 0) {
+      console.log(
+        `[DB] 案号继承回填: 关联 ${inherit.linked} 行（${inherit.batches} 批）/ 歧义跳过 ${inherit.ambiguousSkipped} 行 / 无案号来源 ${inherit.noSource} 行`
+      );
+    }
+  } catch (e) {
+    report.errors.push('case number inheritance backfill: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] case number inheritance backfill failed:', e && e.message ? e.message : e);
   }
   return report;
 }

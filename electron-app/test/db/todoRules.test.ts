@@ -44,6 +44,7 @@ function doc(over: Partial<TodoRulesInput['docs'][number]> = {}): TodoRulesInput
     caseNumber: null,
     caseId: null,
     caseNumberId: null,
+    sourceSms: false,
     isSubpoena: false,
     ...over,
   };
@@ -91,6 +92,36 @@ describe('computeDerivedTodos：九类口径（§4.3）', () => {
       ]);
       expect(out[0].detail).toBe('未识别案号');
       expect(out[1].detail).toBe('案号：（2026）京0105民初2号');
+    });
+
+    // 卡⑧裁决 C：「未识别案号」子分支（caseNumber 为空）双豁免 = sms 源 / 程序化告知书清单
+    const exemptTable: Array<{
+      name: string;
+      d: ReturnType<typeof doc>;
+      hit: boolean;
+    }> = [
+      { name: 'sms 源+无案号 → 豁免（批内继承/回填兜底，不产）', d: doc({ id: 61, caseNumber: null, sourceSms: true }), hit: false },
+      { name: '手动+无案号 → 仍产（回归：豁免不误伤手动路径）', d: doc({ id: 62, caseNumber: null, sourceSms: false }), hit: true },
+      { name: '手动+《廉政监督卡》→ 豁免（程序化告知书清单）', d: doc({ id: 63, documentName: '廉政监督卡.pdf', caseNumber: null, sourceSms: false }), hit: false },
+      { name: 'sms 源+有案号未归案 → 仍产（回归：「有号未归案」分支不变）', d: doc({ id: 64, caseNumber: '（2026）云0111民初9号', sourceSms: true }), hit: true },
+    ];
+    it.each(exemptTable)('$name', ({ d, hit }) => {
+      const out = computeDerivedTodos(baseInput({ docs: [d] }), { nowMs: NOW_MS });
+      const items = out.filter((i) => i.kind === 'doc_unlinked');
+      expect(items.length).toBe(hit ? 1 : 0);
+      if (hit) expect(items[0].todoKey).toBe(`doc_unlinked:${d.id}`);
+    });
+    it('清单命中按 document_name 判定（裁决 D 口径；sms 旗标与清单独立生效）', () => {
+      const out = computeDerivedTodos(
+        baseInput({
+          docs: [
+            doc({ id: 65, documentName: '虚假诉讼风险告知书.pdf', sourceSms: true }),
+            doc({ id: 66, documentName: '（2026）京0105民初7号-告知书.pdf', docTitle: '告知书', sourceSms: false }),
+          ],
+        }),
+        { nowMs: NOW_MS },
+      );
+      expect(out.filter((i) => i.kind === 'doc_unlinked').map((i) => i.todoKey)).toEqual(['doc_unlinked:66']);
     });
   });
 

@@ -2712,7 +2712,7 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
   // —— 文书（到达类，窗口）——
   const docRowsRaw = db
     .prepare(
-      `SELECT id, document_name, doc_title, case_number, case_id, case_number_id, download_time
+      `SELECT id, document_name, doc_title, case_number, case_id, case_number_id, sms_id, download_time
          FROM court_documents${coarseLower ? ' WHERE download_time IS NULL OR download_time >= ?' : ''}`,
     )
     .all(...(coarseLower ? [coarseLower] : [])) as Array<{
@@ -2722,6 +2722,7 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
     case_number: string | null;
     case_id: number | null;
     case_number_id: number | null;
+    sms_id: number | null;
     download_time: string | null;
   }>;
   const docs: RuleDocRow[] = [];
@@ -2736,6 +2737,8 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
       caseNumber: r.case_number,
       caseId: r.case_id,
       caseNumberId: r.case_number_id,
+      // 卡⑧裁决 C：短信源旗标（sms_id 非空）→「未识别案号」待办豁免
+      sourceSms: r.sms_id != null,
       isSubpoena: isSubpoenaFile(r.document_name),
     });
   }

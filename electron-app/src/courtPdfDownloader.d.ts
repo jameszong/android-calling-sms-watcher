@@ -10,6 +10,9 @@
 /** 文件名是否命中「传票」（/传票/ 测试；空入参 false） */
 export function isSubpoenaFile(filename: string | null | undefined): boolean;
 
+/** 从文本抽取标准案号子串（CASE_NUMBER_REGEX 组 1，去【】外壳；无命中 null。卡⑧ batchCaseNumber 消费，口径唯一出处仍是 .js 本体） */
+export function extractCaseNumber(text: string | null | undefined): string | null;
+
 /** 从下载文件列表中筛出传票文件项 */
 export function findSubpoenaFiles(
   files: Array<{ name: string; filePath: string }>,

@@ -13,6 +13,7 @@
  * caseService⇄caseDomain 环同理：两侧顶层只有函数声明、不求值对方导出，环安全。
  */
 import { getChecklist } from '../classifier/checklist';
+import { isProgrammaticNoticeDoc } from '../classifier/rules';
 import { toEpochMs, fromEpochMsCst } from './caseService';
 import { normalizeCaseNumber, parseCaseNumberParts, courtCodeFromCaseNumber } from './caseNumber';
 import { normalizePhoneNumber, isServiceNumber } from './partyContact';
@@ -72,6 +73,8 @@ export interface RuleDocRow {
   caseNumber: string | null;
   caseId: number | null;
   caseNumberId: number | null;
+  /** 卡⑧裁决 C：来源是否短信（court_documents.sms_id 非空）→「未识别案号」分支豁免产待办 */
+  sourceSms: boolean;
   /** 传票检测旗标：服务侧用 courtPdfDownloader.isSubpoenaFile 实测（检测口径唯一出处） */
   isSubpoena: boolean;
 }
@@ -216,9 +219,16 @@ export function computeDerivedTodos(
     if (missing.length > 0) missingByCase.set(c.id, missing);
   }
 
-  // 1) doc_unlinked：case_id IS NULL（含未识别案号 + 有号未归案，§4.3）
+  // 1) doc_unlinked：case_id IS NULL（含未识别案号 + 有号未归案，§4.3）。
+  //    卡⑧裁决 C：「未识别案号」子分支（caseNumber 为空）双豁免——
+  //    短信源文件必随批有号可继承/回填（噪声源），程序化告知书天然无号，
+  //    两者不产；手动/测试源且未命中清单者仍产。「有号未归案」分支不变。
   for (const d of input.docs) {
     if (d.caseId != null) continue;
+    if (!d.caseNumber) {
+      if (d.sourceSms) continue;
+      if (isProgrammaticNoticeDoc(d.documentName || '')) continue;
+    }
     out.push({
       todoKey: `doc_unlinked:${d.id}`,
       kind: 'doc_unlinked',

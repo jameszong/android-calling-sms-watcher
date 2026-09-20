@@ -26,6 +26,9 @@ import {
   type DocType,
 } from '../classifier/rules';
 import { upsertCaseOnDb } from './caseService';
+// 卡⑧（裁决 E）：存量回填与管道继承（courtPdfDownloader）共用同一抽取口径，
+// 单一出处在 batchCaseNumber（其内部即 database.js:1512 的 extractCaseNumber + normalizeCaseNumber）。
+import { extractFileCaseNumber, extractSmsBodyCaseNumber } from './batchCaseNumber';
 // T17③a：传票文件名判定**唯一出处**（courtPdfDownloader.js，经本地 .d.ts 声明）；
 // onlySubpoena 经 db.function 在 SQL 层调用本函数，禁抄第二份正则/匹配串。
 import { isSubpoenaFile } from '../courtPdfDownloader.js';
@@ -391,6 +394,115 @@ export function dedupCourtDocumentsByHash(dbPath?: string): CourtDocDedupResult 
         removed += del.changes;
       }
       return { groups: dupGroups.length, removed };
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+/* --------------------------- 卡⑧：案号继承存量回填（裁决 E） --------------------------- */
+
+/** backfillSmsDocCaseNumbers 报告（linked=写库变更行数；跳过计数按行、批数按组） */
+export interface CaseNumberInheritanceReport {
+  linked: number;
+  batches: number;
+  ambiguousSkipped: number;
+  noSource: number;
+  casesCreated: number;
+}
+
+/**
+ * 存量「未归案」文书（case_id IS NULL）按批继承唯一案号并归案（卡⑧裁决 E）。
+ * 启动自愈链第 5 块调用（database.js runPostSchemaMigrations，⑥ dedup 块之后）。
+ *
+ * 口径（与管道侧 batchCaseNumber.deriveBatchCaseInheritance 同一抽取函数）：
+ *  - 分组：sms_id 非空 → 按 sms_id 归组（S 含该短信正文案号）；
+ *    sms_id 为空 → 单文档组（S=自身 name/URL 抽取）；
+ *  - |S|==1 ⇒ 组内每个未关联行 UPDATE case_number（**仅当为空**，不覆写既有串）
+ *    + case_id（经 upsertCaseOnDb——与 enrichDocumentOnInsert 同一函数同一语义；
+ *    **不写 case_number_id**：案件时间线有 case_number IN 兜底，caseDomain §事实5）；
+ *  - |S|>1 歧义不猜、|S|==0 无源可继 → 整组不动（仍按现行分支产待办）。
+ *
+ * 只改库行、不碰文件系统、无任何 DELETE；幂等=只触 case_id IS NULL，
+ * 回填成功行下轮出 scope（linked=0）。单批脏案号（upsert 抛错）try/catch
+ * 逐批跳过不炸整体（与领域迁移同策略）。
+ */
+export function backfillSmsDocCaseNumbers(dbPath?: string): CaseNumberInheritanceReport {
+  const db = openDb(dbPath);
+  try {
+    const run = db.transaction((): CaseNumberInheritanceReport => {
+      const rows = db
+        .prepare(
+          `SELECT id, sms_id, document_name, original_url, case_number
+             FROM court_documents
+            WHERE case_id IS NULL
+            ORDER BY (sms_id IS NULL) ASC, sms_id ASC, id ASC`,
+        )
+        .all() as Array<{
+        id: number;
+        sms_id: number | null;
+        document_name: string | null;
+        original_url: string | null;
+        case_number: string | null;
+      }>;
+      // 分组：Map 保插入序（sms_id 非空组按 sms_id、id 升序；单文档组按 id 升序）
+      const groups = new Map<string, typeof rows>();
+      for (const row of rows) {
+        const key = row.sms_id != null ? `sms:${row.sms_id}` : `single:${row.id}`;
+        const g = groups.get(key);
+        if (g) g.push(row);
+        else groups.set(key, [row]);
+      }
+      const out: CaseNumberInheritanceReport = {
+        linked: 0,
+        batches: 0,
+        ambiguousSkipped: 0,
+        noSource: 0,
+        casesCreated: 0,
+      };
+      const linkOnly = db.prepare('UPDATE court_documents SET case_id = ? WHERE id = ?');
+      const linkBoth = db.prepare('UPDATE court_documents SET case_number = ?, case_id = ? WHERE id = ?');
+      const bodyCaseOf = db.prepare('SELECT content FROM sms WHERE id = ?');
+      const caseExists = db.prepare('SELECT id FROM cases WHERE case_number = ?');
+      for (const [key, grp] of groups) {
+        // S：组级案号集（每来源至多贡献首个命中值——与 database.js:1512 逐串口径一致）
+        const set = new Set<string>();
+        const smsId = grp[0].sms_id;
+        if (smsId != null) {
+          const sms = bodyCaseOf.get(smsId) as { content: string | null } | undefined;
+          const body = extractSmsBodyCaseNumber(sms?.content);
+          if (body) set.add(body);
+        }
+        for (const row of grp) {
+          const own = extractFileCaseNumber({ name: row.document_name, originalUrl: row.original_url });
+          if (own) set.add(own);
+        }
+        if (set.size === 0) {
+          out.noSource += grp.length;
+          continue;
+        }
+        if (set.size > 1) {
+          out.ambiguousSkipped += grp.length;
+          continue;
+        }
+        const target = [...set][0];
+        try {
+          const existed = caseExists.get(target) as { id: number } | undefined;
+          const caseRow = upsertCaseOnDb(db, target);
+          if (!existed) out.casesCreated += 1;
+          for (const row of grp) {
+            if (row.case_number) linkOnly.run(caseRow.id, row.id);
+            else linkBoth.run(target, caseRow.id, row.id);
+            out.linked += 1;
+          }
+          out.batches += 1;
+        } catch (e) {
+          // 单批脏数据跳过：行保持原状，待办仍按现行分支可见（不因一批炸整轮）
+          console.warn(`[DB] 案号继承回填：批 ${key} 跳过（建案异常）:`, e && (e as Error).message ? (e as Error).message : e);
+        }
+      }
+      return out;
     });
     return run();
   } finally {
