@@ -1,0 +1,558 @@
+/**
+ * T18/M1 领域数据层：cases 一次性重建 + 旧案件数据迁入领域表（PRD v0.4 D7）。
+ *
+ * 组成：
+ *  - applyDomainSchema(db)：initDb() 里执行——13 张新表幂等建表、
+ *    court_documents/court_hearings 新列幂等 ALTER、cases 表一次性重建
+ *    （rebuildCasesTableIfLegacy，PRD D7 唯一宪法例外）。
+ *  - migrateCasesToDomain()：boot 时（runPostSchemaMigrations，在
+ *    migrateDocumentsToCases 之后）执行的存量迁移，幂等可重跑，
+ *    仿 caseService.migrateDocumentsToCases 先例。
+ *  - insertMergeLog()：merge_log 最小写函数（M1 迁移用不到，M2 起用）。
+ *
+ * 失败处理（任务书 §3）：单行解析失败不炸整迁移——记日志 + 计数，
+ * 返回摘要 {skipped, failed, errors}，boot 层 console.warn。
+ */
+import { openDb, type DB } from './connection';
+import {
+  CREATE_CASES_M1_TABLE,
+  CASES_M1_INDEXES,
+  DOMAIN_CREATE_STATEMENTS,
+  DOMAIN_M1_ADD_COLUMNS,
+  DOMAIN_M2_ADD_COLUMNS,
+  DOMAIN_M2_INDEXES,
+  CREATE_TODO_TABLE,
+  TODO_INDEXES,
+} from './schema';
+import {
+  normalizeCaseNumber,
+  parseCaseNumberParts,
+  stageFromTypeCode,
+  type CaseTypeCode,
+} from './caseNumber';
+import { COURT_SEED_DATA } from './courtSeedData';
+
+/* ========================= cases 一次性重建（PRD D7 例外） ========================= */
+
+/**
+ * ⚠⚠ PRD D7 一次性例外说明（2026-09-17 用户拍板；CLAUDE.md 第 4 节同步修订）⚠⚠
+ *
+ * 冲突：PRD D7 要求 cases 去案号唯一化 + 诉前案件允许零案号，而旧表
+ * `case_number TEXT NOT NULL UNIQUE`（schema.ts CREATE_CASES_TABLE）。
+ * SQLite 无法对既有列去掉 NOT NULL/UNIQUE（autoindex 不可 DROP），只能重建。
+ * 这是「不得删除或重定义旧表」的**唯一**一次豁免，仅限 cases 表、仅限本节
+ * 描述的形状变化。
+ *
+ * 检测幂等（任务书 §2.1）：读 sqlite_master 中 cases 的 CREATE 语句，
+ * 仍含 UNIQUE 才重建；重建后的新形状不含 UNIQUE ⇒ 重跑 = no-op，无 marker 表。
+ *
+ * 执行（事务内，任一步失败整体回滚）：
+ *   建 cases_m1（新形状）→ 全量拷贝（列一一对应、id 保留、新列 NULL）→
+ *   删旧 → 改名 → 恢复索引。行数校验不等则抛错回滚。
+ *
+ * ⚠ 外键（2026-09-20 实测修正）：本驱动 better-sqlite3-multiple-ciphers 默认
+ *   foreign_keys=ON（与 vanilla better-sqlite3 默认 OFF 不同；connection.ts
+ *   只设 WAL+busy_timeout、从不开关 ⇒ 实际一直是 ON）。
+ *   call_recordings 有 `REFERENCES cases(id)`，FK 开启时 DROP 旧表整体失败
+ *   （用户真实库已触发 SQLITE_CONSTRAINT_FOREIGNKEY，启动崩溃）。
+ *   故本函数在事务外显式 `PRAGMA foreign_keys=OFF` 包裹 DROP/RENAME，
+ *   finally 恢复原值（PRAGMA foreign_keys 在事务内是 no-op，必须包在
+ *   run() 开事务之前/之后）；id 全量保留、子表引用不受影响（受控复现已验证）。
+ *
+ * 回滚思路（不实现，仅说明）：重建是纯形状变化、数据全量保留；
+ * 如需回退，按旧 DDL（NOT NULL UNIQUE）以同样的重建步骤反向拷贝即可，
+ * 前提是 case_number 无 NULL 且无重复（旧约束保证了这一点，迁移不改数据）。
+ */
+export function rebuildCasesTableIfLegacy(db: DB): boolean {
+  const master = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cases'")
+    .get() as { sql: string | null } | undefined;
+  const ddl = master?.sql ?? '';
+  // 表不存在（initDb 上方的 CREATE 先建出旧形状，理论上到不了这里）
+  // 或已是新形状（无 UNIQUE）→ no-op。
+  if (!ddl || !/UNIQUE/i.test(ddl)) return false;
+
+  const before = (
+    db.prepare('SELECT COUNT(*) AS c FROM cases').get() as { c: number }
+  ).c;
+
+  const run = db.transaction(() => {
+    db.exec(CREATE_CASES_M1_TABLE);
+    db.exec(`
+      INSERT INTO cases_m1 (
+        id, case_number, court_name, case_type, stage, title, parties_json,
+        status, folder_path, next_hearing_at, created_at, updated_at, closed_at
+      )
+      SELECT
+        id, case_number, court_name, case_type, stage, title, parties_json,
+        status, folder_path, next_hearing_at, created_at, updated_at, closed_at
+      FROM cases
+    `);
+    const after = (
+      db.prepare('SELECT COUNT(*) AS c FROM cases_m1').get() as { c: number }
+    ).c;
+    if (after !== before) {
+      throw new Error(`cases 重建行数校验失败：${before} → ${after}（回滚）`);
+    }
+    db.exec('DROP TABLE cases');
+    db.exec('ALTER TABLE cases_m1 RENAME TO cases');
+    for (const sql of CASES_M1_INDEXES) db.exec(sql);
+  });
+  // FK=ON（本驱动默认）时 DROP TABLE cases 会被 call_recordings 的外键引用整体
+  // 拦截；PRAGMA foreign_keys 事务内为 no-op，必须在 run() 开事务之外关闭，
+  // finally 恢复原值（正常路径恢复 ON，不做全局行为变更）。
+  const fkPrev = db.pragma('foreign_keys', { simple: true }) as number;
+  db.pragma('foreign_keys = OFF');
+  try {
+    run();
+  } finally {
+    db.pragma('foreign_keys = ' + (fkPrev ? 1 : 0));
+  }
+  console.log(`[DB] T18/M1：cases 表已按 PRD D7 一次性重建（${before} 行，id/数据保留）`);
+  return true;
+}
+
+/* ========================= 接线层入口（initDb 调用） ========================= */
+
+/**
+ * initDb() 内的领域 schema 落位：13 新表幂等建表 → 外键列幂等 ALTER →
+ * cases 一次性重建。全部可重复执行；真错误（非 duplicate column）照抛，
+ * 不允许静默半迁移（与 T5A_ADD_COLUMNS 同纪律）。
+ */
+export function applyDomainSchema(db: DB): void {
+  for (const sql of DOMAIN_CREATE_STATEMENTS) db.exec(sql);
+  for (const sql of DOMAIN_M1_ADD_COLUMNS) {
+    try {
+      db.exec(sql);
+    } catch (e) {
+      const msg = e && typeof e === 'object' && 'message' in e ? String((e as Error).message) : '';
+      if (!/duplicate column name|already exists/i.test(msg)) throw e;
+    }
+  }
+  rebuildCasesTableIfLegacy(db);
+  // M2（五切片①a）：cases.close_method / party.merged_into 追加列 + 读投影索引。
+  // 放在 cases 重建之后执行，ALTER 目标一定是新形状 cases；同 duplicate 纪律。
+  for (const sql of DOMAIN_M2_ADD_COLUMNS) {
+    try {
+      db.exec(sql);
+    } catch (e) {
+      const msg = e && typeof e === 'object' && 'message' in e ? String((e as Error).message) : '';
+      if (!/duplicate column name|already exists/i.test(msg)) throw e;
+    }
+  }
+  for (const sql of DOMAIN_M2_INDEXES) db.exec(sql);
+  // M4（五切片②a）：todo 物化表（D6：只承载派生待办的 ignore/defer 覆盖 + 手动待办；
+  // 派生计算不落缓存）。读写唯一出处 caseDomain.ts（todo:* / link:* / documents:suggestions）。
+  db.exec(CREATE_TODO_TABLE);
+  for (const sql of TODO_INDEXES) db.exec(sql);
+  // ⑦-2（2026-09-20 任务书裁决 H）：法院主数据种子（docs/法院信息.xlsx → courtSeedData.ts）。
+  // 放在尾部（court 表建表之后）；幂等、手工行不覆盖，详见 seedCourtsFromData。
+  seedCourtsFromData(db);
+}
+
+/* ========================= 法院库种子（⑦-2，裁决 H） ========================= */
+
+export interface CourtSeedResult {
+  inserted: number;
+  /** 与既有行同名冲突（含手工行/二跑）而被 DO NOTHING 跳过的行数 */
+  nameConflict: number;
+  /** 代字与既有**异名**行 standard_code 冲突而预跳过的行数 */
+  codeConflict: number;
+}
+
+/**
+ * 将 COURT_SEED_DATA（name, standard_code, level, region, address）幂等写入 court 主数据表。
+ *
+ * 语义（任务书 ⑥⑦ 裁决 H）：
+ *  - 单事务逐行 `INSERT … ON CONFLICT(name) DO NOTHING`：同名既有行（手工 'manual' /
+ *    'legacy-migration' / 'court_seed' 等）一律原样保留、不覆盖；二跑 = 全冲突零写入。
+ *  - 预查 standard_code 冲突跳过（偏差 ⑦-b1，报 James 终裁）：裁决 H 的 SQL 只挡 name
+ *    冲突，但 idx_court_standard_code 是**部分唯一索引**——若库内已有异名行占用某代字
+ *    （用户曾在法院库手工建过同名代字的法院），ON CONFLICT(name) 挡不住 ⇒
+ *    SQLITE_CONSTRAINT 炸整个种子事务 ⇒ initDb 抛错、启动崩溃。预检把该死角转成
+ *    「跳过该行」（种子内部代字已首见保留=3598 唯一，同事务内无自撞，只需防撞既有行）。
+ *  - 3710 行单事务实测数十 ms 级，initDb 同步段安全（无 IO、无网络）。
+ */
+export function seedCourtsFromData(db: DB): CourtSeedResult {
+  // code → 占用行 name：仅被**异名**行占用才算冲突（同名行占用交给 ON CONFLICT(name)
+  // 记 nameConflict，二跑幂等计数不失真）。
+  const codeOwners = new Map<string, string>(
+    (
+      db
+        .prepare('SELECT standard_code, name FROM court WHERE standard_code IS NOT NULL')
+        .all() as Array<{ standard_code: string; name: string }>
+    ).map((r) => [r.standard_code, r.name]),
+  );
+  const insert = db.prepare(
+    `INSERT INTO court (name, level, standard_code, region, address, created_source)
+     VALUES (?, ?, ?, ?, ?, 'court_seed') ON CONFLICT(name) DO NOTHING`,
+  );
+  const runAll = db.transaction(() => {
+    const res = { inserted: 0, nameConflict: 0, codeConflict: 0 };
+    for (const [name, code, level, region, address] of COURT_SEED_DATA) {
+      if (code !== null) {
+        const owner = codeOwners.get(code);
+        if (owner !== undefined && owner !== name) {
+          res.codeConflict += 1;
+          continue;
+        }
+      }
+      const info = insert.run(name, level, code, region, address);
+      if (info.changes > 0) {
+        res.inserted += 1;
+        if (code !== null) codeOwners.set(code, name);
+      } else {
+        res.nameConflict += 1;
+      }
+    }
+    return res;
+  });
+  const out = runAll();
+  if (out.inserted > 0 || out.codeConflict > 0) {
+    console.log(
+      `[DB] ⑦ 法院库种子：新增 ${out.inserted} 行（同名跳过 ${out.nameConflict}，代字冲突跳过 ${out.codeConflict}）`,
+    );
+  }
+  return out;
+}
+
+/* ========================= 存量迁移 migrateCasesToDomain ========================= */
+
+/**
+ * 旧 parties_json.role → membership.side 映射。
+ * 取值集合以代码现状 grep 为准（任务书 §3.2）：
+ *  - 旧 role 值的唯一来源是 CaseDetailDrawer.vue（①b 已删）的 partiesJson() UI 写（恒写 'unknown'）；ensure 族路径为存量值纯透传复制、非角色值生产者；
+ *  - types.d.ts:284 允许 'plaintiff' | 'defendant' | 'third_party' | 'unknown' | string；
+ *  - 兼容直接编辑/外部导入的中文值与代理人角色（代理人无"方"，side=NULL，
+ *    与本人挂接是 M2 的 agent_representation 工作）。
+ * 未列出的一切取值 ⇒ NULL（不猜）。
+ */
+export const LEGACY_ROLE_TO_SIDE: Record<string, 'plaintiff' | 'defendant' | 'third_party' | null> = {
+  plaintiff: 'plaintiff',
+  原告: 'plaintiff',
+  defendant: 'defendant',
+  被告: 'defendant',
+  third_party: 'third_party',
+  第三人: 'third_party',
+  agent: null,
+  代理人: null,
+  委托诉讼代理人: null,
+  诉讼代理人: null,
+  unknown: null,
+};
+
+/** 旧 cases.stage（CaseStage 枚举）→ case_court.proceeding 粗映射（任务书 §3.3） */
+const PROCEEDING_FROM_LEGACY_STAGE: Record<string, string | null> = {
+  first_trial: '一审',
+  second_trial: '二审',
+  retrial: '再审',
+  enforcement: '执行',
+  preservation: '保全执行',
+  other: null,
+  unknown: null,
+};
+
+export function legacyRoleToSide(role: string | null | undefined): 'plaintiff' | 'defendant' | 'third_party' | null {
+  if (role === null || role === undefined) return null;
+  const key = String(role).trim();
+  return Object.prototype.hasOwnProperty.call(LEGACY_ROLE_TO_SIDE, key)
+    ? LEGACY_ROLE_TO_SIDE[key]
+    : null;
+}
+
+export interface DomainMigrationSummary {
+  /** 扫过的旧 cases 行数 */
+  casesScanned: number;
+  /** 新建 case_number 行数 */
+  caseNumbersCreated: number;
+  partiesCreated: number;
+  partiesReused: number;
+  membershipsCreated: number;
+  courtsCreated: number;
+  caseCourtsCreated: number;
+  docBackfilled: number;
+  hearingBackfilled: number;
+  skipped: number;
+  failed: number;
+  /** 单行失败明细（最多留 50 条），boot 层 console.warn */
+  errors: string[];
+}
+
+function emptySummary(): DomainMigrationSummary {
+  return {
+    casesScanned: 0,
+    caseNumbersCreated: 0,
+    partiesCreated: 0,
+    partiesReused: 0,
+    membershipsCreated: 0,
+    courtsCreated: 0,
+    caseCourtsCreated: 0,
+    docBackfilled: 0,
+    hearingBackfilled: 0,
+    skipped: 0,
+    failed: 0,
+    errors: [],
+  };
+}
+
+interface LegacyCaseRow {
+  id: number;
+  case_number: string | null;
+  court_name: string | null;
+  stage: string | null;
+  parties_json: string | null;
+}
+
+/**
+ * 存量迁移（幂等可重跑，重跑 = 0 变更）：
+ *  1) 旧 cases 行 → case_number（is_primary=1，四要素 + stage 由代字派生，
+ *     court_id 由代字在 court 主数据 standard_code 里精确命中才写——旧迁移
+ *     建的法院 standard_code=NULL，故 M1 阶段普遍为 NULL，M2 补）；
+ *  2) parties_json → party（姓名建**未验证主体** kind=NULL，D7/D1 口径；
+ *     同名未验证主体跨案件复用，**不自动并档**）+ party_membership；
+ *  3) court_name → court（归一名精确查，缺则建 created_source='legacy-migration'）
+ *     + case_court（is_current=1，proceeding 由旧 stage 粗映射）；
+ *  4) 回填 court_documents / court_hearings.case_number_id
+ *     （按 normalizeCaseNumber 同函数归一串精确匹配）。
+ *
+ * 全程单事务：任一步真失败整体回滚（与 migrateDocumentsToCases 同纪律）；
+ * 单行数据脏（parties_json 不可解析等）只计数不抛出。
+ */
+export function migrateCasesToDomain(dbPath?: string): DomainMigrationSummary {
+  const db = openDb(dbPath);
+  try {
+    const summary = emptySummary();
+    const runAll = db.transaction(() => {
+      migrateOnDb(db, summary);
+    });
+    runAll();
+    return summary;
+  } finally {
+    db.close();
+  }
+}
+
+function migrateOnDb(db: DB, s: DomainMigrationSummary): void {
+  const cases = db
+    .prepare('SELECT id, case_number, court_name, stage, parties_json FROM cases ORDER BY id ASC')
+    .all() as LegacyCaseRow[];
+  s.casesScanned = cases.length;
+
+  // 本轮缓存：避免同名字号反复查询（进程内即失效，重跑靠查库幂等）
+  const partyCache = new Map<string, number>();
+  const courtCache = new Map<string, number>();
+
+  const insertCaseNumber = db.prepare(
+    `INSERT INTO case_number
+       (case_id, case_number, year, court_code, type_code, seq_no, stage, court_id, is_primary)
+     VALUES (@case_id, @case_number, @year, @court_code, @type_code, @seq_no, @stage, @court_id, 1)`,
+  );
+  const findCaseNumber = db.prepare('SELECT id, case_id FROM case_number WHERE case_number = ?');
+  const findPartyByName = db.prepare(
+    'SELECT id FROM party WHERE name = ? AND kind IS NULL AND normalized_id_number IS NULL',
+  );
+  const insertParty = db.prepare(
+    `INSERT INTO party (kind, name, created_source) VALUES (NULL, ?, 'legacy-migration')`,
+  );
+  const findMembership = db.prepare(
+    'SELECT id FROM party_membership WHERE case_id = ? AND party_id = ?',
+  );
+  const nextSideIndex = db.prepare(
+    `SELECT COALESCE(MAX(side_index), 0) + 1 AS n FROM party_membership
+      WHERE case_id = ? AND IFNULL(side, '') = ?`,
+  );
+  const insertMembership = db.prepare(
+    `INSERT INTO party_membership (case_id, party_id, side, side_index, joined_via)
+     VALUES (?, ?, ?, ?, 'legacy-migration')`,
+  );
+  const findCourtByName = db.prepare('SELECT id FROM court WHERE name = ?');
+  const insertCourt = db.prepare(
+    `INSERT INTO court (name, created_source) VALUES (?, 'legacy-migration')`,
+  );
+  const findCaseCourt = db.prepare('SELECT id FROM case_court WHERE case_id = ? AND court_id = ?');
+  const demoteCurrent = db.prepare(
+    `UPDATE case_court SET is_current = 0, valid_to = datetime('now')
+      WHERE case_id = ? AND is_current = 1 AND court_id <> ?`,
+  );
+  const insertCaseCourt = db.prepare(
+    `INSERT INTO case_court (case_id, court_id, proceeding, is_current, source)
+     VALUES (?, ?, ?, 1, 'legacy-migration')`,
+  );
+  const listCourtsForResolve = db.prepare('SELECT id, standard_code FROM court');
+  const pushError = (caseId: number, e: unknown) => {
+    s.failed += 1;
+    if (s.errors.length < 50) {
+      s.errors.push(`case#${caseId}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  for (const c of cases) {
+    try {
+      // —— 1) 案号 → case_number ——
+      const num = normalizeCaseNumber(c.case_number);
+      if (num) {
+        const hit = findCaseNumber.get(num) as { id: number; case_id: number } | undefined;
+        if (!hit) {
+          const parts = parseCaseNumberParts(num);
+          let courtId: number | null = null;
+          if (parts.matched && parts.courtCode) {
+            const rows = listCourtsForResolve.all() as Array<{
+              id: number;
+              standard_code: string | null;
+            }>;
+            const ids = rows
+              .filter((r) => r.standard_code === parts.courtCode)
+              .map((r) => r.id);
+            if (ids.length === 1) courtId = ids[0];
+          }
+          insertCaseNumber.run({
+            case_id: c.id,
+            case_number: num,
+            year: parts.year,
+            court_code: parts.courtCode,
+            type_code: parts.matched ? parts.typeCode : ('other' as CaseTypeCode),
+            seq_no: parts.seqNo,
+            stage: stageFromTypeCode(parts.matched ? parts.typeCode : 'other'),
+            court_id: courtId,
+          });
+          s.caseNumbersCreated += 1;
+        } else {
+          s.skipped += 1; // 幂等重跑（或案号串已被别的案件占用——留 M2 归属调整）
+        }
+      } else {
+        s.skipped += 1; // 诉前/空案号：不造虚拟案号（PRD §2.2 不变量 2）
+      }
+
+      // —— 2) parties_json → party + party_membership ——
+      // 本步失败只吞本步：脏 JSON 不能让同行的法院迁移（步骤 3）也被跳过；
+      // 外层 catch 仅兜步骤 1/3 与不可预期异常。
+      const rawParties = c.parties_json ? String(c.parties_json).trim() : '';
+      if (rawParties && rawParties !== '[]') {
+        try {
+          const parsed: unknown = JSON.parse(rawParties);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              const name =
+                item && typeof item === 'object'
+                  ? String((item as { name?: unknown }).name ?? '').trim()
+                  : '';
+              if (!name) continue;
+              let partyId = partyCache.get(name);
+              if (partyId === undefined) {
+                const found = findPartyByName.get(name) as { id: number } | undefined;
+                if (found) {
+                  partyId = found.id;
+                  s.partiesReused += 1;
+                } else {
+                  partyId = Number(insertParty.run(name).lastInsertRowid);
+                  s.partiesCreated += 1;
+                }
+                partyCache.set(name, partyId);
+              }
+              if (!findMembership.get(c.id, partyId)) {
+                const role =
+                  item && typeof item === 'object'
+                    ? ((item as { role?: unknown }).role as string | undefined)
+                    : undefined;
+                const side = legacyRoleToSide(role);
+                const idx = (nextSideIndex.get(c.id, side ?? '') as { n: number }).n;
+                insertMembership.run(c.id, partyId, side, idx);
+                s.membershipsCreated += 1;
+              } else {
+                s.skipped += 1;
+              }
+            }
+          } else {
+            s.failed += 1;
+            if (s.errors.length < 50) s.errors.push(`case#${c.id}: parties_json 不是数组`);
+          }
+        } catch (e) {
+          pushError(c.id, e); // 脏 JSON → 记 failed，继续步骤 3
+        }
+      }
+
+      // —— 3) court_name → court + case_court ——
+      const courtName = c.court_name ? String(c.court_name).trim() : '';
+      if (courtName) {
+        let courtId = courtCache.get(courtName);
+        if (courtId === undefined) {
+          const found = findCourtByName.get(courtName) as { id: number } | undefined;
+          if (found) {
+            courtId = found.id;
+          } else {
+            courtId = Number(insertCourt.run(courtName).lastInsertRowid);
+            s.courtsCreated += 1;
+          }
+          courtCache.set(courtName, courtId);
+        }
+        if (!findCaseCourt.get(c.id, courtId)) {
+          demoteCurrent.run(c.id, courtId);
+          insertCaseCourt.run(c.id, courtId, PROCEEDING_FROM_LEGACY_STAGE[c.stage ?? ''] ?? null);
+          s.caseCourtsCreated += 1;
+        } else {
+          s.skipped += 1;
+        }
+      }
+    } catch (e) {
+      pushError(c.id, e);
+    }
+  }
+
+  // —— 4) 回填 court_documents / court_hearings.case_number_id ——
+  const byNumber = new Map<string, number>();
+  for (const r of db.prepare('SELECT id, case_number FROM case_number').all() as Array<{
+    id: number;
+    case_number: string;
+  }>) {
+    byNumber.set(normalizeCaseNumber(r.case_number), r.id);
+  }
+  const backfill = (
+    table: 'court_documents' | 'court_hearings',
+    key: 'docBackfilled' | 'hearingBackfilled',
+  ) => {
+    const rows = db
+      .prepare(
+        `SELECT id, case_number FROM ${table}
+          WHERE case_number_id IS NULL AND case_number IS NOT NULL AND case_number <> ''`,
+      )
+      .all() as Array<{ id: number; case_number: string }>;
+    const upd = db.prepare(`UPDATE ${table} SET case_number_id = ? WHERE id = ?`);
+    for (const r of rows) {
+      const cnId = byNumber.get(normalizeCaseNumber(r.case_number));
+      if (cnId === undefined) {
+        s.skipped += 1;
+        continue;
+      }
+      upd.run(cnId, r.id);
+      s[key] += 1;
+    }
+  };
+  backfill('court_documents', 'docBackfilled');
+  backfill('court_hearings', 'hearingBackfilled');
+}
+
+/* ========================= merge_log 最小写函数（M2 起用） ========================= */
+
+/**
+ * 写一条合并审计（party/court/case 同构）。撤销 = 置 reverted_at，不删行。
+ * M1 迁移本身不产生合并（不自动并档，任务书 §3.2），本函数供 M2 并档服务调用。
+ */
+export function insertMergeLog(
+  db: DB,
+  entry: {
+    // 'case_number'：M2 case:numberReassign 的归属调整审计（五切片①a，任务书 §2）
+    kind: 'party' | 'court' | 'case' | 'case_number';
+    fromId: number;
+    toId: number;
+    reason?: string;
+    createdBy?: string;
+  },
+): number {
+  const info = db
+    .prepare(
+      `INSERT INTO merge_log (kind, from_id, to_id, reason, created_by)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+    .run(entry.kind, entry.fromId, entry.toId, entry.reason ?? null, entry.createdBy ?? 'manual');
+  return Number(info.lastInsertRowid);
+}

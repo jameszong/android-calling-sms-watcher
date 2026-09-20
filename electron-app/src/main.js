@@ -3,11 +3,14 @@ import path from 'node:path';
 import fs from 'node:fs';
 import dgram from 'node:dgram';
 import started from 'electron-squirrel-startup';
-import { runAdbCommand, getAdbDevices, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
+// ⑤ parity：getAdbDevices 随旧 getDevices 通道摘除（device:list / device:refresh 走 registryHost 读口）。
+import { runAdbCommand, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
 import { DeviceMonitorManager } from './deviceMonitor.js';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
-import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, getCalls, getCallsCount, addSms, getSms, getSmsCount, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, getMmsCount, getMmsAttachments, addRule, updateRule, deleteRule, getRules, setDeviceName, getDeviceName, getAllDeviceNames, addCourtDocument, getCourtDocuments, getCourtDocumentsCount, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getCourtDocumentGroups, getCourtDocumentsByCaseNumber, searchCourtDocumentsByCaseNumber, getSubpoenaDocumentsByCaseNumber, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocumentsBySms, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
-import { decorateDocRow } from './db/documentService';
+// T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
+// 已改由 src/db/documentService.queryDocuments/countDocuments 唯一出口薄转发，database.js 侧
+// 同名查询函数留作存量导出不再被本文件引用（与 T8 的 *BySource 留待后续卡收编同模式）。
+import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, addSms, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, querySms, queryCalls, queryMms, queryMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
@@ -38,7 +41,16 @@ import { staleMonitoredSerials } from './deviceIdentity/monitorBinding';
 import { runManualSync } from './syncStartFlow';
 import * as deviceRepository from './deviceIdentity/deviceRepository';
 // T11-D：推送/toast 展示文本的别名单一出处（null ⇒ 调用方退 serial）。
-import { resolveDeviceLabel } from './deviceIdentity/deviceLabels';
+// T9a：getAllDeviceNames IPC 读侧收敛到 resolveAllDeviceLabels（同模块同链条）。
+import { resolveDeviceLabel, resolveAllDeviceLabels } from './deviceIdentity/deviceLabels';
+// T10 settings 单一出口：court_download_dir 解析 / settings:get masked 快照 / 视觉模型
+// apiConfig 组装。实现在 settingsService.ts；本文件只做一次性 DI 接线（同 quitCleanup 口径）。
+// ⑤a 收编 saveSettingsKv（settings:save 白名单校验 + 逐键写入唯一实现体）。
+import { initSettingsService, resolveCourtDownloadDir, loadVisionApiConfig, readSettingsMasked, saveSettingsKv } from './settingsService';
+// ⑤a 后端契约（任务书 §4）：转发规则 service（wecom_users array⇄JSON 唯一出处）与
+// 开庭提醒 08:30 轮询（触发时刻/幂等账口径唯一出处）。实现全在 .ts，本文件只做接线+注册。
+import { initRuleService, listRules, addRuleSafe, updateRuleSafe, deleteRuleSafe } from './ruleService';
+import { initHearingReminder, startHearingReminder, stopHearingReminder } from './hearingReminder';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
@@ -51,12 +63,35 @@ import {
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
 const callAudioHost = {
-  // T11-D：resolveDeviceLabel 的兜底链第三级就是旧 device_names 表（与 getDeviceName
-  // 同表同 SQL），再叠加 display_name/型号两级；null 语义与原 getDeviceName 一致
-  // （bootstrap.ts 调用方对 null 已有退 serial 兜底），故无需再串 getDeviceName。
+  // T11-D/T9a：resolveDeviceLabel 兜底链 display_name → 型号 → 旧 device_names 表
+  // （旧表唯一读方即第三级）；null 语义与原 database.getDeviceName 一致
+  // （bootstrap.ts 调用方对 null 已有退 serial 兜底）。
   deviceName: (serial) => resolveDeviceLabel(serial),
   ownNumber: (serial) => getDevicePhoneNumber(serial),
 };
+
+// T10：settingsService 接线（纯转发，不含逻辑）。各消费函数在调用期才取值，
+// 早于 app.whenReady 也安全；getSetting/getAllSettings 的实现仍在 database.js。
+initSettingsService({
+  getSetting,
+  getAllSettings,
+  userDataDir: () => app.getPath('userData'),
+  // ⑤a：settings:save 写键实现接线（白名单校验在 settingsService 内，本处只转发）
+  setSetting,
+});
+
+// ⑤a：ruleService 接线（database.js 既有四函数原样注入；array⇄JSON 转换唯一出处在 service 内）。
+initRuleService({ getRules, addRule, updateRule, deleteRule });
+
+// ⑤a：开庭提醒接线（J 裁决）。推送复用 pusher 的智能表格逐条推送；查当月开庭复用
+// database.getCourtHearingsByMonth（SELECT * 出处守卫 T12-D 钉死只在 database.js）。
+initHearingReminder({
+  getSetting,
+  setSetting,
+  getHearingsByMonth: (year, month) => getCourtHearingsByMonth(year, month),
+  pushHearing: (hearing) => pushHearingToWecom(hearing),
+  log: (msg) => console.log(msg),
+});
 
 // CRITICAL: Set App User Model ID for Windows notifications
 // Without this, Windows won't know which app the notification belongs to
@@ -213,6 +248,9 @@ async function getNtpTime() {
 
 app.whenReady().then(() => {
   initDb();
+  // ⑤a（J 裁决）：开庭提醒 08:30 轮询——initDb 之后启动（触发期才读 settings/开庭表）；
+  // 开关默认 'false'，未配置即纯空转。before-quit 对称停止（见下方 stopHearingReminder）。
+  startHearingReminder();
   // T4（D6）：app ready 后启动身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring。
   // T2-adb-rescan：注入 ADB server 治理适配器——
   //  · persistOwnership：「server 由本应用拉起」归属落盘（T4 退出受控 kill-server 读）；
@@ -333,6 +371,8 @@ app.on('before-quit', async (e) => {
   e.preventDefault();
   quitCleanupDone = true;
   monitorManager.stopAll();
+  // ⑤a：停开庭提醒轮询（与 whenReady 的 startHearingReminder 对称）
+  stopHearingReminder();
   // T4-quit-cleanup：fork-server 是孤儿进程、退出后 adb.exe 必然残留，但只杀
   // 「归属=本应用拉起」的 server 且 killAdbOnQuit 未关（默认 true）；归属未知
   // （无记录/旧版升级）不杀仅提示；失败/超时只 warn，整体预算 3s 不阻塞退出。
@@ -373,28 +413,82 @@ app.on('before-quit', async (e) => {
   app.quit();
 });
 
-// IPC Handlers for ADB operations
-ipcMain.handle('getDevices', async () => {
-  return await getAdbDevices();
-});
+// ⑤ parity 收口（2026-09-19）：旧 ADB 操作通道 getDevices / connectDevice / pairDevice /
+// disconnectDevice / getDevicePhoneNumber 整链删除（handler + preload 桥 + types.d.ts 成员 +
+// LEGACY_WHITELIST 条目；渲染层零消费者，四层取证见 parity 回报单）。读口/操作口唯一
+// 出口 = 紧随其后的 device:* 新段。
+// ─── ⑤a device:* 新通道（任务书 §4.1；O 裁决：无线连接/配对**成功判定移主进程**，
+//     渲染层零字符串嗅探。判定口径逐字移植自 App.vue connectDev/pairAndConnect 旧嗅探：
+//     connect ⇒ output 含 'connected' 且不含 'failed'（大小写不敏感）+ success；
+//     pair   ⇒ output 含 'Successfully paired' + success。───
 
-ipcMain.handle('connectDevice', async (_event, target) => {
-  return await connectDevice(target);
-});
+function wirelessConnectOutcome(res) {
+  const out = String((res && res.output) || '');
+  const lowered = out.toLowerCase();
+  const ok = Boolean(res && res.success) && lowered.includes('connected') && !lowered.includes('failed');
+  return ok ? { ok: true } : { ok: false, error: out.trim() || 'adb connect 失败' };
+}
 
-ipcMain.handle('pairDevice', async (_event, ip, port, code) => {
-  return await pairDevice(ip, port, code);
-});
+function wirelessPairOutcome(res) {
+  const out = String((res && res.output) || '');
+  const ok = Boolean(res && res.success) && out.includes('Successfully paired');
+  return ok ? { ok: true } : { ok: false, error: out.trim() || 'adb pair 失败' };
+}
 
-ipcMain.handle('disconnectDevice', async (_event, target) => {
-  return await disconnectDevice(target);
-});
+async function deviceConnectChannel(input) {
+  const address = String((input && input.address) || '').trim();
+  if (!address) return { ok: false, error: 'address 不能为空' };
+  try {
+    return wirelessConnectOutcome(await connectDevice(address));
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
 
-ipcMain.handle('getDevicePhoneNumber', async (_event, serial) => {
-  return await getDevicePhoneNumber(serial);
-});
+async function devicePairChannel(input) {
+  const ip = String((input && input.ip) || '').trim();
+  const port = String((input && input.port) || '').trim();
+  const code = String((input && input.code) || '').trim();
+  if (!ip || !port || !code) return { ok: false, error: 'ip/port/code 不能为空' };
+  try {
+    return wirelessPairOutcome(await pairDevice(ip, port, code));
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
 
-// T4 设备身份归一 IPC（与旧 getDevices/监控 IPC 共存，D4 旧 IPC 保留）。
+async function deviceDisconnectChannel(input) {
+  const target = String((input && input.target) || '').trim();
+  if (!target) return { ok: false, error: 'target 不能为空' };
+  try {
+    const res = await disconnectDevice(target);
+    return res && res.success
+      ? { ok: true }
+      : { ok: false, error: String((res && res.output) || 'adb disconnect 失败').trim() };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
+async function devicePhoneNumberChannel(input) {
+  const serial = String((input && input.serial) || '').trim();
+  if (!serial) return { ok: false, error: 'serial 不能为空' };
+  try {
+    // adb.getDevicePhoneNumber 取不到时回退返回 serial 本身（现状语义，原样保留）
+    return { phone: await getDevicePhoneNumber(serial) };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
+// 注：device:pair 只承载「配对」一步（对 ip:port 执行 adb pair）；旧 UI 的
+// 「配对并连接」由 ⑤b store 顺序调 device:pair → device:connect 组合完成。
+ipcMain.handle('device:connect', async (_e, input) => deviceConnectChannel(input));
+ipcMain.handle('device:pair', async (_e, input) => devicePairChannel(input));
+ipcMain.handle('device:disconnect', async (_e, input) => deviceDisconnectChannel(input));
+ipcMain.handle('device:phoneNumber', async (_e, input) => devicePhoneNumberChannel(input));
+
+// T4 设备身份归一 IPC（⑤ parity 后旧 getDevices/监控 IPC 已删净，本段为设备读唯一出口）。
 // 一律返回结构化结果，读库异常由 registryHost 兜底为 { ok:false,error }，不向渲染层抛。
 ipcMain.handle('device:list', async () => {
   return getPhysicalDevices();
@@ -441,20 +535,11 @@ ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName)
       const trimmed = displayName.trim();
       name = trimmed === '' ? null : trimmed;
     }
-    const hit = deviceRepository.setDisplayName(canonicalId, name);
-    if (!hit) {
+    // T9a：「写 display_name + 清旧 device_names 行」固定组合下沉仓储共享函数
+    // applyDisplayNameCanonical（与 setDeviceAlias 的 mapped 分支同一出处，
+    // T11-R1 回灌防御与清理失败隔离口径原样保留在仓储内）。
+    if (!deviceRepository.applyDisplayNameCanonical(canonicalId, name)) {
       return { ok: false, error: `设备行不存在或 canonical id 非法: ${String(canonicalId)}` };
-    }
-    // T11-R1：写别名唯一真源成功后必须同步清理旧 device_names 行，否则
-    // initDb 的 T11-B1 种子迁移（每次启动）会在下次启动把旧名回灌进
-    // display_name（“恢复默认”形同虚设）。失败隔离：清理失败不影响本次
-    // 写入结果（旧 setDeviceName 双写路径有意保留旧表写入，不走此处）。
-    try {
-      if (!deviceRepository.clearLegacyDeviceNames(canonicalId)) {
-        console.warn('[setDisplayName] 清理旧 device_names 未命中设备行（异常？），别名可能在下次启动被种子迁移回灌:', String(canonicalId));
-      }
-    } catch (error) {
-      console.warn('[setDisplayName] 清理旧 device_names 失败，别名可能在下次启动被种子迁移回灌:', error?.message ?? error);
     }
     return { ok: true };
   } catch (error) {
@@ -520,12 +605,13 @@ function startMonitoringInternal(target) {
   return { success: true };
 }
 
-ipcMain.handle('startMonitoring', async (_event, target) => startMonitoringInternal(target));
-
-ipcMain.handle('stopMonitoring', async (_event, target) => {
-  // T5b2：新 UI 传 canonical id → 停物理设备实例（同机唯一一个，含保活态）。
-  // 旧 UI 传裸 serial 维持 legacy（stopDevice 内部若命中 canonical 实例的当前
-  // active serial，也按停物理设备处理，避免“停不掉”）。
+// ⑤ parity 收口（2026-09-19）：旧通道 startMonitoring 随整链删除（操作口唯一出口 =
+// device:monitorStart，包下方 startMonitoringInternal；渲染层零消费取证见 parity 回报单）。
+// ⑤a：停监控本体抽为共享函数（device:monitorStop 唯一实现，禁止复制逻辑）。
+// T5b2：新 UI 传 canonical id → 停物理设备实例（同机唯一一个，含保活态）。
+// 旧 UI 传裸 serial 维持 legacy（stopDevice 内部若命中 canonical 实例的当前
+// active serial，也按停物理设备处理，避免“停不掉”）。
+async function stopMonitoringInternal(target) {
   if (isKnownCanonicalId(target)) {
     const monitor = monitorManager.getPhysicalMonitor(target);
     // 先取当前 active serial 供 callAudio 回收（T7 前录音仍按 serial 记账）
@@ -549,7 +635,37 @@ ipcMain.handle('stopMonitoring', async (_event, target) => {
     console.error('[CallAudio] untrackDevice failed:', e && e.message);
   }
   return { success: true };
-});
+}
+
+// ⑤ parity 收口（2026-09-19）：旧通道 stopMonitoring 随整链删除（操作口唯一出口 =
+// device:monitorStop；取证见 parity 回报单）。
+
+// ⑤a：监控内部结果 {success,error?} → 统一 envelope（映射唯一处，两个新通道共用）
+function monitorResultToEnvelope(r) {
+  return r && r.success
+    ? { ok: true }
+    : { ok: false, error: String((r && r.error) || '监控操作失败') };
+}
+
+// 新通道额外兜底：legacy 分支若抛错（旧 handler 会变成 IPC rejection），这里统一转
+// {ok:false,error}（callAudio 域同口径：不向渲染层抛 rejection）。
+async function deviceMonitorStartChannel(target) {
+  try {
+    return monitorResultToEnvelope(startMonitoringInternal(target));
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+async function deviceMonitorStopChannel(target) {
+  try {
+    return monitorResultToEnvelope(await stopMonitoringInternal(target));
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
+ipcMain.handle('device:monitorStart', async (_e, input) => deviceMonitorStartChannel(input && input.target));
+ipcMain.handle('device:monitorStop', async (_e, input) => deviceMonitorStopChannel(input && input.target));
 
 // T4 r2（M1 止血）→ T5b2 收窄：只回收 **legacy 裸 serial** 僵尸监控
 // （原始调试表格启动的实例仍吃死一个 serial）。canonical 物理设备实例无通道时
@@ -579,19 +695,18 @@ async function reconcileStaleMonitors(reason) {
   }
 }
 
-ipcMain.handle('getMonitoredDevices', async () => {
-  // legacy 兼容：legacy serial + canonical 实例当前 active serial（保活态不入列）
-  return monitorManager.getMonitoredDevices();
-});
+// ⑤ parity 收口（2026-09-19）：旧通道 getMonitoredDevices / getMonitoredPhysicalDevices
+// 随整链删除（读口唯一出口 = 下方 device:monitored / device:monitoredPhysical；
+// manager 同名方法本体保留——deviceMonitor.js 内部实现与单测直引，非 IPC 消费）。
+// T5b2：监控灯按物理设备工作。device:monitoredPhysical rows = [{canonicalId, available}]。
+// ⑤a 新通道（薄包装既有 manager 读；rows 元素形状沿用被删旧通道的返回值原样）
+ipcMain.handle('device:monitored', async () => ({ rows: monitorManager.getMonitoredDevices() }));
+ipcMain.handle('device:monitoredPhysical', async () => ({ rows: monitorManager.getMonitoredPhysicalDevices() }));
 
-// T5b2：监控灯按物理设备工作。返回 [{canonicalId, available}]
-ipcMain.handle('getMonitoredPhysicalDevices', async () => {
-  return monitorManager.getMonitoredPhysicalDevices();
-});
-
-ipcMain.handle('isMonitoring', async (_event, serial) => {
-  return monitorManager.isMonitoring(serial);
-});
+// ⑤a（R 裁决）：`isMonitoring` 死契约直删——handler 在盘但 preload 无桥、types.d.ts 无成员、
+// 渲染层零调用（④a G 先例；T12-B 三方核验：LEGACY_WHITELIST 与 UNBOUND_LEGACY_CHANNELS
+// 同步摘除，见 eslint-rules/ipcGuards.mjs 与 test/ipcGuards.test.ts）。
+// monitorManager.isMonitoring() 方法本体保留（内部无消费即自然休眠，不扩删面）。
 
 // ─── 通话录音 IPC（逻辑在 src/callAudio/，这里只注册）───────────────────
 // 约定：一律返回可序列化对象，失败走 { ok:false, error } 而不抛出
@@ -663,33 +778,57 @@ function syncChannelReady(target) {
 // T5-sync-relax：决策流本体在 syncStartFlow.ts（纯函数、假件可测），这里只做接线。
 // 无监控实例不再直接拒绝：设备在线 ⇒ 自动代开监控（同一内部流程）→ 等通道（~10s）
 // → 照常同步；完全离线维持原拒绝语义。同步完成后监控保持运行（不自动 stop）。
-ipcMain.handle('startSync', async (_event, target) => runManualSync({
-  getMonitor: resolveSyncMonitor,
-  hasTransport: syncTargetHasTransport,
-  startMonitoring: startMonitoringInternal,
-  channelReady: syncChannelReady,
-  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-}, target));
+// ⑤a：手动同步决策流调用体抽为共享函数（device:syncStart 唯一实现；
+// sync-progress/sync-completed/sync-error 事件频道名与 payload 不变——不变量 7）。
+// ⑤ parity 收口（2026-09-19）：旧通道 startSync / cancelSync 随整链删除
+// （下方两个 device:sync* handler 为唯一出口；渲染层零消费取证见 parity 回报单）。
+function manualSyncInternal(target) {
+  return runManualSync({
+    getMonitor: resolveSyncMonitor,
+    hasTransport: syncTargetHasTransport,
+    startMonitoring: startMonitoringInternal,
+    channelReady: syncChannelReady,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  }, target);
+}
 
-ipcMain.handle('cancelSync', async (_event, target) => {
+// ⑤a：sync 结果 {success,message?,error?,summary?} → 统一 envelope（映射唯一处）。
+// 成功保留 summary 透传：⑤b devices store「事件缺失时以 summary 落终态」的既有兜底
+// 语义依赖它（口径原出 types.d.ts 旧 startSync 注释，⑤ parity 后以 deviceSyncStart
+// 声明注释为准）——任务表 {ok:true}|{error} 的最小面
+// 不含 summary，此处按「行为零回退」超集返回（偏差自报 §5b）。
+function manualSyncResultToEnvelope(r) {
+  if (r && r.success) return { ok: true, summary: r.summary };
+  const reason = String((r && (r.message || r.error)) || '同步启动失败');
+  return { ok: false, error: reason, message: (r && r.message) || undefined };
+}
+
+ipcMain.handle('device:syncStart', async (_e, input) => manualSyncResultToEnvelope(await manualSyncInternal(input && input.target)));
+
+function cancelSyncInternal(target) {
   const monitor = resolveSyncMonitor(target);
   if (!monitor) return { success: false };
   monitor.cancelSync();
   return { success: true };
-});
+}
+
+
+// ⑤a 收口 F-4：cancel 结果 → envelope 的映射与文案收为命名 helper（对齐
+// manualSyncResultToEnvelope 形态），注册点一行直通；行为零变（文案逐字保留）。
+function syncCancelResultToEnvelope(r) {
+  return r && r.success ? { ok: true } : { ok: false, error: '目标设备无监控实例，未在同步' };
+}
+
+ipcMain.handle('device:syncCancel', async (_e, input) =>
+  syncCancelResultToEnvelope(cancelSyncInternal(input && input.target)));
 
 // IPC: MMS
 ipcMain.handle('getMms', async (_event, limit = 100, offset = 0) => {
   return getMms(limit, offset);
 });
 
-ipcMain.handle('getMmsCount', async () => {
-  return getMmsCount();
-});
-
-ipcMain.handle('getMmsAttachments', async (_event, mmsId) => {
-  return getMmsAttachments(mmsId);
-});
+// ④ parity 收口（2026-09-19）：getMmsCount / getMmsAttachments 死通道随 handler 删除
+// （渲染层零消费取证见 ④ parity 回报；计数/附件唯一读口 mms:query / mms:attachments）。
 
 // Forward monitor events to renderer
 monitorManager.on('callStateChanged', (state, serial, callData) => {
@@ -819,32 +958,44 @@ monitorManager.on('deviceError', (serial, error) => {
 });
 
 // IPC Handlers for database operations
-ipcMain.handle('getSettings', async () => {
-  return getAllSettings();
-});
-
-ipcMain.handle('saveSettings', async (_event, settings) => {
-  for (const [key, value] of Object.entries(settings)) {
-    setSetting(key, value);
+// ⑤ parity 收口（2026-09-19，T 裁决）：旧通道 getSettings（全表原始 KV 含密钥）整链删除
+// （handler + preload 桥 + types.d.ts 成员 + LEGACY_WHITELIST 条目；⑤b S 裁决后渲染层
+// 设置回读已全走 settings:get，零消费取证见 parity 回报单）。database.getAllSettings
+// 导出**保留**——其唯一活消费者 = 上方 initSettingsService DI 接线（settingsService 为
+// 零 import DI 设计，main.js:76 具名注入；摘 export 即断 build，D-1 先例形态在本名不成立，
+// 偏差自报见 parity 回报单）。
+// T10 新通道（domain:action + envelope）：masked 设置快照。
+// 默认全部键掩码（••••+后4位，格式同 callAudio 链路），仅 SETTINGS_PLAIN_WHITELIST
+// （设置表单需回显原值的键，出处注释见 settingsService.ts）保持原值。
+// 掩码口径唯一实现 = settingsService.readSettingsMasked，本注册点零逻辑。
+ipcMain.handle('settings:get', async () => {
+  try {
+    return { ok: true, settings: readSettingsMasked() };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e), settings: {} };
   }
-  return { success: true };
 });
 
-ipcMain.handle('getCalls', async (_event, limit = 100, offset = 0) => {
-  return getCalls(limit, offset);
-});
+// ⑤ parity 收口（2026-09-19，P 裁决）：旧通道 saveSettings（无键白名单/无值校验，
+// 可写任意键含 ios_password_*）整链删除——写口唯一出口 = 下方 settings:save
+// （键白名单 SETTING_SAVABLE_KEYS，零消费取证见 parity 回报单）。
+// ⑤a settings:save（P 裁决）：envelope {ok,saved}|{ok:false,error}；
+// 白名单校验 + 逐键写入唯一实现体 = settingsService.saveSettingsKv。
+// ⑤a 收口 F-2：saveSettingsKv 的**抛错路径**（setSetting 未接线 NOT_INITIALIZED_WRITE /
+// DB 中途异常）在此收口为 envelope 唯一失败形态 {ok:false,error}——types.d.ts 声明的
+// 契约面不含 rejection；映射放命名 helper，注册点保持零逻辑（同 manualSyncResultToEnvelope 形态）。
+function settingsSaveResultToEnvelope(input) {
+  try {
+    return saveSettingsKv(input && input.kv);
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+}
 
-ipcMain.handle('getCallsCount', async () => {
-  return getCallsCount();
-});
+ipcMain.handle('settings:save', async (_e, input) => settingsSaveResultToEnvelope(input));
 
-ipcMain.handle('getSms', async (_event, limit = 100, offset = 0) => {
-  return getSms(limit, offset);
-});
-
-ipcMain.handle('getSmsCount', async () => {
-  return getSmsCount();
-});
+// ④ parity 收口（2026-09-19）：getCalls / getCallsCount 死通道随 handler 删除
+// （渲染层零消费取证见 ④ parity 回报；通话唯一读口 call:query）。
 
 ipcMain.handle('getSmsGroups', async (_event, limit = 100, offset = 0) => {
   return getSmsGroups(limit, offset);
@@ -872,55 +1023,53 @@ ipcMain.handle('unpinSmsNumber', async (_event, number) => {
   return { success: true };
 });
 
-ipcMain.handle('addRule', async (_event, rule) => {
-  const id = addRule(rule);
-  return { success: true, id };
-});
+// T13 ④a（任务书《开发任务书-通信组-M3.md》§4.1）：通信域统一读通道。
+// 实现唯一在 database.js queryCommTable 族（envelope {rows,total} + 排序常量
+// COMM_QUERY_ORDER 都在那），本处一律一行直通（§3.7 零逻辑纪律）。
+// 非法 limit/offset 回 { error }（queryDocuments 同口径），不是 envelope。
+ipcMain.handle('sms:query', async (_e, input = {}) => querySms(input));
 
-ipcMain.handle('updateRule', async (_event, id, rule) => {
-  updateRule(id, rule);
-  return { success: true };
-});
+ipcMain.handle('call:query', async (_e, input = {}) => queryCalls(input));
 
-ipcMain.handle('deleteRule', async (_event, id) => {
-  deleteRule(id);
-  return { success: true };
-});
+ipcMain.handle('mms:query', async (_e, input = {}) => queryMms(input));
 
-ipcMain.handle('getRules', async () => {
-  return getRules();
-});
+ipcMain.handle('mms:attachments', async (_e, input = {}) => queryMmsAttachments(input));
 
+// ⑤ parity 收口（2026-09-19）：旧转发规则通道 addRule / updateRule / deleteRule /
+// getRules 整链删除（envelope 四通道 rule:add|update|delete|list 为唯一 IPC 出口，
+// 零消费取证见 parity 回报单；database.js 同名四函数仍由下方 initRuleService DI
+// 注入消费，导出不动——不变量 5：pusher 转发链零改）。
+// ⑤a rule:* 新通道（任务书 §4.1/§4.2）：array⇄JSON 转换与入参校验唯一出处 =
+// src/ruleService.ts（DB 仍存 JSON 字符串；pusher 转发消费链零改，不变量 5）。
+// schema 零变更（Q 裁决：不加 enabled 列）。本注册点一行直通。
+ipcMain.handle('rule:list', async () => listRules());
+ipcMain.handle('rule:add', async (_e, rule) => addRuleSafe(rule));
+ipcMain.handle('rule:update', async (_e, input) => updateRuleSafe(input));
+ipcMain.handle('rule:delete', async (_e, input) => deleteRuleSafe(input));
+
+// T9a 写侧收敛：双写删除。映射命中（Android serial / ip:port）→ 只写
+// devices.display_name 并清同名旧 device_names 行；未命中（iOS udid 等，
+// 暂无 ios: canonical 族）→ 有据例外照旧写旧表（stores/iosImport.ts:302 有
+// setDeviceName(udid,…) 活调用，⑤ parity 取证确认保留）。全部写口径唯一出处 =
+// deviceRepository.setDeviceAlias。返回形状不变。
+/** @deprecated 旧通道（⑤a）：新代码用 device:setDisplayName（canonical 唯一写口，T9a/T11-B1）；
+ *  ⑤ parity 零消费取证未通过（iOS rename/alias 仍经 IosBridge 活消费）→ 本通道保留 */
 ipcMain.handle('setDeviceName', async (_event, serial, displayName) => {
-  // T11-B1 双写过渡期：旧表照写（iOS udid 与尚未映射进新体系的 serial 只认它），
-  // serial 能经 device_transports 映射到 canonical 时同步写别名唯一真源
-  // devices.display_name。读侧统一走 deviceLabels.resolveDeviceLabel；
-  // T9 收敛：旧表停写、getDeviceName 变纯转发后删除本双写。
-  setDeviceName(serial, displayName);
-  try {
-    if (typeof serial === 'string' && serial.trim()) {
-      const mapped = deviceRepository.getCanonicalByTransport(serial.trim());
-      if (mapped) {
-        deviceRepository.setDisplayName(
-          mapped.canonicalId,
-          typeof displayName === 'string' && displayName.trim() ? displayName.trim() : null,
-        );
-      }
-    }
-  } catch (error) {
-    // 新表读失败绝不阻断旧命名路径（旧 UI 行为优先保持）
-    console.warn('[identity] setDeviceName 双写 display_name 失败:', error?.message ?? error);
-  }
-  return { success: true };
+  return deviceRepository.setDeviceAlias(serial, displayName);
 });
 
-ipcMain.handle('getDeviceName', async (_event, serial) => {
-  return getDeviceName(serial);
-});
-
+// T9a 读侧收敛：键集 = 旧 device_names 全部键 ∪ device_transports 全部 serial
+// ∪ devices 全部 canonicalId；值 = resolveDeviceLabel(键)，null 剔除。
+// Record<string,string> 契约不变（preload/types.d.ts 未动）。
+/** @deprecated 旧通道（⑤a）：别名展示读口 = device:list 行内 label；
+ *  ⑤ parity 零消费取证未通过（stores/iosImport.ts:285 活消费）→ 本通道保留 */
 ipcMain.handle('getAllDeviceNames', async () => {
-  return getAllDeviceNames();
+  return resolveAllDeviceLabels();
 });
+
+// T9a：`getDeviceName` IPC handler 已摘除——preload 桥在 T8 已删、渲染层零调用、
+// main 内部零消费；database.js 的同名函数仅剩一行委托 resolveDeviceLabel
+//（消费方 test/ios/database.test.js）。单键读一律走 deviceLabels.resolveDeviceLabel。
 
 // IPC Handlers for push notifications
 ipcMain.handle('testPush', async () => {
@@ -948,13 +1097,8 @@ ipcMain.handle('testTelegram', async (_event, botToken, chatId) => {
 });
 
 // IPC: Court PDF documents
-ipcMain.handle('getCourtDocuments', async (_event, limit = 100) => {
-  return getCourtDocuments(limit).map(decorateDocRow);
-});
-
-ipcMain.handle('getCourtDocumentsCount', async () => {
-  return getCourtDocumentsCount();
-});
+// ③b parity 摘除（2026-09-18）：旧读通道 getCourtDocuments / getCourtDocumentsCount 已删
+// （渲染层零消费者取证见任务书卡报告；读面唯一出口 documents:query / documents:count）。
 
 ipcMain.handle('verifyCourtDocumentPaths', async () => {
   return verifyAndRepairCourtDocumentPaths();
@@ -995,7 +1139,7 @@ ipcMain.handle('repairMissingCourtDocuments', async (event) => {
   }
   const { extractCourtUrls, extractCaseNumber, checkAndProcessCourtLinks } = downloader;
 
-  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const downloadDir = resolveCourtDownloadDir();
   const missing = getMissingCourtDocuments();
 
   if (missing.length === 0) {
@@ -1088,38 +1232,35 @@ ipcMain.handle('repairMissingCourtDocuments', async (event) => {
   };
 });
 
-ipcMain.handle('getCourtDocumentGroups', async (_event, limit = 200) => {
-  return getCourtDocumentGroups(limit);
-});
-
-ipcMain.handle('getCourtDocumentsByCaseNumber', async (_event, caseNumber, limit = 200) => {
-  return getCourtDocumentsByCaseNumber(caseNumber, limit).map(decorateDocRow);
-});
-
-ipcMain.handle('searchCourtDocumentsByCaseNumber', async (_event, keyword, limit = 500) => {
-  return searchCourtDocumentsByCaseNumber(keyword, limit).map(decorateDocRow);
-});
-
+// ③b parity 摘除（2026-09-18）：getCourtDocumentGroups / getCourtDocumentsByCaseNumber /
+// searchCourtDocumentsByCaseNumber 三通道已删（渲染层零消费者；documents:query 覆盖其形态）。
+// getSubpoenaDocumentsByCaseNumber 保留：App 传票缓存（loadHearingSubpoenas）是唯一例外读面。
 ipcMain.handle('getSubpoenaDocumentsByCaseNumber', async (_event, caseNumber, limit = 20) => {
-  return getSubpoenaDocumentsByCaseNumber(caseNumber, limit);
+  const { queryDocuments } = await import('./db/documentService');
+  return queryDocuments({ caseNumber, onlySubpoena: true, limit }).rows;
 });
 
 ipcMain.handle('getAllCaseNumbers', async (_event, limit = 1000) => {
   return getAllCaseNumbers(limit);
 });
 
-ipcMain.handle('updateCourtDocumentCaseNumber', async (_event, docId, caseNumber) => {
+// T17③a（§4.2 对照表）：手动归案写入 documents:assign；旧通道 updateCourtDocumentCaseNumber
+// 已随 ③b parity 清单摘除（2026-09-18）。
+async function documentsAssign(_event, docId, caseNumber) {
   updateCourtDocumentCaseNumber(docId, caseNumber);
   return { success: true };
-});
+}
+ipcMain.handle('documents:assign', documentsAssign);
 
 ipcMain.handle('getCourtDocumentsBySms', async (_event, smsId) => {
-  return getCourtDocumentsBySms(smsId);
+  // T17③a：薄转发（裸行→装饰行属纯增量列，短信页消费者兼容，任务书 §3.2）
+  const { queryDocuments } = await import('./db/documentService');
+  return queryDocuments({ smsId }).rows;
 });
 
-ipcMain.handle('getCourtDocCountsBySms', async (_event, smsIds) => {
-  return getCourtDocCountsBySms(smsIds);
-});
+// ④a G 裁决（任务书 §4.1-7）：旧同名通道 'getCourtDocCountsBySms' 零消费者（grep 取证：
+// 全仓 ipcRenderer.invoke 无该通道名；preload:111 是**同名桥→documents:smsCounts**，
+// 见下方 T17③a「改名薄转发」handler，勿混）——本 handler 已删，database 查询函数保留。
 
 // IPC: Court Hearings (开庭日历)
 ipcMain.handle('addCourtHearing', async (_event, data) => {
@@ -1173,30 +1314,52 @@ ipcMain.handle('getUpcomingHearings', async (_event, limit = 50) => {
 });
 
 // IPC: Push court hearing to WeCom Smart Sheet
+// ⑤ parity 取证定夺（2026-09-19）：pushCourtHearingToWecom / getNtpTime 渲染层仍有活消费
+// （App.vue 逐条推送重试 / NTP 时钟校验），无 domain:action 替代通道 → 保留，不删。
 ipcMain.handle('pushCourtHearingToWecom', async (_event, hearingData) => {
   return pushHearingToWecom(hearingData);
 });
 
-ipcMain.handle('pushAllHearingsToWecom', async (_event) => {
-  // T7c：配置缺失一次性拦截 —— 不再循环 N 条开庭逐条撞「未配置」失败、
-  // 最后渲染层弹出误导性的「成功 0 条，失败 N 条」（本次报障路径）。
+// ⑤a（K 裁决）：「立即同步全部开庭到企微」实现体抽为共享函数——hearing:pushNow
+// 唯一 IPC 出口。⑤ parity 收口（2026-09-19）：旧 pushAllHearingsToWecom 通道
+// （handler + preload 桥）整链删除，渲染层零消费取证见 parity 回报单。
+// T7c 语义原样：配置缺失一次性拦截、
+// 逐条推送计数汇总（计数改循环内累加，注册点/handler 零内存查询形态）。
+async function pushAllHearingsCore() {
   if (!isSmartSheetConfigured()) {
     return { success: false, total: 0, succeeded: 0, failed: 0, message: '未配置企微智能表格 webhook，未执行推送' };
   }
   const hearings = getCourtHearings(10000, 0);
   const results = [];
+  let succeeded = 0;
+  let failed = 0;
   for (const hearing of hearings) {
     try {
       const r = await pushHearingToWecom(hearing);
       results.push({ id: hearing.id, ...r });
+      if (r.success) succeeded += 1;
+      else failed += 1;
     } catch (e) {
       results.push({ id: hearing.id, success: false, message: e.message });
+      failed += 1;
     }
   }
-  const succeeded = results.filter(r => r.success).length;
-  const failed = results.filter(r => !r.success).length;
   return { success: failed === 0, total: results.length, succeeded, failed, details: results };
-});
+}
+
+// ⑤a hearing:pushNow（K 裁决）：包装既有全量推送实现，返回 {ok,pushed}|{ok:false,error,pushed}。
+// pushed = 成功条数；失败原因优先取 core.message（配置缺失拦截语），否则汇总计数。
+function pushNowEnvelope(core) {
+  if (core.success) return { ok: true, pushed: core.succeeded };
+  return {
+    ok: false,
+    pushed: core.succeeded,
+    error: core.message || `推送失败 ${core.failed}/${core.total} 条`,
+    total: core.total,
+    failed: core.failed,
+  };
+}
+ipcMain.handle('hearing:pushNow', async () => pushNowEnvelope(await pushAllHearingsCore()));
 
 // IPC: PDF file picker for court hearing import
 ipcMain.handle('openPdfPicker', async () => {
@@ -1224,12 +1387,15 @@ ipcMain.handle('openPdfPicker', async () => {
  *    and can be auto-picked by the hearing calendar.
  * ========================================================================== */
 
-ipcMain.handle('pickLegalDocFiles', async () => {
+// T17③a（§4.2 对照表）：写族实现挂在 documents:* 新通道上（documents:pickFiles/upload/delete/
+// update/refreshCaseNumber；documents:assign、documents:autoArchive 分别在手动归案与 AI 归档段注册）；
+// 旧通道名保留为**同一函数**的薄转发注册（@deprecated，③b/④ parity 后按清单摘除）。
+async function documentsPickFiles() {
   const { pickFiles } = await import('./legalDocUpload.js');
   return await pickFiles();
-});
+}
 
-ipcMain.handle('uploadLegalDocuments', async (_event, items) => {
+async function documentsUpload(_event, items) {
   const { ingestMany } = await import('./legalDocUpload.js');
   const result = await ingestMany(items || []);
 
@@ -1249,119 +1415,63 @@ ipcMain.handle('uploadLegalDocuments', async (_event, items) => {
     });
   }
   return result;
-});
+}
 
-ipcMain.handle('deleteLegalDocument', async (_event, id, removeFile) => {
+async function documentsDelete(_event, id, removeFile) {
   const { removeOne } = await import('./legalDocUpload.js');
   return removeOne(id, removeFile !== false);
-});
+}
 
-ipcMain.handle('updateLegalDocument', async (_event, id, fields) => {
+async function documentsUpdate(_event, id, fields) {
   const { updateCourtDocument } = await import('./database.js');
   updateCourtDocument(id, fields || {});
   return { success: true };
-});
+}
 
-ipcMain.handle('refreshLegalDocumentCaseNumber', async (_event, id) => {
+async function documentsRefreshCaseNumber(_event, id) {
   const { refreshCourtDocumentCaseNumber } = await import('./legalDocUpload.js');
   return refreshCourtDocumentCaseNumber(id);
-});
+}
 
-ipcMain.handle('getLegalDocumentGroups', async (_event, limit = 500) => {
-  const { getCourtDocumentGroupsBySource } = await import('./database.js');
-  return getCourtDocumentGroupsBySource('manual_upload', limit);
-});
+ipcMain.handle('documents:pickFiles', documentsPickFiles);
+ipcMain.handle('documents:upload', documentsUpload);
+ipcMain.handle('documents:delete', documentsDelete);
+ipcMain.handle('documents:update', documentsUpdate);
+ipcMain.handle('documents:refreshCaseNumber', documentsRefreshCaseNumber);
+// ③b parity 摘除（2026-09-18）：旧写入通道薄转发五连（pickLegalDocFiles/uploadLegalDocuments/
+// deleteLegalDocument/updateLegalDocument/refreshLegalDocumentCaseNumber）已删；
+// 渲染层唯一出口是 documents:pickFiles/upload/delete/update/refreshCaseNumber。
 
-ipcMain.handle('getLegalDocumentsByCaseNumber', async (_event, caseNumber, limit = 200) => {
-  // The existing getCourtDocumentsByCaseNumber operates on all rows, so we
-  // post-filter to keep the manual-upload view focused.
-  const { getCourtDocumentsByCaseNumber, getCourtDocumentsBySource } = await import('./database.js');
-  const [byCase, allUploads] = await Promise.all([
-    Promise.resolve(getCourtDocumentsByCaseNumber(caseNumber, limit * 2)),
-    Promise.resolve(getCourtDocumentsBySource('manual_upload', 5000)),
-  ]);
-  const ids = new Set(allUploads.map(d => d.id));
-  return byCase.filter(d => ids.has(d.id)).slice(0, limit);
-});
-
-ipcMain.handle('searchLegalDocuments', async (_event, keyword, limit = 500) => {
-  const { getCourtDocumentsBySource } = await import('./database.js');
-  const docs = getCourtDocumentsBySource('manual_upload', 5000);
-  if (!keyword || !keyword.trim()) return docs.slice(0, limit);
-  const k = String(keyword).toLowerCase();
-  return docs.filter(d =>
-    (d.case_number && d.case_number.toLowerCase().includes(k)) ||
-    (d.document_name && d.document_name.toLowerCase().includes(k)) ||
-    (d.file_path && d.file_path.toLowerCase().includes(k))
-  ).slice(0, limit);
-});
-
-ipcMain.handle('getLegalDocumentDownloadDir', async () => {
-  const { getDownloadDir } = await import('./legalDocUpload.js');
-  return getDownloadDir();
-});
-
-ipcMain.handle('getLegalDocumentsCount', async () => {
-  const { getCourtDocumentsCountBySource } = await import('./database.js');
-  return getCourtDocumentsCountBySource('manual_upload');
-});
+// T8（2026-09-17）：getLegalDocument* 读族五通道（Groups/ByCaseNumber/search/DownloadDir/Count）
+// 渲染层零调用，已随 preload 桥一并摘除；database.js 的 *BySource 查询函数保留
+// （legalDocUpload.js 仍用 getCourtDocumentsBySource / getCourtDocumentGroupsBySource；
+//  getCourtDocumentsCountBySource 本卡后仅剩 database.js 导出，留待后续卡收编）。
 
 // IPC: AI PDF extraction for court hearings
 ipcMain.handle('extractHearingFromPdf', async (_event, pdfPath) => {
   const { extractHearingFromPdf } = await import('./aiPdf');
-
-  // Migrate old DeepSeek defaults to Volcano Engine
-  const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
-  const OLD_DEEPSEEK_MODEL = 'deepseek-chat';
-  const NEW_VOLCANO_URL = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
-  const NEW_VOLCANO_MODEL = 'doubao-vision-pro-32k';
-
-  let apiUrl = getSetting('ai_api_url', NEW_VOLCANO_URL);
-  let model = getSetting('ai_model', NEW_VOLCANO_MODEL);
-
-  // Auto-migrate old defaults
-  if (apiUrl === OLD_DEEPSEEK_URL) apiUrl = NEW_VOLCANO_URL;
-  if (model === OLD_DEEPSEEK_MODEL) model = NEW_VOLCANO_MODEL;
-
-  const apiConfig = {
-    apiUrl,
-    apiKey: getSetting('ai_api_key', ''),
-    model,
-  };
-  return await extractHearingFromPdf(pdfPath, apiConfig);
+  // T10：apiConfig 组装（含 DeepSeek→Volcano 自动迁移）收敛到 settingsService，
+  // 与 documents:autoArchive 共用同一实现；返回形状逐字不变。
+  return await extractHearingFromPdf(pdfPath, loadVisionApiConfig());
 });
 
 // IPC: Auto-archive an unassigned court document by OCR'ing its case number with LLM
-ipcMain.handle('autoArchiveCourtDocument', async (_event, docId, pdfPath) => {
+async function documentsAutoArchive(_event, docId, pdfPath) {
   const { extractCaseNumberFromPdf } = await import('./aiPdf');
-
-  const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
-  const OLD_DEEPSEEK_MODEL = 'deepseek-chat';
-  const NEW_VOLCANO_URL = 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
-  const NEW_VOLCANO_MODEL = 'doubao-vision-pro-32k';
-
-  let apiUrl = getSetting('ai_api_url', NEW_VOLCANO_URL);
-  let model = getSetting('ai_model', NEW_VOLCANO_MODEL);
-  if (apiUrl === OLD_DEEPSEEK_URL) apiUrl = NEW_VOLCANO_URL;
-  if (model === OLD_DEEPSEEK_MODEL) model = NEW_VOLCANO_MODEL;
-
-  const apiConfig = {
-    apiUrl,
-    apiKey: getSetting('ai_api_key', ''),
-    model,
-  };
-
-  const result = await extractCaseNumberFromPdf(pdfPath, apiConfig);
+  // T10：与 extractHearingFromPdf 共用 settingsService 的 apiConfig 组装（重复段归一）。
+  const result = await extractCaseNumberFromPdf(pdfPath, loadVisionApiConfig());
   if (result.success && result.caseNumber) {
     updateCourtDocumentCaseNumber(docId, result.caseNumber);
     return { success: true, caseNumber: result.caseNumber };
   }
   return { success: false, message: result.error || '未识别到案号' };
-});
+}
+ipcMain.handle('documents:autoArchive', documentsAutoArchive);
+// ③b parity 摘除（2026-09-18）：旧通道 autoArchiveCourtDocument 薄转发已删。
 
 ipcMain.handle('openCourtDownloadDir', async () => {
   const { dialog } = require('electron');
-  const currentDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const currentDir = resolveCourtDownloadDir();
   const result = await dialog.showOpenDialog({
     properties: ['openDirectory', 'createDirectory'],
     defaultPath: currentDir,
@@ -1407,7 +1517,7 @@ ipcMain.handle('openFolderPath', async (_event, dirPath) => {
 
 ipcMain.handle('testCourtDownload', async (_event, url) => {
   const { checkAndProcessCourtLinks, findSubpoenaFiles } = await import('./courtPdfDownloader.js');
-  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const downloadDir = resolveCourtDownloadDir();
   try {
     const files = await checkAndProcessCourtLinks(url, downloadDir);
     // Save to DB with sms_id = 0 (test/manual download)
@@ -1440,7 +1550,7 @@ ipcMain.handle('testCourtDownload', async (_event, url) => {
 // IPC: Batch download court PDFs from pasted SMS content
 ipcMain.handle('batchDownloadCourtPdfs', async (_event, textContent) => {
   const { extractCourtUrls, extractCaseNumber, splitIntoSmsMessages, processCourtLink, findSubpoenaFiles } = await import('./courtPdfDownloader.js');
-  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  const downloadDir = resolveCourtDownloadDir();
 
   if (!textContent || !textContent.trim()) {
     return { success: false, message: '请输入短信内容' };
@@ -1602,15 +1712,10 @@ ipcMain.handle('ios:cancel', async (_e, udid) => {
  * ============================================================ */
 
 // ---- 案件 ----
-ipcMain.handle('case:list', async (_e, opts = {}) => {
-  const { listCases } = await import('./db/caseService');
-  return listCases(opts);
-});
-
-ipcMain.handle('case:getByNumber', async (_e, caseNumber) => {
-  const { getCaseByNumber } = await import('./db/caseService');
-  return getCaseByNumber(caseNumber);
-});
+// ③b：旧 `case:list` 已摘除（①b 预告兑现）——录音页/复核弹窗换源 case:listV2 后
+// grep 归零（renderer 无消费者，test/ipcGuards.test.ts 的 'case:list' 仅为 lint 规则
+// 样例串不经 IPC）。caseService.listCases **保留**：db.test.ts / db/domainMigration.test.ts
+// 是直接 import 的活消费者（删除会挂基线测试，已按约定回报，不自行裁决）。
 
 /**
  * 取已有案件，不存在则按案号建一个（复用 caseService 的案号规范化与类型/阶段推断）。
@@ -1631,9 +1736,10 @@ ipcMain.handle('case:update', async (_e, id, patch = {}) => {
   return { success: true };
 });
 
-ipcMain.handle('case:close', async (_e, id) => {
+// M2（五切片①a）扩展：可选结案方式 method（判决/调解/撤诉/终本/执结）；省略=不写列
+ipcMain.handle('case:close', async (_e, id, method) => {
   const { closeCase } = await import('./db/caseService');
-  closeCase(id);
+  closeCase(id, method);
   return { success: true };
 });
 
@@ -1643,14 +1749,148 @@ ipcMain.handle('case:reopen', async (_e, id) => {
   return { success: true };
 });
 
-ipcMain.handle('case:timeline', async (_e, caseNumber) => {
-  const { getCaseTimeline } = await import('./db/caseService');
-  return getCaseTimeline(caseNumber);
-});
+// ①b 旧通道移除（§6.2）：case:getByNumber / case:timeline 全仓 grep 无活消费者，
+// 通道已删；caseService 侧 getCaseByNumber/getCaseTimeline 函数暂留（有单测覆盖，属服务层非通道）。
 
 ipcMain.handle('case:migrateNow', async () => {
   const { migrateDocumentsToCases } = await import('./db/caseService');
   return migrateDocumentsToCases();
+});
+
+/* ============================================================
+ * IPC: 案件工作区 M2（五切片①a 后端契约，2026-09-17）
+ * 服务实现唯一出处 src/db/caseDomain.ts；此处仅注册通道。
+ * 错误形态：caseDomain 各写函数自带 {error}/{conflict*} 返回值，
+ * 通道不做二次包装（渲染层按 §4 形状直读）。
+ * ============================================================ */
+
+// ---- 案件聚合读 / 诉前建档 ----
+ipcMain.handle('case:listV2', async (_e, opts = {}) => {
+  const { listCasesV2 } = await import('./db/caseDomain');
+  return listCasesV2(opts);
+});
+
+ipcMain.handle('case:workspace', async (_e, input = {}) => {
+  const { getCaseWorkspace } = await import('./db/caseDomain');
+  return getCaseWorkspace(input);
+});
+
+ipcMain.handle('case:create', async (_e, input = {}) => {
+  const { createCase } = await import('./db/caseDomain');
+  return createCase(input);
+});
+
+// ---- 案号原子操作 ----
+ipcMain.handle('case:numberAdd', async (_e, input = {}) => {
+  const { addCaseNumber } = await import('./db/caseDomain');
+  return addCaseNumber(input);
+});
+
+ipcMain.handle('case:numberSetPrimary', async (_e, input = {}) => {
+  const { setPrimaryCaseNumber } = await import('./db/caseDomain');
+  return setPrimaryCaseNumber(input);
+});
+
+ipcMain.handle('case:numberReassign', async (_e, input = {}) => {
+  const { reassignCaseNumber } = await import('./db/caseDomain');
+  return reassignCaseNumber(input);
+});
+
+// 纯解析预览（屏 3 案号对话框，①b 增补）：零写无副作用，复用主进程同一份解析函数，
+// 组件不得 import db/caseNumber（渲染层包不吞主进程模块）——见 types.d.ts 声明
+ipcMain.handle('case:numberParse', async (_e, raw) => {
+  const { parseCaseNumberParts } = await import('./db/caseNumber');
+  return parseCaseNumberParts(String(raw ?? ''));
+});
+
+// ---- 当事人（案件侧）与法院移转 ----
+ipcMain.handle('case:partyAdd', async (_e, input = {}) => {
+  const { addCaseParty } = await import('./db/caseDomain');
+  return addCaseParty(input);
+});
+
+ipcMain.handle('case:partyExit', async (_e, input = {}) => {
+  const { exitCaseParty } = await import('./db/caseDomain');
+  return exitCaseParty(input);
+});
+
+ipcMain.handle('case:partyAgents', async (_e, input = {}) => {
+  const { setPartyAgents } = await import('./db/caseDomain');
+  return setPartyAgents(input);
+});
+
+ipcMain.handle('case:courtSet', async (_e, input = {}) => {
+  const { setCaseCourt } = await import('./db/caseDomain');
+  return setCaseCourt(input);
+});
+
+// ---- 主体库（party 主数据 + 号码绑定）----
+ipcMain.handle('party:save', async (_e, input = {}) => {
+  const { saveParty } = await import('./db/caseDomain');
+  return saveParty(input);
+});
+
+ipcMain.handle('party:list', async (_e, opts = {}) => {
+  const { listParties } = await import('./db/caseDomain');
+  return listParties(opts);
+});
+
+ipcMain.handle('party:verify', async (_e, input = {}) => {
+  const { verifyParty } = await import('./db/caseDomain');
+  return verifyParty(input);
+});
+
+ipcMain.handle('party:merge', async (_e, input = {}) => {
+  const { mergeParties } = await import('./db/caseDomain');
+  return mergeParties(input);
+});
+
+ipcMain.handle('party:contactAdd', async (_e, input = {}) => {
+  const { addPartyContact } = await import('./db/caseDomain');
+  return addPartyContact(input);
+});
+
+ipcMain.handle('party:contactRevoke', async (_e, input = {}) => {
+  const { revokePartyContact } = await import('./db/caseDomain');
+  return revokePartyContact(input);
+});
+
+// ---- 法院库 ----
+ipcMain.handle('court:list', async (_e, opts = {}) => {
+  const { listCourts } = await import('./db/caseDomain');
+  return listCourts(opts);
+});
+
+ipcMain.handle('court:save', async (_e, input = {}) => {
+  const { saveCourt } = await import('./db/caseDomain');
+  return saveCourt(input);
+});
+
+ipcMain.handle('court:aliasAdd', async (_e, input = {}) => {
+  const { addCourtAlias } = await import('./db/caseDomain');
+  return addCourtAlias(input);
+});
+
+// ---- 读投影（时间线 V2 / 通信 / 历次开庭）----
+ipcMain.handle('case:timelineV2', async (_e, input = {}) => {
+  const { getCaseTimelineV2 } = await import('./db/caseDomain');
+  return getCaseTimelineV2(input);
+});
+
+ipcMain.handle('case:comms', async (_e, input = {}) => {
+  const { getCaseComms } = await import('./db/caseDomain');
+  return getCaseComms(input);
+});
+
+ipcMain.handle('case:hearings', async (_e, input = {}) => {
+  const { getCaseHearings } = await import('./db/caseDomain');
+  return getCaseHearings(input);
+});
+
+// ④a 号码身份批量反查（通信域「这号是谁/哪个案子」身份卡，任务书 §4.1-5）
+ipcMain.handle('case:numberIdentity', async (_e, input = {}) => {
+  const { lookupNumberIdentity } = await import('./db/caseDomain');
+  return lookupNumberIdentity(input);
 });
 
 // ---- 文书分类与学习规则 ----
@@ -1689,10 +1929,7 @@ function archiveFailure(error) {
 ipcMain.handle('archive:build', async (_e, opts = {}) => {
   const { buildArchive } = await import('./archive/archiveBuilder');
   if (!opts.caseNumber) return archiveFailure('缺少案号');
-  const outRoot =
-    opts.outRoot ||
-    getSetting('court_download_dir', '') ||
-    path.join(app.getPath('userData'), 'court_downloads');
+  const outRoot = opts.outRoot || resolveCourtDownloadDir();
   try {
     return await buildArchive({
       caseNumber: opts.caseNumber,
@@ -1714,4 +1951,63 @@ ipcMain.handle('archive:build', async (_e, opts = {}) => {
 ipcMain.handle('archive:checklist', async (_e, template = 'practical') => {
   const { getChecklist } = await import('./archive/archiveTypes');
   return getChecklist(template);
+});
+
+// ==================== M4 工作台待办中心（五切片②a，任务书《开发任务书-工作台待办中心-M4.md》§4.2）====================
+// 薄转发：参数校验与全部逻辑在 db/caseDomain.ts（派生纯逻辑在 db/todoRules.ts），T12 守卫口径。
+ipcMain.handle('todo:list', async (_e, opts = {}) => {
+  const { listWorkbenchTodos } = await import('./db/caseDomain');
+  return listWorkbenchTodos(opts);
+});
+
+ipcMain.handle('todo:manualAdd', async (_e, input = {}) => {
+  const { manualAddTodo } = await import('./db/caseDomain');
+  return manualAddTodo(input);
+});
+
+ipcMain.handle('todo:manualUpdate', async (_e, input = {}) => {
+  const { manualUpdateTodo } = await import('./db/caseDomain');
+  return manualUpdateTodo(input);
+});
+
+ipcMain.handle('todo:manualDelete', async (_e, input = {}) => {
+  const { manualDeleteTodo } = await import('./db/caseDomain');
+  return manualDeleteTodo(input);
+});
+
+ipcMain.handle('todo:setStatus', async (_e, input = {}) => {
+  const { setTodoStatus } = await import('./db/caseDomain');
+  return setTodoStatus(input);
+});
+
+ipcMain.handle('link:accept', async (_e, input = {}) => {
+  const { acceptSuggestion } = await import('./db/caseDomain');
+  return acceptSuggestion(input);
+});
+
+ipcMain.handle('link:dismiss', async (_e, input = {}) => {
+  const { dismissSuggestion } = await import('./db/caseDomain');
+  return dismissSuggestion(input);
+});
+
+ipcMain.handle('documents:suggestions', async (_e, input = {}) => {
+  const { listDocumentSuggestions } = await import('./db/caseDomain');
+  return listDocumentSuggestions(input);
+});
+
+// T17③a：文书库唯一读出口（任务书 §4.1）。service=queryDocuments/countDocuments（documentService.ts）。
+// ③b：旧 getCourtDocuments* 读通道已全数摘除（含薄转发段），本处即 court_documents 唯一行读入口。
+ipcMain.handle('documents:query', async (_e, opts = {}) => {
+  const { queryDocuments } = await import('./db/documentService');
+  return queryDocuments(opts);
+});
+
+ipcMain.handle('documents:count', async (_e, opts = {}) => {
+  const { countDocuments } = await import('./db/documentService');
+  return countDocuments(opts);
+});
+
+// 按短信聚合文书数：与旧 getCourtDocCountsBySms 通道共用 database.js 查询（改名薄转发，④ 接手）
+ipcMain.handle('documents:smsCounts', async (_e, opts = {}) => {
+  return getCourtDocCountsBySms((opts && opts.smsIds) || []);
 });

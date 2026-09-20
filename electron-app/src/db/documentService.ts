@@ -26,6 +26,14 @@ import {
   type DocType,
 } from '../classifier/rules';
 import { upsertCaseOnDb } from './caseService';
+// 卡⑧（裁决 E）：存量回填与管道继承（courtPdfDownloader）共用同一抽取口径，
+// 单一出处在 batchCaseNumber（其内部即 database.js:1512 的 extractCaseNumber + normalizeCaseNumber）。
+import { extractFileCaseNumber, extractSmsBodyCaseNumber } from './batchCaseNumber';
+// T17③a：传票文件名判定**唯一出处**（courtPdfDownloader.js，经本地 .d.ts 声明）；
+// onlySubpoena 经 db.function 在 SQL 层调用本函数，禁抄第二份正则/匹配串。
+import { isSubpoenaFile } from '../courtPdfDownloader.js';
+// 错误形态与 case 域同形（type-only import，运行时零依赖、无循环）
+import type { DomainError } from './caseDomain';
 
 /**
  * 给 court_documents 行附加展示用标签（不写库，仅返回时加工）。
@@ -47,6 +55,178 @@ export function decorateDocRow<T extends object>(row: T): T & { doc_type_label: 
     doc_type_label: docType ? ((DOC_TYPE_TITLES as Record<string, string>)[docType as DocType] || docType) : '',
     archive_item_name: archiveItem ? getChecklistItemName(archiveItem) : '',
   };
+}
+
+/* ==================== 文书库唯一读出口（T17③a / documents:query） ==================== */
+
+/**
+ * 「未识别」SQL 片段**单一常量**（任务书 §3.3）：query 的 unlinked 参数与 count 通道共用。
+ * 口径＝**未归案**（case_id IS NULL），不是「case_number 为空」——旧分组通道的
+ * COALESCE『未识别案号』随旧模板消亡（§2.2），本常量是全仓唯一的新口径出处。
+ */
+export const UNLINKED_WHERE_SQL = 'case_id IS NULL';
+
+/** 文书库排序口径**单一常量**（任务书 §3.4，T13 模式）；legacy download_time 混格式行漂移记账不特判（§1.10）。 */
+export const DOC_ORDER_BY_SQL = 'ORDER BY download_time DESC, id DESC';
+
+/** documents:query 的 limit 默认值（任务书 §4.1） */
+export const DOC_QUERY_DEFAULT_LIMIT = 200;
+
+/**
+ * 旧分组通道的『未识别案号』显示串（database.js getCourtDocumentGroups 的 COALESCE 值）。
+ * 旧读通道 getCourtDocumentsByCaseNumber 的薄转发在 ③b 删除前仍会收到这个字面量
+ * （App.vue 未识别分组展开即传它），故 queryDocuments 把它**兼容映射**回 §3.3 新口径；
+ * 它不是新契约的公开取值（③b 起前端只传 unlinked:true），③b 删除旧通道后本常量随之退役。
+ */
+export const LEGACY_UNRECOGNIZED_GROUP_LABEL = '未识别案号';
+
+/** documents:query 入参（任务书 §4.1 全参数；null/undefined = 不过滤该维） */
+export interface DocumentQueryOptions {
+  /** 原始串精确匹配（写入侧零归一是事实，UI 不得另做归一第二出处） */
+  caseNumber?: string | null;
+  /** 三合一关键词：case_number / document_name / doc_title 单条 SQL LIKE */
+  keyword?: string | null;
+  sourceType?: string | null;
+  docType?: string | null;
+  archiveItem?: string | null;
+  smsId?: number | null;
+  /** 传票筛选：复用 isSubpoenaFile 判定（SQL 层 db.function，禁抄第二份正则） */
+  onlySubpoena?: boolean;
+  /** 未识别＝未归案（UNLINKED_WHERE_SQL 单一常量） */
+  unlinked?: boolean;
+  /** 默认 DOC_QUERY_DEFAULT_LIMIT(200)；须为非负整数 */
+  limit?: number;
+  /** 默认 0；须为非负整数 */
+  offset?: number;
+}
+
+/** 装饰后的文书行（decorateDocRow 出口产物；全仓文书读通道的统一行形状） */
+export interface DecoratedDocRow extends DocumentRow {
+  doc_type_label: string;
+  archive_item_name: string;
+}
+
+export interface DocumentQueryResult {
+  rows: DecoratedDocRow[];
+  total: number;
+}
+
+const isNonNegInt = (v: unknown): v is number =>
+  v === undefined || v === null || (typeof v === 'number' && Number.isInteger(v) && v >= 0);
+
+/**
+ * court_documents 行读**唯一通道**（任务书 §3.1）；main.js 的新旧读 handler 一律薄转发到这里。
+ *
+ * - WHERE 组合：unlinked(§3.3 常量) / caseNumber(精确，兼容映射旧分组字面量) /
+ *   keyword(case_number|document_name|doc_title 三字段 LIKE，单条 SQL) /
+ *   sourceType / docType / archiveItem / smsId / onlySubpoena(db.function→isSubpoenaFile) —— 全部 AND；
+ * - 排序唯一 = DOC_ORDER_BY_SQL；
+ * - **出口强制 decorateDocRow**（§3.2 装饰唯一点）：经本函数的通道行形状统一，
+ *   旧裸行消费者（短信 BySms / 日历传票）只拿到纯增量列，兼容。
+ *
+ * 同步实现（better-sqlite3 短连接）；limit/offset 非整数或负数 → DomainError（{error}，
+ * 与 case 域写操作错误形态同形，渲染层可用 `'error' in res` 判别）。
+ */
+export function queryDocuments(
+  opts: DocumentQueryOptions = {},
+  dbPath?: string,
+): DocumentQueryResult | DomainError {
+  if (!isNonNegInt(opts.limit)) return { error: 'limit 必须为非负整数' };
+  if (!isNonNegInt(opts.offset)) return { error: 'offset 必须为非负整数' };
+  if (opts.smsId != null && !(typeof opts.smsId === 'number' && Number.isInteger(opts.smsId))) {
+    return { error: 'smsId 必须为整数' };
+  }
+
+  const limit = opts.limit ?? DOC_QUERY_DEFAULT_LIMIT;
+  const offset = opts.offset ?? 0;
+
+  const db = openDb(dbPath);
+  try {
+    const conds: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (opts.unlinked) conds.push(UNLINKED_WHERE_SQL);
+    if (opts.caseNumber != null) {
+      if (opts.caseNumber === LEGACY_UNRECOGNIZED_GROUP_LABEL) conds.push(UNLINKED_WHERE_SQL);
+      else {
+        conds.push('case_number = ?');
+        params.push(opts.caseNumber);
+      }
+    }
+    const kw = typeof opts.keyword === 'string' ? opts.keyword : '';
+    if (kw) {
+      conds.push('(case_number LIKE ? OR document_name LIKE ? OR doc_title LIKE ?)');
+      const like = `%${kw}%`;
+      params.push(like, like, like);
+    }
+    if (opts.sourceType) {
+      conds.push('source_type = ?');
+      params.push(opts.sourceType);
+    }
+    if (opts.docType) {
+      conds.push('doc_type = ?');
+      params.push(opts.docType);
+    }
+    if (opts.archiveItem) {
+      conds.push('archive_item = ?');
+      params.push(opts.archiveItem);
+    }
+    if (opts.smsId != null) {
+      conds.push('sms_id = ?');
+      params.push(opts.smsId);
+    }
+    if (opts.onlySubpoena) {
+      // SQL 层复用判定单一出处：注册 is_subpoena 走 isSubpoenaFile，不复制正则。
+      db.function('is_subpoena', (name: unknown) => (isSubpoenaFile(name as string | null) ? 1 : 0));
+      conds.push('is_subpoena(document_name) = 1');
+    }
+    const whereSql = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
+
+    const totalRow = db
+      .prepare(`SELECT COUNT(*) AS total FROM court_documents${whereSql}`)
+      .get(...params) as { total: number };
+    const rows = db
+      .prepare(
+        `SELECT * FROM court_documents${whereSql} ${DOC_ORDER_BY_SQL} LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as DocumentRow[];
+
+    return { rows: rows.map((r) => decorateDocRow(r)), total: totalRow.total };
+  } finally {
+    db.close();
+  }
+}
+
+/** documents:count 入参（任务书 §4.1：合并旧 getCourtDocumentsCount 与已废 BySource 总数两口径） */
+export interface DocumentCountOptions {
+  /** 未识别＝未归案（与 query 共用 UNLINKED_WHERE_SQL 常量，§3.3） */
+  unlinked?: boolean;
+  sourceType?: string | null;
+}
+
+/**
+ * court_documents 总数**唯一 count 出口**（documents:count）；旧 getCourtDocumentsCount
+ * 通道 = 本函数空参薄转发。
+ */
+export function countDocuments(opts: DocumentCountOptions = {}, dbPath?: string): number {
+  const conds: string[] = [];
+  const params: string[] = [];
+  if (opts.unlinked) conds.push(UNLINKED_WHERE_SQL);
+  if (opts.sourceType) {
+    conds.push('source_type = ?');
+    params.push(opts.sourceType);
+  }
+  const whereSql = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
+
+  const db = openDb(dbPath);
+  try {
+    const row = db
+      .prepare(`SELECT COUNT(*) AS total FROM court_documents${whereSql}`)
+      .get(...params) as { total: number };
+    return row.total;
+  } finally {
+    db.close();
+  }
 }
 
 /* ------------------------------ 哈希 ------------------------------ */
@@ -148,6 +328,183 @@ export function findDocumentByHash(
         .prepare('SELECT * FROM court_documents WHERE content_hash = ? LIMIT 1')
         .get(contentHash) as DocumentRow | undefined) ?? null
       );
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 存量文书哈希去重（卡⑥ 裁决 E，2026-09-20）。
+ *
+ * 键口径与 `addCourtDocument` 入库判重完全一致：**（规范 case_number, content_hash）
+ * 双非空**分组，保 `MIN(id)`、删其余行。若保留行 `doc_type` 为空，从被删兄弟行中
+ * 取 id 最小且 `doc_type` 非空的一行，回填其分类五字段（doc_type/doc_title/
+ * archive_item/classifier_src/case_id），防手动/学习分类随去重丢失
+ * （保留行 classifier_src='manual' 时不覆盖，沿用 enrichDocumentOnInsert 的手动行保护不变量）。
+ *
+ * **只删库行，绝不删磁盘文件**（用户证据目录，自动删文件越权）。
+ * 幂等自愈：由 runPostSchemaMigrations 每启动调用，removed>0 才由调用方打日志。
+ */
+export interface CourtDocDedupResult {
+  groups: number;
+  removed: number;
+}
+
+export function dedupCourtDocumentsByHash(dbPath?: string): CourtDocDedupResult {
+  const db = openDb(dbPath);
+  try {
+    const run = db.transaction((): CourtDocDedupResult => {
+      const dupGroups = db
+        .prepare(
+          `SELECT case_number AS case_number, content_hash AS content_hash, MIN(id) AS keep_id
+             FROM court_documents
+            WHERE content_hash IS NOT NULL AND content_hash != '' AND case_number IS NOT NULL AND case_number != ''
+            GROUP BY case_number, content_hash
+           HAVING COUNT(*) > 1`,
+        )
+        .all() as Array<{ case_number: string; content_hash: string; keep_id: number }>;
+      let removed = 0;
+      for (const grp of dupGroups) {
+        const keep = db
+          .prepare('SELECT doc_type, classifier_src FROM court_documents WHERE id = ?')
+          .get(grp.keep_id) as { doc_type: string | null; classifier_src: string | null } | undefined;
+        if (keep && !keep.doc_type && keep.classifier_src !== 'manual') {
+          const sibling = db
+            .prepare(
+              `SELECT doc_type, doc_title, archive_item, classifier_src, case_id
+                 FROM court_documents
+                WHERE case_number = ? AND content_hash = ? AND id != ?
+                  AND doc_type IS NOT NULL AND doc_type != ''
+                ORDER BY id ASC LIMIT 1`,
+            )
+            .get(grp.case_number, grp.content_hash, grp.keep_id) as
+            | { doc_type: string; doc_title: string | null; archive_item: string | null; classifier_src: string | null; case_id: number | null }
+            | undefined;
+          if (sibling) {
+            db.prepare(
+              `UPDATE court_documents
+                  SET doc_type = ?, doc_title = ?, archive_item = ?, classifier_src = ?, case_id = ?
+                WHERE id = ?`,
+            ).run(sibling.doc_type, sibling.doc_title, sibling.archive_item, sibling.classifier_src, sibling.case_id, grp.keep_id);
+          }
+        }
+        const del = db
+          .prepare('DELETE FROM court_documents WHERE case_number = ? AND content_hash = ? AND id != ?')
+          .run(grp.case_number, grp.content_hash, grp.keep_id);
+        removed += del.changes;
+      }
+      return { groups: dupGroups.length, removed };
+    });
+    return run();
+  } finally {
+    db.close();
+  }
+}
+
+/* --------------------------- 卡⑧：案号继承存量回填（裁决 E） --------------------------- */
+
+/** backfillSmsDocCaseNumbers 报告（linked=写库变更行数；跳过计数按行、批数按组） */
+export interface CaseNumberInheritanceReport {
+  linked: number;
+  batches: number;
+  ambiguousSkipped: number;
+  noSource: number;
+  casesCreated: number;
+}
+
+/**
+ * 存量「未归案」文书（case_id IS NULL）按批继承唯一案号并归案（卡⑧裁决 E）。
+ * 启动自愈链第 5 块调用（database.js runPostSchemaMigrations，⑥ dedup 块之后）。
+ *
+ * 口径（与管道侧 batchCaseNumber.deriveBatchCaseInheritance 同一抽取函数）：
+ *  - 分组：sms_id 非空 → 按 sms_id 归组（S 含该短信正文案号）；
+ *    sms_id 为空 → 单文档组（S=自身 name/URL 抽取）；
+ *  - |S|==1 ⇒ 组内每个未关联行 UPDATE case_number（**仅当为空**，不覆写既有串）
+ *    + case_id（经 upsertCaseOnDb——与 enrichDocumentOnInsert 同一函数同一语义；
+ *    **不写 case_number_id**：案件时间线有 case_number IN 兜底，caseDomain §事实5）；
+ *  - |S|>1 歧义不猜、|S|==0 无源可继 → 整组不动（仍按现行分支产待办）。
+ *
+ * 只改库行、不碰文件系统、无任何 DELETE；幂等=只触 case_id IS NULL，
+ * 回填成功行下轮出 scope（linked=0）。单批脏案号（upsert 抛错）try/catch
+ * 逐批跳过不炸整体（与领域迁移同策略）。
+ */
+export function backfillSmsDocCaseNumbers(dbPath?: string): CaseNumberInheritanceReport {
+  const db = openDb(dbPath);
+  try {
+    const run = db.transaction((): CaseNumberInheritanceReport => {
+      const rows = db
+        .prepare(
+          `SELECT id, sms_id, document_name, original_url, case_number
+             FROM court_documents
+            WHERE case_id IS NULL
+            ORDER BY (sms_id IS NULL) ASC, sms_id ASC, id ASC`,
+        )
+        .all() as Array<{
+        id: number;
+        sms_id: number | null;
+        document_name: string | null;
+        original_url: string | null;
+        case_number: string | null;
+      }>;
+      // 分组：Map 保插入序（sms_id 非空组按 sms_id、id 升序；单文档组按 id 升序）
+      const groups = new Map<string, typeof rows>();
+      for (const row of rows) {
+        const key = row.sms_id != null ? `sms:${row.sms_id}` : `single:${row.id}`;
+        const g = groups.get(key);
+        if (g) g.push(row);
+        else groups.set(key, [row]);
+      }
+      const out: CaseNumberInheritanceReport = {
+        linked: 0,
+        batches: 0,
+        ambiguousSkipped: 0,
+        noSource: 0,
+        casesCreated: 0,
+      };
+      const linkOnly = db.prepare('UPDATE court_documents SET case_id = ? WHERE id = ?');
+      const linkBoth = db.prepare('UPDATE court_documents SET case_number = ?, case_id = ? WHERE id = ?');
+      const bodyCaseOf = db.prepare('SELECT content FROM sms WHERE id = ?');
+      const caseExists = db.prepare('SELECT id FROM cases WHERE case_number = ?');
+      for (const [key, grp] of groups) {
+        // S：组级案号集（每来源至多贡献首个命中值——与 database.js:1512 逐串口径一致）
+        const set = new Set<string>();
+        const smsId = grp[0].sms_id;
+        if (smsId != null) {
+          const sms = bodyCaseOf.get(smsId) as { content: string | null } | undefined;
+          const body = extractSmsBodyCaseNumber(sms?.content);
+          if (body) set.add(body);
+        }
+        for (const row of grp) {
+          const own = extractFileCaseNumber({ name: row.document_name, originalUrl: row.original_url });
+          if (own) set.add(own);
+        }
+        if (set.size === 0) {
+          out.noSource += grp.length;
+          continue;
+        }
+        if (set.size > 1) {
+          out.ambiguousSkipped += grp.length;
+          continue;
+        }
+        const target = [...set][0];
+        try {
+          const existed = caseExists.get(target) as { id: number } | undefined;
+          const caseRow = upsertCaseOnDb(db, target);
+          if (!existed) out.casesCreated += 1;
+          for (const row of grp) {
+            if (row.case_number) linkOnly.run(caseRow.id, row.id);
+            else linkBoth.run(target, caseRow.id, row.id);
+            out.linked += 1;
+          }
+          out.batches += 1;
+        } catch (e) {
+          // 单批脏数据跳过：行保持原状，待办仍按现行分支可见（不因一批炸整轮）
+          console.warn(`[DB] 案号继承回填：批 ${key} 跳过（建案异常）:`, e && (e as Error).message ? (e as Error).message : e);
+        }
+      }
+      return out;
+    });
+    return run();
   } finally {
     db.close();
   }

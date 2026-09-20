@@ -156,6 +156,17 @@
             @click="emit('cancel-sync', row.canonicalId)">取消同步</el-button>
         </template>
       </el-table-column>
+
+      <!-- ⑤b（屏 8 note③）：断开操作（原型「操作=投影/断开」列；投影在 DevicePage
+           页面级，单实例不允许逐行复制）。作用于当前 active transport。 -->
+      <el-table-column label="操作" width="90" align="center">
+        <template #default="{ row }">
+          <el-tooltip v-if="!row.activeTransportSerial" content="无在线通道可断" placement="top">
+            <span><el-button size="small" type="danger" disabled plain>断开</el-button></span>
+          </el-tooltip>
+          <el-button v-else size="small" type="danger" plain @click="disconnectRow(row)">断开</el-button>
+        </template>
+      </el-table-column>
     </el-table>
 
     <!-- 待授权 / 身份冲突：见得到但不可用的 transport，灰显区 -->
@@ -242,9 +253,10 @@ async function changePreference(row: PhysicalDeviceView, value: string | number 
 }
 
 /**
- * T11-B2：别名编辑（唯一真源 devices.display_name，走 device:setDisplayName）。
- * prompt 的取消按钮 = 恢复默认（传 null，主进程读时回落到型号兜底）；
- * 右上角关闭 = 放弃。留空直接确认同样视为恢复默认（主进程 trim 后空串归 null）。
+ * T11-B2：别名编辑（唯一真源 devices.display_name）。
+ * ⑤b（N 裁决红线修复）：IPC 调用收编进 devices store.renameDevice，本组件
+ * 只保留 prompt 编排与提示。prompt 的取消按钮 = 恢复默认（传 null，主进程读时
+ * 回落到型号兜底）；右上角关闭 = 放弃。留空直接确认同样视为恢复默认。
  */
 async function renameDevice(row: PhysicalDeviceView): Promise<void> {
   const current = row.displayName ?? '';
@@ -264,17 +276,21 @@ async function renameDevice(row: PhysicalDeviceView): Promise<void> {
     if (action === 'cancel') input = null; // 恢复默认
     else return; // close / esc：放弃
   }
-  try {
-    const r = await window.electronAPI.deviceSetDisplayName(row.canonicalId, input);
-    if (!r.ok) {
-      ElMessage.error(r.error || '别名保存失败');
-      return;
-    }
-    await store.refreshList();
-    ElMessage.success(input ? `已改名为「${input}」` : '已恢复默认名');
-  } catch (err) {
-    ElMessage.error(String((err as Error)?.message ?? err));
+  const r = await store.renameDevice(row.canonicalId, input);
+  if (!r.ok) {
+    ElMessage.error(r.error || '别名保存失败');
+    return;
   }
+  ElMessage.success(input ? `已改名为「${input}」` : '已恢复默认名');
+}
+
+/** ⑤b（屏 8）：断开当前 active transport（成功判定在主进程，envelope.ok 直用） */
+async function disconnectRow(row: PhysicalDeviceView): Promise<void> {
+  const target = row.activeTransportSerial;
+  if (!target) return;
+  const r = await store.disconnect(target);
+  if (r.ok) ElMessage.success(`已断开「${row.displayName || shortCanonicalLabel(row.canonicalId)}」的当前通道`);
+  else ElMessage.error(r.error || '断开失败');
 }
 
 function isMonitored(row: PhysicalDeviceView): boolean {

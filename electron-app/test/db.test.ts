@@ -27,6 +27,7 @@ import {
   getCaseTimeline,
   migrateDocumentsToCases,
 } from '../src/db/caseService.js';
+import { rebuildCasesTableIfLegacy } from '../src/db/domainMigration.js';
 import {
   sha256File,
   setDocumentClassification,
@@ -159,11 +160,32 @@ describe('cases CRUD 与幂等', () => {
     expect(getCaseByNumber('不存在案号')).toBeNull();
   });
 
-  it('updateCase 白名单字段可改，非白名单字段被忽略', () => {
-    const c = upsertCaseFromCaseNumber(num);
-    updateCase(c.id, { court_name: '新法院', id: 99999 } as never);
+  it('updateCase 白名单字段可改，非白名单字段被忽略（①b §6.2 收回：旧 4 列只读）', () => {
+    // cause 等 M2 列由启动重建提供（T14 真实路径）；测试库先走同一重建
+    const db = new Database(dbFile);
+    rebuildCasesTableIfLegacy(db);
+    db.close();
+    const c = upsertCaseFromCaseNumber(num, { court_name: '宣威市人民法院' });
+    // 收回后的人工可写面 = 9 列（title/status/folder_path/next_hearing_at + M2 五列）；
+    // court_name/case_type/stage/parties_json 退出白名单（缓存/推断/party 表列，只读）。
+    // id 永不可写。类型即 Partial<CaseRow>，不再用 as never 绕过。
+    const before = getCaseByNumber(num)!;
+    updateCase(c.id, {
+      title: '改名',
+      cause: '民间借贷纠纷',
+      court_name: '新法院',
+      case_type: 'criminal',
+      stage: 'enforcement',
+      parties_json: '[{"name":"被注入"}]',
+      id: 99999,
+    });
     const again = getCaseByNumber(num)!;
-    expect(again.court_name).toBe('新法院');
+    expect(again.title).toBe('改名');
+    expect(again.cause).toBe('民间借贷纠纷');
+    expect(again.court_name).toBe(before.court_name); // 收回列：值保持原值
+    expect(again.case_type).toBe(before.case_type);
+    expect(again.stage).toBe(before.stage);
+    expect(again.parties_json).toBe(before.parties_json);
     expect(again.id).toBe(c.id); // id 不可被更新
   });
 
@@ -474,6 +496,41 @@ describe('分裂案件合并（破坏性路径守卫）', () => {
     expect(JSON.parse(kept.parties_json)).toEqual([{ name: '张三', role: 'plaintiff' }]);
     // 案号已规范为全角
     expect(kept.case_number).toBe(canon);
+  });
+
+  it('case_number 为 NULL / 空串的诉前与末号迁走案件不参与合并（空键误并守卫）', () => {
+    // 老形状 cases.case_number 是 NOT NULL，先跑 M1 重建让其可空，才能插 NULL 诉前案件
+    const db = new Database(dbFile);
+    rebuildCasesTableIfLegacy(db);
+    const a1 = db
+      .prepare(
+        `INSERT INTO cases (case_number, status, parties_json, court_name, created_at, updated_at)
+         VALUES (NULL, 'active', '[{"name":"张三","role":"plaintiff"}]', '甲法院', datetime('now'), datetime('now'))`,
+      )
+      .run().lastInsertRowid;
+    const a2 = db
+      .prepare(
+        `INSERT INTO cases (case_number, status, parties_json, court_name, created_at, updated_at)
+         VALUES (NULL, 'active', '[]', '甲法院', datetime('now'), datetime('now'))`,
+      )
+      .run().lastInsertRowid;
+    const a3 = db
+      .prepare(
+        `INSERT INTO cases (case_number, status, parties_json, created_at, updated_at)
+         VALUES ('', 'active', '[]', datetime('now'), datetime('now'))`,
+      )
+      .run().lastInsertRowid;
+    db.close();
+
+    // 迁移每次都跑（T14 每次启动）：三条空键案件必须原样存活，不得被并成一件
+    migrateDocumentsToCases();
+    const rows = allSql<{ id: number; case_number: string | null; court_name: string | null }>(
+      'SELECT id, case_number, court_name FROM cases WHERE case_number IS NULL OR case_number = ? ORDER BY id',
+      '',
+    );
+    expect(rows.map((r) => r.id)).toEqual([a1, a2, a3]);
+    expect(rows[0].case_number).toBeNull();
+    expect(rows[0].court_name).toBe('甲法院');
   });
 
   it('文书与开庭都改挂到存活案件，且不再指向已删行', () => {

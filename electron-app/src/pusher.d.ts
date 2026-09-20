@@ -78,7 +78,11 @@ export function sendTelegramDocument(
   filePath: string,
 ): Promise<PushMessageResult>;
 
-/** 按 settings 依次跑 WeCom webhook + Telegram（两者共用各自的渠道队列）。 */
+/**
+ * 按 settings 跑 WeCom webhook + Telegram（各自渠道队列）。
+ * ⑤a（H 裁决）：远程路由读 notification_type——'WeCom' 仅企微 / 'Telegram' 仅 TG /
+ * 'None' 不远程推 / 缺失、空或其他值全推已配置渠道（旧行为兜底）。
+ */
 export function pushNotification(
   title: string,
   contentDict: Record<string, unknown>,
@@ -102,7 +106,8 @@ export function markCallAsRead(serial: string, number: string): Promise<void>;
 
 export function markSmsAsRead(serial: string, number: string): Promise<void>;
 
-/** sendWecomSmartSheet 的便捷包装（pushAllHearingsToWecom IPC 的实际出口）。 */
+/** sendWecomSmartSheet 的便捷包装（hearing:pushNow / pushCourtHearingToWecom 的实际出口；
+ *  ⑤ parity：旧 pushAllHearingsToWecom 通道已整链删除）。 */
 export function pushHearingToWecom(hearingData: HearingPushRow | null | undefined): Promise<PushMessageResult>;
 
 /** 企微智能表格 webhook 是否已配置（配置判定唯一出处，判定=非空字符串）。 */

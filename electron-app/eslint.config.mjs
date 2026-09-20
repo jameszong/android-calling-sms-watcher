@@ -3,6 +3,8 @@ import globals from 'globals';
 import tseslint from 'typescript-eslint';
 import eslintPluginVue from 'eslint-plugin-vue';
 import vueEslintParser from 'vue-eslint-parser';
+// T12 命名与出处守卫：本地插件（LEGACY_WHITELIST / MEMORY_QUERY_GRANDFATHER 由卡时点 grep/AST 扫描生成）
+import ipcGuards from './eslint-rules/ipcGuards.mjs';
 
 /**
  * ESLint 扁平配置。
@@ -79,6 +81,18 @@ export default tseslint.config(
     },
   },
   {
+    // T12 防增量守卫：IPC 通道命名（必须 domain:action）+ handler 体内禁内存查询形态。
+    // 只作用于 src/main.js（handler 注册集中地；James 裁决暂不全局铺开，防误报风暴）。
+    // 存量豁免走 eslint-rules/ipcGuards.mjs 内两张 grep/AST 生成的白名单，
+    // 漂移由 test/ipcGuards.test.ts 拦截。
+    files: ['src/main.js'],
+    plugins: { local: ipcGuards },
+    rules: {
+      'local/legacy-ipc-channel': 'error',
+      'local/no-handler-memory-query': 'error',
+    },
+  },
+  {
     // Vue SFC 纳入 lint 门禁：此前 .vue 完全不受静态检查，
     // 渲染层里拼错的 electronAPI 方法名、未定义标识符只能在运行时暴露。
     files: ['src/**/*.vue'],
@@ -86,7 +100,42 @@ export default tseslint.config(
       parser: vueEslintParser,
       // lang=ts 的 <script setup> 必须把子解析器交给 TS，否则 Parsing error
       parserOptions: { ecmaVersion: 2023, sourceType: 'module', extraFileExtensions: ['.vue'], parser: tseslint.parser },
-      globals: { ...globals.browser, ...globals.node, window: 'readonly' },
+      globals: {
+        ...globals.browser,
+        ...globals.node,
+        window: 'readonly',
+        // ①b 第五红线：.vue 不得 import ../db/*，M2 形状由 src/types.d.ts declare global
+        // 提供（唯一出处）。基础 no-undef 不做类型解析，看不见 .d.ts 全局别名，
+        // 故在此登记为只读全局——名字必须与 types.d.ts 的别名清单同步。
+        CaseListRowV2: 'readonly',
+        CaseNumberBrief: 'readonly',
+        CaseWorkspaceDetail: 'readonly',
+        CaseCommsResult: 'readonly',
+        TimelineEventV2: 'readonly',
+        CaseNumberParts: 'readonly',
+        PartyMembershipRow: 'readonly',
+        PartyLibraryRow: 'readonly',
+        CourtRow: 'readonly',
+        // ②b：M4 待办中心形状别名（types.d.ts declare global 增补后，按上方同步义务登记）
+        TodoRow: 'readonly',
+        SuggestionRow: 'readonly',
+        // ③b：文书库行形状别名（唯一事实源 db/documentService.ts，经 types.d.ts 转发进全局）
+        DecoratedDocRow: 'readonly',
+        // ④b：通信组行形状别名（唯一事实源 db/types.ts，经 types.d.ts 转发进全局；
+        // MmsPage 等按本文件上方「与 types.d.ts 别名清单同步」义务登记）
+        CommCallRow: 'readonly',
+        CommSmsRow: 'readonly',
+        CommMmsRow: 'readonly',
+        MmsAttachmentRow: 'readonly',
+        CommQueryInput: 'readonly',
+        CommQueryResult: 'readonly',
+        NumberIdentityRow: 'readonly',
+        NumberIdentityBinding: 'readonly',
+        // ⑤b：转发规则行形状别名（types.d.ts:784-785，唯一事实源 ruleService.ts；
+        // 按本文件「与 types.d.ts 别名清单同步」义务登记）
+        ForwardRuleView: 'readonly',
+        ForwardRuleInput: 'readonly',
+      },
     },
     plugins: { vue: eslintPluginVue },
     rules: {
@@ -102,18 +151,6 @@ export default tseslint.config(
       'vue/html-self-closing': 'off',
       'vue/html-indent': 'off',
       'vue/attributes-order': 'off',
-    },
-  },
-  {
-    // 历史遗留 App.vue（约 3.5k 行、JS SFC）先以 warn 暴露，拆分后再收紧；
-    // 新组件（src/components/**）走严格门禁。
-    files: ['src/App.vue'],
-    rules: {
-      'no-undef': 'warn',
-      'vue/no-mutating-props': 'warn',
-      // App.vue 的模板文案里用全角空格（U+3000）作中文视觉分隔，属有意排版；
-      // 核心规则的 skipTemplates 对 vue-eslint-parser 的 template 节点不生效，故在此文件关闭。
-      'no-irregular-whitespace': 'off',
     },
   },
   {

@@ -119,24 +119,28 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
-import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useCallRecordingsStore, type CallAudioListRow as RecentCallRow } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import MirrorModeControl from './MirrorModeControl.vue';
+// T15c：elapsed 收编进 rendererUtil/format（与 CallRecordingsPage 曾是逐字同的两份）
+import { formatElapsedMmSs } from '../rendererUtil/format';
 
 /**
  * 行型**从 bridge 签名推导**，而不是 import `../db/types` 里那份：
  * types.d.ts（穿 IPC 的全局声明）与 db/types.ts 是同形两套声明，
  * `asr_status`/`asr_attempts` 的可空性不一致，混用会逼出无意义的 cast。
  */
-type BridgeRow = Awaited<ReturnType<typeof window.electronAPI.callAudioList>>['rows'][number];
+/** 行型改由 store 统一推导（T11c）：与 store.recent 同一声明源 */
+type BridgeRow = RecentCallRow;
 
 /**
  * 首页「通话录音」待处理卡（契约 §5.2）。
  *
  * 只做展示与跳转：数据一律走 store（store.attach() 已在 App.vue 订阅后端事件，
  * finalized / asr-progress 会自动 refresh，本卡因此是响应式的）。
- * 「最近 3 条」刻意自己发一次 limit=3 的查询，不复用 store.rows——那是控制台页
- * 带筛选条件的分页列表，首页借用会互相污染。
+ * 「最近 3 条」走 store.recent / store.loadRecent()（T11c：查询归口 store，
+ * 组件不再自发 callAudioList）。它刻意是独立的一份 limit=3 数据，不复用
+ * store.rows——那是控制台页带筛选条件的分页列表，首页借用会互相污染。
  */
 const props = withDefaults(defineProps<{ visible?: boolean }>(), { visible: false });
 const emit = defineEmits<{ (e: 'navigate'): void; (e: 'settings'): void }>();
@@ -144,7 +148,8 @@ const emit = defineEmits<{ (e: 'navigate'): void; (e: 'settings'): void }>();
 const store = useCallRecordingsStore();
 // T11-C：别名映射单一出处（deviceOptions 的 label 已在 store 侧走 labelFor，含离线后缀）
 const devicesStore = useDevicesStore();
-const recent = ref<BridgeRow[]>([]);
+// T11c：recent 不再是组件本地 ref + 直调 IPC，而是 store 持有的响应式状态
+const recent = computed<BridgeRow[]>(() => store.recent);
 const enabling = ref(false);
 const now = ref(Date.now());
 let tick: number | null = null;
@@ -162,19 +167,17 @@ const gatingReason = computed(() => {
 });
 
 function deviceLabel(serial: string): string {
-  // opt.label 已由 store 统一走 devicesStore.labelFor（别名 + 离线后缀），此处只转发；
-  // 不在选项里的（如刚开播还没入历史）再按 别名 > recent 快照 device_name > 裸 serial 兜底。
+  // T9b：显示名单一出处 = devices store labelFor。opt.label 是 store 侧对 labelFor 的
+  // 统一转发（附加「离线」状态装饰，不是拼名源）；不在选项里的（刚开播还没入列表）
+  // 直接走 labelFor——未注册键按其既有语义原样返回，不再回退 recent 行快照。
   const opt = store.deviceOptions.find((d) => d.serial === serial);
   if (opt) return opt.label;
-  const aliased = devicesStore.labelFor(serial);
-  if (aliased !== serial) return aliased;
-  return recent.value.find((r) => r.device_serial === serial)?.device_name || serial;
+  return devicesStore.labelFor(serial);
 }
 
-/** 已录时长 mm:ss（多手机逐路各自计时） */
+/** 已录时长 mm:ss（多手机逐路各自计时；口径单一出处 = rendererUtil/format） */
 function elapsed(startMs: number): string {
-  const s = Math.max(0, Math.floor((now.value - startMs) / 1000));
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  return formatElapsedMmSs(startMs, now.value);
 }
 
 function clockOf(r: BridgeRow): string {
@@ -201,17 +204,8 @@ function statusTag(r: BridgeRow): { type: 'success' | 'warning' | 'danger' | 'in
   return { type: 'success', text: r.case_id ? '已归案' : '已保存' };
 }
 
-async function loadRecent(): Promise<void> {
-  try {
-    const res = await window.electronAPI.callAudioList({ limit: 3, order: 'desc' });
-    recent.value = res?.ok ? res.rows.slice(0, 3) : [];
-  } catch {
-    recent.value = [];
-  }
-}
-
 async function refreshAll(): Promise<void> {
-  await Promise.all([store.loadState(), store.loadStats(), loadRecent()]);
+  await Promise.all([store.loadState(), store.loadStats(), store.loadRecent()]);
 }
 
 async function goPending(): Promise<void> {

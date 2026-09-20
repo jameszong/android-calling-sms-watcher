@@ -19,97 +19,163 @@ import type {
   CallRecordingListOptions as DbCallRecordingListOptions,
   CallAudioSettingsView as DbCallAudioSettingsView,
 } from './db/types';
+import type { CaseNumberParts as DbCaseNumberParts } from './db/caseNumber';
+// ④a 通信组形状（第五红线同口径）：唯一事实源＝src/db/types.ts，
+// 这里只做别名转发进全局，渲染层不得 import ../db/*。
+import type {
+  CallRow as _CommCallRow,
+  SmsRow as _CommSmsRow,
+  MmsRow as _CommMmsRow,
+  MmsAttachmentRow as _MmsAttachmentRow,
+  CommQueryInput as _CommQueryInput,
+  CommQueryResult as _CommQueryResult,
+  NumberIdentityRow as _NumberIdentityRow,
+  NumberIdentityBinding as _NumberIdentityBinding,
+} from './db/types';
+// 第五红线配套（①b ambient 统一）：M2 形状**唯一事实源仍是 src/db/caseDomain.ts**，
+// 这里只做别名转发进全局，.vue/组件层不再（也不得）import ../db/*。
+// 注意本文件是模块（顶部 import + 尾部 export {}），模块顶层接口全局不可见——
+// 必须在 declare global 里以别名形态暴露。
+import type {
+  CaseListRowV2 as _CaseListRowV2,
+  CaseNumberBrief as _CaseNumberBrief,
+  PartyMembershipRow as _PartyMembershipRow,
+  CaseWorkspaceDetail as _CaseWorkspaceDetail,
+  CaseCommsResult as _CaseCommsResult,
+  TimelineEventV2 as _TimelineEventV2,
+  CourtRow as _CourtRow,
+  PartyLibraryRow as _PartyLibraryRow,
+  TodoRow as _TodoRow,
+  SuggestionRow as _SuggestionRow,
+  WorkbenchTodoListResult as _WorkbenchTodoListResult,
+} from './db/caseDomain';
+// T17③a 文书库形状（第五红线同口径）：唯一事实源＝src/db/documentService.ts，
+// 这里只做别名转发进全局，渲染层不得 import ../db/*。
+import type {
+  DocumentQueryOptions as _DocumentQueryOptions,
+  DocumentQueryResult as _DocumentQueryResult,
+  DocumentCountOptions as _DocumentCountOptions,
+  DecoratedDocRow as _DecoratedDocRow,
+} from './db/documentService';
+// ⑤a 转发规则形状（第五红线同口径）：唯一事实源＝src/ruleService.ts，
+// 这里只做别名转发进全局，渲染层不得 import ../ruleService。
+import type {
+  ForwardRuleView as _ForwardRuleView,
+  ForwardRuleInput as _ForwardRuleInput,
+} from './ruleService';
 
 interface ElectronAPI {
-  getDevices: () => Promise<Record<string, string>>;
-  connectDevice: (target: string) => Promise<{ success: boolean; output: string }>;
-  pairDevice: (ip: string, port: number, code: string) => Promise<{ success: boolean; output: string }>;
-  disconnectDevice: (target: string) => Promise<{ success: boolean; output: string }>;
-  getDevicePhoneNumber: (serial: string) => Promise<string>;
-  /** T4：可传 canonical id（主进程适配为 active transport）或旧裸 serial；离线拒绝时 success:false */
-  startMonitoring: (serial: string) => Promise<{ success: boolean; error?: string }>;
-  stopMonitoring: (serial: string) => Promise<{ success: boolean }>;
-  getMonitoredDevices: () => Promise<string[]>;
-  /** T5b2：物理设备监控态（available=false = 无通道保活中） */
-  getMonitoredPhysicalDevices: () => Promise<Array<{ canonicalId: string; available: boolean }>>;
-  isMonitoring: (serial: string) => Promise<boolean>;
-  getCalls: (limit?: number, offset?: number) => Promise<any[]>;
-  getCallsCount: () => Promise<number>;
-  getSms: (limit?: number, offset?: number) => Promise<any[]>;
-  getSmsCount: () => Promise<number>;
+  // ⑤ parity 收口（2026-09-19）：旧成员 getDevices / connectDevice / pairDevice /
+  // disconnectDevice / getDevicePhoneNumber / startMonitoring / stopMonitoring /
+  // getMonitoredDevices / getMonitoredPhysicalDevices 随通道整链删除（handler/preload 桥/
+  // 本声明/LEGACY_WHITELIST 四处同步；渲染层零消费取证见 parity 回报单）。
+  // 设备域唯一出口 = device:* 成员块（下方 ⑤a/T4/T5b2 声明，rows/success 形状原样承接）。
+  // ④ parity 收口（2026-09-19）：getCalls / getCallsCount / getMmsCount / getMmsAttachments
+  // 四通道整链删净（handler + preload 桥 + 本声明 + T12-B 白名单条目；渲染层零消费，
+  // 读口=callQuery / mmsQuery / mmsAttachments）。database.js 侧同名函数中仅
+  // getMmsAttachments 保留为 queryMmsAttachments（mms:attachments）内部实现体（不 export）；
+  // getCalls / getCallsCount / getMmsCount 函数体一并删除。
+  // ④a 终裁（D-1）：getSms / getSmsCount 通道三层（preload 桥 + handler + 本声明）已删；
+  // database.js 同名函数仅 test/ios/importer.test.js 直引消费（随测试卡收编）。
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getMms: (limit?: number, offset?: number) => Promise<any[]>;
-  getMmsCount: () => Promise<number>;
-  getMmsAttachments: (mmsId: number) => Promise<any[]>;
-  getSettings: () => Promise<Record<string, string>>;
-  getRules: () => Promise<any[]>;
-  saveSettings: (settings: Record<string, string>) => Promise<void>;
-  addRule: (rule: any) => Promise<{ success: boolean; id: number }>;
-  updateRule: (id: number, rule: any) => Promise<{ success: boolean }>;
-  deleteRule: (id: number) => Promise<{ success: boolean }>;
-  setDeviceName: (serial: string, displayName: string) => Promise<{ success: boolean }>;
-  getDeviceName: (serial: string) => Promise<string | null>;
-  getAllDeviceNames: () => Promise<Record<string, string>>;
-  onCallStateChanged: (callback: (data: { state: number; serial: string }) => void) => void;
-  onSmsArrived: (callback: (data: { serial: string }) => void) => void;
-  onMmsArrived: (callback: (data: { serial: string; data: any }) => void) => void;
-  onDeviceError: (callback: (data: { serial: string; error: string }) => void) => void;
-  onNewCall: (callback: (data: any) => void) => void;
-  onNewSms: (callback: (data: any) => void) => void;
-  onDeviceChange: (callback: (devices: Record<string, string>) => void) => void;
-  onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => () => void;
-  onWindowShown: (callback: () => void) => void;
+  // —— ④a K 裁决：通信族既有 6 桥补声明（原 preload 有桥、types 无成员；④b SmsPage 仍是
+  //    消费者，通道保留为 T13 薄转发地位）。行为与 preload 现状一字不差，仅收编守卫。——
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  getSmsGroups: (limit?: number, offset?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  getSmsGroupsCount: () => Promise<number>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  getSmsByNumber: (number: string, limit?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  searchSms: (keyword: string, limit?: number) => Promise<any[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  pinSmsNumber: (number: string) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
+  unpinSmsNumber: (number: string) => Promise<{ success: boolean }>;
   /**
-   * 启动（并等待）一轮历史同步。target = canonicalId（物理设备，新 UI）|
-   * legacy 裸 serial（旧裸表）；主进程 resolveSyncMonitor 双支持。T5c-1 起
-   * promise 在同步**完成后**才 resolve，返回 `{ success, summary }`；实时
-   * 进度/终态仍走 onSyncProgress / onSyncCompleted / onSyncError 事件，且这
-   * 些事件在 promise resolve **之前**就已发出（syncManager 在 syncAll 返回前
-   * emit）。消费端（stores/devices.ts syncHistory）因此不得用 promise 结果
-   * 覆写 syncProgress 里事件已写入的 completed/error 终态，只能对无记录/
-   * 进行中的 target 条件初始化；事件缺失时（多窗口迟注册）用 res.summary
-   * 直接落终态（T1，交接文档:184 边角）。
+   * T13 ④a 短信统一读（sms:query）。q 命中 number OR content；排序唯一 time DESC, id DESC。
+   * rows=CommSmsRow（全列不裁剪）；total=过滤后全量计数；非法 limit/offset 回 { error }。
    */
-  startSync: (target: string) => Promise<{
-    success: boolean;
-    /**
-     * 失败原因（可直接展示）。T5-sync-relax：目标无监控实例时不再一律拒绝——
-     * 设备在线 ⇒ 自动代开监控并等通道（~10s 预算，超时给具体原因，代开的监控
-     * 保持运行）；完全离线（无 transport）维持原「设备未处于监控状态」拒绝。
-     */
-    message?: string;
-    /** T5c-1：canonical 目标早退（无可用通道 / 同步已在进行）时的原因 */
-    error?: string;
-    /**
-     * T5c-1：IPC 现在等本轮同步完成再返。只含**实际跑过**的阶段（按缺失水位裁剪），
-     * 每阶段 `{ inserted, skipped, queryFailed }`（sms 另有 pdfCount）；
-     * queryFailed=true ⇒ 该类本轮没采成，不写水位，下次恢复/重启只补该类。
-     * 形状与 deviceIdentity/syncProgress.ts 的 SyncCompletedSummary 对齐。
-     */
-    summary?: {
-      calls?: { inserted?: number; skipped?: number; queryFailed?: boolean };
-      sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean };
-      mms?: { inserted?: number; skipped?: number; queryFailed?: boolean };
-      cancelled?: boolean;
-      error?: string;
-    };
-  }>;
-  /** target = canonicalId（物理设备）或 legacy 裸 serial（与 startSync 同口径） */
-  cancelSync: (target: string) => Promise<{ success: boolean }>;
+  smsQuery: (input?: CommQueryInput) => Promise<CommQueryResult<CommSmsRow> | CaseDomainError>;
+  /** T13 ④a 通话统一读（call:query）。q 只命中 number（通话无正文字段）。信封同 smsQuery。 */
+  callQuery: (input?: CommQueryInput) => Promise<CommQueryResult<CommCallRow> | CaseDomainError>;
+  /** T13 ④a 彩信统一读（mms:query）。q 命中 number OR subject OR content。信封同 smsQuery。 */
+  mmsQuery: (input?: CommQueryInput) => Promise<CommQueryResult<CommMmsRow> | CaseDomainError>;
+  /**
+   * T13 ④a 彩信附件（mms:attachments）：rows 按 id 升序自然序（④a 起 SQL 钉死），
+   * total=rows.length。④a 终裁 D-5：mmsId 非正整数回 { error }（不再让 SQL 绑参异常
+   * 冒泡成 rejected promise），调用方按 `'error' in res` 判别。
+   */
+  mmsAttachments: (input: { mmsId: number }) => Promise<CommQueryResult<MmsAttachmentRow> | CaseDomainError>;
+  // ⑤ parity 收口（2026-09-19，T 裁决）：旧成员 getSettings（全表原始 KV 含密钥）与
+  // getRules / saveSettings / addRule / updateRule / deleteRule 随通道整链删除
+  // （回读唯一出口 settingsGet、写入 settingsSave、规则 CRUD rule* 成员；取证见 parity 回报单）。
+  /**
+   * T10 新通道（domain:action + envelope）：masked 设置快照。
+   * 非白名单键一律掩码（`••••`+后4位，格式同 callAudio 链路 maskKey）；
+   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 12 键，⑤a F-1 读写同集；定义与逐键来源见
+   * src/settingsService.ts）保留原值。失败时 ok=false + error，settings 为 {}。
+   */
+  settingsGet: () => Promise<{ ok: boolean; settings: Record<string, string>; error?: string }>;
+  /**
+   * ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
+   * （iOS udid 无 canonical 族，stores/iosImport.ts 经 IosBridge 活消费）→ 保留 @deprecated。
+   * @deprecated 旧通道（T12 守卫标注）：canonical 域新代码用 deviceSetDisplayName / deviceList 行内 label
+   */
+  setDeviceName: (serial: string, displayName: string) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：canonical 域别名读口 = deviceList 行内 label */
+  getAllDeviceNames: () => Promise<Record<string, string>>;
+  /** T15a：返回反订阅函数 */
+  onCallStateChanged: (callback: (data: { state: number; serial: string }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onSmsArrived: (callback: (data: { serial: string }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onMmsArrived: (callback: (data: { serial: string; data: any }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onDeviceError: (callback: (data: { serial: string; error: string }) => void) => () => void;
+  onCourtDocsArrived: (callback: (data: { serial: string; smsId: number; count: number }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onWindowShown: (callback: () => void) => () => void;
+  // ⑤ parity 收口（2026-09-19）：旧成员 startSync / cancelSync 随通道整链删除。
+  // 原 startSync JSDoc 钉死的时序/兜底口径（T5c-1/T5-sync-relax/T1：事件先于 promise
+  // resolve 发出、消费端不得用 promise 结果覆写已写入终态、事件缺失时用 summary
+  // 落终态、代开监控保持运行）**语义不变**，唯一出处迁至 deviceSyncStart 成员注释。
   /**
    * T1：同步事件载荷。serial = 事件发出瞬间的 active 裸 serial；canonicalId =
    * 物理设备键（legacy 实例为 null）。渲染层进度键统一为 canonicalId || serial
    *（deviceIdentity/syncProgress.ts 单一出处）。
    */
-  onSyncProgress: (callback: (data: { serial: string; canonicalId?: string | null; phase: string; current: number; total: number; pdfCount?: number }) => void) => void;
-  onSyncCompleted: (callback: (data: { serial: string; canonicalId?: string | null; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => void;
-  onSyncError: (callback: (data: { serial: string; canonicalId?: string | null; error: string }) => void) => void;
-  getCourtDocuments: (limit?: number) => Promise<any[]>;
+  /** T15a：返回反订阅函数 */
+  onSyncProgress: (callback: (data: { serial: string; canonicalId?: string | null; phase: string; current: number; total: number; pdfCount?: number }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onSyncCompleted: (callback: (data: { serial: string; canonicalId?: string | null; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => () => void;
+  /** T15a：返回反订阅函数 */
+  onSyncError: (callback: (data: { serial: string; canonicalId?: string | null; error: string }) => void) => () => void;
+  // ③b parity 摘除（2026-09-18）：getCourtDocuments / getCourtDocumentsCount 成员声明已删
+  // （main.js handler 与 preload 桥同卡摘除；读面唯一出口 documentsQuery/documentsCount）。
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtDocumentsBySms: (smsId: number) => Promise<any[]>;
+  /**
+   * @deprecated 旧通道（③a 补声明缺口）：薄转发 documents:query({ caseNumber, onlySubpoena: true })，
+   * T17③a 起返回装饰行（纯增量列）；新代码请用 documentsQuery。
+   */
+  getSubpoenaDocumentsByCaseNumber: (caseNumber: string, limit?: number) => Promise<DecoratedDocRow[]>;
+  /**
+   * ④a parity（2026-09-18）：main.js 同名死通道 'getCourtDocCountsBySms' 已删（G 裁决），
+   * 本成员**不再是旧通道名**而是 preload 旧名桥 → 通道 documents:smsCounts（在用的改名薄转发），
+   * 故摘 @deprecated 标注（T12-B 三方一致：标注集合==旧通道∩成员）。
+   * 现消费者 App.vue 短信角标（④b 经 stores/sms 换源；本桥去留归 parity 收口卡 James 裁决）。
+   */
   getCourtDocCountsBySms: (smsIds: number[]) => Promise<Record<number, number>>;
   // 打开目录选择对话框并返回所选路径（取消为 null）
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openCourtDownloadDir: () => Promise<string | null>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   testCourtDownload: (url: string) => Promise<{ success: boolean; count?: number; files?: Array<{name: string; size: number}>; hasSubpoena?: boolean; message?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   batchDownloadCourtPdfs: (text: string) => Promise<{ success: boolean; urlCount?: number; pdfCount?: number; caseNumber?: string | null; files?: Array<{name: string; size: number; path: string}>; hasSubpoena?: boolean; errors?: Array<{url: string; error: string}>; message?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   repairMissingCourtDocuments: () => Promise<{
     success: boolean;
     error?: string;
@@ -128,30 +194,48 @@ interface ElectronAPI {
     verifyResult?: { repaired: number; missing: number; downloadDir: string } | null;
   }>;
   onRepairProgress: (cb: (payload: { phase: string; total?: number; index?: number; id?: number; document_name?: string; downloaded?: number; failed?: number }) => void) => () => void;
+  /**
+   * @deprecated 旧通道（③b 补声明缺口，同 ③a getCourtDocumentsCount 先例）：文书库「校验文件位置」
+   * 现用通道；③a 契约无等价 domain:action，缺口已列 ③b 回报单（待 James 裁决后随通道一并退役）。
+   */
+  verifyCourtDocumentPaths: () => Promise<{
+    total: number;
+    downloadDir?: string;
+    repaired: Array<{ id: number; document_name: string; old_path: string | null; new_path: string }>;
+    missing: Array<{ id: number; document_name: string; file_path: string | null }>;
+  }>;
+  /**
+   * @deprecated 旧通道（③b 补声明缺口）：既有案件/未归案文书的案号候选（手动归案/编辑/上传抽屉下拉）；
+   * 新契约的「案号候选」通道待立（③b 回报单），届时本通道退役。
+   */
+  getAllCaseNumbers: (limit?: number) => Promise<string[]>;
 
   // Court hearings (开庭日历)
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   addCourtHearing: (data: CourtHearingInput) => Promise<number>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   updateCourtHearing: (id: number, data: CourtHearingInput) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   deleteCourtHearing: (id: number) => Promise<{ success: boolean }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtHearings: (limit?: number, offset?: number) => Promise<CourtHearing[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtHearingsCount: () => Promise<number>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getCourtHearingsByMonth: (year: number, month: number) => Promise<CourtHearing[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   getUpcomingHearings: (limit?: number) => Promise<CourtHearing[]>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openPdfPicker: () => Promise<string | null>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   extractHearingFromPdf: (pdfPath: string) => Promise<{ success: boolean; data?: CourtHearingInput; error?: string }>;
-  onSubpoenaDownloaded: (callback: (data: SubpoenaDownloadedData) => void) => void;
+  /** T15a：返回反订阅函数 */
+  onSubpoenaDownloaded: (callback: (data: SubpoenaDownloadedData) => void) => () => void;
 
   // Manual legal document upload (法律文书模块)
-  pickLegalDocFiles: () => Promise<string[] | null>;
-  uploadLegalDocuments: (items: Array<{ sourcePath: string; caseNumber?: string | null; displayName?: string }>) => Promise<LegalDocUploadResult>;
-  deleteLegalDocument: (id: number, removeFile?: boolean) => Promise<{ id: number; file_path: string | null; removed_file: boolean } | null>;
-  updateLegalDocument: (id: number, fields: { document_name?: string; case_number?: string | null; status?: string }) => Promise<{ success: boolean }>;
-  refreshLegalDocumentCaseNumber: (id: number) => Promise<{ id: number; case_number: string | null; changed: boolean } | null>;
-  getLegalDocumentGroups: (limit?: number) => Promise<Array<{ case_number: string; count: number; last_download: string }>>;
-  getLegalDocumentsByCaseNumber: (caseNumber: string, limit?: number) => Promise<any[]>;
-  searchLegalDocuments: (keyword: string, limit?: number) => Promise<any[]>;
-  getLegalDocumentDownloadDir: () => Promise<string>;
-  getLegalDocumentsCount: () => Promise<number>;
+  // ③b parity 摘除（2026-09-18）：legal 写族五成员（pickLegalDocFiles/uploadLegalDocuments/
+  // deleteLegalDocument/updateLegalDocument/refreshLegalDocumentCaseNumber）声明已删；
+  // 写面唯一出口是 documents* 成员（见下 documents 区段），返回形状逐字沿用。
   onLegalDocsUploaded: (callback: (data: { uploaded: LegalDocRecord[]; subpoenas: LegalDocRecord[] }) => void) => () => void;
 }
 
@@ -215,19 +299,12 @@ interface CaseRow {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
-}
-
-interface CaseParty {
-  name: string;
-  role?: 'plaintiff' | 'defendant' | 'third_party' | 'unknown' | string;
-}
-
-interface TimelineEvent {
-  kind: 'sms' | 'document' | 'hearing';
-  at: string;
-  title: string;
-  meta?: Record<string, unknown>;
-  refId: number;
+  // T18/M1 重建新列 + M2 close_method（旧形状库行不含 ⇒ 可选；与 src/db/types.ts 同步）
+  our_role?: string | null;
+  cause?: string | null;
+  subject_amount?: number | null;
+  current_stage?: string | null;
+  close_method?: string | null;
 }
 
 interface ArchiveRuleRow {
@@ -285,36 +362,118 @@ interface ArchiveChecklistItem {
   generated?: boolean;
 }
 
+// ===== M2 案件工作区（五切片①a 后端契约）：M2 形状单一出处＝src/db/caseDomain.ts / caseNumber.ts，经文件底部 declare global 纯转发别名暴露给渲染层；①a 曾在此手抄局部接口，①b 评审 P2 收口后删除（防双抄漂移）
+interface CaseDomainError {
+  error: string;
+}
+
 interface ElectronAPI {
   // 案件数据变化事件；返回反订阅函数
   onCasesChanged: (callback: (data?: unknown) => void) => () => void;
 
   // 本地文件/目录打开（仅本机 shell，不联网）
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openFilePath: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openFilePathInFolder: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+  /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   openFolderPath: (dirPath: string) => Promise<{ success: boolean; error?: string }>;
 
   // 案件
-  caseList: (opts?: { status?: string; limit?: number; offset?: number; keyword?: string }) => Promise<{ rows: CaseRow[]; total: number }>;
-  caseGetByNumber: (caseNumber: string) => Promise<CaseRow | null>;
+  // ③b：caseList 成员随旧 case:list 通道摘除（录音域换源 caseListV2 后 grep 归零）；
+  // CaseRow 声明保留（caseEnsureByNumber/caseUpdate 等仍回旧形状）。
   /** 取已有案件，不存在则按案号建（失败时返回 { error }） */
   caseEnsureByNumber: (caseNumber: string) => Promise<CaseRow | { error: string }>;
   caseUpdate: (id: number, patch: Partial<CaseRow>) => Promise<{ success: boolean }>;
-  caseClose: (id: number) => Promise<{ success: boolean }>;
+  /** M2 扩展：可选结案方式（判决/调解/撤诉/终本/执结），省略=不写 close_method */
+  caseClose: (id: number, method?: string | null) => Promise<{ success: boolean }>;
   caseReopen: (id: number) => Promise<{ success: boolean }>;
-  caseTimeline: (caseNumber: string) => Promise<TimelineEvent[]>;
   caseMigrateNow: () => Promise<{
     casesCreated: number;
     docsLinked: number;
     normalized: number;
     mergedCases: number;
   }>;
+
+  // ---- M2 案件工作区（五切片①a；实现在 src/db/caseDomain.ts）----
+  caseListV2: (opts?: { keyword?: string; status?: 'active' | 'closed' | ''; stage?: string; courtId?: number; limit?: number; offset?: number }) => Promise<{ rows: CaseListRowV2[]; total: number } | CaseDomainError>;
+  caseWorkspace: (input: { caseId: number }) => Promise<CaseWorkspaceDetail | CaseDomainError>;
+  caseCreate: (input: { title: string; cause?: string | null; ourRole?: string | null; subjectAmount?: number | null }) => Promise<{ caseId: number } | CaseDomainError>;
+  caseNumberAdd: (input: { caseId: number; rawNumber: string }) => Promise<{ numberId: number; canonical: string; courtId: number | null; courtPending: boolean } | { conflictCaseId: number; canonical: string } | CaseDomainError>;
+  caseNumberSetPrimary: (input: { caseId: number; numberId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  caseNumberReassign: (input: { numberId: number; toCaseId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  /** 四要素纯解析预览（①b 增补：零写无副作用；形状 = db/caseNumber.CaseNumberParts 单一出处） */
+  caseNumberParse: (raw: string) => Promise<DbCaseNumberParts>;
+  casePartyAdd: (input: { caseId: number; side: 'plaintiff' | 'defendant' | 'third_party'; partyId?: number; newParty?: { name: string; kind?: string | null; idKind?: string | null; idNumber?: string | null }; thirdPartyKind?: string | null; agentPartyIds?: number[] }) => Promise<{ membershipId: number; partyId: number; existed?: boolean } | { conflictPartyId: number; error: string } | CaseDomainError>;
+  casePartyExit: (input: { membershipId: number; exitStatus: 'withdrawn' | 'dismissed' }) => Promise<{ ok: true } | CaseDomainError>;
+  casePartyAgents: (input: { membershipId: number; agentPartyIds: number[]; scope: 'general' | 'special' }) => Promise<{ ok: true } | CaseDomainError>;
+  caseCourtSet: (input: { caseId: number; courtId: number; proceeding?: string | null }) => Promise<{ ok: true } | CaseDomainError>;
+  partySave: (input: { id?: number; name: string; kind?: string | null; idKind?: string | null; idNumber?: string | null; gender?: string | null; address?: string | null; note?: string | null; legalRepresentative?: string | null; orgName?: string | null }) => Promise<{ partyId: number } | { conflictPartyId: number } | CaseDomainError>;
+  partyList: (opts?: { keyword?: string; limit?: number }) => Promise<{ rows: PartyLibraryRow[]; total: number }>;
+  partyVerify: (input: { partyId: number; idKind: string; idNumber: string }) => Promise<{ ok: true } | { ok: false; conflictPartyId: number } | CaseDomainError>;
+  partyMerge: (input: { fromId: number; toId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  partyContactAdd: (input: { partyId: number; rawNumber: string; label?: string | null }) => Promise<{ contactId: number; existed?: boolean } | CaseDomainError>;
+  /** ④a 终裁 D-2.3：changed = UPDATE 实际失效行数（0 = 无生效绑可撤，不再静默吞） */
+  partyContactRevoke: (input: { partyId: number; contactId: number }) => Promise<{ ok: true; changed: number } | CaseDomainError>;
+  courtList: (opts?: { keyword?: string }) => Promise<{ rows: CourtRow[]; total: number }>;
+  courtSave: (input: { id?: number; name: string; level?: string | null; standardCode?: string | null; region?: string | null; phone?: string | null; address?: string | null; note?: string | null }) => Promise<{ courtId: number } | { conflictName: number } | { conflictCode: number } | CaseDomainError>;
+  courtAliasAdd: (input: { courtId: number; alias: string }) => Promise<{ ok: true } | CaseDomainError>;
+  caseTimelineV2: (input: { caseId: number; objectType?: 'document' | 'hearing' | 'sms'; caseNumberId?: number }) => Promise<TimelineEventV2[] | CaseDomainError>;
+  caseComms: (input: { caseId: number; limit?: number }) => Promise<CaseCommsResult | CaseDomainError>;
+  caseHearings: (input: { caseId: number }) => Promise<Record<string, unknown>[] | CaseDomainError>;
+  /**
+   * ④a 号码身份批量反查（case:numberIdentity，任务书 §4.1-5 + ④a 终裁 D-2/D-3/D-4）：
+   * trim→去重→上限 500（超限回 { error:'号码数量超过上限' }）；归一失败号码丢弃；
+   * rows **只含「有生效绑定 ∪ 服务号」**——不在 rows 中 = 未绑定/未解析（前端徽标口径）；
+   * number=归一后号码，rawNumbers=收敛到它的全部输入原始串（store 按其建 map，
+   * 禁 import ../db/* 归一）；bindings 经终态重定向（合并留行绑号在终态名下），
+   * 解绑键 = binding.boundPartyId + binding.contactId（勿用终态 partyId 对准行）。
+   */
+  caseNumberIdentity: (input: { numbers: string[] }) => Promise<{ rows: NumberIdentityRow[] } | CaseDomainError>;
+
+  // ---- M4 工作台待办中心（五切片②a；实现在 src/db/caseDomain.ts，纯逻辑 src/db/todoRules.ts）----
+  /** windowDays：缺省=7；0/null=不限（②b「全部」档） */
+  todoList: (opts?: { windowDays?: number | null }) => Promise<WorkbenchTodoListResult | CaseDomainError>;
+  todoManualAdd: (input: { title: string; caseId?: number | null; dueAt?: string | null; note?: string | null }) => Promise<{ todoKey: string } | CaseDomainError>;
+  todoManualUpdate: (input: { todoKey: string; patch: { title?: string; caseId?: number | null; dueAt?: string | null; note?: string | null } }) => Promise<{ ok: true } | CaseDomainError>;
+  todoManualDelete: (input: { todoKey: string }) => Promise<{ ok: true } | CaseDomainError>;
+  /** done 仅手动行（②b「完成」）；派生行 dismissed/deferred/open（open=清覆盖） */
+  todoSetStatus: (input: { todoKey: string; status: 'dismissed' | 'deferred' | 'open' | 'done'; days?: number }) => Promise<{ ok: true } | CaseDomainError>;
+  linkAccept: (input: { suggestionId: number; overrides?: { caseId?: number | null; courtId?: number | null } }) => Promise<{ ok: true; effectCaseId: number | null } | CaseDomainError>;
+  linkDismiss: (input: { suggestionId: number }) => Promise<{ ok: true } | CaseDomainError>;
+  /** 按 subject 过滤的建议子集；返回形状与 todo:list 的 suggestions 字段完全同形 */
+  documentsSuggestions: (input?: { subjectKind?: 'court_document' | 'case_number'; subjectId?: number | null; windowDays?: number | null }) => Promise<SuggestionRow[] | CaseDomainError>;
+
+  // ---- T17③a 文书库后端契约（实现＝src/db/documentService.queryDocuments/countDocuments；
+  // 行读唯一通道 documents:query，形状单一出处 documentService，经本文件底部 declare global 别名转发）----
+  /** court_documents 行读唯一通道（未识别口径＝case_id IS NULL；排序 download_time DESC, id DESC） */
+  documentsQuery: (opts?: DocumentQueryOptions) => Promise<DocumentQueryResult | CaseDomainError>;
+  /** 总数唯一出口（unlinked/sourceType 可组合；缺省=全表计数） */
+  documentsCount: (opts?: DocumentCountOptions) => Promise<number>;
+  /** 按短信 id 批量聚合文书数（旧 getCourtDocCountsBySms 改名薄转发；④ 通信组接手） */
+  documentsSmsCounts: (smsIds: number[]) => Promise<Record<number, number>>;
+  /** 上传文书入库（旧 uploadLegalDocuments 的新名；渲染层新代码只准用本桥） */
+  documentsUpload: (items: Array<{ sourcePath: string; caseNumber?: string | null; displayName?: string }>) => Promise<LegalDocUploadResult>;
+  /** 删除文书（旧 deleteLegalDocument 的新名） */
+  documentsDelete: (id: number, removeFile?: boolean) => Promise<{ id: number; file_path: string | null; removed_file: boolean } | null>;
+  /** 编辑文书记录（旧 updateLegalDocument 的新名） */
+  documentsUpdate: (id: number, fields: { document_name?: string; case_number?: string | null; status?: string }) => Promise<{ success: boolean }>;
+  /** 重侦案号（旧 refreshLegalDocumentCaseNumber 的新名） */
+  documentsRefreshCaseNumber: (id: number) => Promise<{ id: number; case_number: string | null; changed: boolean } | null>;
+  /** AI OCR 识别案号并归案（旧 autoArchiveCourtDocument 的新名） */
+  documentsAutoArchive: (docId: number, pdfPath: string) => Promise<{ success: boolean; caseNumber?: string; message?: string }>;
+  /** 手动归案（旧 updateCourtDocumentCaseNumber 的新名） */
+  documentsAssign: (docId: number, caseNumber: string) => Promise<{ success: boolean }>;
+  /** 文件选择对话框（旧 pickLegalDocFiles 的新名） */
+  documentsPickFiles: () => Promise<string[] | null>;
+
   // 文书分类与学习规则
   docClassifyAll: () => Promise<{ hashed: number; classified: number }>;
   docReclassify: (docId: number, itemCode: string) => Promise<{ success: boolean }>;
   docGroupsByCase: (caseNumber: string) => Promise<CourtDocGroup[]>;
   docRulesList: () => Promise<ArchiveRuleRow[]>;
-  docRulesDelete: (id: number) => Promise<{ success: boolean }>;
+  /** 删学习规则并回退重算非人工行（③a 订正 T11 P2 不实声明：实为 {deleted, recomputedDocs}） */
+  docRulesDelete: (id: number) => Promise<{ deleted: boolean; recomputedDocs: number }>;
   // 一键卷宗
   archiveBuild: (opts: { caseNumber: string; template?: 'practical'; outRoot?: string }) => Promise<ArchiveBuildResult>;
   archiveChecklist: (template?: 'practical') => Promise<ArchiveChecklistItem[]>;
@@ -343,7 +502,7 @@ interface ElectronAPI {
   callAudioMirrorStop: () => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState }>;
   onCallRecordingEvent: (callback: (ev: CallRecordingEvent) => void) => () => void;
 
-  // ===== T4 设备身份归一（物理设备折叠视图；旧 getDevices 保留共存，D4）=====
+  // ===== T4 设备身份归一（物理设备折叠视图；⑤ parity 后旧 getDevices 已删，本块为设备读唯一出口）=====
   /** 物理设备 + pending transport 合成视图；读库失败回 ok:false，不抛 */
   deviceList: () => Promise<{
     ok: boolean;
@@ -367,6 +526,70 @@ interface ElectronAPI {
   deviceAdbStatus: () => Promise<{ ok: boolean; diagnostic: DiAdbDiagnostic | null }>;
   /** T2-adb-rescan：手动「重启 ADB 服务」（kill-server → start-server → 立即 tick） */
   deviceAdbRescan: () => Promise<DiAdbRescanOutcome>;
+
+  // ===== ⑤a 设备/设置组后端契约（任务书 §4.1；O/P/J/K/F 裁决）=====
+  // 入参一律对象形态；envelope 统一 {ok}/{error}。成功判定/白名单校验全在主进程。
+
+  // —— 设备域（O 裁决：无线连接/配对成功判定移主进程，渲染层零字符串嗅探）——
+  /** 无线连接 adb connect（address='ip:port'）；ok=false 时 error=adb 输出 */
+  deviceConnect: (input: { address: string }) => Promise<{ ok: boolean; error?: string }>;
+  /** 无线配对 adb pair（port=配对端口！「配对并连接」= 本通道成功后再 deviceConnect(连接端口)） */
+  devicePair: (input: { ip: string; port: string | number; code: string }) => Promise<{ ok: boolean; error?: string }>;
+  deviceDisconnect: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+  /** adb 取本机号码；取不到时主进程回退返回 serial 本身（现状语义） */
+  devicePhoneNumber: (input: { serial: string }) => Promise<{ phone?: string; ok?: false; error?: string }>;
+  /** target = canonicalId（对齐 devices store 现有入参） */
+  deviceMonitorStart: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+  deviceMonitorStop: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+  /** 监控中的 serial 列表（legacy serial + canonical 实例当前 active serial；保活态不入列） */
+  deviceMonitored: () => Promise<{ rows: string[] }>;
+  /** 物理设备监控态 [{canonicalId, available}]；available=false=无通道保活中 */
+  deviceMonitoredPhysical: () => Promise<{ rows: Array<{ canonicalId: string; available: boolean }> }>;
+  /**
+   * 启动（并等待）一轮历史同步。target = canonicalId（物理设备）| legacy 裸 serial；
+   * 主进程 resolveSyncMonitor 双支持。promise 在同步**完成后**才 resolve；实时进度/终态
+   * 仍走 onSyncProgress / onSyncCompleted / onSyncError 事件（sync 三事件频道名与 payload
+   * 不变=不变量 7），且这些事件在 promise resolve **之前**就已发出。消费端
+   *（stores/devices.ts syncHistory）因此不得用 promise 结果覆写 syncProgress 里事件已写入的
+   * completed/error 终态，只能对无记录/进行中的 target 条件初始化；事件缺失时（多窗口迟
+   * 注册）用 summary 直接落终态（T1，交接文档:184 边角）。目标无监控实例但设备在线 ⇒
+   * 自动代开监控并等通道（~10s 预算，代开的监控保持运行）；完全离线维持拒绝语义。
+   * ⑤ parity：本注释 = 上述口径唯一出处（原旧 startSync 成员 JSDoc 随通道删除迁入，语义不变）。
+   */
+  deviceSyncStart: (input: { target: string }) => Promise<{
+    ok: boolean;
+    error?: string;
+    message?: string;
+    summary?: {
+      calls?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+      sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean };
+      mms?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+      cancelled?: boolean;
+      error?: string;
+    };
+  }>;
+  deviceSyncCancel: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+
+  // —— 设置域（P 裁决：键白名单 12 键 + 值必须 string，整批拒绝不部分写）——
+  /** 返回键 = 实际写入键序；非白名单键/非 string 值 ⇒ {ok:false,error}（零写入） */
+  settingsSave: (input: { kv: Record<string, string> }) => Promise<
+    { ok: true; saved: string[] } | { ok: false; error: string }
+  >;
+
+  // —— 转发规则域（F/Q 裁决：wecom_users 数组⇄JSON 唯一出处 ruleService；schema 零变更）——
+  /** rows.wecom_users 已解析 string[]|null（损坏→null）；device_serial null=全部设备（显示逻辑在渲染层） */
+  ruleList: () => Promise<{ rows: ForwardRuleView[]; total: number }>;
+  ruleAdd: (rule: ForwardRuleInput) => Promise<{ ok: true; id: number } | { ok: false; error: string }>;
+  ruleUpdate: (input: ForwardRuleInput & { id: number }) => Promise<
+    { ok: true; changed: boolean } | { ok: false; changed?: false; error: string }
+  >;
+  ruleDelete: (input: { id: number }) => Promise<
+    { ok: true; changed: boolean } | { ok: false; changed?: false; error: string }
+  >;
+
+  // —— 开庭提醒 / 立即推送（J/K 裁决）——
+  /** 「立即同步全部开庭到企微」：pushed=成功条数；未配置智能表格 webhook 时 ok=false */
+  hearingPushNow: () => Promise<{ ok: boolean; pushed: number; error?: string; total?: number; failed?: number }>;
 }
 
 
@@ -468,6 +691,40 @@ declare global {
   interface Window {
     electronAPI: ElectronAPI;
   }
+
+  // ---- M2 渲染层全局形状别名（唯一出处 caseDomain/caseNumber，纯转发不复制字段）----
+  type CaseListRowV2 = _CaseListRowV2;
+  type CaseNumberBrief = _CaseNumberBrief;
+  type PartyMembershipRow = _PartyMembershipRow;
+  type CaseWorkspaceDetail = _CaseWorkspaceDetail;
+  type CaseCommsResult = _CaseCommsResult;
+  type TimelineEventV2 = _TimelineEventV2;
+  type CourtRow = _CourtRow;
+  type PartyLibraryRow = _PartyLibraryRow;
+  type CaseNumberParts = DbCaseNumberParts;
+  // ---- M4 渲染层全局形状别名（唯一出处 caseDomain，纯转发）----
+  type TodoRow = _TodoRow;
+  type SuggestionRow = _SuggestionRow;
+  type WorkbenchTodoListResult = _WorkbenchTodoListResult;
+  // ---- T17③a 文书库渲染层全局形状别名（唯一出处 documentService，纯转发）----
+  type DecoratedDocRow = _DecoratedDocRow;
+  type DocumentCountOptions = _DocumentCountOptions;
+  type DocumentQueryOptions = _DocumentQueryOptions;
+  type DocumentQueryResult = _DocumentQueryResult;
+  // ---- ④a 通信组渲染层全局形状别名（唯一出处 src/db/types.ts，纯转发）----
+  type CommCallRow = _CommCallRow;
+  type CommSmsRow = _CommSmsRow;
+  type CommMmsRow = _CommMmsRow;
+  type MmsAttachmentRow = _MmsAttachmentRow;
+  type CommQueryInput = _CommQueryInput;
+  type CommQueryResult<T> = _CommQueryResult<T>;
+  // ④a 终裁 D-3：store 按 row.rawNumbers 建 原始串→行 map，禁 import ../db/* 归一
+  //（归一唯一出处 src/db/partyContact.ts，渲染层零归一逻辑）。
+  type NumberIdentityRow = _NumberIdentityRow;
+  type NumberIdentityBinding = _NumberIdentityBinding;
+  // ---- ⑤a 转发规则渲染层全局形状别名（唯一出处 src/ruleService.ts，纯转发）----
+  type ForwardRuleView = _ForwardRuleView;
+  type ForwardRuleInput = _ForwardRuleInput;
 }
 
 export {};

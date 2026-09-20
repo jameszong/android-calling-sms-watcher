@@ -5,74 +5,36 @@
  * 时间线按发生时间正序聚合三源。所有函数默认操作 userData 下的生产库，
  * 测试可传入 dbPath 指向临时库。
  */
-import path from 'node:path';
 import { openDb, type DB } from './connection';
-import { sanitizePathSegment } from '../pathUtil';
+import { inferLegacyTypeAndStage, normalizeCaseNumber } from './caseNumber';
+// T17③a §4.4：下载目录口径唯一纯函数（settingsService）；main.js 接线时注入 getSetting
+// 读值段（与 resolveCourtDownloadDir 同一实现），未接线时本模块函数会抛——
+// getDownloadDir 的 catch 维持测试库旧回退语义（''）。
+import { resolveCourtDirValue } from '../settingsService';
+// M2（五切片①a）：建档唯一入口迁至 caseDomain。两个模块互为静态 import
+// （caseDomain 复用本模块的 toEpochMs/fromEpochMsCst/getDownloadDir）——
+// 两侧顶层都只有函数声明、不求值对方导出，ESM 提升保证环安全；
+// 任务书 §3.8「时区函数不得抄第二份」与本卡「唯一建档入口」共同决定的形态。
+import { ensureCaseFromCaseNumber, ensureCaseFromCaseNumberOnDb } from './caseDomain';
 import type {
   CaseRow,
-  CaseStage,
   CaseStatus,
-  CaseType,
   CaseListOptions,
   TimelineEvent,
 } from './types';
 
-/**
- * 从案号汉字推断案件类型与审理阶段。
- * - 类型优先级：破产 > 刑事 > 行政 > 执行 > 民事（"行"须在"民"前判定）；
- * - "执保"是民事财产保全，不归执行；"执"（执/执恢/执异等）才是执行；
- * - 阶段：执保=preservation，执=enforcement，终=二审，再=再审，初=一审。
- */
-export function inferCaseTypeAndStage(caseNumber: string): {
-  case_type: CaseType;
-  stage: CaseStage;
-} {
-  const n = (caseNumber || '').replace(/\s/g, '');
-  if (!n) return { case_type: 'unknown', stage: 'unknown' };
-
-  const isPreservation = n.includes('执保');
-  const isEnforcementChar = !isPreservation && n.includes('执');
-
-  let caseType: CaseType;
-  if (n.includes('破')) caseType = 'bankruptcy';
-  else if (n.includes('刑')) caseType = 'criminal';
-  else if (n.includes('行')) caseType = 'administrative';
-  else if (isEnforcementChar) caseType = 'enforcement';
-  // "执保"是民事案件的财产保全（案号常写作"粤0605执保88号"，不含"民"字）
-  else if (n.includes('民') || isPreservation) caseType = 'civil';
-  else caseType = 'unknown';
-
-  let stage: CaseStage;
-  if (isPreservation) stage = 'preservation';
-  else if (isEnforcementChar) stage = 'enforcement';
-  else if (n.includes('终')) stage = 'second_trial';
-  else if (n.includes('再')) stage = 'retrial';
-  else if (n.includes('初')) stage = 'first_trial';
-  else stage = caseType === 'unknown' ? 'unknown' : 'other';
-
-  return { case_type: caseType, stage };
-}
+// T18/M1 收编（任务书 §4）：案号纯函数的实现唯一出处迁至 src/db/caseNumber.ts。
+// 下面两个同名导出保持**行为逐字节不变**的转发/再导出，既有消费方
+// （database.js / legalDocUpload.js / main.js / 测试）import 路径不动。
+export { normalizeCaseNumber };
 
 /**
- * 案号规范化（全仓唯一入口）。
- *
- * 不规范化会导致同一真实案件分裂为多条 cases（全/半角括号、内部空格差异），
- * 并使 `WHERE case_number = ?` 精确匹配的文书/开庭静默漏出案件与卷宗。
- *
- * 规则：去首尾空白 → 内部空白全删 → 半角 () 转全角（） → 若能从串中抽取
- * 标准案号子串则用抽取结果（AI/用户粘贴的长串也能归一）。
+ * 从案号汉字推断案件类型与审理阶段（旧 cases 表口径）。
+ * 一行转发：实现见 caseNumber.inferLegacyTypeAndStage（口径注释在那里）。
  */
-export function normalizeCaseNumber(raw: string | null | undefined): string {
-  if (!raw) return '';
-  let s = String(raw).trim().replace(/\s+/g, '').replace(/\(/g, '（').replace(/\)/g, '）');
-  const m = CASE_NUMBER_EXTRACT.exec(s);
-  if (m) s = m[0];
-  return s;
+export function inferCaseTypeAndStage(caseNumber: string) {
+  return inferLegacyTypeAndStage(caseNumber);
 }
-
-/** 标准案号子串（与 courtPdfDownloader.js 的 CASE_NUMBER_REGEX 保持同一口径） */
-const CASE_NUMBER_EXTRACT =
-  /（\d{4}）[京津沪渝蒙晋冀辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川黔云滇藏陕甘宁青新]\d{4}[民行刑执][初终申再撤赔恢保异]{0,2}\d+号/;
 
 /** 东八区偏移（毫秒） */
 const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -115,92 +77,51 @@ export function fromEpochMsCst(ms: number | null): string {
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
 }
 
-/** 从 settings 取下载目录（惰性，缺失 electron 时安全回退） */
-function getDownloadDir(db: DB): string {
+/**
+ * 从 settings 取下载目录（T17③a §4.4：口径对齐 settingsService.resolveCourtDirValue，
+ * 「设置值空 = 回退默认目录」不再有两套语义——旧版缺失返回 ''，与
+ * resolveCourtDownloadDir() 的默认目录口径分歧，属同一事实两出处，就此消除）。
+ * M2 起导出给 caseDomain 复用（不得抄第二份）。
+ * 安全回退保持：测试库 settings 表缺失、或 settingsService 未接线
+ * （defaultCourtDownloadDir 依赖 DI 的 userDataDir）时返回 ''（旧行为，单测零扰动）。
+ */
+export function getDownloadDir(db: DB): string {
+  let value: string | undefined;
   try {
     const row = db
       .prepare("SELECT value FROM settings WHERE key = 'court_download_dir'")
       .get() as { value?: string } | undefined;
-    if (row?.value) return row.value;
+    value = row?.value;
   } catch {
     // settings 表在测试库可能不存在
   }
-  return '';
+  if (value) return value;
+  try {
+    return resolveCourtDirValue('');
+  } catch {
+    // settingsService 未接线（vitest 纯 Node 环境）：维持旧回退语义
+    return '';
+  }
 }
 
 /**
- * 按案号 upsert 案件（不存在则建，含类型/阶段推断与默认文件夹）。
- * extras 仅在新建时作为初始覆盖；案号本身以入参为准。
+ * 按案号 upsert 案件 —— M2（五切片①a）起为**薄转发**：
+ * 全仓唯一建档入口是 caseDomain.ensureCaseFromCaseNumber（域表就位时追加
+ * case_number 域行与法院移转；未就位的旧形状库走逐字节等价的 legacy 降级路径）。
+ * 签名、extras 语义与抛错行为不变，既有消费方（database.js / documentService /
+ * 测试 / main.js）import 路径不动。
  */
 export function upsertCaseFromCaseNumber(
   caseNumber: string,
   extras: Partial<CaseRow> = {},
   dbPath?: string,
 ): CaseRow {
-  const db = openDb(dbPath);
-  try {
-    return upsertCaseOnDb(db, caseNumber, extras);
-  } finally {
-    db.close();
-  }
+  return ensureCaseFromCaseNumber(caseNumber, extras, dbPath);
 }
 
-/**
- * 已持有连接时的内部版本：迁移循环复用一个连接，
- * 避免每个案号开/关一次连接（N+1）。
- */
+/** 已持有连接时的内部版本（迁移循环复用连接，避免 N+1 开关） */
 export function upsertCaseOnDb(db: DB, caseNumber: string, extras: Partial<CaseRow> = {}): CaseRow {
-  const num = normalizeCaseNumber(caseNumber);
-  if (!num) throw new Error('caseNumber 不能为空');
-
-  const existing = db
-      .prepare('SELECT * FROM cases WHERE case_number = ?')
-      .get(num) as CaseRow | undefined;
-
-    if (existing) {
-      // 已存在：仅在类型仍为 unknown 时用最新推断补全，不覆盖人工值
-      if (existing.case_type === 'unknown' || existing.stage === 'unknown') {
-        const inf = inferCaseTypeAndStage(num);
-        db.prepare(
-          `UPDATE cases
-             SET case_type = CASE WHEN case_type = 'unknown' THEN ? ELSE case_type END,
-                 stage = CASE WHEN stage = 'unknown' THEN ? ELSE stage END,
-                 updated_at = datetime('now')
-           WHERE id = ?`,
-        ).run(inf.case_type, inf.stage, existing.id);
-        return db.prepare('SELECT * FROM cases WHERE id = ?').get(existing.id) as CaseRow;
-      }
-      return existing;
-    }
-
-    const inf = inferCaseTypeAndStage(num);
-    const folder = getDownloadDir(db);
-    const row: Omit<CaseRow, 'id'> = {
-      case_number: num,
-      court_name: extras.court_name ?? null,
-      case_type: extras.case_type && extras.case_type !== 'unknown' ? extras.case_type : inf.case_type,
-      stage: extras.stage && extras.stage !== 'unknown' ? extras.stage : inf.stage,
-      title: extras.title ?? null,
-      parties_json: extras.parties_json ?? '[]',
-      status: extras.status ?? 'active',
-      folder_path: extras.folder_path ?? (folder ? path.join(folder, sanitizePathSegment(num)) : null),
-      next_hearing_at: extras.next_hearing_at ?? null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-      closed_at: extras.closed_at ?? null,
-    };
-
-    const info = db
-      .prepare(
-        `INSERT INTO cases
-          (case_number, court_name, case_type, stage, title, parties_json, status,
-           folder_path, next_hearing_at, created_at, updated_at, closed_at)
-         VALUES
-          (@case_number, @court_name, @case_type, @stage, @title, @parties_json, @status,
-           @folder_path, @next_hearing_at, @created_at, @updated_at, @closed_at)`,
-      )
-      .run(row as Record<string, unknown>);
-    return db.prepare('SELECT * FROM cases WHERE id = ?').get(info.lastInsertRowid) as CaseRow;
+  return ensureCaseFromCaseNumberOnDb(db, caseNumber, extras);
 }
 
 export function getCaseByNumber(caseNumber: string, dbPath?: string): CaseRow | null {
@@ -253,15 +174,24 @@ export function listCases(
 }
 
 const UPDATABLE_FIELDS = [
-  'court_name',
-  'case_type',
-  'stage',
   'title',
-  'parties_json',
   'status',
   'folder_path',
   'next_hearing_at',
+  // M2（五切片①a）：案件域新列开放给人工编辑
+  'our_role',
+  'cause',
+  'subject_amount',
+  'current_stage',
+  'close_method',
 ] as const;
+// ①b 白名单收回（卡 §6.2）：court_name/case_type/stage/parties_json 四列退出人工写面——
+// court_name 自 §3.1 起是双写缓存列（唯一同步口 caseDomain.syncLegacyCachesOnDb）；
+// case_type/stage 为旧推断列（阶段以 current_stage 派生为准，§3.2）；
+// 当事人由 party 表维护（CaseDetailDrawer 已删，前端无写入方）。
+// 事实依据：建档入口 caseDomain.ensureCaseFromCaseNumberOnDb 对四列走直接 SQL
+// （insertCaseRowOnDb/syncLegacyCachesOnDb）不经 updateCase；updateCase 唯一调用方
+// = main.js case:update handler，人工写面以 V2 store.updateFields 五列白名单为准。
 
 export function updateCase(id: number, patch: Partial<CaseRow>, dbPath?: string): void {
   const keys = (Object.keys(patch) as (keyof CaseRow)[]).filter(
@@ -281,13 +211,25 @@ export function updateCase(id: number, patch: Partial<CaseRow>, dbPath?: string)
   }
 }
 
-export function closeCase(id: number, dbPath?: string): void {
+/**
+ * 结案。M2 起带结案方式（判决/调解/撤诉/终本/执结，case:close 的 method 参数）；
+ * 省略/空串 = 不写列（旧调用 closeCase(id) 行为不变）。
+ * reopen **保留** close_method（历史结案方式不抹除，重开仅回 status，见回报口径）。
+ */
+export function closeCase(id: number, method?: string | null, dbPath?: string): void {
   const status: CaseStatus = 'closed';
   const db = openDb(dbPath);
   try {
-    db.prepare(
-      `UPDATE cases SET status = ?, closed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`,
-    ).run(status, id);
+    const m = String(method ?? '').trim();
+    if (m) {
+      db.prepare(
+        `UPDATE cases SET status = ?, closed_at = datetime('now'), close_method = ?, updated_at = datetime('now') WHERE id = ?`,
+      ).run(status, m, id);
+    } else {
+      db.prepare(
+        `UPDATE cases SET status = ?, closed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`,
+      ).run(status, id);
+    }
   } finally {
     db.close();
   }
@@ -521,7 +463,10 @@ export function migrateDocumentsToCases(dbPath?: string): {
       .all() as CaseRow[];
     const byCanonical = new Map<string, CaseRow[]>();
     for (const c of casesAll) {
-      const key = normalizeCaseNumber(c.case_number) || c.case_number;
+      // ①b 交接①收编时暴露的运行时口径：case_number NULL（诉前案件 / 末号迁走 §3.1）
+      // 不参与分裂合并——空键会把多个无主案号案件误并成一件（T14 每次启动都跑本函数）。
+      const key = normalizeCaseNumber(c.case_number);
+      if (!key) continue;
       const arr = byCanonical.get(key) ?? [];
       arr.push(c);
       byCanonical.set(key, arr);

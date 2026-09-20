@@ -15,7 +15,10 @@ vi.mock('electron', () => ({
   },
 }));
 
-const { initDb, getSmsCount, getCallsCount, getMmsCount, getSms, getIosDevice } = await import('../../src/database.js');
+// ④ parity 收口（2026-09-19）：getCallsCount / getMmsCount 随旧通道整链删除；落库计数口径
+// 换源为 T13 新读通道 queryCalls/queryMms 信封的 total（COUNT(*) 全量，计数语义等价，James 终裁 D-2）。
+// getSms / getSmsCount 为 ④a 拆层裁决留存的「仅测试消费」函数（边界：不动）。
+const { initDb, getSmsCount, getSms, getIosDevice, queryCalls, queryMms } = await import('../../src/database.js');
 const {
   IosImporter, scanBackupDevices, verifyBackup, encryptPassword, decryptPassword,
 } = await import('../../src/iosImporter.js');
@@ -94,9 +97,10 @@ describe('import run', () => {
     expect(report.mms.attachments).toBe(1);
     expect(progress).toEqual(expect.arrayContaining(['sms', 'mms', 'calls']));
 
-    expect(getCallsCount()).toBe(3);
+    // ④ parity 口径换源：旧 getCallsCount/getMmsCount → queryCalls/queryMms 信封 total（等价计数）
+    expect(queryCalls({ limit: 1 }).total).toBe(3);
     expect(getSmsCount()).toBe(3);
-    expect(getMmsCount()).toBe(1);
+    expect(queryMms({ limit: 1 }).total).toBe(1);
 
     const smsRows = getSms(100);
     expect(new Set(smsRows.map((r) => r.number)))
@@ -135,9 +139,10 @@ describe('import run', () => {
     expect(report.calls).toEqual({ inserted: 0, skipped: 3 });
     expect(report.sms).toEqual({ inserted: 0, skipped: 3 });
     expect(report.mms).toMatchObject({ inserted: 0, skipped: 1, attachments: 0 });
+    // ④ parity 口径换源（同上）：重导去重后落库计数仍 3/1/3
+    expect(queryCalls({ limit: 1 }).total).toBe(3);
     expect(getSmsCount()).toBe(3);
-    expect(getCallsCount()).toBe(3);
-    expect(getMmsCount()).toBe(1);
+    expect(queryMms({ limit: 1 }).total).toBe(1);
   }, 20000);
 
   it('reports a clear error for a wrong password', async () => {

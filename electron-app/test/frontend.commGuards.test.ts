@@ -1,0 +1,175 @@
+/**
+ * ④b 通信组前端源守卫（readSrc 模式，同 db/domainGrepGuard.test.ts 口径：先剥注释再匹配，
+ * 避免把「搬家说明注释」误判成残留）。钉死四条红线：
+ *  1. 三屏 + NumberBindDialog 零直调 electronAPI（组件不得绕过 store 取业务数据）；
+ *  2. App.vue 通信段删净：无通信 state/装载器/对话框残留、无 `.sms-*`/`.attachment-*` CSS、
+ *     无 filePathToUrl/directionTagType/formatSmsTime 复活、不再直调任何通信读面通道；
+ *  3. NumberBindDialog 被三屏逐一显式 import，且全仓消费者恰为这三屏；
+ *  4. file:// 拼接唯一出处在 rendererUtil/fileUrl（第二实现即返工）。
+ */
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+
+// 注意：本文件在 test/ 根（domainGrepGuard 在 test/db/，其 '../..' 口径不适用）
+const SRC_ROOT = path.resolve(__dirname, '../src');
+
+function readSrc(rel: string): string {
+  return fs.readFileSync(path.join(SRC_ROOT, rel), 'utf8');
+}
+
+/** 剥块注释与行注释（行注释前置字符非 : 与引号，躲开 https:// 串内斜杠） */
+function stripComments(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:'"])\/\/[^\n]*/g, '$1');
+}
+
+const COMM_PAGES = [
+  path.join('components', 'CallsPage.vue'),
+  path.join('components', 'SmsPage.vue'),
+  path.join('components', 'MmsPage.vue'),
+  path.join('components', 'NumberBindDialog.vue'),
+];
+
+/** App.vue 删净断言用的残留指纹（代码形态，非散文——匹配前已剥注释） */
+const APP_RESIDUE = [
+  // 通信域 state / 分页
+  /\bcalls\s*=\s*ref\s*\(/,
+  /\bsmsGroups\b/,
+  /\bsmsGroupsTotal\b/,
+  /\bcurrentSmsGroup\b/,
+  /\bmmsList\b/,
+  /\bcallsPage\b/,
+  /\bmmsPage\b/,
+  /\bcourtDocCounts\b/,
+  /\bshowCourtDocsDialog\b/,
+  /\bshowAttachmentDialog\b/,
+  /\bcurrentMmsAttachments\b/,
+  // 通信域装载器 / 会话操作 / 展示函数
+  /\bloadCalls\b/,
+  /\bloadSmsGroups\b/,
+  /\bloadSmsMessages\b/,
+  /\bloadMms\b/,
+  /\bselectSmsGroup\b/,
+  /\btogglePinSms\b/,
+  /\bdoSmsSearch\b/,
+  /\bshowCourtDocsForSms\b/,
+  /\bshowMmsAttachments\b/,
+  /\bfilePathToUrl\b/,
+  /\bdirectionTagType\b/,
+  /\bformatSmsTime\b/,
+  // 旧事件监听（已迁 store attach）
+  /listenIpc\(\s*['"]onCallStateChanged['"]/,
+  /listenIpc\(\s*['"]onSmsArrived['"]/,
+  /listenIpc\(\s*['"]onMmsArrived['"]/,
+];
+
+/** 通信读面通道：App.vue 不得再直调（唯一渲染层触点=各自 store） */
+const COMM_CHANNELS_IN_APP = [
+  'getCalls(',
+  'getCallsCount(',
+  'getSmsGroups(',
+  'getSmsGroupsCount(',
+  'getSmsByNumber(',
+  'searchSms(',
+  'pinSmsNumber(',
+  'unpinSmsNumber(',
+  'getMms(',
+  'getMmsCount(',
+  'getMmsAttachments(',
+  'getCourtDocCountsBySms(',
+  'getCourtDocumentsBySms(',
+];
+
+describe('④b 通信组前端源守卫', () => {
+  it('三屏 + NumberBindDialog 零直调 electronAPI', () => {
+    const offenders: string[] = [];
+    for (const rel of COMM_PAGES) {
+      const code = stripComments(readSrc(rel));
+      if (/electronAPI/.test(code)) offenders.push(rel);
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it('App.vue 不含通信段 state/装载器/事件监听残留', () => {
+    const code = stripComments(readSrc(path.join('App.vue')));
+    const hits = APP_RESIDUE.filter((re) => re.test(code)).map(String);
+    expect(hits).toEqual([]);
+  });
+
+  it('App.vue 不再直调任何通信读面通道', () => {
+    const code = stripComments(readSrc(path.join('App.vue')));
+    const hits = COMM_CHANNELS_IN_APP.filter((c) => code.includes(c));
+    expect(hits).toEqual([]);
+  });
+
+  it('App.vue 不含 .sms-* / .attachment-* 样式（已迁页面 scoped）', () => {
+    const code = stripComments(readSrc(path.join('App.vue')));
+    expect(/\.sms-[a-z-]+\s*\{/.test(code)).toBe(false);
+    expect(/\.attachment-[a-z-]+\s*\{/.test(code)).toBe(false);
+    // 反向钉：.menu-badge 属主仍在 App（误删即侧栏角标裸奔）
+    expect(/\.menu-badge\s*\{/.test(code)).toBe(true);
+  });
+
+  it('NumberBindDialog 恰被三屏 import（全仓枚举，不采信报告）', () => {
+    const consumers: string[] = [];
+    const walk = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, ent.name);
+        if (ent.isDirectory()) out.push(...walk(p));
+        else if (/\.(ts|js|vue)$/.test(ent.name)) out.push(p);
+      }
+      return out;
+    };
+    for (const file of walk(SRC_ROOT)) {
+      const rel = path.relative(SRC_ROOT, file);
+      if (rel === path.join('components', 'NumberBindDialog.vue')) continue;
+      if (/from\s+['"][^'"]*NumberBindDialog\.vue['"]/.test(stripComments(fs.readFileSync(file, 'utf8')))) {
+        consumers.push(rel);
+      }
+    }
+    expect(consumers.sort()).toEqual([...COMM_PAGES.filter((p) => p !== path.join('components', 'NumberBindDialog.vue'))].sort());
+  });
+
+  it('三屏都在 onMounted/onBeforeUnmount 里 attach/detach（T15a 页面属主）', () => {
+    for (const rel of COMM_PAGES.slice(0, 3)) {
+      const code = stripComments(readSrc(rel));
+      expect(code, rel).toMatch(/onMounted\([\s\S]*?\.attach\(/);
+      expect(code, rel).toMatch(/onBeforeUnmount\([\s\S]*?\.detach\(\)/);
+    }
+  });
+
+  it('NumberBindDialog 打开即补取该号身份卡（T-2），且谓词/配色零手抄（T-5）', () => {
+    const code = stripComments(readSrc(path.join('components', 'NumberBindDialog.vue')));
+    // T-2：modelValue open watcher 内对当前号调 refreshIdentity（通话/彩信屏无组刷新预取）
+    expect(code).toMatch(/watch\(\s*\(\)\s*=>\s*props\.modelValue[\s\S]*?refreshIdentity\(\[props\.rawNumber\]\)/);
+    // T-5：查找谓词唯一出处=findIdentityRow 导出；徽标配色唯一出处=identityBadgeTag
+    expect(code).not.toMatch(/rawNumbers\.includes\(/);
+    expect(code).not.toMatch(/badge\s*===\s*'party'\s*\?/);
+    expect(code).toMatch(/findIdentityRow\(/);
+    expect(code).toMatch(/identityBadgeTag\(/);
+  });
+
+  it('file:// 拼接唯一出处=rendererUtil/fileUrl（src 其余文件零第二实现）', () => {
+    const offenders: string[] = [];
+    const walk = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, ent.name);
+        if (ent.isDirectory()) out.push(...walk(p));
+        else if (/\.(ts|js|vue)$/.test(ent.name)) out.push(p);
+      }
+      return out;
+    };
+    for (const file of walk(SRC_ROOT)) {
+      const rel = path.relative(SRC_ROOT, file);
+      if (rel === path.join('rendererUtil', 'fileUrl.ts')) continue;
+      // T-4（④b 收口）：旧正则要求闭合引号紧跟 `file:`，漏掉拼接形态 `'file:///' + fp`
+      //（即被废除的 filePathToUrl 原样）。放宽为「引号 + file:斜杠」起手即算第二实现。
+      if (/['"`]file:\//.test(stripComments(fs.readFileSync(file, 'utf8')))) offenders.push(rel);
+    }
+    expect(offenders).toEqual([]);
+  });
+});

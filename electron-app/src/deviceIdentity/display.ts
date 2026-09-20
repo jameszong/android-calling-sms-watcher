@@ -225,10 +225,9 @@ export function buildDeviceLabelMap(devices: PhysicalDeviceView[]): Map<string, 
  * 反查展示名：命中映射直接返回；未命中时 canonical 形态给 shortCanonicalLabel
  * 兜底，其余（裸序列号/号码等未知键）**原样返回入参**，不编造名字。
  *
- * ⚠ 调用方若用 `labelFor(x) !== x` 判「命中」，前提是 x 为 transport serial 形态
- * （当前 call_recordings.device_serial 恒为 transport serial，该判定可靠）；
- * 若日后数据面改存 canonical 形态，未命中的 canonical 串也会走 shortCanonicalLabel
- * 分支返回不等值使该判定恒真，届时需改判法（如判 map.has）。
+ * T9b 起渲染层 `labelFor(x) !== x` 判命中的写法已全部删除；调用方确需判
+ * 「是否命中」时直接 `map.has(key)`——未命中的 canonical 形态串会走
+ * shortCanonicalLabel 分支返回不等值，`!== x` 判定恒真，不可用。
  */
 export function labelForDevice(map: Map<string, string>, serialOrCanonicalId: string): string {
   const key = (serialOrCanonicalId ?? '').trim();

@@ -5,6 +5,8 @@
  *   - CREATE 语句均带 IF NOT EXISTS，可重复执行；
  *   - court_documents 的新增列用 ALTER + try/catch（SQLite 不支持 ADD COLUMN IF NOT EXISTS）；
  * 不得删除或重定义任何旧表（见 CLAUDE.md 开发约定）。
+ * 唯一例外：PRD D7 的 cases 一次性重建（2026-09-17 用户拍板，检测幂等），
+ * 新形状见 CREATE_CASES_M1_TABLE，执行体在 src/db/domainMigration.ts。
  */
 
 /** cases 案件实体表 */
@@ -157,6 +159,298 @@ export const CALL_RECORDINGS_ADD_COLUMNS: string[] = [
   // calls(physical_device_id, identity_epoch, android_id) 即可，epoch 冗余
   // 在此没有第二个 _id 空间要隔离，写两处只会制造口径分叉。
   'physical_device_id TEXT',
+];
+
+/* ==========================================================================
+ * T18/M1 领域数据层（PRD v0.4 M1）：13 张新表 + cases 一次性重建的新形状。
+ *
+ * 由 src/database.js 的 initDb() 幂等执行（DOMAIN_CREATE_STATEMENTS 逐条
+ * CREATE IF NOT EXISTS）；cases 重建在 src/db/domainMigration.ts
+ * （rebuildCasesTableIfLegacy）。旧表读路径不变；M1 除迁移外无写入方。
+ * ========================================================================== */
+
+/**
+ * cases 一次性重建的目标形状（PRD D7）：
+ *  - case_number 去 NOT NULL / 去 UNIQUE（可空 = 诉前案件零案号；唯一性迁入
+ *    case_number 表的字符串唯一约束）；
+ *  - 新增 our_role / cause / subject_amount / current_stage 四列（M1 全 NULL，
+ *    值由 M2 的领域服务首写）。
+ * ⚠ 本 DDL 不得再出现 UNIQUE 字样——initDb 的重建检测以「旧 CREATE 语句含
+ *   UNIQUE」为条件（任务书 §2.1），掺入 UNIQUE 会导致每次启动无限重建。
+ */
+export const CREATE_CASES_M1_TABLE = `
+CREATE TABLE cases_m1 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  case_number TEXT,
+  court_name TEXT,
+  case_type TEXT NOT NULL DEFAULT 'unknown',
+  stage TEXT NOT NULL DEFAULT 'unknown',
+  title TEXT,
+  parties_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active',
+  folder_path TEXT,
+  next_hearing_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  closed_at TEXT,
+  our_role TEXT,
+  cause TEXT,
+  subject_amount REAL,
+  current_stage TEXT
+)
+`;
+
+/** cases 重建改名后要恢复的两个旧索引（索引随 DROP TABLE 消失，须重建） */
+export const CASES_M1_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_cases_next_hearing ON cases(next_hearing_at)`,
+];
+
+/** 领域 13 表的幂等建表 + 索引（部分唯一索引全部带 WHERE 子句，D1/D7/D8 口径） */
+export const DOMAIN_CREATE_STATEMENTS: string[] = [
+  // —— party：未验证主体 kind=NULL 可多个同名；(kind, 归一证件号) 部分唯一 ——
+  `
+  CREATE TABLE IF NOT EXISTS party (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT,
+    name TEXT NOT NULL,
+    id_kind TEXT,
+    id_number TEXT,
+    normalized_id_number TEXT,
+    gender TEXT,
+    address TEXT,
+    note TEXT,
+    legal_representative TEXT,
+    org_name TEXT,
+    created_source TEXT NOT NULL DEFAULT 'manual',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_party_kind_idnum
+     ON party(kind, normalized_id_number)
+     WHERE normalized_id_number IS NOT NULL`,
+  `
+  CREATE TABLE IF NOT EXISTS party_alias (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    party_id INTEGER NOT NULL,
+    alias TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_party_alias_alias ON party_alias(alias)`,
+  `
+  CREATE TABLE IF NOT EXISTS party_membership (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id INTEGER NOT NULL,
+    party_id INTEGER NOT NULL,
+    side TEXT,
+    third_party_kind TEXT,
+    side_index INTEGER,
+    joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+    joined_via TEXT,
+    sealed INTEGER NOT NULL DEFAULT 0,
+    exit_status TEXT,
+    UNIQUE (case_id, party_id)
+  )`,
+  `
+  CREATE TABLE IF NOT EXISTS agent_representation (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    membership_id INTEGER NOT NULL,
+    agent_party_id INTEGER NOT NULL,
+    scope TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (membership_id, agent_party_id)
+  )`,
+  // —— contact：号码归一串唯一；is_service=公用号不绑当事人 ——
+  `
+  CREATE TABLE IF NOT EXISTS contact (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    normalized_number TEXT NOT NULL UNIQUE,
+    label TEXT,
+    is_service INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `
+  CREATE TABLE IF NOT EXISTS party_contacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    party_id INTEGER NOT NULL,
+    contact_id INTEGER NOT NULL,
+    valid_from TEXT,
+    valid_to TEXT,
+    confidence REAL,
+    source TEXT,
+    UNIQUE (party_id, contact_id, valid_from)
+  )`,
+  // —— case_number：全库案号唯一；一案一个主案号（部分唯一）——
+  `
+  CREATE TABLE IF NOT EXISTS case_number (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id INTEGER NOT NULL,
+    case_number TEXT NOT NULL UNIQUE,
+    year INTEGER,
+    court_code TEXT,
+    type_code TEXT,
+    seq_no TEXT,
+    stage TEXT,
+    court_id INTEGER,
+    opened_at TEXT,
+    closed_at TEXT,
+    is_primary INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_case_number_primary
+     ON case_number(case_id) WHERE is_primary = 1`,
+  // —— court：主数据（D8）；name 唯一、standard_code 非空时唯一 ——
+  `
+  CREATE TABLE IF NOT EXISTS court (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    level TEXT,
+    standard_code TEXT,
+    region TEXT,
+    phone TEXT,
+    address TEXT,
+    note TEXT,
+    created_source TEXT NOT NULL DEFAULT 'manual',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_court_standard_code
+     ON court(standard_code) WHERE standard_code IS NOT NULL`,
+  `
+  CREATE TABLE IF NOT EXISTS court_alias (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    court_id INTEGER NOT NULL,
+    alias TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_court_alias_alias ON court_alias(alias)`,
+  `
+  CREATE TABLE IF NOT EXISTS case_court (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id INTEGER NOT NULL,
+    court_id INTEGER NOT NULL,
+    proceeding TEXT,
+    is_current INTEGER NOT NULL DEFAULT 0,
+    valid_from TEXT,
+    valid_to TEXT,
+    source TEXT
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_case_court_current
+     ON case_court(case_id) WHERE is_current = 1`,
+  `CREATE INDEX IF NOT EXISTS idx_case_court_case ON case_court(case_id)`,
+  // —— link_suggestion：智能关联建议（PRD §3），M1 只建表 ——
+  `
+  CREATE TABLE IF NOT EXISTS link_suggestion (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject_kind TEXT NOT NULL,
+    subject_id INTEGER NOT NULL,
+    suggested_case_id INTEGER,
+    suggested_case_number_id INTEGER,
+    suggested_party_id INTEGER,
+    suggested_contact_id INTEGER,
+    suggested_court_id INTEGER,
+    engine TEXT,
+    confidence REAL,
+    score REAL,
+    reasons_json TEXT,
+    candidates_json TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    decided_by TEXT,
+    decided_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    reviewed_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_link_suggestion_subject
+     ON link_suggestion(subject_kind, subject_id, status)`,
+  // —— merge_log：合并审计（M1 建表 + 最小写函数，M2 起用）——
+  `
+  CREATE TABLE IF NOT EXISTS merge_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    from_id INTEGER NOT NULL,
+    to_id INTEGER NOT NULL,
+    reason TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    reverted_at TEXT
+  )`,
+  // —— related_case：v1 只建表不写入（PRD §5.3 留口子）——
+  `
+  CREATE TABLE IF NOT EXISTS related_case (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id_a INTEGER NOT NULL,
+    case_id_b INTEGER NOT NULL,
+    relation TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+];
+
+/** court_documents / court_hearings 挂程序案号的外键列（幂等 ALTER，逐条 try/catch） */
+export const DOMAIN_M1_ADD_COLUMNS: string[] = [
+  'ALTER TABLE court_documents ADD COLUMN case_number_id INTEGER',
+  'ALTER TABLE court_hearings ADD COLUMN case_number_id INTEGER',
+];
+
+/* ==========================================================================
+ * M2（五切片①a 案件工作区后端契约，2026-09-17）追加列与索引。
+ * 仍由 applyDomainSchema()（initDb 接线）幂等执行；写路径唯一出处 src/db/caseDomain.ts。
+ * ========================================================================== */
+
+/**
+ * M2 幂等 ALTER（逐条 try/catch，只吞 duplicate column）：
+ *  - cases.close_method  结案方式（判决/调解/撤诉/终本/执结；case:close method 参数写入）
+ *  - party.merged_into   主体合并指针（from → to；NULL=未并档；party:merge 写入。
+ *    ⚠ 卡文 §2 的 party:merge 要求该列，但 T18 的 party DDL 未含——本卡按
+ *    「新列只能走幂等 ALTER」补齐，已在回报中记录出入。）
+ */
+export const DOMAIN_M2_ADD_COLUMNS: string[] = [
+  'ALTER TABLE cases ADD COLUMN close_method TEXT',
+  'ALTER TABLE party ADD COLUMN merged_into INTEGER',
+];
+
+/**
+ * M2 读投影/聚合所需索引（CREATE IF NOT EXISTS，直跑）。
+ * 已逐一核对既有索引：case_number 只有串唯一 + (case_id) 部分唯一（不覆盖普通
+ * case_id 查询）；court_documents 只有 hash/case_id/archive_item；court_hearings
+ * 无 case_number_id 索引；party_membership 的 UNIQUE(case_id, party_id) 自带
+ * case_id 前缀索引，无需再加。
+ */
+export const DOMAIN_M2_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_case_number_case ON case_number(case_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_documents_cn ON court_documents(case_number_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_hearings_cn ON court_hearings(case_number_id)`,
+];
+
+/* ==========================================================================
+ * M4（五切片② 工作台待办中心，2026-09-18）：todo 物化表。
+ *
+ * D6 不变量：**只承载**派生待办的 ignore/defer 状态覆盖行 + 手动待办实体；
+ * 派生类待办不落库（todo:list 每次实时计算）。
+ * 由 applyDomainSchema()（initDb 接线）幂等执行；读写唯一出处 src/db/caseDomain.ts
+ * （任务书 §5.1 校准 2026-09-18：todoService.ts 撤销，域表 SQL 全部归位 caseDomain，
+ *  纯逻辑在 src/db/todoRules.ts）。
+ * ========================================================================== */
+
+export const CREATE_TODO_TABLE = `
+CREATE TABLE IF NOT EXISTS todo (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  todo_key TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL,            -- doc_unlinked|rec_pending|rec_asr_failed|checklist_missing|hearing_soon|summons_unscheduled|court_pending|new_number_claim|manual
+  case_id INTEGER,               -- 可空（new_number_claim 无案）
+  ref_kind TEXT, ref_id INTEGER, -- 源对象：document|recording|hearing|case_number|number|case（checklist_missing 源对象是案件本体）
+  title TEXT NOT NULL,
+  detail TEXT,
+  due_at TEXT,
+  source TEXT NOT NULL DEFAULT 'derived',   -- derived|manual
+  status TEXT NOT NULL DEFAULT 'open',      -- open|done|dismissed|deferred
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT
+)
+`;
+
+/** idx_todo_status：todo:list 覆盖行检索（status, kind）与 deferred 到期判定 */
+export const TODO_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_todo_status ON todo(status, kind)`,
 ];
 
 /** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */

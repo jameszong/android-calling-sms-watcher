@@ -8,6 +8,8 @@ import {
   shouldSkipImport,
   DOC_TYPE_TITLES,
   getChecklistItemName,
+  PROGRAMMATIC_NOTICE_PATTERNS,
+  isProgrammaticNoticeDoc,
 } from '../src/classifier/rules';
 import {
   classifyDocument,
@@ -386,5 +388,24 @@ describe('真实数据回灌发现的规则缺口（防回归）', () => {
   it('免归档材料仍被黑名单拦住（不得因新增 p09 规则而放过）', () => {
     expect(shouldSkipImport('退费账户确认书.pdf')).toBe(true);
     expect(shouldSkipImport('诉讼风险提示书.pdf')).toBe(false);
+  });
+});
+
+describe('卡⑧ 程序化告知书清单（裁决 D：仅待办豁免消费，不拦入库）', () => {
+  it('种子清单命中（用户点名 3 项，子串匹配）', () => {
+    expect([...PROGRAMMATIC_NOTICE_PATTERNS]).toEqual(['三个规定', '廉政监督', '虚假诉讼风险']);
+    expect(isProgrammaticNoticeDoc('防止干预司法“三个规定”告知书.pdf')).toBe(true);
+    expect(isProgrammaticNoticeDoc('廉政监督卡.pdf')).toBe(true);
+    expect(isProgrammaticNoticeDoc('虚假诉讼风险告知书.pdf')).toBe(true);
+  });
+  it('清单外文书不命中（判决书 / 非清单内告知书）', () => {
+    expect(isProgrammaticNoticeDoc('民事判决书.pdf')).toBe(false);
+    expect(isProgrammaticNoticeDoc('举证告知书.pdf')).toBe(false);
+    expect(isProgrammaticNoticeDoc('诉讼风险提示书.pdf')).toBe(false);
+  });
+  it('空串 / null 入参不命中（防御）', () => {
+    expect(isProgrammaticNoticeDoc('')).toBe(false);
+    expect(isProgrammaticNoticeDoc(null as unknown as string)).toBe(false);
+    expect(isProgrammaticNoticeDoc(undefined as unknown as string)).toBe(false);
   });
 });

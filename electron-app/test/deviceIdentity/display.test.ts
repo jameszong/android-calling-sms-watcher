@@ -301,6 +301,45 @@ describe('labelForDevice 未命中兜底', () => {
 });
 
 // ---------------------------------------------------------------------------
+// T9b 验收：四类兜底（displayName / 型号 / serial / 未知键）整合表驱动，
+// buildDeviceLabelMap 建表 与 labelForDevice 反查 两段都断言。
+// ---------------------------------------------------------------------------
+
+describe('T9b 四类兜底整合表（建表+反查两段）', () => {
+  const devices = [
+    // ① displayName：用户显式别名（device:list 视图 displayName 即主进程解析结果）
+    dev('android:RM01', '张法官的Pixel', [t({ serial: 'RM01', aliases: ['mdns-rm01'] })]),
+    // ② 型号：无显式别名时视图 displayName 已由主进程兜底成型号名（T9a 链条）
+    dev('android:RF02', 'SM-G9880', [t({ serial: 'RF02' })]),
+    // ③ serial：视图连 displayName 都没有（未解析出别名/型号）→ 登记 shortCanonicalLabel
+    dev('android:RN03', null, [t({ serial: 'RN03' })]),
+  ];
+  const map = buildDeviceLabelMap(devices);
+
+  it('建表段：每类键都登记且值正确，未知键不登记', () => {
+    expect(map.get('RM01')).toBe('张法官的Pixel');
+    expect(map.get('mdns-rm01')).toBe('张法官的Pixel');
+    expect(map.get('android:RM01')).toBe('张法官的Pixel');
+    expect(map.get('RF02')).toBe('SM-G9880');
+    expect(map.get('android:RN03')).toBe('RN03');
+    expect(map.has('ZZ99-UNKNOWN')).toBe(false);
+  });
+
+  it.each([
+    ['① displayName 显式别名：serial 键', 'RM01', '张法官的Pixel'],
+    ['① displayName 显式别名：canonical 键', 'android:RM01', '张法官的Pixel'],
+    ['① displayName 显式别名：别名键', 'mdns-rm01', '张法官的Pixel'],
+    ['② 型号级（视图 displayName=型号）', 'RF02', 'SM-G9880'],
+    ['③ serial 级：无名设备反查给 serial 短显', 'RN03', 'RN03'],
+    ['③ serial 级：无名设备 canonical 键', 'android:RN03', 'RN03'],
+    ['④ 未知裸 serial：原样返回，不编造', 'ZZ99-UNKNOWN', 'ZZ99-UNKNOWN'],
+    ['④ 未知 canonical 形态：短显兜底，不编造名字', 'anon:ffffffffffffffff', '未识别设备 ffffffff'],
+  ])('%s', (_name, key, expected) => {
+    expect(labelForDevice(map, key)).toBe(expected);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // T2-adb-rescan：ADB 诊断文案（唯一事实源表驱动）
 // ---------------------------------------------------------------------------
 

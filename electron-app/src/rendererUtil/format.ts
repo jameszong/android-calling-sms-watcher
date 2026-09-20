@@ -1,0 +1,86 @@
+/**
+ * 渲染层共享格式化 util（T15c，审计 §2.3#15 点名手抄口径逐条收编）。
+ *
+ * 纪律：面向用户的日期/字节/时长口径只允许在这里出现一次；
+ * 组件/store 只转发。每个函数的语义 = 被收编原点的既有行为（注释标明出处），
+ * 改变展示口径需要任务书级授权，不许在收编时顺手"修正"。
+ */
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/**
+ * 毫秒时间戳 → 'YYYY-MM-DD HH:mm:ss'（本地时区）。
+ * 出处：CallRecordingsPage.fmtMs（原 ReviewDialog 副本已在②b 消失）。
+ * 空值/0 显示 '—'（既有语义）。
+ */
+export function formatDateTime(ms: number | null | undefined): string {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+/**
+ * 日期 → `toLocaleString()`（系统区域格式）；空值 '-'。
+ * 出处：App.vue formatTime（通信模板搬走后仍服务 iOS 备份表行）。
+ * 与 formatDateTime（固定 'YYYY-MM-DD HH:mm:ss'）口径不同，各按原点保留。
+ */
+export function formatLocaleDateTime(t: number | string | null | undefined): string {
+  if (!t) return '-';
+  try {
+    return new Date(t).toLocaleString();
+  } catch {
+    return String(t);
+  }
+}
+
+/**
+ * 会话/气泡时间：今天只显 HH:mm，跨天显 'M/D'。
+ * 出处：App.vue formatSmsTime（短信组列表与气泡共用），SmsPage 挂回同口径。
+ * 非法值回退原样字符串（既有 try/catch 语义）。
+ */
+export function formatChatTime(t: number | string | null | undefined): string {
+  if (!t) return '';
+  try {
+    const d = new Date(t);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) {
+      return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+    }
+    return d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+  } catch {
+    return String(t);
+  }
+}
+
+/**
+ * 字节 → KB（一位小数）带单位；null/NaN → '—'。
+ * 出处：③b documentsDisplay.formatDocSize（本口径胜出，③b 出口改纯转发）；
+ * App.vue 本案文书 dialog 与彩信附件 dialog 的两处内联手抄（#15 点名）并入本函数——
+ * 原样渲染 null 会出 "NaN KB"，收编后归一为 '—'（可报告偏差）。
+ */
+export function formatFileSizeKb(bytes: number | null | undefined): string {
+  if (bytes == null || Number.isNaN(bytes)) return '—';
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+/**
+ * 已录时长 mm:ss（调用方传入自己的 now 心跳值，计时源不进 util）。
+ * 出处：CallRecordingsPage.elapsed 与 CallRecordingHomeCard.elapsed 逐字同（#15 点名对）。
+ */
+export function formatElapsedMmSs(startMs: number, nowMs: number): string {
+  const s = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  return `${pad2(Math.floor(s / 60))}:${pad2(s % 60)}`;
+}
+
+/**
+ * 字节 → MB 数值字符串（不带单位，消费方自行拼接）。
+ * 出处：CallRecordingsPage.mb（有 falsy→'0.0' 守卫）与 CallRecordingSettings.mb（无守卫）。
+ * 收编取**带守卫**版：bytes=0 两侧语义一致（均为 '0.0'），仅 undefined/null 由 NaN 变 '0.0'。
+ */
+export function formatMb(bytes: number | null | undefined): string {
+  const n = Number(bytes);
+  return (n ? n / 1024 / 1024 : 0).toFixed(1);
+}
+
+/** ASR skipped 兜底提示唯一文案（CallRecordingsPage 与 ReviewDialog 逐字同，#15 点名对）。 */
+export const ASR_SKIPPED_HINT = '转写未开启或未配 key，请到「设置 → 通话录音」处理';

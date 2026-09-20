@@ -5,13 +5,23 @@ import { app } from 'electron';
 // 2026-09 文书卷宗能力：案件实体 / 文书分类学习服务（TypeScript，esbuild 直接编译）。
 // 两模块仅依赖 node 内置、better-sqlite3（external）与纯分类器，不触发 WASM/electron 惰性路径。
 import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
-import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash } from './db/documentService';
+// T18/M1 领域数据层（PRD v0.4 M1）：新表 DDL 与 cases 一次性重建在
+// src/db/domainMigration.ts（可单测），此处只做接线；存量迁移挂 boot 后
+// runPostSchemaMigrations（见下）。重建例外说明见 domainMigration 头注释与 CLAUDE.md 第 4 节。
+import { applyDomainSchema, migrateCasesToDomain } from './db/domainMigration';
+import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash, findDocumentByHash, dedupCourtDocumentsByHash, backfillSmsDocCaseNumbers } from './db/documentService';
+// 卡⑨（2026-09-20 夜终裁）：案件法院短信回填（启动自愈链第 6 块）；口径出处 src/db/courtBackfill.ts。
+import { backfillCaseCourtsFromSms } from './db/courtBackfill';
+// 卡⑥（2026-09-20）：入库哈希去重用的同步分块哈希（hashUtil 注释即为此用途预留）。
+import { sha256FileSync } from './hashUtil';
 // 通话录音（2026-09-11）：call_recordings 的 DDL 单一事实源在 src/db/schema.ts，此处只做幂等执行。
 import { ensureCallRecordingSchema } from './db/callRecordingService';
 // 设备身份归一 T5b1：写入路径 canonical 两列与内容级孪生判定的纯函数事实源
 // （零 IO，.js 直接 import .ts，esbuild 编译）。规则口径见
 // src/deviceIdentity/writeCanonical.ts 与任务书 T5b1。
 import { withCanonical, dedupeKey, sameBusinessRow } from './deviceIdentity/writeCanonical';
+// T10 settings 单一出口：court_download_dir 解析收敛到 settingsService（零依赖模块，无循环）。
+import { resolveCourtDownloadDir } from './settingsService';
 
 // Case number pattern (案号), e.g. （2026）云2504民初1928号
 // Used to derive case_number from file paths / document names
@@ -22,6 +32,17 @@ function extractCaseNumber(text) {
   const m = String(text).match(CASE_NUMBER_PATTERN);
   return m ? m[0] : '';
 }
+
+// T13 ④a 通信读排序**唯一出处**（任务书《开发任务书-通信组-M3.md》§3.3）：
+// 新 query 族（querySms/queryCalls/queryMms）与旧读通道 getMms/
+// getSmsByNumber/searchSms 一律引用本常量。getMms 由 `id DESC`
+// 改为本口径是 H 裁决的 B2 行为变更（iOS 导入/批量回填后时间序才正确），
+// vitest 用「id 序 ≠ time 序」样本钉死防回退（任务书 §8.10）。
+// ④ parity 收口（2026-09-19）：旧通道 getCalls/getCallsCount/getMmsCount 三层删净、
+// 同名 database 函数一并删除（call:query / mms 计数唯一读口=query 族）。
+// 不适用：getSmsGroups 的 pin 优先排序（不同语义，§3.3 明示不套）；
+// by-device 族与 getSms（④a 终裁后 getSms 通道已删，函数仅 importer.test 消费，不动）。
+const COMM_QUERY_ORDER = 'time DESC, id DESC';
 
 // Database file path
 const DB_FILE = path.join(app.getPath('userData'), 'android_monitor.db');
@@ -450,14 +471,15 @@ function initDb() {
   // ==========================================================================
   // 2026-09-16 T11-B1：device_names 存量名字种子回填 devices.display_name
   //（用户拍板：别名唯一真源 = devices.display_name，默认兜底 = 型号名；
-  // 旧表保留只读 + 旧 setDeviceName 双写过渡，读侧统一 T9 收敛）。
+  // 旧表保留只读 + setDeviceAlias 的 iOS udid 兜底写，读侧统一 T9a 收敛）。
   // 关联路径：device_names.serial → device_transports.transport_serial →
   // canonical_id → devices。幂等守卫：仅 display_name IS NULL 才回填，
   // 绝不覆盖用户已显式设置的别名；纯空白名不算名。不删旧表不改旧表结构。
-  // ⚠ 边界（T11-R1）：本迁移每次启动都跑 ⇒“恢复默认”（清空 display_name）必须
-  // 走 `device:setDisplayName` IPC——它成功后同步删除该 canonical 名下的
+  // ⚠ 边界（T11-R1）：本迁移每次启动都跑 ⇒ canonical 侧改名/“恢复默认”必须
+  // 走 deviceRepository.applyDisplayNameCanonical（`device:setDisplayName` IPC 与
+  // setDeviceAlias 的 mapped 分支共用它）——成功后同步删除该 canonical 名下的
   // device_names 旧行才不回灌。直接调 deviceRepository.setDisplayName(null)
-  // 只清列、不清旧表，旧别名会在下次启动复活（后来者勿绕开 IPC）。
+  // 只清列、不清旧表，旧别名会在下次启动复活（后来者勿绕开该组合）。
   // ==========================================================================
   {
     const t11b1 = db.transaction(() => {
@@ -569,6 +591,20 @@ function initDb() {
       WHERE android_id IS NOT NULL AND physical_device_id IS NOT NULL
   `);
 
+  // ==========================================================================
+  // 2026-09-17 T18/M1 领域数据层（PRD v0.4 M1，任务书 docs/开发任务书-领域数据层-M1.md）：
+  // 13 张领域新表（party/party_alias/party_membership/agent_representation/
+  // contact/party_contacts/case_number/court/court_alias/case_court/
+  // link_suggestion/merge_log/related_case）幂等建表，
+  // court_documents/court_hearings 追加 case_number_id 列（幂等 ALTER），
+  // 以及 cases 表一次性重建（PRD D7 唯一例外：case_number 去 NOT NULL/UNIQUE +
+  // our_role/cause/subject_amount/current_stage 四新列）。
+  // 检测幂等：sqlite_master 里 cases 的 CREATE 仍含 UNIQUE 才重建，重跑 = no-op；
+  // 行数校验不等则事务回滚抛错。实现与例外注释在 src/db/domainMigration.ts。
+  // M1 对旧界面不可见：不新增 IPC，旧 cases 读取路径行为不变。
+  // ==========================================================================
+  applyDomainSchema(db);
+
   // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
   // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。
   db.close();
@@ -578,7 +614,8 @@ function initDb() {
 /**
  * 存量数据迁移（重 IO，必须在窗口创建后调）：
  *  a. 从 court_documents.case_number 生成/关联 cases（含案号归一与分裂案件合并）；
- *  b. 回填 content_hash 与内置分类。
+ *  b. 回填 content_hash 与内置分类；
+ *  c. 存量文书哈希去重（卡⑥，须在 b 之后：哈希补齐才能判重）。
  * 可重入；完成与否在 settings 落标记，便于诊断。
  */
 async function runPostSchemaMigrations() {
@@ -589,6 +626,8 @@ async function runPostSchemaMigrations() {
     mergedCases: 0,
     hashed: 0,
     classified: 0,
+    dedupGroups: 0,
+    dedupRemoved: 0,
     errors: [],
   };
   try {
@@ -600,6 +639,22 @@ async function runPostSchemaMigrations() {
   } catch (e) {
     report.errors.push('cases migration: ' + (e && e.message ? e.message : String(e)));
     console.error('[DB] cases migration failed:', e && e.message ? e.message : e);
+  }
+  // T18/M1 领域迁移：旧 cases 行 → case_number/party/membership/court/case_court
+  // + 回填 case_number_id。必须在 migrateDocumentsToCases 之后（案件行先合并归一）。
+  // 幂等可重跑；单行脏数据只计数不炸整体。
+  try {
+    const domain = migrateCasesToDomain();
+    report.domainMigration = domain;
+    if (domain.failed > 0 && domain.errors.length > 0) {
+      console.warn('[DB] 领域迁移单行失败 ' + domain.failed + ' 条:', domain.errors.slice(0, 5));
+    }
+    console.log(
+      `[DB] domain migration: ${domain.caseNumbersCreated} case_number, ${domain.partiesCreated} party (reuse ${domain.partiesReused}), ${domain.membershipsCreated} membership, ${domain.courtsCreated} court, ${domain.caseCourtsCreated} case_court, backfill doc/hearing ${domain.docBackfilled}/${domain.hearingBackfilled}, failed ${domain.failed}`
+    );
+  } catch (e) {
+    report.errors.push('domain migration: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] domain migration failed:', e && e.message ? e.message : e);
   }
   try {
     // 回填现在是异步分片任务：不阻塞主进程事件循环
@@ -613,6 +668,58 @@ async function runPostSchemaMigrations() {
   } catch (e) {
     report.errors.push('document backfill: ' + (e && e.message ? e.message : String(e)));
     console.error('[DB] document backfill failed:', e && e.message ? e.message : e);
+  }
+  // 卡⑥（2026-09-20 裁决 E）：存量文书哈希去重——同（规范 case_number, content_hash）
+  // 双非空分组保 MIN(id)、删其余行；保留行分类为空时从被删兄弟行回填五字段。
+  // **只删库行，绝不删磁盘文件**（用户证据目录，自动删文件越权）。
+  // 每启动执行（幂等自愈、无 settings 标志）；必须在 backfill 之后（哈希先补齐才能判重）。
+  try {
+    const dedup = dedupCourtDocumentsByHash();
+    report.dedupGroups = dedup.groups;
+    report.dedupRemoved = dedup.removed;
+    if (dedup.removed > 0) {
+      console.log('[DB] 文书哈希去重：清理 ' + dedup.removed + ' 行（' + dedup.groups + ' 组）');
+    }
+  } catch (e) {
+    report.errors.push('document dedup: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] document dedup failed:', e && e.message ? e.message : e);
+  }
+  // 卡⑧（2026-09-20 裁决 E）：案号继承存量回填——case_id IS NULL 的文书按批
+  // （sms_id 分组/单文档组）抽取，批内案号集唯一 ⇒ UPDATE case_number(若空)+case_id
+  // （经 upsertCaseOnDb，与入库富化同一语义）。**只改库行、不碰文件、无 DELETE**；
+  // 每启动执行（幂等自愈，只触未归案行，二跑 linked=0）。须在 ⑥ dedup 之后：
+  // 重复行先收敛，继承结果不复发。口径出处：src/db/batchCaseNumber.ts。
+  try {
+    const inherit = backfillSmsDocCaseNumbers();
+    report.caseNumberInheritance = inherit;
+    if (inherit.linked > 0) {
+      console.log(
+        `[DB] 案号继承回填: 关联 ${inherit.linked} 行（${inherit.batches} 批）/ 歧义跳过 ${inherit.ambiguousSkipped} 行 / 无案号来源 ${inherit.noSource} 行`
+      );
+    }
+  } catch (e) {
+    report.errors.push('case number inheritance backfill: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] case number inheritance backfill failed:', e && e.message ? e.message : e);
+  }
+  // 卡⑨（2026-09-20 夜终裁 + 裁决 C-⑨）：案件法院两级回填——只补「案号法院与
+  // 案件法院双无」的案件（交集谓词，保护手动/legacy/代字三类既有法院设置）：
+  // 一级=主案号代字精确匹配 court.standard_code（确定性，恒 ≤1 命中，
+  // source='case-number'，补 ⑦ 导入前写空的历史欠账）；一级未命中才走
+  // 二级=关联短信（court_documents 的 DISTINCT sms_id）正文宽松抽取法院名 →
+  // 严格解析**只连既有 court 行（绝不造行）**→ 案件级恰 1 个 distinct 才写
+  // 域三连（source='sms-backfill'，禁直写 cases.court_name）。每启动执行
+  // （幂等自愈，二跑 updated=0）；须在第 5 块⑧归案之后——先归案再补法院。
+  // 日志每次启动恒打一行（§2-G 终裁：复测自证，二跑 N=0 属预期）。
+  // 口径出处：src/db/courtBackfill.ts。
+  try {
+    const courtBackfill = backfillCaseCourtsFromSms();
+    report.caseCourtBackfill = courtBackfill;
+    console.log(
+      `[DB] 法院回填: 关联 ${courtBackfill.updated} 案（代字 ${courtBackfill.updatedByCode} / 短信 ${courtBackfill.updatedBySms}；扫描 ${courtBackfill.casesScanned} 案 / 歧义跳过 ${courtBackfill.ambiguous} / 无来源 ${courtBackfill.noSource} / 未匹配候选 ${courtBackfill.unmatchedCandidates}）`
+    );
+  } catch (e) {
+    report.errors.push('case court backfill: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] case court backfill failed:', e && e.message ? e.message : e);
   }
   return report;
 }
@@ -738,6 +845,10 @@ function setSetting(key, value) {
   db.close();
 }
 
+// ⑤ parity（2026-09-19，T 裁决）：旧 getSettings IPC handler 已删，本函数**导出保留**——
+// 唯一活消费者 = main.js initSettingsService DI 注入（settingsService 为零 import DI 设计，
+// readSettingsMasked 经注入读本表；摘 export 即断启动，与 ④ parity queryMmsAttachments
+// 「同文件内部消费降级」形态不同，偏差自报见 parity 回报单）。函数体不动。
 function getAllSettings() {
   const db = getDb();
   const stmt = db.prepare('SELECT key, value FROM settings');
@@ -833,24 +944,8 @@ function addCall(callData) {
   }
 }
 
-function getCalls(limit = 100, offset = 0) {
-  const db = getDb();
-  const stmt = db.prepare(`
-    SELECT * FROM calls
-    ORDER BY id DESC
-    LIMIT ? OFFSET ?
-  `);
-  const rows = stmt.all(limit, offset);
-  db.close();
-  return rows;
-}
-
-function getCallsCount() {
-  const db = getDb();
-  const row = db.prepare('SELECT COUNT(*) as total FROM calls').get();
-  db.close();
-  return row ? row.total : 0;
-}
+// ④ parity 收口（2026-09-19）：旧 getCalls / getCallsCount 函数随通道三层一并删除
+// （渲染层零消费，通话唯一读口 call:query=queryCalls，排序同 COMM_QUERY_ORDER 口径）。
 
 function getCallsByDevice(deviceId, limit = 100) {
   const db = getDb();
@@ -941,6 +1036,8 @@ function addSms(smsData) {
   }
 }
 
+// ④a 终裁：通道三层（handler/preload 桥/types 声明）已删，本函数仅测试消费
+// （test/ios/importer.test.js 直引 database.js，不走 IPC），随测试卡收编。
 function getSms(limit = 100, offset = 0) {
   const db = getDb();
   const stmt = db.prepare(`
@@ -953,6 +1050,7 @@ function getSms(limit = 100, offset = 0) {
   return rows;
 }
 
+// ④a 终裁：通道三层已删，本函数仅测试消费（importer.test.js），随测试卡收编。
 function getSmsCount() {
   const db = getDb();
   const row = db.prepare('SELECT COUNT(*) as total FROM sms').get();
@@ -997,8 +1095,9 @@ function getSmsGroupsCount() {
  */
 function getSmsByNumber(number, limit = 500) {
   const db = getDb();
+  // ④a §3.3：值不变（本就是 time DESC, id DESC），仅排序出处归一到 COMM_QUERY_ORDER
   const rows = db.prepare(
-    'SELECT * FROM sms WHERE number = ? ORDER BY time DESC, id DESC LIMIT ?'
+    `SELECT * FROM sms WHERE number = ? ORDER BY ${COMM_QUERY_ORDER} LIMIT ?`
   ).all(number, limit);
   db.close();
   return rows;
@@ -1025,10 +1124,11 @@ function unpinSmsNumber(number) {
 function searchSms(keyword, limit = 500) {
   const db = getDb();
   const like = `%${keyword}%`;
+  // ④a §3.3：值不变（本就是 time DESC, id DESC），仅排序出处归一到 COMM_QUERY_ORDER
   const rows = db.prepare(`
     SELECT * FROM sms
     WHERE content LIKE ? OR number LIKE ?
-    ORDER BY time DESC, id DESC
+    ORDER BY ${COMM_QUERY_ORDER}
     LIMIT ?
   `).all(like, like, limit);
   db.close();
@@ -1125,9 +1225,10 @@ function addMms(mmsData) {
 
 function getMms(limit = 100, offset = 0) {
   const db = getDb();
+  // ④a H 裁决：id DESC → COMM_QUERY_ORDER（行为变更，见常量注释）
   const stmt = db.prepare(`
     SELECT * FROM mms
-    ORDER BY id DESC
+    ORDER BY ${COMM_QUERY_ORDER}
     LIMIT ? OFFSET ?
   `);
   const rows = stmt.all(limit, offset);
@@ -1135,12 +1236,8 @@ function getMms(limit = 100, offset = 0) {
   return rows;
 }
 
-function getMmsCount() {
-  const db = getDb();
-  const row = db.prepare('SELECT COUNT(*) as total FROM mms').get();
-  db.close();
-  return row ? row.total : 0;
-}
+// ④ parity 收口（2026-09-19）：旧 getMmsCount 函数随通道三层一并删除
+// （渲染层零消费，彩信计数唯一读口 mms:query=queryMms 的 total）。
 
 function getMmsByDevice(deviceId, limit = 100) {
   const db = getDb();
@@ -1193,12 +1290,104 @@ function addMmsAttachment(attData) {
   return result.lastInsertRowid;
 }
 
+// ④ parity 收口（2026-09-19）：旧 IPC 通道（main handler + preload 桥 + types 声明 + 白名单）
+// 已删净；本函数降级为 queryMmsAttachments（mms:attachments 信封）唯一实现体，
+// 不再对外 export（存活消费者取证：仅 database.js 内部 queryMmsAttachments 直调）。
 function getMmsAttachments(mmsId) {
   const db = getDb();
-  const stmt = db.prepare('SELECT * FROM mms_attachments WHERE mms_id = ?');
+  // ④a T13 缺口就地修：原无 ORDER BY（附件无顺序语义 → id 升序=自然序，行为变更可接受）。
+  // mms:attachments 信封经本 SQL 取得排序唯一实现点。
+  const stmt = db.prepare('SELECT * FROM mms_attachments WHERE mms_id = ? ORDER BY id');
   const rows = stmt.all(mmsId);
   db.close();
   return rows;
+}
+
+/* ==================== T13 ④a 统一通信查询通道（任务书 §4.1） ==================== */
+
+/** 分页默认上限（§4.1：limit 默认 200；offset 默认 0）。测试/演进引用本常量，勿另抄字面量。 */
+const COMM_QUERY_DEFAULT_LIMIT = 200;
+
+/**
+ * limit/offset 校验（与 documentService.queryDocuments 同口径）：
+ * null/undefined = 走默认；非负整数以外回 { error }（渲染层按 `'error' in res` 判别）。
+ */
+function validateCommPaging(input) {
+  const isNonNegInt = (v) =>
+    v === undefined || v === null || (typeof v === 'number' && Number.isInteger(v) && v >= 0);
+  if (!isNonNegInt(input?.limit)) return { error: 'limit 必须为非负整数' };
+  if (!isNonNegInt(input?.offset)) return { error: 'offset 必须为非负整数' };
+  return null;
+}
+
+/**
+ * 三通道共用的统一查询骨架（envelope/排序/条件组装唯一实现点；
+ * querySms/queryCalls/queryMms 只传表名与 q 命中列集）。
+ *  - input { limit?=200, offset?=0, number?, q? } → { rows, total }（§3.2 信封；
+ *    rows=该表 SELECT * 全列不裁剪；total=过滤后**全量** COUNT(*)，非当前页行数）；
+ *  - 排序唯一出处 COMM_QUERY_ORDER（§3.3）；
+ *  - number：number 列精确匹配（null/undefined/'' = 不限；参数绑定保证类型一致）；
+ *  - q：列集 OR 朴素 LIKE `%kw%`——与库内既有搜索写法同款（searchSms /
+ *    queryDocuments / listCourts 均不转义 %/_/单引号：绑定参数防注入，通配符误伤
+ *    在律师单机数据量级可容忍——任务书 §4.1-1 口径）。
+ */
+function queryCommTable(table, qColumns, input) {
+  const bad = validateCommPaging(input);
+  if (bad) return bad;
+  const limit = input?.limit ?? COMM_QUERY_DEFAULT_LIMIT;
+  const offset = input?.offset ?? 0;
+  const conds = [];
+  const params = [];
+  if (input?.number != null && input.number !== '') {
+    conds.push('number = ?');
+    params.push(String(input.number));
+  }
+  const q = input?.q == null ? '' : String(input.q).trim();
+  if (q) {
+    conds.push(`(${qColumns.map((c) => `${c} LIKE ?`).join(' OR ')})`);
+    params.push(...qColumns.map(() => `%${q}%`));
+  }
+  const whereSql = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
+  const db = getDb();
+  try {
+    const totalRow = db.prepare(`SELECT COUNT(*) AS total FROM ${table}${whereSql}`).get(...params);
+    const rows = db.prepare(
+      `SELECT * FROM ${table}${whereSql} ORDER BY ${COMM_QUERY_ORDER} LIMIT ? OFFSET ?`
+    ).all(...params, limit, offset);
+    return { rows, total: totalRow ? totalRow.total : 0 };
+  } finally {
+    db.close();
+  }
+}
+
+/** sms:query —— q 命中 number OR content（§4.1-1） */
+function querySms(input = {}) {
+  return queryCommTable('sms', ['number', 'content'], input);
+}
+
+/** call:query —— q 只命中 number（通话无正文字段；direction/duration 不参与，§4.1-1） */
+function queryCalls(input = {}) {
+  return queryCommTable('calls', ['number'], input);
+}
+
+/** mms:query —— q 命中 number OR subject OR content（§4.1-1） */
+function queryMms(input = {}) {
+  return queryCommTable('mms', ['number', 'subject', 'content'], input);
+}
+
+/**
+ * mms:attachments 信封（§4.1-4）：input { mmsId } → { rows, total: rows.length }；
+ * 排序=getMmsAttachments 的 id 升序自然序（附件无时间语义，不套 COMM_QUERY_ORDER）。
+ * ④a 终裁 D-5：mmsId 非正整数回 { error }（validateCommPaging 同口径），
+ * 不再让 better-sqlite3 绑参异常冒泡成 rejected promise。
+ */
+function queryMmsAttachments(input = {}) {
+  const mmsId = input?.mmsId;
+  if (!(typeof mmsId === 'number' && Number.isInteger(mmsId) && mmsId > 0)) {
+    return { error: 'mmsId 必须为正整数' };
+  }
+  const rows = getMmsAttachments(mmsId);
+  return { rows, total: rows.length };
 }
 
 function updateMmsAttachmentFilepath(attId, filepath, fileSize) {
@@ -1275,35 +1464,14 @@ function getRulesByDevice(deviceSerial) {
 }
 
 /**
- * Device name operations
+ * Device name operations —— T10 起本文件不再直接触碰 device_names 旧表：
+ *  - 读：唯一出处 deviceLabels.resolveDeviceLabel（其第三级兜底）；
+ *  - 写：唯一出口 deviceRepository.setDeviceAlias（仅 iOS udid 未映射键兜底写旧表，
+ *    及映射竞态 D1 降级退写）；原测试用 setDeviceName/getDeviceName 已删，
+ *    test/ios/database.test.js 相应改走 setDeviceAlias/resolveDeviceLabel 生产函数；
+ *  - getAllDeviceNames IPC 读侧改走 deviceLabels.resolveAllDeviceLabels。
+ * 新代码不要再接管旧表写入。
  */
-function setDeviceName(serial, displayName) {
-  const db = getDb();
-  const stmt = db.prepare('INSERT OR REPLACE INTO device_names (serial, display_name) VALUES (?, ?)');
-  stmt.run(serial, displayName);
-  db.close();
-}
-
-function getDeviceName(serial) {
-  const db = getDb();
-  const stmt = db.prepare('SELECT display_name FROM device_names WHERE serial = ?');
-  const row = stmt.get(serial);
-  db.close();
-  return row ? row.display_name : null;
-}
-
-function getAllDeviceNames() {
-  const db = getDb();
-  const stmt = db.prepare('SELECT serial, display_name FROM device_names');
-  const rows = stmt.all();
-  db.close();
-  
-  const names = {};
-  for (const row of rows) {
-    names[row.serial] = row.display_name;
-  }
-  return names;
-}
 
 /**
  * iOS device registration operations.
@@ -1384,6 +1552,47 @@ function addCourtDocument(docData) {
   // 写入即规范化：下游所有读取（时间线/分组/卷宗取料）都是规范值精确匹配，
   // 这里不规范化会让半角括号/带空格的文书在案件页与卷宗里永久隐身。
   const caseNumber = normalizeCaseNumber(rawCaseNumber);
+  // 卡⑥（2026-09-20 裁决 C/D）：入库哈希去重——**规范 case_number + 文件内容 SHA-256**
+  // 双键命中既有行则不再 INSERT，直接返回既有 id（12368 重复推送/手动重复上传同文件）。
+  // 仅当案号非空且文件存在时判重（无案号或文件缺失的行交给写后异步哈希链兜底）。
+  // 查重复用 findDocumentByHash（唯一口径出处，禁在本文件另写 hash+case_number 查询）。
+  if (caseNumber && docData.file_path && fs.existsSync(docData.file_path)) {
+    const hash = sha256FileSync(docData.file_path);
+    const existing = hash ? findDocumentByHash(hash, caseNumber) : null;
+    if (existing) {
+      console.log('[DB] 文书哈希去重：跳过入库，已有 id=' + existing.id + '（同案号同哈希，新文件=' + docData.file_path + '）');
+      // 新文件与既有行落盘路径不同 → 删除刚落盘的新副本，防孤儿文件。
+      // 安全条件（卡⑥ 偏差报告 D-1）：既有行 file_path 为空或已不在盘上时**不删**——
+      // 此时新文件是唯一实拷贝，删之等于销毁用户证据（既有行反而是失效引用）。
+      if (existing.file_path !== docData.file_path) {
+        if (existing.file_path && fs.existsSync(existing.file_path)) {
+          // 卡⑥ 收口修复 2：同一物理文件（大小写/短名/分隔符差异）不得 unlink 唯一实拷贝
+          let samePhysical = false;
+          try {
+            samePhysical = fs.realpathSync(existing.file_path) === fs.realpathSync(docData.file_path);
+            if (!samePhysical) {
+              // 实测（本机 NTFS）：realpathSync 与 .native 均不归一末段大小写，
+              // 「DD-x.pdf ↔ dd-x.pdf」同物理异串拦不住 → 再用 stat 的 dev+ino 物理身份兜底。
+              const stOld = fs.statSync(existing.file_path);
+              const stNew = fs.statSync(docData.file_path);
+              samePhysical = stOld.ino > 0 && stOld.ino === stNew.ino && stOld.dev === stNew.dev;
+            }
+          } catch { /* realpath/stat 失败退回字符串比较口径（现状行为） */ }
+          if (!samePhysical) {
+            try {
+              fs.unlinkSync(docData.file_path);
+            } catch (e) {
+              console.error('[DB] 文书哈希去重：删除重复新文件失败（孤儿文件留存，不阻断返回）:', docData.file_path, e && e.message ? e.message : e);
+            }
+          }
+        } else {
+          console.log('[DB] 文书哈希去重：既有行 id=' + existing.id + ' 文件缺失或路径为空，保留新副本 ' + docData.file_path + ' 为唯一实拷贝（不删不修，路径修复归 verifyAndRepairCourtDocumentPaths 启动链）');
+        }
+      }
+      db.close();
+      return existing.id;
+    }
+  }
   const stmt = db.prepare(`
     INSERT INTO court_documents (sms_id, original_url, document_name, file_path, file_size, download_time, status, case_number, source_type)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1553,7 +1762,8 @@ function getCourtDocumentsCount() {
  *   2. Fall back to a global fuzzy match by basename (existing behaviour).
  */
 function verifyAndRepairCourtDocumentPaths() {
-  const downloadDir = getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  // T10：目录解析收敛到 settingsService（口径逐字不变）
+  const downloadDir = resolveCourtDownloadDir();
   const db = getDb();
   const docs = db.prepare('SELECT * FROM court_documents').all();
   const repaired = [];
@@ -1752,14 +1962,49 @@ function getSubpoenaDocumentsByCaseNumber(caseNumber, limit = 20) {
 
 /**
  * All distinct case numbers, sorted (for manual assignment dropdown).
+ *
+ * T14（架构审计卡）改源：候选 = 旧 cases 表非空案号 ∪ 未归案文书
+ * （court_documents.case_id IS NULL）的非空原始案号，逐条过
+ * normalizeCaseNumber 归一后去重排序（同一真实案号的全/半角变体归一后
+ * 合并为一个规范串是预期行为）。只读旧 cases / court_documents 两表，
+ * 不碰 T18 新域表（domainGrepGuard 红线）。
+ * fallback（卡文风险口径）：未迁移存量用户 cases 表无可用案号（表为空或
+ * 全 NULL——T18 后 case_number 可空）时，回退旧 court_documents DISTINCT
+ * 查询；新源 SQL 结构性异常（如半迁移库缺列）同样回退，下拉永不断供。
+ * 两条路径共用同一归一/去重/排序管线，保证「旧查询每个值归一后必在新列表」
+ * 的超集验收。消费方与 IPC 契约不变：string[] + limit。
  */
 function getAllCaseNumbers(limit = 1000) {
   const db = getDb();
-  const rows = db.prepare(
-    "SELECT DISTINCT case_number FROM court_documents WHERE case_number IS NOT NULL AND case_number != '' ORDER BY case_number LIMIT ?"
-  ).all(limit);
-  db.close();
-  return rows.map(r => r.case_number);
+  const legacyRows = () => db.prepare(
+    "SELECT DISTINCT case_number FROM court_documents WHERE case_number IS NOT NULL AND case_number != '' ORDER BY case_number"
+  ).all();
+  let rows;
+  try {
+    const caseRows = db.prepare(
+      "SELECT case_number FROM cases WHERE case_number IS NOT NULL AND case_number != ''"
+    ).all();
+    rows = caseRows.length === 0 ? legacyRows() : db.prepare(`
+      SELECT case_number FROM cases
+       WHERE case_number IS NOT NULL AND case_number != ''
+      UNION
+      SELECT case_number FROM court_documents
+       WHERE case_id IS NULL AND case_number IS NOT NULL AND case_number != ''
+    `).all();
+  } catch (e) {
+    // 结构性异常（表/列缺失等半迁移态）：回退旧查询，与 fallback 同口径；
+    // 留痕以便损坏库诊断（打包后无控制台，至少落主进程日志）
+    console.warn('[DB] getAllCaseNumbers 新源异常，已回退旧查询:', e && e.message ? e.message : e);
+    rows = legacyRows();
+  } finally {
+    db.close();
+  }
+  const seen = new Set();
+  for (const r of rows) {
+    const canon = normalizeCaseNumber(r.case_number);
+    if (canon) seen.add(canon);
+  }
+  return [...seen].sort().slice(0, limit);
 }
 
 /**
@@ -2056,8 +2301,6 @@ export {
   setSetting,
   getAllSettings,
   addCall,
-  getCalls,
-  getCallsCount,
   getCallsByDevice,
   updateCallRecordingFile,
   addSms,
@@ -2072,20 +2315,23 @@ export {
   getSmsByDevice,
   addMms,
   getMms,
-  getMmsCount,
   getMmsByDevice,
   updateMmsDetails,
   addMmsAttachment,
-  getMmsAttachments,
   updateMmsAttachmentFilepath,
+  // T13 ④a 统一通信查询（sms:query/call:query/mms:query/mms:attachments 的实现体）
+  // 与排序/默认值常量（测试钉死用，消费方勿另抄字面量）
+  COMM_QUERY_ORDER,
+  COMM_QUERY_DEFAULT_LIMIT,
+  querySms,
+  queryCalls,
+  queryMms,
+  queryMmsAttachments,
   addRule,
   updateRule,
   deleteRule,
   getRules,
   getRulesByDevice,
-  setDeviceName,
-  getDeviceName,
-  getAllDeviceNames,
   getIosDevices,
   getIosDevice,
   upsertIosDevice,

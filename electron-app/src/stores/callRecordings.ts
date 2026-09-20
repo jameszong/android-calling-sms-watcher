@@ -38,23 +38,9 @@ import type {
   StorageStats,
 } from '../db/types';
 
-/**
- * 本地绝对路径 → 可供 <audio src> 使用的 file:// URL。
- *
- * 两个易错点（Windows）：
- *  - 整条路径一起 encodeURIComponent 会把盘符 "D:" 变成 "D%3A"，路径失效；
- *  - 不编码又会在中文目录名/空格上崩。
- * 因此逐段编码、盘符段原样保留。单一来源，页面与复核弹窗共用。
- */
-export function toAudioUrl(absolutePath: string | null | undefined): string {
-  if (!absolutePath) return '';
-  const flat = absolutePath.replace(/\\/g, '/');
-  const encoded = flat
-    .split('/')
-    .map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
-    .join('/');
-  return `file:///${encoded}`.replace(/\/+/g, '/');
-}
+// T15c：file:// URL 单一出处已收编到 rendererUtil/fileUrl（旧 App.vue filePathToUrl 一并废弃）。
+// 此处 re-export 保持既有三条 import 路径（Page/ReviewDialog/CaseWorkspace）不变。
+export { toFileUrl as toAudioUrl } from '../rendererUtil/fileUrl';
 
 /**
  * 渲染层视图类型。权威声明在 src/types.d.ts 的 ElectronAPI 里，
@@ -118,6 +104,18 @@ interface Filters {
   caseId: number | null;
 }
 
+/** callAudioTestCapture 的返回信封（T11c：store 薄转发归口，含 ok/error/result） */
+export type TestCaptureEnvelope = Awaited<ReturnType<typeof window.electronAPI.callAudioTestCapture>>;
+
+/**
+ * 首页「最近 3 条」行类型：从 bridge 签名推导（与 CallRecordingHomeCard 旧
+ * BridgeRow 同源）。刻意不用 db/types 的 CallRecordingRow：两套声明的
+ * asr_status/asr_attempts 可空性不一致，首页消费形状以 bridge 为准。
+ */
+export type CallAudioListRow = Awaited<
+  ReturnType<typeof window.electronAPI.callAudioList>
+>['rows'][number];
+
 const PAGE_SIZE = 50;
 
 function api(): any {
@@ -141,6 +139,12 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   /** 后端无 total 计数，多取一条判断"还有下一页" */
   const hasMore = ref(false);
   const selectedIds = ref<number[]>([]);
+  /**
+   * T11c：首页「最近 3 条」（CallRecordingHomeCard 消费）。
+   * 刻意独立于 rows（那是控制台页带筛选的分页列表，共用会互相污染），
+   * 但 IPC 出口归本 store：组件不再自发 callAudioList。
+   */
+  const recent = ref<CallAudioListRow[]>([]);
 
   // ---- 统计 / 运行态 ----
   const stats = ref<CallRecordingStats | null>(null);
@@ -302,6 +306,16 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
       selectedIds.value = selectedIds.value.filter((id) => rows.value.some((r) => r.id === id));
     } finally {
       loading.value = false;
+    }
+  }
+
+  /** T11c：首页「最近 3 条」查询（原 HomeCard 直调 callAudioList，逐字搬入） */
+  async function loadRecent(): Promise<void> {
+    try {
+      const res = await window.electronAPI.callAudioList({ limit: 3, order: 'desc' });
+      recent.value = res?.ok ? res.rows.slice(0, 3) : [];
+    } catch {
+      recent.value = [];
     }
   }
 
@@ -468,16 +482,32 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     return { ok: res?.ok === true, error: res?.error ?? undefined };
   }
 
-  async function updateSettings(patch: Partial<CallAudioSettingsView> & { asrApiKey?: string }): Promise<{ ok: boolean; error?: string }> {
+  /**
+   * T11c：录音设置读写的唯一出口（组件不再直调 callAudio:* 设置 IPC）。
+   * getSettings 薄转发后端 envelope；masked 语义在后端（asrApiKeyMasked
+   * 只回 '••••'+后4位 / 常量掩码 + asrKeyConfigured 布尔），本层不改值。
+   */
+  async function getSettings(): Promise<{ ok: boolean; view?: CallAudioSettingsView }> {
+    return window.electronAPI.callAudioGetSettings();
+  }
+
+  async function updateSettings(
+    patch: Partial<CallAudioSettingsView> & { asrApiKey?: string },
+  ): Promise<{ ok: boolean; error?: string; view?: CallAudioSettingsView }> {
     const res = await api().callAudioUpdateSettings(patch);
     if (res?.ok && state.value) state.value = { ...state.value, settings: res.view };
     else await loadState();
-    return { ok: res?.ok === true, error: res?.error ?? undefined };
+    // view 一并回传：设置页保存成功后要就地刷新草稿基线（original 快照）
+    return { ok: res?.ok === true, error: res?.error ?? undefined, view: res?.view };
   }
 
-  async function testCapture(serial: string, seconds = 5, source?: string): Promise<CallAudioTestResult | null> {
-    const res = await api().callAudioTestCapture({ serial, seconds, source });
-    return res?.ok ? (res.result as CallAudioTestResult) : null;
+  /** 采集自检薄转发（含失败原因；调用方逐源串行使用）。归口后组件不再直调。 */
+  async function testCapture(
+    serial: string,
+    seconds = 5,
+    source?: string,
+  ): Promise<TestCaptureEnvelope> {
+    return window.electronAPI.callAudioTestCapture({ serial, seconds, source });
   }
 
   // ===================== 投影模式（单实例镜像）=====================
@@ -622,7 +652,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
 
   return {
     // state
-    rows, loading, filters, page, pageSize, hasMore, selectedIds,
+    rows, loading, filters, page, pageSize, hasMore, selectedIds, recent,
     stats, storage, state, notice,
     current, currentPlayable, currentPath, detailLoading, dialogVisible, busyIds,
     // getters
@@ -630,9 +660,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     deviceOptions, mismatchSec, integrityHints, parseIntegrity, coverageLabel, coverageNote, asrStateText,
     mirror, mirrorBusy,
     // actions
-    load, loadState, loadStats, refresh, resetFilters, showPending, goPage,
+    load, loadRecent, loadState, loadStats, refresh, resetFilters, showPending, goPage,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
-    updateSettings, testCapture, mirrorStart, mirrorStop,
+    getSettings, updateSettings, testCapture, mirrorStart, mirrorStop,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,
   };

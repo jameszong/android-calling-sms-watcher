@@ -61,8 +61,10 @@ export function resolveDeviceLabel(serialOrCanonicalId: string, dbPath?: string)
       const label = displayNameFromRow(row);
       if (label) return label;
     }
-    // 旧 device_names 表兜底（与 src/database.js getDeviceName 同表同 SQL 口径；
-    // 键为原入参本身：旧命名写在 serial/udid 形态的键下，T9 收敛后移除）
+    // 旧 device_names 表兜底（T10 起 database.js getDeviceName 已删除，
+    // 本函数是旧表唯一读方；键为原入参本身：旧命名写在 serial/udid 形态的键下。
+    // udid 兜底写路径仍在（deviceRepository.setDeviceAlias），本读侧兜底必须保留；
+    // 待 ios: canonical 族引入、udid 停写旧表后移除）
     const db = openDb(dbPath);
     try {
       const legacy = db
@@ -79,4 +81,42 @@ export function resolveDeviceLabel(serialOrCanonicalId: string, dbPath?: string)
     console.warn('[resolveDeviceLabel] 解析失败，回退 null:', serialOrCanonicalId, (error as Error | undefined)?.message ?? error);
     return null;
   }
+}
+
+/**
+ * T9a 读侧收敛：getAllDeviceNames IPC 的唯一实现（返回形状保持 Record<string,string>，
+ * types.d.ts 契约不变，preload 不动）。
+ * 键集 = 旧 device_names 表全部键 ∪ device_transports 全部 transport_serial
+ *        ∪ devices 全部 canonical_id（Set 去重——serial/canonical/udid 三种键形态并存，
+ * 旧 UI 按 serial/udid 取、新 UI 按 canonical 取）；
+ * 每个键的值 = resolveDeviceLabel(键)（别名链单一出处），解析为 null 的键剔除
+ * （区别于旧 database.js getAllDeviceNames：那会把 display_name 为 NULL 的旧行原样带出）。
+ * 键源表读失败（缺表等）按空集处理，不抛。
+ */
+export function resolveAllDeviceLabels(dbPath?: string): Record<string, string> {
+  const keys = new Set<string>();
+  try {
+    const db = openDb(dbPath);
+    try {
+      const collect = (sql: string, column: string): void => {
+        for (const row of db.prepare(sql).all() as Array<Record<string, unknown>>) {
+          const value = row[column];
+          if (typeof value === 'string' && value) keys.add(value);
+        }
+      };
+      collect('SELECT serial FROM device_names', 'serial');
+      collect('SELECT transport_serial FROM device_transports', 'transport_serial');
+      collect('SELECT canonical_id FROM devices', 'canonical_id');
+    } finally {
+      db.close();
+    }
+  } catch (error) {
+    console.warn('[resolveAllDeviceLabels] 键源读取失败，按空集处理:', (error as Error | undefined)?.message ?? error);
+  }
+  const labels: Record<string, string> = {};
+  for (const key of keys) {
+    const label = resolveDeviceLabel(key, dbPath);
+    if (label) labels[key] = label;
+  }
+  return labels;
 }

@@ -469,12 +469,12 @@ export {
 export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtDocsArrived) {
   const { getSetting, addCourtDocument } = await import('./database.js');
   const { sendWecomWebhook, sendTelegramDocument } = await import('./pusher.js');
-  const { app } = await import('electron');
+  // T10：下载目录解析收敛到 settingsService（口径不变：设置值或 <userData>/court_downloads）
+  const { resolveCourtDownloadDir } = await import('./settingsService');
 
   const enabled = getSetting('court_enabled', 'false');
   if (enabled !== 'true') return;
-  const downloadDir = getSetting('court_download_dir', '') ||
-    path.join(app.getPath('userData'), 'court_downloads');
+  const downloadDir = resolveCourtDownloadDir();
   const caseNumber = extractCaseNumber(smsContent);
   if (caseNumber) console.log(`[${deviceId}] Case number detected: ${caseNumber}`);
   console.log(`[${deviceId}] Checking for court PDF links in SMS #${smsId}...`);
@@ -486,7 +486,23 @@ export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtD
     }
     console.log(`[${deviceId}] Downloaded ${downloadedFiles.length} court PDF(s) from SMS #${smsId}`);
     const now = new Date().toISOString();
-    for (const file of downloadedFiles) {
+    // 卡⑧（裁决 B）：同批案号继承——本批抽不到案号的文件，若批内案号集
+    // S={正文}∪{各文件 name/URL 抽取} 唯一，则显式带 case_number 入库
+    // （写入即富化自动建案关联）。文件落盘位置**不变**：正文无案号时文件
+    // 仍在「未识别案号」目录，行案号更新、文件不搬。
+    // 动态 import 与本函数既有 database/pusher/settingsService 加载方式一致
+    // （batchCaseNumber.ts 静态依赖本文件取抽取口径，动态侧避免静态环）。
+    const { deriveBatchCaseInheritance } = await import('./db/batchCaseNumber');
+    const inheritedList = deriveBatchCaseInheritance(
+      downloadedFiles.map(f => ({ name: f.name, filePath: f.filePath, originalUrl: f.originalUrl })),
+      smsContent,
+    );
+    for (let i = 0; i < downloadedFiles.length; i++) {
+      const file = downloadedFiles[i];
+      const inheritedCaseNumber = inheritedList[i];
+      if (inheritedCaseNumber) {
+        console.log(`[CourtPDF] 案号未识别，继承同批: ${inheritedCaseNumber} (file=${file.name})`);
+      }
       addCourtDocument({
         sms_id: smsId,
         original_url: file.originalUrl,
@@ -495,6 +511,8 @@ export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtD
         file_size: file.fileSize,
         download_time: now,
         status: 'completed',
+        // null/undefined → addCourtDocument 内部走既有 file_path+name+url 派生兜底（零改动）
+        case_number: inheritedCaseNumber || null,
       });
     }
     const webhookUrl = getSetting('wecom_webhook', '');

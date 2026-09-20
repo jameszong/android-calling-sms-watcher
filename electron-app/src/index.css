@@ -2,7 +2,9 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  /* 收尾卡 §2-K：唯一出处归一（原 App.vue 全局 style 副本删除；取当前生效的
+     App.vue 变体——'Helvetica Neue' 有、Arial 无，视觉零变化） */
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
 }
 #app {
   height: 100vh;

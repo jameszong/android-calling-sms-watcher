@@ -416,6 +416,26 @@ export function shouldSkipImport(filename: string): boolean {
   return SKIP_KEYWORDS.some((kw) => name.includes(kw.toLowerCase()));
 }
 
+// ============================================================
+// 卡⑧（2026-09-20，裁决 D）：法院程序化告知书清单——随案默认送达、
+// 天然无案号的「本质告知书」，用户点名种子 3 项；扩充留后续卡。
+// 单一出处：**仅** db/todoRules 的 doc_unlinked「未识别案号」分支消费
+// （豁免产待办）。**不拦入库**：shouldSkipImport 与此清单互不相干，
+// 此类文书照常入库、文书库「未识别案号」组仍可见可查。
+// ============================================================
+
+export const PROGRAMMATIC_NOTICE_PATTERNS: ReadonlyArray<string> = [
+  '三个规定',
+  '廉政监督',
+  '虚假诉讼风险',
+];
+
+/** 文书名是否命中程序化告知书清单（子串匹配，中文原样比对不做大小写归一） */
+export function isProgrammaticNoticeDoc(name: string): boolean {
+  if (!name) return false;
+  return PROGRAMMATIC_NOTICE_PATTERNS.some((p) => name.includes(p));
+}
+
 export interface BuiltinMatch {
   itemCode: string;
   docType: DocType;

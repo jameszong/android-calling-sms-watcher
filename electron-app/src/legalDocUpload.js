@@ -19,13 +19,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { app } from 'electron';
 import { extractCaseNumber, isSubpoenaFile } from './courtPdfDownloader.js';
+import { resolveCourtDownloadDir } from './settingsService';
 import { sanitizePathSegment } from './pathUtil';
 import { normalizeCaseNumber } from './db/caseService';
 import { shouldSkipImport } from './classifier/rules';
 import {
-  getSetting,
   addCourtDocument,
   updateCourtDocument,
   getCourtDocument,
@@ -48,10 +47,11 @@ const ALLOWED_EXTENSIONS = new Set([
 
 /**
  * Resolve the active court-document download directory.
- * Falls back to `<userData>/court_downloads` when no setting is stored.
+ * T10：一行转发 settingsService.resolveCourtDownloadDir（单一出口；
+ * 无设置时回退 `<userData>/court_downloads` 的口径也收敛到那边）。
  */
 function getDownloadDir() {
-  return getSetting('court_download_dir', '') || path.join(app.getPath('userData'), 'court_downloads');
+  return resolveCourtDownloadDir();
 }
 
 /**
@@ -180,9 +180,13 @@ async function ingestOne(sourcePath, displayName, caseNumberOverride) {
     source_type: 'manual_upload',
   });
 
+  // 卡⑥ 收口修复 4：addCourtDocument 判重命中时 finalPath（新副本）可能已被删，
+  // 载荷必须指向库行记录的存活文件；行不存在/路径为空时退回 finalPath（此时新副本未被删，仍在盘）。
+  const row = getCourtDocument(id);
+
   return {
     id,
-    file_path: finalPath,
+    file_path: (row && row.file_path) || finalPath,
     document_name: documentName,
     case_number: caseNumber,
     is_subpoena: isSubpoena,

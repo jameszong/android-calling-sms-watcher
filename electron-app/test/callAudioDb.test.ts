@@ -37,6 +37,7 @@ import {
   getCallSnapshot,
   listUnlinkedForDevice,
   renameRecording,
+  toSettingsView,
 } from '../src/db/callRecordingService.js';
 
 let tmpDir: string;
@@ -508,6 +509,26 @@ describe('normalizeDirection', () => {
     ['missed', 'missed'], ['未接', 'missed'], ['3', 'missed'],
     ['', null], [null, null], ['乱七八糟', null],
   ])('%s → %s', (raw, want) => expect(normalizeDirection(raw)).toBe(want));
+});
+
+describe('toSettingsView 掩码（T10⑤：口径收敛到 settingsService.maskSecretValue）', () => {
+  it('>4 位 key：••••+后4位，与旧内联式逐字节不变', () => {
+    const view = toSettingsView({ asrApiKey: 'sk-abcdef1234' });
+    expect(view.asrApiKeyMasked).toBe('••••1234');
+    expect(view.asrKeyConfigured).toBe(true);
+  });
+
+  it('≤4 位 key：常量掩码不泄整值（安全修复；旧内联式会回显 ••••+整值）', () => {
+    expect(toSettingsView({ asrApiKey: 'abc' }).asrApiKeyMasked).toBe('••••');
+    expect(toSettingsView({ asrApiKey: 'abcd' }).asrApiKeyMasked).toBe('••••');
+    expect(toSettingsView({ asrApiKey: 'abcd' }).asrKeyConfigured).toBe(true);
+  });
+
+  it('空/仅空白 key：masked 为空串、configured=false（与旧实现一致）', () => {
+    expect(toSettingsView({ asrApiKey: '' }).asrApiKeyMasked).toBe('');
+    expect(toSettingsView({ asrApiKey: '   ' }).asrApiKeyMasked).toBe('');
+    expect(toSettingsView({ asrApiKey: '   ' }).asrKeyConfigured).toBe(false);
+  });
 });
 
 describe('pickNearestCall（纯函数，行错位的守门人）', () => {

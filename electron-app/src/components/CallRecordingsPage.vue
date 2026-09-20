@@ -100,7 +100,7 @@
       <el-button size="small" :loading="batching" @click="doBatch('discard')">批量丢弃</el-button>
       <el-select v-model="batchCaseId" size="small" style="width: 220px" placeholder="批量归入案件" clearable filterable
         @change="(v: number | null) => v != null && doBatch('assign')">
-        <el-option v-for="c in caseOptions" :key="c.id" :label="c.case_number" :value="c.id" />
+        <el-option v-for="c in caseOptions" :key="c.id" :label="caseNumberCellLabel(c)" :value="c.id" />
       </el-select>
     </div>
 
@@ -215,7 +215,7 @@
           </div>
           <div v-else-if="row.asr_status === 'failed'" class="cr-sub cr-err">{{ row.asr_error || '转写失败' }}</div>
           <!-- skipped 有两种原因（未开启 / 没采到语音），后端把原因写在 asr_error 里，这里原样说 -->
-          <div v-else-if="row.asr_status === 'skipped'" class="cr-sub cr-dim">{{ row.asr_error || '转写未开启或未配 key，请到「设置 → 通话录音」处理' }}</div>
+          <div v-else-if="row.asr_status === 'skipped'" class="cr-sub cr-dim">{{ row.asr_error || ASR_SKIPPED_HINT }}</div>
         </template>
       </el-table-column>
 
@@ -273,10 +273,18 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
 import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import MirrorModeControl from './MirrorModeControl.vue';
+import {
+  caseNumberCellLabel,
+  findCaseRowByNumber,
+  type CaseOptionRow,
+} from './caseOptionDisplay';
+// T15c：#15 点名手抄口径收编进 rendererUtil/format（本组件只转发）
+import { formatDateTime, formatElapsedMmSs, formatMb, ASR_SKIPPED_HINT } from '../rendererUtil/format';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -347,16 +355,14 @@ onMounted(async () => {
   enabledSw.value = store.enabled;
 });
 
-/** 案件号映射：自己取一份无 keyword 的列表，不用 casesStore.rows——
- * 后者带的是「案件页」上次的搜索/状态过滤，会让批量归案的下拉被无关页面掉空。 */
-const caseOptions = ref<Array<{ id: number; case_number: string }>>([]);
+/* 案件号映射：无过滤全量读取归 cases store（收尾卡 §2-F——不用 casesStore.rows 的
+ * 过滤污染理由注释已逐字随 loadCaseSelectRows 搬入 stores/cases.ts；④ 遗留组件级
+ * electronAPI 直调在此归零）。展示/匹配口径仍走 caseOptionDisplay（唯一出口）。 */
+const casesStore = useCasesStore();
+const caseOptions = ref<CaseOptionRow[]>([]);
 async function loadCaseOptions(): Promise<void> {
-  try {
-    const res = await window.electronAPI.caseList({ limit: 300 });
-    caseOptions.value = (res?.rows ?? []).map((c) => ({ id: c.id, case_number: c.case_number }));
-  } catch {
-    caseOptions.value = [];
-  }
+  await casesStore.loadCaseSelectRows(300);
+  caseOptions.value = casesStore.caseSelectRows;
 }
 
 /* 表格勾选与 store.selectedIds 必须同进退：Element Plus 带 row-key 时会按 id
@@ -452,16 +458,17 @@ async function doDiscard(row: CallRecordingRow) {
 async function openCasePicker(row: CallRecordingRow) {
   try {
     const { value } = await ElMessageBox.prompt('输入案号（可留空以移出案件）', `归入案件 · #${row.id}`, {
-      inputPlaceholder: caseOptions.value[0]?.case_number || '(2024)沪0110民初1234号',
+      inputPlaceholder: caseOptions.value[0] ? caseNumberCellLabel(caseOptions.value[0]) : '(2024)沪0110民初1234号',
       inputValue: row.case_id != null ? caseNoOf(row.case_id) : '',
     });
-    const hit = caseOptions.value.find((c) => c.case_number === (value || '').trim());
+    // ③b：任一案号串命中即算（多号案件输入副号不再误报未找到）——口径见 caseOptionDisplay
+    const hit = findCaseRowByNumber(caseOptions.value, (value || '').trim());
     if (!hit) {
       ElMessage.warning(value ? '未找到该案号的案件，请先在「案件」页创建' : '已取消归案');
       return;
     }
     const r = await store.assignCase(row.id, hit.id);
-    if (r.ok) ElMessage.success(`已归入 ${hit.case_number}`);
+    if (r.ok) ElMessage.success(`已归入 ${caseNumberCellLabel(hit)}`);
   } catch {
     /* 用户取消 */
   }
@@ -514,44 +521,38 @@ function canPlay(row: CallRecordingRow) {
 }
 
 function audioSrc(row: CallRecordingRow) {
-  // 单一来源：见 stores/callRecordings.ts toAudioUrl（盘符不能整体编码）
+  // 单一来源：见 rendererUtil/fileUrl.ts toFileUrl（盘符不能整体编码；store 里是 re-export）
   return toAudioUrl(row.master_path);
 }
 
 function labelOf(serial: string) {
-  // T11-C：别名优先（devices store labelFor 单一出处）；未命中回退历史行 device_name 快照，再回退裸 serial
-  const aliased = devicesStore.labelFor(serial);
-  if (aliased !== serial) return aliased;
-  const named = store.rows.find((r) => r.device_serial === serial)?.device_name;
-  return named || serial;
+  // T9b：显示名单一出处 = devices store labelFor，纯转发（历史行 device_name 快照级已删；
+  // 未注册键走 display.ts labelForDevice 既有语义：canonical 形态给短显、未知键原样返回）
+  return devicesStore.labelFor(serial);
 }
 
 function caseNoOf(caseId: number | null) {
+  // ③b：旧 `#${id}` 显示兜底废除（id 不是用户口径）；找不到行（超出 300 行窗口）返回空不显示。
   if (caseId == null) return '';
-  return caseOptions.value.find((c) => c.id === caseId)?.case_number || `#${caseId}`;
+  const hit = caseOptions.value.find((c) => c.id === caseId);
+  return hit ? caseNumberCellLabel(hit) : '';
 }
 
 function parseIntegrity(row: CallRecordingRow) {
   return store.parseIntegrity(row);
 }
 
-function fmtMs(ms: number) {
-  if (!ms) return '—';
-  const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
 const now = ref(Date.now());
 let tickTimer: ReturnType<typeof setInterval> | null = null;
+// T15c 收编：fmtMs→formatDateTime、elapsed→formatElapsedMmSs、mb→formatMb（单一出处在 rendererUtil/format）
+const fmtMs = formatDateTime;
 function elapsed(startMs: number) {
-  const s = Math.max(0, Math.floor((now.value - startMs) / 1000));
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  return formatElapsedMmSs(startMs, now.value);
 }
 
 const sec = (v: number | null | undefined) => (v == null ? '—' : String(Math.round(v)));
 const sec1 = (v: number | null | undefined) => (v == null ? '—' : v.toFixed(1));
-const mb = (v: number | undefined) => (v ? (v / 1024 / 1024).toFixed(1) : '0.0');
+const mb = formatMb;
 const kb = (v: number | null | undefined) => (v ? Math.round(v / 1024) : 0);
 
 async function copySha(sha: string | null) {
