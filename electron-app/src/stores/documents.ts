@@ -12,6 +12,8 @@
  * 展示口径与文案一律在 components/documentsDisplay.ts（唯一出口），本 store 只
  * 「取数 + 状态 + 结果归一 + 写后自动刷新」；「未识别」badge 与页内计数共用
  * documents:count {unlinked:true} 同一出处（§2.2）。
+ * 分组视图（main 线收尾卡③b）：组头 documents:groups、组内行仍 documents:query（口径 E，
+ * 行读唯一出处）；组键显示串/惰性展开/写后重置的纯函数口径在 documentsDisplay 分组段。
  *
  * 事件（T15a 纪律）：court-docs-arrived / legal-docs-uploaded 的 IPC 注册自
  * stores/cases.ts 迁入本 store（文书到达属文书域）；每频道恰好一个监听器、
@@ -20,13 +22,16 @@
  * 回调（App 编排）承担，不在本 store 反向 import cases store（防环）。
  */
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import type { ArchiveRuleRow } from '../db/types';
 import {
   DOC_FETCH_LIMIT,
+  DOC_GROUP_FETCH_LIMIT,
   DOC_PAGE_SIZE,
+  UNLINKED_GROUP_KEY,
   buildDocumentQuery,
   emptyDocFilters,
+  groupKeyOf,
   rowMatchesLinkState,
   type DocFilterState,
   type VerifyPathsSummary,
@@ -100,6 +105,109 @@ export const useDocumentsStore = defineStore('documents', () => {
 
   // ==================== 案号候选（手动归案/编辑/上传抽屉共用下拉） ====================
   const caseNumbers = ref<string[]>([]);
+
+  // ==================== 分组视图读面（main 线收尾卡③b · 口径 A–L） ====================
+  // groups＝documents:groups 组头（一次 IPC）；groupDocs＝组内行惰性缓存（键＝groupKeyOf，
+  // 首次展开/切未识别 tab 才经 documents:query 取，口径 E 行读唯一出处不另开通道）。
+  // 已知边界（③a 评审，本卡不修，任务书 §4-改动2/§6-9）：case_number 恰为 LEGACY 字面量
+  // 「未识别案号」的组按 identified 走 caseNumber 分支读取即可，组行会被
+  // queryDocuments 的兼容映射拦成未归案行集——**不得**写切换 caseNumberEmpty 的特判
+  //（会造口径第二出处）；根治在 LEGACY 映射退役另卡。
+
+  const groups = ref<DocumentGroupRow[]>([]);
+  const groupsLoading = ref(false);
+  const groupDocs = reactive<Record<string, DecoratedDocRow[]>>({});
+  const groupDocsLoading = reactive<Record<string, boolean>>({});
+  const expandedGroups = ref<string[]>([]);
+
+  /**
+   * 代际计数：resetGroupView（写后重置）递增，在途的组行响应到达时若代际已变即丢弃——
+   * 防止「写前发起的旧查询」在重置后回填过期行集（缓存跨代污染）。
+   * groupDocsInflight 只做同 key 去重（in-flight 不重发）。
+   */
+  let groupsGen = 0;
+  const groupDocsInflight = new Map<string, Promise<void>>();
+
+  /**
+   * 组头重拉（口径 H）：成功先清组行缓存再写 groups，默认展开第一个有案号组；失败静默保旧值（同 refreshCounts 口径）。
+   * **有意不去重**：写后刷新必须独立成行——复用写前在途 promise 会吞掉写后刷新；
+   * better-sqlite3 同步串行 ⇒ 响应序=请求序，末次响应收敛。
+   */
+  async function loadGroups(): Promise<void> {
+    const api = el();
+    if (!api) return;
+    groupsLoading.value = true;
+    try {
+      const res = await api.documentsGroups({});
+      if (isErr(res)) return;
+      for (const k of Object.keys(groupDocs)) delete groupDocs[k];
+      for (const k of Object.keys(groupDocsLoading)) delete groupDocsLoading[k];
+      groups.value = res;
+      const first = res.find((g) => g.case_number != null);
+      if (first) {
+        expandedGroups.value = [groupKeyOf(first)];
+        // 口径 H 落点：默认展开即该组的首次展开 ⇒ 拉其行（否则第一组常显空壳，
+        // §6-1/§6-2「最近文书」复测口径不成立；组头默认展开是唯一自动拉行的组）
+        void loadGroupDocs(groupKeyOf(first));
+      } else {
+        expandedGroups.value = [];
+      }
+    } catch {
+      /* 保旧值（组头宁旧勿假空） */
+    } finally {
+      groupsLoading.value = false;
+    }
+  }
+
+  async function fetchGroupDocs(key: string, gen: number): Promise<void> {
+    const api = el();
+    if (!api) return;
+    groupDocsLoading[key] = true;
+    try {
+      const q: DocumentQueryOptions =
+        key === UNLINKED_GROUP_KEY
+          ? { caseNumberEmpty: true, limit: DOC_GROUP_FETCH_LIMIT }
+          : { caseNumber: key, limit: DOC_GROUP_FETCH_LIMIT };
+      const res = await api.documentsQuery(q);
+      if (!isErr(res) && gen === groupsGen) groupDocs[key] = res.rows;
+    } catch {
+      /* {error}/异常静默保旧值（组行宁缺勿假） */
+    } finally {
+      if (gen === groupsGen) groupDocsLoading[key] = false;
+    }
+  }
+
+  /** 组内行首次加载（惰性，口径 H）：同 key 在途去重；已有缓存不重发 */
+  function loadGroupDocs(key: string): Promise<void> {
+    const inflight = groupDocsInflight.get(key);
+    if (inflight) return inflight;
+    const gen = groupsGen;
+    const p = fetchGroupDocs(key, gen).finally(() => {
+      if (groupDocsInflight.get(key) === p) groupDocsInflight.delete(key);
+    });
+    groupDocsInflight.set(key, p);
+    return p;
+  }
+
+  /** 开合组：展开且未加载 ⇒ 触发该组行读（折叠不清缓存，重开不重取——§6-2 复测口径） */
+  function toggleGroup(key: string): void {
+    if (expandedGroups.value.includes(key)) {
+      expandedGroups.value = expandedGroups.value.filter((k) => k !== key);
+      return;
+    }
+    expandedGroups.value = [...expandedGroups.value, key];
+    if (!groupDocs[key]) void loadGroupDocs(key);
+  }
+
+  /** 分组视图整体重置（写后口径 H）：组头/组行/展开态清空，由调用方随后重拉 */
+  function resetGroupView(): void {
+    groupsGen += 1;
+    groupDocsInflight.clear();
+    groups.value = [];
+    for (const k of Object.keys(groupDocs)) delete groupDocs[k];
+    for (const k of Object.keys(groupDocsLoading)) delete groupDocsLoading[k];
+    expandedGroups.value = [];
+  }
 
   /** 「已归案」全局精确总数（count 通道两数相减；行分页口径见 pagedRows，此处仅供计数展示） */
   const linkedTotal = computed(() => Math.max(0, totalCount.value - unlinkedCount.value));
@@ -208,7 +316,7 @@ export const useDocumentsStore = defineStore('documents', () => {
   /** 页面可见时的合并刷新（in-flight 去重，避免 watch 抖动双拉） */
   async function refreshPage(): Promise<void> {
     if (pageInflight) return pageInflight;
-    pageInflight = Promise.all([load(), refreshCounts(), loadSuggestions(), refreshArrivals()])
+    pageInflight = Promise.all([load(), refreshCounts(), loadSuggestions(), refreshArrivals(), loadGroups()])
       .then(() => undefined)
       .finally(() => {
         pageInflight = null;
@@ -256,6 +364,10 @@ export const useDocumentsStore = defineStore('documents', () => {
     } catch {
       /* App 副作用异常不影响写结果回传 */
     }
+    // 分组视图（口径 H）：写后重置组头/组行/展开态并重拉，重新默认展开第一组
+    // （老版本 loadCourtDocGroups 语义；行集仍惰性，不在写后 eager 拉）
+    resetGroupView();
+    void loadGroups();
   }
 
   /** 手动归案（documents:assign；新案号由主进程建档，旧对话框语义） */
@@ -591,6 +703,16 @@ export const useDocumentsStore = defineStore('documents', () => {
     // 案号候选
     caseNumbers,
     loadCaseNumbers,
+    // 分组视图读面（收尾卡③b）
+    groups,
+    groupsLoading,
+    groupDocs,
+    groupDocsLoading,
+    expandedGroups,
+    loadGroups,
+    loadGroupDocs,
+    toggleGroup,
+    resetGroupView,
     // 写族
     assign,
     updateDoc,

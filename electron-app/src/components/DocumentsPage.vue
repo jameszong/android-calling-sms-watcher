@@ -1,9 +1,13 @@
 <script setup lang="ts">
 /**
- * 文书库（切片③b · 原型屏 7 整屏）
+ * 文书库（切片③b · 原型屏 7 整屏；main 线收尾卡③b 恢复「按案号分组」为默认视图）
  *
- * 单一表格 + 工具栏（三合一搜索 / 来源 / 类型 / 归档项 / 全部·已归案·未识别 / 校验文件位置）
- * + 分页 + 上传抽屉（旧手动上传区收进抽屉，暂存/拖拽/上传管线原样迁移）
+ * 双视图（口径 K）：grouped＝一案号一卡片（可展开、惰性组行）+ 未识别案号独立 tab；
+ * list＝单一表格（③b 收口 P1 成果，保留为二级视图）。工具栏筛选只在 list 渲染（口径 G），
+ * 分组数据全由 store 驱动，viewMode 不是 watch 源、本组件不新增 watch。
+ *
+ * （列表视图）单一表格 + 工具栏（三合一搜索 / 来源 / 类型 / 归档项 / 全部·已归案·未识别 /
+ * 校验文件位置）+ 分页 + 上传抽屉（旧手动上传区收进抽屉，暂存/拖拽/上传管线原样迁移）
  * + 批量下载工具（旧独立页收进对话框，流程逐字保留）+ 行内 AI识别/手动归案
  * + 未归案文书建议行（采纳复用 ②b WorkbenchAcceptDialog，忽略走 link:dismiss）
  * + 学习规则管理（自案件页收编，规则管理入口收敛本页）。
@@ -24,16 +28,22 @@ import type { ChecklistItem } from '../classifier/checklist';
 import {
   DOC_TYPE_OPTIONS,
   SOURCE_OPTIONS,
+  UNLINKED_GROUP_KEY,
   caseCellText,
   docCellTitle,
+  docDirOf,
   formatDocSize,
   formatDocTime,
+  groupHeaderLabel,
+  groupKeyOf,
+  lastDocNameOf,
   learnedTagVisible,
   linkStateRadioLabel,
   pagerSummary,
   pendingRowClass,
   ruleScopeLabel,
   sourceTagLabel,
+  splitGroups,
   stagePathsToRows,
   typeArchiveLines,
   uploadItemsFromPending,
@@ -69,6 +79,40 @@ const hasActiveFilter = computed(() => {
 
 /** 页脚「共 N 份」：无筛选时给全局精确数（与 badge 同源），筛选时给命中数（前端精确） */
 const pagerGlobalTotal = computed(() => !hasActiveFilter.value);
+
+/* ==================== 视图切换与分组视图（main 线收尾卡③b，口径 G/H/I/J/K/L） ==================== */
+
+/** 默认「按案号」分组视图（口径 K，用户诉求）；viewMode 不作 watch 源（红线） */
+const viewMode = ref<'grouped' | 'list'>('grouped');
+const groupTab = ref('all');
+
+const identifiedGroups = computed(() => splitGroups(store.groups).identified);
+const unlinkedGroup = computed(() => splitGroups(store.groups).unlinked);
+const unlinkedRows = computed<DecoratedDocRow[]>(() =>
+  unlinkedGroup.value ? store.groupDocs[UNLINKED_GROUP_KEY] || [] : [],
+);
+
+/**
+ * 未识别组行惰性触发（口径 H）：首次切到该 tab 才取行（事件回调，非 watch，合规）。
+ * 组头计数与行缓存的已知边界（LEGACY 字面量「未识别案号」案号串，③a 评审注记）：
+ * 该类组按 identified 走 caseNumber 分支读取，本组件不做特判（防口径第二出处）。
+ */
+function onGroupTabChange(name: string | number): void {
+  if (String(name) !== 'unassigned') return;
+  if (!unlinkedGroup.value) return;
+  if (!store.groupDocs[UNLINKED_GROUP_KEY]) void store.loadGroupDocs(UNLINKED_GROUP_KEY);
+}
+
+/** 未识别组行缓存被重置（写后/转可见）后的显式补拉入口（③b 收口，替代静默假空；事件回调非 watch） */
+function loadUnlinkedRows(): void {
+  void store.loadGroupDocs(UNLINKED_GROUP_KEY);
+}
+
+/** 组卡头「所在文件夹」（口径 I）：定位该组已加载首行文件（revealRow 单一 shell 出口） */
+function revealGroupHead(key: string): void {
+  const docs = store.groupDocs[key];
+  if (docs && docs.length > 0) void revealRow(docs[0]);
+}
 
 /* ==================== 归档项选项（清单值唯一出处=主进程，经 cases store 缓存） ==================== */
 
@@ -440,8 +484,10 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 工具栏：三合一搜索 + 来源/类型/归档项 + 归案三态 + 校验 -->
+    <!-- 工具栏：list 视图＝搜索 + 来源/类型/归档项 + 归案三态（口径 G：筛选控件只在列表视图）；
+         视图切换 + 校验 + 学习规则 两视图共用 -->
     <div class="doc-toolbar">
+      <template v-if="viewMode === 'list'">
       <el-input
         v-model="keywordDraft"
         placeholder="案号 / 文件名 / 文书标题..."
@@ -492,9 +538,15 @@ onMounted(() => {
         <el-radio-button value="linked">{{ linkStateRadioLabel('linked', store.unlinkedCount) }}</el-radio-button>
         <el-radio-button value="unlinked">{{ linkStateRadioLabel('unlinked', store.unlinkedCount) }}</el-radio-button>
       </el-radio-group>
+      </template>
+      <!-- 视图切换（口径 K/G）：插在归案三态之后；两视图常驻 -->
+      <el-radio-group :model-value="viewMode" size="small" @update:model-value="(v: 'grouped' | 'list') => viewMode = v">
+        <el-radio-button value="grouped">按案号</el-radio-button>
+        <el-radio-button value="list">列表</el-radio-button>
+      </el-radio-group>
       <el-button size="small" :loading="verifying" @click="verifyPositions">校验文件位置</el-button>
       <el-button size="small" @click="openRulesDialog">学习规则</el-button>
-      <el-button v-if="hasActiveFilter" size="small" text @click="keywordDraft = ''; store.resetFilters()">清空筛选</el-button>
+      <el-button v-if="viewMode === 'list' && hasActiveFilter" size="small" text @click="keywordDraft = ''; store.resetFilters()">清空筛选</el-button>
     </div>
 
     <el-alert
@@ -528,7 +580,102 @@ onMounted(() => {
       </div>
     </el-card>
 
-    <!-- 单一表格 -->
+    <!-- ===== 分组视图（默认，口径 K）：一案号一卡片 + 未识别案号独立 tab（忠实老版本结构） ===== -->
+    <template v-if="viewMode === 'grouped'">
+      <div v-loading="store.groupsLoading" style="min-height:120px;">
+        <el-tabs v-model="groupTab" @tab-change="onGroupTabChange">
+          <el-tab-pane label="全部案号" name="all">
+            <div v-if="identifiedGroups.length > 0">
+              <el-card v-for="g in identifiedGroups" :key="groupKeyOf(g)" class="court-case-card" shadow="hover">
+                <div class="court-case-header" @click="store.toggleGroup(groupKeyOf(g))">
+                  <div class="court-case-title">
+                    <span class="court-case-arrow" :class="{ expanded: store.expandedGroups.includes(groupKeyOf(g)) }">▸</span>
+                    <span class="court-case-number">⚖️ {{ groupHeaderLabel(g) }}</span>
+                    <el-tag size="small" type="info">{{ g.count }} 份</el-tag>
+                  </div>
+                  <div class="court-case-last">
+                    <span class="court-case-last-label">最近文书：</span>
+                    <span class="court-case-last-name">{{ lastDocNameOf(store.groupDocs[groupKeyOf(g)] || []) }}</span>
+                  </div>
+                  <!-- 口径 I：组卡头「所在文件夹」＝定位已加载首行；未加载时隐藏 -->
+                  <div class="court-case-actions" @click.stop>
+                    <el-button
+                      v-if="(store.groupDocs[groupKeyOf(g)] || []).length > 0"
+                      size="small"
+                      :title="docDirOf((store.groupDocs[groupKeyOf(g)] || [])[0]?.file_path)"
+                      @click="revealGroupHead(groupKeyOf(g))"
+                    >所在文件夹</el-button>
+                  </div>
+                </div>
+                <el-collapse-transition>
+                  <div
+                    v-show="store.expandedGroups.includes(groupKeyOf(g))"
+                    class="court-case-details"
+                    v-loading="!!store.groupDocsLoading[groupKeyOf(g)]"
+                  >
+                    <div v-for="d in store.groupDocs[groupKeyOf(g)] || []" :key="d.id" class="court-case-doc-row">
+                      <span class="court-case-doc-icon">📄</span>
+                      <div class="court-case-doc-info">
+                        <div class="court-case-doc-name">
+                          {{ docCellTitle(d) }}
+                          <el-tag v-if="d.status !== 'completed'" size="small" type="danger" style="margin-left:6px;">{{ d.status }}</el-tag>
+                        </div>
+                        <div class="court-case-doc-meta">{{ formatDocSize(d.file_size) }} · {{ formatDocTime(d.download_time) }}</div>
+                      </div>
+                      <!-- 口径 J：行操作全部复用既有 handler -->
+                      <div class="court-case-doc-actions">
+                        <el-button size="small" @click="openRow(d)">打开</el-button>
+                        <el-button size="small" @click="revealRow(d)">所在文件夹</el-button>
+                        <el-button size="small" @click="openEditDialog(d)">编辑</el-button>
+                        <el-button size="small" type="danger" @click="removeRow(d)">删除</el-button>
+                      </div>
+                    </div>
+                  </div>
+                </el-collapse-transition>
+              </el-card>
+            </div>
+            <el-empty v-else description="暂无法院文书记录" />
+          </el-tab-pane>
+
+          <el-tab-pane :label="`未识别案号${unlinkedGroup ? ' (' + unlinkedGroup.count + ')' : ''}`" name="unassigned">
+            <div v-loading="!!store.groupDocsLoading[UNLINKED_GROUP_KEY]" style="min-height:80px;">
+              <div v-if="unlinkedRows.length > 0" class="court-doc-cards">
+                <el-card v-for="d in unlinkedRows" :key="d.id" class="court-doc-card" shadow="hover">
+                  <div class="court-doc-card-top">
+                    <span class="court-doc-type">📄</span>
+                    <el-tag size="small" type="warning">未识别</el-tag>
+                  </div>
+                  <div class="court-doc-name" :title="d.document_name || ''">
+                    {{ docCellTitle(d) }}<el-tag v-if="d.doc_type_label" size="small" style="margin-left:6px;">{{ d.doc_type_label }}</el-tag>
+                  </div>
+                  <div class="court-doc-meta">{{ formatDocSize(d.file_size) }} · {{ formatDocTime(d.download_time) }}</div>
+                  <!-- 口径 J：未识别卡片操作集（AI识别带 loading / 手动归案） -->
+                  <div class="court-doc-actions">
+                    <el-button size="small" @click="openRow(d)">打开</el-button>
+                    <el-button size="small" @click="revealRow(d)">所在文件夹</el-button>
+                    <el-button size="small" type="primary" :loading="autoArchivingId === d.id" @click="autoArchiveRow(d)">AI识别</el-button>
+                    <el-button size="small" @click="openAssignDialog(d)">手动归案</el-button>
+                    <el-button size="small" @click="openEditDialog(d)">编辑</el-button>
+                    <el-button size="small" type="danger" @click="removeRow(d)">删除</el-button>
+                  </div>
+                </el-card>
+              </div>
+              <el-button
+                v-else-if="unlinkedGroup && !store.groupDocs[UNLINKED_GROUP_KEY]"
+                type="primary"
+                plain
+                size="small"
+                @click="loadUnlinkedRows"
+              >点击加载未识别文书</el-button>
+              <el-empty v-else description="没有未识别案号的文书" />
+            </div>
+          </el-tab-pane>
+        </el-tabs>
+      </div>
+    </template>
+
+    <!-- ===== 列表视图（既有平铺表格 + 前端分页，原样保留为二级视图） ===== -->
+    <template v-else>
     <el-table v-loading="store.loading" :data="store.pagedRows" stripe size="small" style="width:100%" empty-text="暂无文书记录">
       <el-table-column label="文书" min-width="260">
         <template #default="{ row }">
@@ -611,6 +758,7 @@ onMounted(() => {
         @current-change="store.setPage"
       />
     </div>
+    </template>
 
     <!-- ===== 上传抽屉（旧手动上传区原样迁移） ===== -->
     <el-drawer v-model="showUploadDrawer" title="上传法律文书" size="62%" :close-on-click-modal="false">
@@ -973,5 +1121,156 @@ onMounted(() => {
 }
 :deep(.legal-doc-row-warn) {
   background: #fdf6ec;
+}
+
+/* ===== 法院文书卡片（main 线收尾卡③b：自 83e8f20^ App.vue :3204-3357 两块原样移植，类名不改；
+   不含 .court-group-header / .attachment-card——任务书 §4-改动3 移植规则） ===== */
+.court-doc-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+}
+.court-doc-card {
+  border-radius: 8px;
+}
+.court-doc-card :deep(.el-card__body) {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+}
+.court-doc-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.court-doc-type {
+  font-size: 20px;
+}
+.court-doc-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #303133;
+  margin-bottom: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.court-doc-meta {
+  font-size: 12px;
+  color: #909399;
+  margin-bottom: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.court-doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* 一案号一卡片（可展开） */
+.court-case-card {
+  margin-bottom: 12px;
+  border-radius: 8px;
+}
+.court-case-card :deep(.el-card__body) {
+  padding: 0;
+}
+.court-case-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  cursor: pointer;
+  border-radius: 8px;
+}
+.court-case-header:hover {
+  background: #f5f7fa;
+}
+.court-case-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 240px;
+}
+.court-case-arrow {
+  display: inline-block;
+  color: #c0c4cc;
+  transition: transform .2s;
+  font-size: 12px;
+}
+.court-case-arrow.expanded {
+  transform: rotate(90deg);
+  color: #409eff;
+}
+.court-case-number {
+  font-weight: 600;
+  color: #303133;
+}
+.court-case-last {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+.court-case-last-label {
+  font-size: 12px;
+  color: #909399;
+  flex-shrink: 0;
+}
+.court-case-last-name {
+  font-size: 13px;
+  color: #303133;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.court-case-actions {
+  flex-shrink: 0;
+}
+.court-case-details {
+  border-top: 1px solid #ebeef5;
+  padding: 6px 16px;
+  background: #fafbfc;
+}
+.court-case-doc-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  border-bottom: 1px solid #f0f2f5;
+}
+.court-case-doc-row:last-child {
+  border-bottom: none;
+}
+.court-case-doc-icon {
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.court-case-doc-info {
+  flex: 1;
+  min-width: 0;
+}
+.court-case-doc-name {
+  font-size: 13px;
+  color: #303133;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.court-case-doc-meta {
+  font-size: 12px;
+  color: #909399;
+  margin-top: 2px;
+}
+.court-case-doc-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
 }
 </style>

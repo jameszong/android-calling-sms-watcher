@@ -12,7 +12,7 @@
    - 脚本 :2329-2355 / :2486-2490：`getCourtDocumentGroups(200)` 后**对每个组立即** `loadGroupDocs`（eager N+1 IPC），默认展开第一组；`visibleCourtDocGroups` 过滤掉 `'未识别案号'` 串。
    - SQL（`83e8f20^` database.js:1689-1723）：
      `SELECT COALESCE(NULLIF(case_number,''),'未识别案号') AS case_number, COUNT(*) AS count, MAX(download_time) AS last_download FROM court_documents GROUP BY COALESCE(NULLIF(case_number,''),'未识别案号') ORDER BY last_download DESC LIMIT ?`
-   - CSS :3204-3357（.court-doc-cards/.court-doc-card* 与 .court-case-* 两块，本任务书 §4-6 全文给出，③b 原样移植进 scoped style）。
+   - CSS :3204-3357（.court-doc-cards/.court-doc-card* 与 .court-case-* 两块，本任务书 §4-6 全文给出，③b 原样移植进 scoped style）。【校准（③b 收口）：尾范围短 1 行——老版 `.court-case-doc-actions` 收尾 `}` 实在 :3358（:3357 为最后属性 `flex-shrink: 0;`），实现含该 `}`，机械 diff 逐字节 148/148】
 3. 现有读面（不可破坏）：`documentService.queryDocuments`（court_documents 行读唯一通道，`documents:query`）+ `countDocuments`（`documents:count`）；`stores/documents.ts` 是渲染层唯一读面；`DocumentsPage.vue` 平铺表格 + 工具栏筛选 + 前端分页（③b 收口 P1 成果，保留为二级视图）。
 
 ## 2. 口径裁决（James，2026-09-21）
@@ -134,7 +134,7 @@ ipcMain.handle('documents:groups', async (_e, opts = {}) => {
 
 **③b 红线（禁触碰）**：平铺表格/分页/建议卡/全部既有对话框与上传抽屉/批量下载对话框的**行为与结构**（只允许被 `v-if/v-else` 包住）；WorkbenchAcceptDialog；stores 写族与事件 attach；`buildDocumentQuery`/`DocFilterState`；watch 源（保持 `() => props.visible` 唯一）。
 
-**③b 验收**：五门禁全绿；lint 18w 零新增；测试 93f（+1 新文件）/用例 +M；`git status` 恰 5 文件（3 M + 2 ??）。
+**③b 验收**：五门禁全绿；lint 18w 零新增；测试 93f（+1 新文件）/用例 +M；`git status` 恰 5 文件（~~3 M + 2 ??~~ **4 M + 1 ??**【校准（③b 收口）：display 测试为既有文件追加=M，guard 才是唯一 ??，原文算术漂移】）。
 
 ## 5. 基线算术
 
@@ -147,7 +147,7 @@ ipcMain.handle('documents:groups', async (_e, opts = {}) => {
 
 1. 打开文书库＝默认「按案号」视图：一案号一卡片，按最近文书时间倒序，**第一组默认已展开**。
 2. 点其他组卡头：展开并加载该组文书（首次展开有短暂 loading，再次开合不重取）；「最近文书」显示正确。
-3. 「未识别案号 (N)」tab：无案号串文书集中显示、N 与卡片数一致；AI识别/手动归案按钮可用且成功提示正常。
+3. 「未识别案号 (N)」tab：无案号串文书集中显示、N 与卡片数一致；AI识别/手动归案按钮可用且成功提示正常。**（收口修复后）停留在该 tab 做写操作（删除/AI识别/手动归案）或切页再切回，tab 内容区出现「点击加载未识别文书」按钮（组行缓存已被重置，唯一惰性触发点是切 tab 事件）——点一下即恢复卡网格且 N 随之更新；三态设计行为，非缺陷。**
 4. 组卡头「所在文件夹」（展开后出现）：资源管理器定位该组首份文书。
 5. 组内行与未识别卡片的操作：打开/所在文件夹/编辑/删除全可用；删除后分组视图重置、组数/计数刷新、重新默认展开第一组。
 6. 切换「列表」：既有平铺表格/筛选/分页一切如常；切回「按案号」：分组视图恢复；分组视图下不出现关键词/来源/类型/归档项/归案三态控件。
@@ -174,3 +174,17 @@ ipcMain.handle('documents:groups', async (_e, opts = {}) => {
 - **评审**：Jerry 取证 a–i **零执行偏差**（独立 in-memory 复现规格修正技术成立性：单参 COALESCE 报错 + 同种子老/新 SQL 输出逐行相等【兜底串归一 null】；红线面更强证据=四个 src 文件删除行全为 0）+ 五门禁 ×2 全绿两遍一致（92f/2448+1skip，flake 未复现；lint 18w 全落未改动行）；Tom 大卡**通过，零必修**，P2×3 全记账（T-1 组排序无 tiebreak＝口径 C 混格式记账同族，复测见抖动再另卡／T-2 与 Jerry 疑点 1 同根合并／T-3 preload 段头「写族 7 桥」注释漂移，随后续卡顺收）。
 - **裁决**：Jerry 疑点 1（case_number 恰为 LEGACY 字面量的行可经编辑对话框写入可达：新分组产独立同名组 + 兼容映射拦组行读 ⇒ 组头与展开行错配）＝③a 不修（映射为红线，0 删除已证），③b 派单随边界注记（§4-改动2 已钉），复测清单 §6-9 增项，根治吸收进 LEGACY 映射退役另卡。Jerry 疑点 2（任务书与实现磁盘分叉）＝本注记 + §3 校准句关闭。
 - **新基线：18w / 92f / 2448 passed + 1 skip**（＝2434+14）。
+
+## 10. 执行注记 ③b（James 收口，2026-09-21）
+
+- **交付（Mary ③b，磁盘为准）**：恰 5 文件（4 M + 1 ??，验收行校准见 §4）。numstat＝DocumentsPage **+293/−6** · documentsDisplay **+56/−1** · stores/documents **+120/−2** · display test **+74/−0** · 新 guard **106 行**（合计 +543/−9）。−6 行逐一点名＝文件头注释 3＋工具栏注释 1＋清空筛选按钮原位改写 1＋「单一表格」注释 1；平铺表格段（旧 :532–612）零行改动（hunk 面证）。
+- **评审**：Jerry 取证 a–i **全属实零漂移**（numstat 独立重数／CSS 机械 diff 逐字节 148/148／D-2 `docCellTitle` 逐字等价／既有用例零弱化／基线独立复算 93f=92+1、2474=2448+26）＋五门禁 ×2 全绿两遍一致（93f/2474+1skip，flake 未复现；lint 18w 全落 ③b 未触碰文件，③b 文件零 warning）；Tom 大卡**有条件通过**：F-1 P1 必修＋F-2/F-3/F-4 P2 全记账；设计裁定 10 项落定（代际守卫＝必要非过度设计；loadGroups 无去重＝接受且**不得补去重**；D-1..D-5 实现＝声明）。
+- **裁决（James）**：
+  - **F-1（P1）＝任务书规格空洞**（§4-改动3 惰性触发只覆盖「首次切 tab」，未覆盖「写/转可见清缓存时用户已停留该 tab」态；老版本 eager 重拉无此窗口）→ 采 Tom 方案 (a) **组件层三态小修**：`v-else-if`「点击加载未识别文书」按钮调既有 `loadGroupDocs`（零新 watch／零 store 改动／零新 IPC／单文件）＋守卫负向钉。Jerry 疑点 1＝**同缺口独立第二发现**（静态证据链＋EP `tabs.mjs` 源码级取证：程序化改 modelValue 不触发 tab-change）；Jerry 建议的 store「已加载键集合」方向**不采**（字面解读不解决写后路径，修复面大于组件层三态）。
+  - **F-3 核正（收口实核）**：`resetGroupView` 为 key-deletion 语义（`delete groupDocs[k]`），该语义下 `!groupDocs[key]` 与 `!(key in groupDocs)` 全状态零语义差 ⇒「一 token 修」无修面，记账不修；`[]` 已加载空数组态本就稳定（落 el-empty 不产按钮循环）。
+  - **F-2**（分组视图无失败提示通道，首拉失败静默假空「暂无法院文书记录」）＝记账不修（后续卡可加 `groupsError` 读面）。**F-4**（两 `splitGroups` computed）＝接受不修（≤200 线性 ×2 可忽略）。
+  - **Jerry 疑点 2**（守卫弱断言＝只钉注释文本）＝收口批 B 项修（三文件负向钉 `== '未识别案号'` 比较形态；合法形态 `??` 兜底/backtick 模板串/「」注释实测均不命中）。
+  - **Jerry 疑点 3**（case_number 恰为 `__unlinked__` sentinel 串与未识别 tab 共用 `groupDocs` 键、行读走 caseNumberEmpty 分支）＝记账不修（可达性远低于 LEGACY 字面量；键为 §4-改动1 指定＝任务书级取舍），吸收进 LEGACY 映射退役另卡的值域检查。
+  - **4 项老版本差异（任务书 §4 字面指定、未列 §7，Jerry 提示＝接受，记账）**：①「最近文书」doc_title 优先＋(未命名) 兜底（老版只取 document_name）；②组内行状态＝danger tag 且仅 ≠completed 显示（老版直显 status 串）；③未识别卡按钮「AI识别/手动归案」（老版「自动归档/手动归类」＋识别中文案切换）；④未识别 tab 计数＝后端聚合 count（老版＝已载行数；口径 B/L 下 >200 时 label 与卡片数可不等）。
+- **收口批（Mary，James 终裁后单批 3 项）**：A＝F-1 三态（DocumentsPage +12＝脚本 5＋模板 7）；B＝守卫负向钉（guard 106→114 行，同 it 替换，用例仍 10）；C＝store「有意不去重」注释 2 行（store +4＝JSDoc 单行扩五行）。**偏差 1 追认**：收口派单给的注释钉正则与 ③b 交付实文不符（实文无「到」字、「不」被 `**不得**` 标记隔断）＝James 规格失实；Mary 首跑失败原样上报、改钉连续实存片段 `/写切换 caseNumberEmpty 的特判/`（严格强于旧弱断言）、注释正文零改动——追认，不另开修复轮。（派单自检预期「71 passed」同为 James 规格口算错，实 61＝51+10，与 ③b 交付基数一致。）禁令清单全合规（`watch(` 仍恰 1、③a 四文件/App.vue/平铺段零改动、`in` 改动与键集合两禁未做）。**终版 numstat＝+305/−6 · +56/−1 · +124/−2 · +74/−0 · guard ??**（合计 +559/−9）。
+- **新基线：18w / 93f / 2474 passed + 1 skip**（＝2448+26；收口批用例数零增减：三态修纯模板追加、守卫同 it 替换、注释零行为）。

@@ -11,7 +11,9 @@
  *   不复制第二份码表（与 CasesPage 对 checklist 的禁令不冲突：checklist 将 DB 化且已有
  *   archive:checklist 通道；doc_type 码表无通道，值 import 同一模块即单一出处）；
  * - 「未识别」计数口径唯一 = documents:count {unlinked:true}（case_id IS NULL，后端常量）；
- *   本模块的 UNLINKED_CELL 只是行内 case_number 为空时的**显示串**，不是口径。
+ *   本模块的 UNLINKED_CELL 只是行内 case_number 为空时的**显示串**，不是口径；
+ * - 分组视图（main 线收尾卡③b）同族：组键映射/未识别组显示串/最近文书名/目录抽取在本段，
+ *   分组**口径**（组键 SQL、排序、案号串空判定）唯一出处在后端 documentService 常量，两边不互抄。
  * - 案号正则 / 传票判定在暂存草稿里只是 UI 预览（与 App 旧 dropzone 逐字一致的轻量拷贝），
  *   生效判定永远在主进程写入侧（casePdfDownloader 的案号解析与 isSubpoenaFile）。
  */
@@ -167,6 +169,59 @@ export function formatDocSize(bytes: number | null | undefined): string {
 /** T15c 转发：本地时间串唯一出处 = rendererUtil/format.formatLocaleDateTime（出口名保留） */
 export function formatDocTime(t: string | number | null | undefined): string {
   return formatLocaleDateTime(t);
+}
+
+/* ==================== 分组视图（main 线收尾卡③b · 口径 A/B/H/I/L） ==================== */
+
+/** 未识别组在前端 groupDocs map 的键（数据键 null → 前端键，§7 有意偏离 4；不与任何案号串冲突） */
+export const UNLINKED_GROUP_KEY = '__unlinked__';
+
+/**
+ * 组内行读上限（口径 L，与 DOC_FETCH_LIMIT 同模式）：documents:query 单组行数上限，
+ * 组间排序/组键口径全在后端（documentService 单一出处），本常量只管"一组取多少行"。
+ */
+export const DOC_GROUP_FETCH_LIMIT = 200;
+
+/** 组键映射单一出处（口径 A）：case_number 原始串；null（案号串空）→ UNLINKED_GROUP_KEY */
+export function groupKeyOf(g: DocumentGroupRow): string {
+  return g.case_number ?? UNLINKED_GROUP_KEY;
+}
+
+/**
+ * 组拆分（主 tab / 未识别 tab 各取所需）：identified 保持入参原序（后端
+ * last_download DESC 单一出处，渲染层不再排序）；unlinked＝case_number==null 的那组
+ * （③a GROUP BY NULLIF 保证至多一组）。返回新对象——只作 computed 内部值，不作 watch 源。
+ */
+export function splitGroups(groups: DocumentGroupRow[]): {
+  identified: DocumentGroupRow[];
+  unlinked: DocumentGroupRow | null;
+} {
+  const identified: DocumentGroupRow[] = [];
+  let unlinked: DocumentGroupRow | null = null;
+  for (const g of groups) {
+    if (g.case_number == null) unlinked = g;
+    else identified.push(g);
+  }
+  return { identified, unlinked };
+}
+
+/** 组头显示串单一出处（口径 B）：有案号＝原始串；未识别组＝'未识别案号' */
+export function groupHeaderLabel(g: DocumentGroupRow): string {
+  return g.case_number ?? '未识别案号';
+}
+
+/**
+ * 组头「最近文书」：组内行按 DOC_ORDER_BY_SQL 排序，首行即最近（未加载时 '-'）；
+ * 标题链复用 docCellTitle（单一出处，与表格列同口径）。
+ */
+export function lastDocNameOf(docs: DecoratedDocRow[]): string {
+  return docs[0] ? docCellTitle(docs[0]) : '-';
+}
+
+/** 剥末段取目录（老版本 dirOf 同形：'/' 与 '\' 均处理；无分隔符原样返回；空值 ''） */
+export function docDirOf(fp: string | null | undefined): string {
+  if (!fp) return '';
+  return String(fp).replace(/[\\/][^\\/]*$/, '');
 }
 
 /* ==================== 上传抽屉：落文件 → 行草稿（自 App.vue 原样迁移，逻辑逐字保持） ==================== */

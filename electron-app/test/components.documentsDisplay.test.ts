@@ -7,17 +7,23 @@
  */
 import { describe, it, expect } from 'vitest';
 import {
+  DOC_GROUP_FETCH_LIMIT,
   DOC_PAGE_SIZE,
   UNLINKED_CELL,
+  UNLINKED_GROUP_KEY,
   buildDocumentQuery,
   caseCellMuted,
   caseCellText,
   docCellTitle,
+  docDirOf,
   docTypeOptions,
   emptyDocFilters,
   formatDocSize,
   formatDocTime,
+  groupHeaderLabel,
+  groupKeyOf,
   isLinkedRow,
+  lastDocNameOf,
   learnedTagVisible,
   linkStateRadioLabel,
   pagerSummary,
@@ -25,6 +31,7 @@ import {
   rowMatchesLinkState,
   ruleScopeLabel,
   sourceTagLabel,
+  splitGroups,
   stagePathsToRows,
   subpoenaNameHint,
   typeArchiveLines,
@@ -36,6 +43,10 @@ import {
 
 function docRow(patch: Partial<DecoratedDocRow>): DecoratedDocRow {
   return patch as DecoratedDocRow;
+}
+
+function groupRow(patch: Partial<DocumentGroupRow>): DocumentGroupRow {
+  return { case_number: null, count: 0, last_download: null, ...patch } as DocumentGroupRow;
 }
 
 function filters(patch: Partial<DocFilterState>): DocFilterState {
@@ -238,5 +249,68 @@ describe('documentsDisplay · 上传草稿（stagePathsToRows 等）', () => {
     expect(subpoenaNameHint('开庭传票.pdf')).toBe(true);
     expect(subpoenaNameHint('判决书.pdf')).toBe(false);
     expect(subpoenaNameHint(null)).toBe(false);
+  });
+});
+
+/* ==================== 分组视图纯函数（main 线收尾卡③b · 口径 A/B/L） ==================== */
+
+describe('documentsDisplay · 分组视图（groupKeyOf/splitGroups/groupHeaderLabel）', () => {
+  it('常量钉死：DOC_GROUP_FETCH_LIMIT=200（口径 L）；UNLINKED_GROUP_KEY 不与案号串冲突', () => {
+    expect(DOC_GROUP_FETCH_LIMIT).toBe(200);
+    expect(UNLINKED_GROUP_KEY).toBe('__unlinked__');
+  });
+
+  const keyCases: Array<[string, DocumentGroupRow, string]> = [
+    ['有案号原样透出', groupRow({ case_number: '（2026）京0105民初1号' }), '（2026）京0105民初1号'],
+    ['null → 未识别键', groupRow({ case_number: null }), UNLINKED_GROUP_KEY],
+    // 后端 NULLIF 保证组键不会是 ''（钉住 ?? 而非 || 的语义：空串不吞进未识别键）
+    ['空串按原始串透出（?? 语义钉）', groupRow({ case_number: '' }), ''],
+  ];
+  it.each(keyCases)('groupKeyOf：%s', (_name, g, want) => {
+    expect(groupKeyOf(g)).toBe(want);
+  });
+
+  it('splitGroups：identified 保持入参原序（DESC 归后端），null 组单独提出', () => {
+    const a = groupRow({ case_number: 'A', count: 2 });
+    const u = groupRow({ case_number: null, count: 5 });
+    const b = groupRow({ case_number: 'B', count: 1 });
+    const r = splitGroups([a, u, b]);
+    expect(r.identified).toEqual([a, b]);
+    expect(r.unlinked).toBe(u);
+  });
+
+  it('splitGroups 边界：空数组 → { identified: [], unlinked: null }；全有案号 → unlinked null', () => {
+    expect(splitGroups([])).toEqual({ identified: [], unlinked: null });
+    const a = groupRow({ case_number: 'A' });
+    expect(splitGroups([a]).unlinked).toBeNull();
+    expect(splitGroups([a]).identified).toEqual([a]);
+  });
+
+  it('groupHeaderLabel：有案号＝原始串；null＝显示串「未识别案号」（口径 B 单一出处）', () => {
+    expect(groupHeaderLabel(groupRow({ case_number: '（2025）沪0115执567号' }))).toBe('（2025）沪0115执567号');
+    expect(groupHeaderLabel(groupRow({ case_number: null }))).toBe('未识别案号');
+  });
+});
+
+describe('documentsDisplay · 组头辅助（lastDocNameOf/docDirOf）', () => {
+  it('lastDocNameOf：空组 → -；首行标题链同 docCellTitle（doc_title > document_name > (未命名)）', () => {
+    expect(lastDocNameOf([])).toBe('-');
+    expect(lastDocNameOf([docRow({ doc_title: '传票', document_name: 'a.pdf' })])).toBe('传票');
+    expect(lastDocNameOf([docRow({ doc_title: '', document_name: 'a.pdf' })])).toBe('a.pdf');
+    expect(lastDocNameOf([docRow({})])).toBe('(未命名)');
+  });
+
+  const dirCases: Array<[string, string | null | undefined, string]> = [
+    ['Windows 反斜杠', 'C:\\dl\\（2026）京0105民初1号\\a.pdf', 'C:\\dl\\（2026）京0105民初1号'],
+    ['posix 正斜杠', '/data/（2025）沪0115执567号/b.pdf', '/data/（2025）沪0115执567号'],
+    ['混合分隔符剥最后一段', 'C:/dl\\sub/c.pdf', 'C:/dl\\sub'],
+    ['根下文件 → 空串（老 dirOf 同形）', '/f.pdf', ''],
+    ['无分隔符原样返回（老 dirOf 同形）', 'bare.pdf', 'bare.pdf'],
+    ['null → 空串', null, ''],
+    ['undefined → 空串', undefined, ''],
+    ['空串 → 空串', '', ''],
+  ];
+  it.each(dirCases)('docDirOf %s', (_name, fp, want) => {
+    expect(docDirOf(fp)).toBe(want);
   });
 });
