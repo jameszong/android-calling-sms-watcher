@@ -1,0 +1,504 @@
+<title>待办流程线框</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+  :root {
+    --paper: #F4F5F6; --panel: #FFFFFF; --ink: #20262B; --ink-soft: #5C6670;
+    --line: #C8CFD6; --line-soft: #E2E7EB; --fill: #EDF0F3;
+    --accent: #2458C5; --accent-soft: #E4EBFA;
+    --warn: #B3261E; --warn-soft: #FBE8E7;
+    --ok: #1E7A46; --ok-soft: #E1F2E8;
+    --amber: #8A6100; --amber-soft: #FAF0D8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper: #14171A; --panel: #1C2024; --ink: #E8EBEE; --ink-soft: #9AA4AD;
+      --line: #3C444D; --line-soft: #2A3037; --fill: #23282D;
+      --accent: #7AA2EC; --accent-soft: #1D2A45;
+      --warn: #E4707A; --warn-soft: #3A2124;
+      --ok: #5CB987; --ok-soft: #17301F;
+      --amber: #D9AC42; --amber-soft: #33290F;
+    }
+  }
+  :root[data-theme="dark"] {
+    --paper: #14171A; --panel: #1C2024; --ink: #E8EBEE; --ink-soft: #9AA4AD;
+    --line: #3C444D; --line-soft: #2A3037; --fill: #23282D;
+    --accent: #7AA2EC; --accent-soft: #1D2A45;
+    --warn: #E4707A; --warn-soft: #3A2124;
+    --ok: #5CB987; --ok-soft: #17301F;
+    --amber: #D9AC42; --amber-soft: #33290F;
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--paper); color: var(--ink); margin: 0;
+    font-family: 'IBM Plex Sans', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    font-size: 14.5px; line-height: 1.65;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 30px 20px 64px; }
+  .mono { font-family: 'IBM Plex Mono', 'Consolas', 'Courier New', monospace; }
+  h1 { font-family: 'Archivo', 'IBM Plex Sans', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 30px; line-height: 1.2; margin: 6px 0 10px; letter-spacing: -0.01em; }
+  h2 { font-family: 'Archivo', 'IBM Plex Sans', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 19px; margin: 0; }
+  h3 { font-size: 14px; margin: 0 0 6px; }
+  p { margin: 0 0 10px; }
+  .eyebrow { font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; letter-spacing: 0.08em; color: var(--accent); text-transform: uppercase; }
+  .sub { color: var(--ink-soft); max-width: 72ch; }
+  .meta { font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: var(--ink-soft); margin-top: 12px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .badge { display: inline-block; font-family: 'IBM Plex Mono', monospace; font-size: 11px; padding: 1px 9px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+  .badge.now { color: var(--warn); border-color: var(--warn); background: var(--warn-soft); }
+  .badge.new { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+  .badge.keep { color: var(--ink-soft); border-color: var(--line); background: var(--fill); }
+  .badge.ok { color: var(--ok); border-color: var(--ok); background: var(--ok-soft); }
+  .badge.next { color: var(--amber); border-color: var(--amber); background: var(--amber-soft); }
+
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px 22px; margin-top: 18px; }
+  .sec-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; }
+  .sec-no { font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 500; color: var(--accent); border: 1px solid var(--accent); border-radius: 4px; padding: 0 6px; }
+  .sec-sub { color: var(--ink-soft); font-size: 13px; margin-bottom: 14px; }
+
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; background: var(--panel); }
+  .card .q { color: var(--warn); font-size: 12.5px; font-weight: 600; margin-bottom: 6px; }
+  .card .a { font-size: 12.5px; color: var(--ink); }
+  .card .a b { color: var(--accent); }
+
+  .duo { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+  .mtag { font-family: 'IBM Plex Mono', monospace; font-size: 12px; margin: 0 0 8px; display: flex; gap: 8px; align-items: center; color: var(--ink-soft); }
+  .wf { border: 1.5px solid var(--line); border-radius: 8px; background: var(--panel); padding: 14px; }
+  .wf.hl { border-color: var(--accent); }
+  .wfbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; border: 1px solid var(--line-soft); border-radius: 6px; padding: 12px 14px; background: var(--fill); }
+  .wfbar .item { font-size: 13px; color: var(--ink-soft); white-space: nowrap; }
+  .wfbar .item b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .wfbar .item.click { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+  .wfbar .item.click b { color: var(--accent); }
+  .wfbar .sep { width: 1px; height: 16px; background: var(--line); flex: none; }
+  .wfbar .sw { font-size: 11px; color: var(--ink-soft); border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; }
+  .wfbar .dim { font-size: 11px; }
+
+  .notes { margin-top: 10px; display: flex; flex-direction: column; gap: 5px; }
+  .note { font-size: 12.5px; color: var(--ink-soft); display: flex; gap: 8px; align-items: baseline; }
+  .note i { width: 8px; height: 8px; border-radius: 2px; flex: none; transform: translateY(1px); }
+  .note.n-red i { background: var(--warn); }
+  .note.n-blue i { background: var(--accent); }
+  .note.n-gray i { background: var(--line); }
+  .note b { color: var(--ink); font-weight: 600; }
+
+  .wf-dialog { border: 1.5px solid var(--line); border-radius: 8px; background: var(--panel); max-width: 460px; overflow: hidden; }
+  .wf-dialog.hl { border-color: var(--accent); }
+  .wf-dbar { padding: 9px 14px; border-bottom: 1px solid var(--line); font-weight: 600; font-size: 13.5px; background: var(--fill); }
+  .wf-dbody { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .wf-dfoot { padding: 10px 14px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px; background: var(--fill); }
+  .wf-lab { font-size: 11.5px; color: var(--ink-soft); font-family: 'IBM Plex Mono', monospace; }
+  .wf-input, .wf-select { border: 1px solid var(--line); border-radius: 4px; padding: 7px 10px; font-size: 12.5px; color: var(--ink-soft); background: var(--fill); }
+  .wf-select { display: flex; justify-content: space-between; gap: 8px; }
+  .wf-select .caret { color: var(--line); font-family: 'IBM Plex Mono', monospace; }
+  .wf-input.mono { font-family: 'IBM Plex Mono', monospace; }
+  .wf-btn { border: 1px solid var(--line); border-radius: 4px; padding: 5px 12px; font-size: 12.5px; background: var(--panel); color: var(--ink); }
+  .wf-btn.pri { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+  .wf-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .wf-hint { font-size: 11.5px; color: var(--ink-soft); }
+
+  .flow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 4px 0 14px; }
+  .fbox { border: 1.5px solid var(--line); border-radius: 6px; padding: 7px 12px; font-size: 12.5px; background: var(--panel); }
+  .fbox.hl { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+  .fbox.bad { border-color: var(--warn); color: var(--warn); background: var(--warn-soft); }
+  .arr { color: var(--ink-soft); font-family: 'IBM Plex Mono', monospace; font-size: 13px; }
+  .arr small { display: block; font-size: 10px; color: var(--ink-soft); text-align: center; }
+
+  .tbl-wrap { overflow-x: auto; margin-top: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; min-width: 700px; }
+  th, td { border: 1px solid var(--line-soft); padding: 7px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--fill); font-weight: 600; font-size: 12px; white-space: nowrap; }
+  td .mono, .mono-cell { font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; }
+  td .to { color: var(--accent); font-weight: 500; }
+  td .was { color: var(--ink-soft); text-decoration: line-through; text-decoration-color: var(--warn); }
+
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; flex-wrap: wrap; }
+  .tab { font: inherit; font-size: 13px; padding: 8px 14px; background: none; border: 1px solid transparent; border-bottom: none; color: var(--ink-soft); cursor: pointer; border-radius: 6px 6px 0 0; }
+  .tab:hover { color: var(--ink); }
+  .tab.active { border-color: var(--line); background: var(--fill); color: var(--accent); font-weight: 600; }
+  .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tab .tbadge { margin-left: 6px; }
+  .tabpane { display: none; }
+  .tabpane.active { display: block; }
+  .comm-row { display: flex; align-items: center; gap: 10px; border: 1px dashed var(--line); border-radius: 4px; padding: 7px 10px; font-size: 12.5px; margin-bottom: 6px; flex-wrap: wrap; }
+  .comm-row .ts { font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: var(--ink-soft); }
+
+  .qlist { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+  .q { border: 1px solid var(--line-soft); border-radius: 8px; padding: 12px 14px; display: flex; gap: 12px; align-items: flex-start; }
+  .q .qn { font-family: 'IBM Plex Mono', monospace; font-weight: 500; color: var(--accent); font-size: 12.5px; flex: none; padding-top: 1px; }
+  .q .qt { font-size: 13.5px; flex: 1; }
+  .q .rec { flex: none; font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: var(--ok); border: 1px solid var(--ok); background: var(--ok-soft); border-radius: 999px; padding: 1px 9px; white-space: nowrap; }
+  footer { margin-top: 22px; font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: var(--ink-soft); border-top: 1px solid var(--line-soft); padding-top: 14px; }
+  @media (max-width: 760px) {
+    .cards { grid-template-columns: 1fr; }
+    .duo { grid-template-columns: 1fr; }
+    .wrap { padding: 22px 16px 48px; }
+    h1 { font-size: 25px; }
+  }
+</style>
+
+<header class="wrap" style="padding-bottom: 0;">
+  <div class="eyebrow">Android Phone Monitor · 案件为中心重构 · main 线</div>
+  <h1>待办流程线框</h1>
+  <p class="sub">针对三项真机反馈的设计细化：九类「待办」的 action 按钮应指向哪里（弹窗还是带筛选的 tab 页），外加三处界面的新线框——录音统计条、归案对话框、陌生号码认领。本页是视觉稿，规格以 <span class="mono">docs/代办流程细化设计-2026-09-21.md</span> 为单一出处。</p>
+  <div class="legend">
+    <span class="badge now">红 = 现状问题</span>
+    <span class="badge new">蓝 = 建议变更</span>
+    <span class="badge ok">绿 = 既有能力复用</span>
+    <span class="badge next">黄 = 需另拍板</span>
+    <span class="badge keep">灰 = 保持不变</span>
+  </div>
+</header>
+
+<div class="wrap" style="padding-top: 0;">
+
+  <section class="panel">
+    <div class="sec-head"><span class="sec-no">S0</span><h2>三项反馈 → 设计回应</h2></div>
+    <div class="sec-sub">先给结论，S1–S3 是逐处线框。</div>
+    <div class="cards">
+      <div class="card">
+        <div class="q">① 录音统计条只有「待确认」可点</div>
+        <div class="a">其余分类项本是<b>纯文本</b>（不是被禁用）。改：总计/今日/已保存/失败四项变可点＝筛选快捷键；「待确认」顺带对齐统计口径；「转写中/排队」「占用」保持纯统计。</div>
+      </div>
+      <div class="card">
+        <div class="q">② 「去归案」要手输完整案号</div>
+        <div class="a">改为<b>下拉选既有案件优先（可搜索）→ 无则新增</b>。复核弹窗里已有合格实现，抽成共用组件，快捷归案 / 复核 / 未来认领三处共用，零新 IPC。</div>
+      </div>
+      <div class="card">
+        <div class="q">③ 陌生号码待认领要分情况</div>
+        <div class="a">拆成三态认领：<b>号码级·当事人</b>（既有）、<b>号码级·法院</b>（新通道）、<b>通话级·单次归案</b>（二期，需新裁决）。入口从「切短信 tab」死链接改为<b>预填号码的对话框</b>。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="sec-head"><span class="sec-no">S1</span><h2>通话录音 · 统计条</h2></div>
+    <div class="sec-sub">「分类项一排」的点击性修复（反馈①）</div>
+
+    <div class="mtag">现状 <span class="badge now">仅「待确认」是链接</span></div>
+    <div class="wf">
+      <div class="wfbar">
+        <span class="item">总计 <b>128</b></span><span class="sep"></span>
+        <span class="item">今日 <b>5</b></span><span class="sep"></span>
+        <span class="item click">待确认 <b>12</b></span><span class="sep"></span>
+        <span class="item">已保存 <b>110</b></span><span class="sep"></span>
+        <span class="item">转写中/排队 <b>2</b></span><span class="sep"></span>
+        <span class="item">失败 <b>3</b></span><span class="sep"></span>
+        <span class="item">占用 <b>486</b> MB <span class="dim">（原始件 2.1GB / 14 个）</span></span><span class="sep"></span>
+        <span class="sw">录音总开关</span>
+      </div>
+    </div>
+    <div class="notes">
+      <div class="note n-red"><i></i><span><b>除「待确认」外全部是纯文本</b>，没有点击事件——不是禁用态，是没接线。</span></div>
+    </div>
+
+    <div class="mtag" style="margin-top: 18px;">建议 <span class="badge new">五项变筛选快捷键</span></div>
+    <div class="wf hl">
+      <div class="wfbar">
+        <span class="item click">总计 <b>128</b></span><span class="sep"></span>
+        <span class="item click">今日 <b>5</b></span><span class="sep"></span>
+        <span class="item click">待确认 <b>12</b></span><span class="sep"></span>
+        <span class="item click">已保存 <b>110</b></span><span class="sep"></span>
+        <span class="item">转写中/排队 <b>2</b></span><span class="sep"></span>
+        <span class="item click">失败 <b>3</b></span><span class="sep"></span>
+        <span class="item">占用 <b>486</b> MB</span><span class="sep"></span>
+        <span class="sw">录音总开关</span>
+      </div>
+    </div>
+    <div class="notes">
+      <div class="note n-blue"><i></i><span><b>总计</b> ＝ 清除全部筛选，回到全量列表</span></div>
+      <div class="note n-blue"><i></i><span><b>今日</b> ＝ 时间范围筛到今天 00:00–24:00</span></div>
+      <div class="note n-blue"><i></i><span><b>待确认</b> ＝ 改用后端现成 <span class="mono">pendingOnly</span> 参数，与统计数字<b>同口径</b>（现走的是另一条略宽的口径）</span></div>
+      <div class="note n-blue"><i></i><span><b>已保存</b> ＝ decision=kept；<b>失败</b> ＝ asrStatus=failed（两个筛选项 store 里已有，纯前端接线）</span></div>
+      <div class="note n-gray"><i></i><span><b>转写中/排队</b> 保持纯统计：ASR 是瞬时态，且后端筛选是单值、装不下「排队∪转写中」两态（要可点需另卡加多值参数，见 Q5）</span></div>
+      <div class="note n-gray"><i></i><span><b>占用</b> 是存储量不是分类，保持纯展示；录音总开关不动</span></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="sec-head"><span class="sec-no">S2</span><h2>归案对话框 · 关联优先 / 新增次之</h2></div>
+    <div class="sec-sub">「保存 → 去归案」与「更多 → 归入案件…」共用（反馈②）</div>
+
+    <div class="flow">
+      <span class="fbox">列表行 [保存]</span><span class="arr">→</span>
+      <span class="fbox">尚未归案？ <span class="mono">[直接保存 / 去归案]</span></span><span class="arr">→ 去归案</span>
+      <span class="fbox hl">归案对话框（新）</span>
+    </div>
+
+    <div class="duo">
+      <div>
+        <div class="mtag">现状 <span class="badge now">自由文本 + 断链</span></div>
+        <div class="wf">
+          <div class="wf-dialog">
+            <div class="wf-dbar">归入案件</div>
+            <div class="wf-dbody">
+              <div class="wf-lab">输入案号（可留空以移出案件）</div>
+              <div class="wf-input mono">(2024) 苏 05 81 民初 1234 号</div>
+            </div>
+            <div class="wf-dfoot"><span class="wf-btn">取消</span><span class="wf-btn pri">确定</span></div>
+          </div>
+        </div>
+        <div class="notes">
+          <div class="note n-red"><i></i><span>必须<b>完整输入</b>案号，且与缓存<b>逐字全等</b>才命中——本地只缓存 300 行，大库基本搜不到</span></div>
+          <div class="note n-red"><i></i><span>未命中提示「请先在案件页创建」——<b>断链</b>，还得切页再回来</span></div>
+        </div>
+      </div>
+      <div>
+        <div class="mtag">建议 <span class="badge new">下拉优先，可搜索，可新增</span></div>
+        <div class="wf hl">
+          <div class="wf-dialog hl">
+            <div class="wf-dbar">归入案件 · 录音 #12 <span class="badge keep" style="margin-left:6px;">当前：未归案</span></div>
+            <div class="wf-dbody">
+              <div class="wf-lab">选择案件</div>
+              <div class="wf-select">按案号搜索…（远程，≤30 条）<span class="caret">▾</span></div>
+              <div class="wf-row">
+                <span class="wf-btn">＋ 新建</span>
+                <span class="wf-hint">展开：输入完整案号 → [建案并选中]（就地建，不切页）</span>
+              </div>
+              <div class="wf-hint">下拉可清空 ＝ 移出案件（保留现有「留空以移出」语义）</div>
+            </div>
+            <div class="wf-dfoot"><span class="wf-btn">取消</span><span class="wf-btn pri">确认归案</span></div>
+          </div>
+        </div>
+        <div class="notes">
+          <div class="note n-blue"><i></i><span>远程搜索走既有 <span class="mono">caseListV2</span>，写路径不变（只写 <span class="mono">call_recordings.case_id</span>），<b>零新 IPC</b></span></div>
+          <div class="note n-blue"><i></i><span>「选案件 + 新建」块抽成<b>共用组件</b>：复核弹窗（已有同款）/ 本对话框 / 未来认领对话框三处一个出处</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="sec-head"><span class="sec-no">S3</span><h2>陌生号码待认领 · 三态认领</h2></div>
+    <div class="sec-sub">首页待办行「去处理」的目的地重设计（反馈③，核心）</div>
+
+    <div class="flow">
+      <span class="fbox bad">现状：[去处理] → 只切到短信 tab，什么都不选（死链接）</span>
+    </div>
+    <div class="flow">
+      <span class="fbox">待办行「陌生号码待认领：021-XXXX（5 次通信）」</span><span class="arr">→ 去处理</span>
+      <span class="fbox hl">认领对话框（号码预填）</span><span class="arr">→ 选一态</span>
+      <span class="fbox">号码级·当事人 / 号码级·法院 / 通话级</span>
+    </div>
+
+    <div class="wf-dialog hl" data-tabs style="max-width: 560px;">
+      <div class="wf-dbar">认领号码 021-XXXXXXX <span class="badge keep" style="margin-left:6px;">未绑定</span></div>
+      <div class="wf-dbody" style="flex-direction: column;">
+        <div class="wf-hint mono">窗口通信：通话 3 / 短信 2 / 彩信 0 · 身份徽标：未绑定</div>
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab active" role="tab" aria-selected="true" data-k="party">态 1 · 号码级·当事人 <span class="tbadge badge ok">既有</span></button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-k="court">态 2 · 号码级·法院 <span class="tbadge badge new">新</span></button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-k="call">态 3 · 通话级 <span class="tbadge badge next">二期</span></button>
+        </div>
+
+        <div class="tabpane active" data-k="party">
+          <p style="font-size:13px;">这个号码<b>长期属于某位当事人</b>（客户本人 / 代理人 / 相对方）。绑定后，该号码的<b>全部</b>通信自动进入其案件时间线。</p>
+          <div class="wf-row">
+            <span class="wf-lab">案件</span>
+            <span class="wf-select" style="flex:1; min-width:180px;">按案号搜索…<span class="caret">▾</span></span>
+          </div>
+          <div class="wf-row">
+            <span class="wf-lab">当事人</span>
+            <span class="wf-select" style="flex:1; min-width:180px;">该案件下的当事人…<span class="caret">▾</span></span>
+            <span class="wf-btn pri">绑定</span>
+          </div>
+          <div class="notes">
+            <div class="note n-gray"><i></i><span>通道现成：<span class="mono">party:contactAdd</span>（即现有「归案」对话框的绑定流）</span></div>
+            <div class="note n-gray"><i></i><span>绑定成功后该待办行自动消失（派生规则排除已绑号）；解绑后重现</span></div>
+          </div>
+        </div>
+
+        <div class="tabpane" data-k="court">
+          <p style="font-size:13px;">这个号码是<b>某法院的</b>（诉讼服务号 / 承办法官 / 书记员座机）。你的例子：A 法院有 2 个案件、同一个法院电话打来——先把号码身份落定为「A 法院号」，A 法院名下两个案件的语境都能认出来。</p>
+          <div class="wf-row">
+            <span class="wf-lab">法院</span>
+            <span class="wf-select" style="flex:1; min-width:180px;">按名称 / 代码 / 地域搜索…<span class="caret">▾</span></span>
+            <span class="wf-btn pri">绑定</span>
+          </div>
+          <div class="notes">
+            <div class="note n-red"><i></i><span>现状缺口：<span class="mono">court.phone</span> 是自由文本、无归一、无「号码→法院」反查，身份徽标也没有「法院号」态</span></div>
+            <div class="note n-blue"><i></i><span>新建：号码级绑定表 <span class="mono">court_numbers</span>（幂等建表，号码走既有归一函数）＋ 身份徽标第 4 态「法院号（法院名）」</span></div>
+          </div>
+        </div>
+
+        <div class="tabpane" data-k="call">
+          <p style="font-size:13px;"><b>不改变号码的长期归属</b>，只对「这一次」通信关联案件——A 法院同一电话，上午打的是案 1、下午打的是案 2，就各归各案。</p>
+          <div class="wf-lab">该号码最近通信（点某条 → 选案件）</div>
+          <div class="comm-row"><span class="ts">09-21 09:12</span> 来电 <span class="mono">021-XXXX</span> <span style="flex:1"></span> <span class="wf-select" style="padding:4px 8px;">归入案件…<span class="caret">▾</span></span></div>
+          <div class="comm-row"><span class="ts">09-21 15:40</span> 来电 <span class="mono">021-XXXX</span> <span style="flex:1"></span> <span class="wf-select" style="padding:4px 8px;">归入案件…<span class="caret">▾</span></span></div>
+          <div class="comm-row"><span class="ts">09-20 16:03</span> 短信 <span class="mono">021-XXXX</span> <span style="flex:1"></span> <span class="wf-select" style="padding:4px 8px;">归入案件…<span class="caret">▾</span></span></div>
+          <div class="notes">
+            <div class="note n-red"><i></i><span>现状缺口：calls / sms / mms <b>没有行级 case_id</b>（④ 裁决 A：归案＝号码→当事人，非行级）；录音域已有 <span class="mono">call_recordings.case_id</span>，本态不需要</span></div>
+            <div class="note n-amber" style="color:var(--amber);"><i style="background:var(--amber);"></i><span>需<b>新裁决</b>：「用户显式的单次归案」作为号码级默认机制的例外；实现＝新链接表 <span class="mono">comms_case_link</span>（不动三张大表）</span></div>
+          </div>
+        </div>
+
+        <div style="border-top: 1px solid var(--line-soft); padding-top: 10px; display:flex; justify-content:flex-end;">
+          <span class="wf-btn">取消（待办仍在，可延后/忽略）</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>态</th><th>语义</th><th>数据通道</th><th>现状</th><th>安排</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>1 · 号码级·当事人</td>
+            <td>号码长期属于某当事人，全部通信进其案件</td>
+            <td class="mono-cell">party:contactAdd（已有）</td>
+            <td><span class="badge ok">既有能力</span></td>
+            <td>本期：装进预填对话框</td>
+          </tr>
+          <tr>
+            <td>2 · 号码级·法院</td>
+            <td>号码属于某法院，身份可反查</td>
+            <td class="mono-cell">court_numbers 新表 + 身份徽标（新）</td>
+            <td><span class="badge now">零反查</span></td>
+            <td>本期（见 Q2）</td>
+          </tr>
+          <tr>
+            <td>3 · 通话级</td>
+            <td>单次通信关联某案件，不动号码归属</td>
+            <td class="mono-cell">comms_case_link 新链接表（新）</td>
+            <td><span class="badge now">无行级 case_id</span></td>
+            <td>二期，需新裁决（见 Q3）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="sec-head"><span class="sec-no">S4</span><h2>九类「待办」全盘点 · action 目的地</h2></div>
+    <div class="sec-sub">首页「待办与下一步」的每一种行，「去处理」应该落到哪里。总原则：去处理不得落死链接——目标必须是「能看到目标数据的筛选态页面」或「预填了上下文的对话框」。</div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>类型</th><th>文案示例</th><th>现状：去处理 →</th><th>建议：去处理 →</th><th>形态</th><th>新增量</th></tr></thead>
+        <tbody>
+          <tr>
+            <td class="mono-cell">doc_unlinked<br>文书未归案</td>
+            <td>文书未归案：民事判决书（节选）.pdf</td>
+            <td><span class="was">文书库（无预设筛选）</span></td>
+            <td class="to">文书库 + linkState=unlinked 预置（直接落在未归案集合）</td>
+            <td>tab 深链</td>
+            <td>前端接线</td>
+          </tr>
+          <tr>
+            <td class="mono-cell">rec_pending<br>录音待确认</td>
+            <td>录音待确认：138**** · #12</td>
+            <td><span class="was">录音页 preset pending（与统计条口径微差）</span></td>
+            <td class="to">录音页 pendingOnly（与统计条同参、同口径）</td>
+            <td>tab 深链</td>
+            <td>store 暴露一行</td>
+          </tr>
+          <tr>
+            <td class="mono-cell">rec_asr_failed<br>录音转写失败</td>
+            <td>录音转写失败：#15</td>
+            <td><span class="was">录音页（无预设，要自己找）</span></td>
+            <td class="to">录音页 asrStatus=failed 预置</td>
+            <td>tab 深链</td>
+            <td>前端接线</td>
+          </tr>
+          <tr>
+            <td class="mono-cell">checklist_missing<br>卷宗材料缺项</td>
+            <td>卷宗材料缺 2 项：(2026) 沪 0115 民初 …</td>
+            <td>开本案工作区</td>
+            <td>开本案工作区（不变）</td>
+            <td>页面</td>
+            <td>—</td>
+          </tr>
+          <tr>
+            <td class="mono-cell">hearing_soon<br>临期开庭</td>
+            <td>3 日内开庭且材料不齐：(2026) …</td>
+            <td>开本案工作区</td>
+            <td>开本案工作区（不变）</td>
+            <td>页面</td>
+            <td>—</td>
+          </tr>
+          <tr>
+            <td class="mono-cell">summons_unscheduled<br>传票未排开庭</td>
+            <td>传票未安排开庭：传票.pdf</td>
+            <td><span class="was">文书库 tab</span></td>
+            <td class="to">开本案工作区（动作是「安排开庭」，工作区才是正确语境）<span class="badge next" style="margin-left:6px;">Q4</span></td>
+            <td>页面</td>
+            <td>改目的地一行</td>
+          </tr>
+          <tr>
+            <td class="mono-cell">court_pending<br>代字法院待确认</td>
+            <td>代字法院待确认：(2026) 某 0115 民初 …</td>
+            <td>开本案工作区</td>
+            <td>开本案工作区（不变）</td>
+            <td>页面</td>
+            <td>—</td>
+          </tr>
+          <tr>
+            <td class="mono-cell">new_number_claim<br>陌生号码待认领</td>
+            <td>陌生号码待认领：021-XXXX（5 次通信）</td>
+            <td><span class="was">只切短信 tab，什么都不选（死链接）</span></td>
+            <td class="to">认领对话框（号码预填，三态认领，见 S3）</td>
+            <td><b>弹窗</b></td>
+            <td>本期核心</td>
+          </tr>
+          <tr>
+            <td class="mono-cell">manual<br>手动待办</td>
+            <td>用户自填（唯一落库类）</td>
+            <td>去处理（仅挂案可点）/ 完成 / 删除 / 忽略 / 延后</td>
+            <td>不变</td>
+            <td>页面</td>
+            <td>—</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="sec-head"><span class="sec-no">S5</span><h2>拍板点 + 拆卡</h2></div>
+    <div class="sec-sub">确认以下 5 点后即可按拆卡顺序派单实现。</div>
+    <div class="qlist">
+      <div class="q"><span class="qn">Q1</span><span class="qt">认领入口形态：首页待办行「去处理」直接打开<b>预填号码的对话框</b>（而不是切到短信 tab）？</span><span class="rec">建议：是</span></div>
+      <div class="q"><span class="qn">Q2</span><span class="qt">「号码级·法院」绑定（新表 + 号码→法院反查 + 身份徽标第 4 态）<b>本期做</b>？</span><span class="rec">建议：本期</span></div>
+      <div class="q"><span class="qn">Q3</span><span class="qt">「通话级·仅本次归案」（calls/sms/mms 行级 case 关联）：<b>本期 / 二期 / 不做</b>？涉及新裁决 + 新链接表。</span><span class="rec">建议：二期</span></div>
+      <div class="q"><span class="qn">Q4</span><span class="qt">「传票未安排开庭」的「去处理」目的地：文书库 → <b>本案工作区</b>（动作是安排开庭）？</span><span class="rec">建议：改</span></div>
+      <div class="q"><span class="qn">Q5</span><span class="qt">统计条「转写中/排队」「占用」<b>保持纯统计不可点</b>？（若要可点需另卡加后端多值筛选参数）</span><span class="rec">建议：保持</span></div>
+    </div>
+    <div class="tbl-wrap">
+      <table style="min-width: 560px;">
+        <thead><tr><th>卡</th><th>内容</th><th>角色</th><th>规模 / 评审</th><th>前置</th></tr></thead>
+        <tbody>
+          <tr><td class="mono-cell">⑩-1</td><td>统计条五项可点 + pendingOnly 口径对齐</td><td>Mary（前端 + store）</td><td>小卡 · R4 单评审</td><td>Q5 确认</td></tr>
+          <tr><td class="mono-cell">⑩-2</td><td>归案对话框 + 共用「选案件/新建」组件抽取</td><td>Mary</td><td>中卡 · 双评审</td><td>无</td></tr>
+          <tr><td class="mono-cell">⑩c-1</td><td>认领深链 + 号码级·法院绑定（后端表/通道 → 前端对话框/徽标）</td><td>Nick → Mary</td><td>大卡 · 双评审</td><td>Q1 / Q2 拍板</td></tr>
+          <tr><td class="mono-cell">⑩c-2</td><td>通话级行级归案（链接表 + 三页行入口 + 工作区徽标）</td><td>Nick → Mary</td><td>大卡 · 二期</td><td>Q3 拍板 + 新裁决落文档</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    规格单一出处：docs/代办流程细化设计-2026-09-21.md · 本页为视觉线框（v1，2026-09-21）· 拍板后按 ⑩-1 → ⑩-2 → ⑩c-1 → ⑩c-2 拆卡派单
+  </footer>
+
+</div>
+
+<script>
+  (function () {
+    var group = document.querySelector('[data-tabs]');
+    if (!group) return;
+    var tabs = group.querySelectorAll('.tab');
+    var panes = group.querySelectorAll('.tabpane');
+    tabs.forEach(function (t) {
+      t.addEventListener('click', function () {
+        tabs.forEach(function (x) { x.classList.remove('active'); x.setAttribute('aria-selected', 'false'); });
+        panes.forEach(function (p) { p.classList.remove('active'); });
+        t.classList.add('active');
+        t.setAttribute('aria-selected', 'true');
+        var pane = group.querySelector('.tabpane[data-k="' + t.getAttribute('data-k') + '"]');
+        if (pane) pane.classList.add('active');
+      });
+    });
+  })();
+</script>
