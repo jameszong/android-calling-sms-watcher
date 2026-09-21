@@ -20,6 +20,8 @@ const row = (over: Partial<NumberIdentityRow> = {}): NumberIdentityRow => ({
   rawNumbers: ['13800000000'],
   isService: false,
   bindings: [],
+  // ⑩c-1 纯增量字段：本文案测试不涉法院态（徽标第四态接线归 ⑩c-1B/Mary 卡）
+  courtBindings: [],
   ...over,
 });
 

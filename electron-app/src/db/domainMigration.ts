@@ -2,7 +2,8 @@
  * T18/M1 领域数据层：cases 一次性重建 + 旧案件数据迁入领域表（PRD v0.4 D7）。
  *
  * 组成：
- *  - applyDomainSchema(db)：initDb() 里执行——13 张新表幂等建表、
+ *  - applyDomainSchema(db)：initDb() 里执行——13 张新表幂等建表（M4 追加 todo、
+ *    ⑩c-1 追加 court_numbers，共 15 表）、
  *    court_documents/court_hearings 新列幂等 ALTER、cases 表一次性重建
  *    （rebuildCasesTableIfLegacy，PRD D7 唯一宪法例外）。
  *  - migrateCasesToDomain()：boot 时（runPostSchemaMigrations，在
@@ -23,6 +24,8 @@ import {
   DOMAIN_M2_INDEXES,
   CREATE_TODO_TABLE,
   TODO_INDEXES,
+  CREATE_COURT_NUMBERS_TABLE,
+  COURT_NUMBERS_INDEXES,
 } from './schema';
 import {
   normalizeCaseNumber,
@@ -145,6 +148,11 @@ export function applyDomainSchema(db: DB): void {
   // 派生计算不落缓存）。读写唯一出处 caseDomain.ts（todo:* / link:* / documents:suggestions）。
   db.exec(CREATE_TODO_TABLE);
   for (const sql of TODO_INDEXES) db.exec(sql);
+  // ⑩c-1（2026-09-21 设计 §5.3 态 2）：court_numbers 号码级法院绑定。
+  // 建表纪律同 todo（幂等 CREATE IF NOT EXISTS + 索引）；court 表在上方
+  // DOMAIN_CREATE_STATEMENTS 已建，FK REFERENCES court(id) 有落点。
+  db.exec(CREATE_COURT_NUMBERS_TABLE);
+  for (const sql of COURT_NUMBERS_INDEXES) db.exec(sql);
   // ⑦-2（2026-09-20 任务书裁决 H）：法院主数据种子（docs/法院信息.xlsx → courtSeedData.ts）。
   // 放在尾部（court 表建表之后）；幂等、手工行不覆盖，详见 seedCourtsFromData。
   seedCourtsFromData(db);

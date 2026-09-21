@@ -256,6 +256,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   caseHearings: (input) => ipcRenderer.invoke('case:hearings', input),
   // ④a 号码身份批量反查（通信组身份卡）：input { numbers: string[] } → { rows } | { error }
   caseNumberIdentity: (input) => ipcRenderer.invoke('case:numberIdentity', input),
+  // ⑩c-1 号码级法院绑定（设计 §5.3 态 2）：input { courtId, number } → { ok, changed } | { ok:false, error }
+  caseCourtNumberBind: (input) => ipcRenderer.invoke('case:courtNumberBind', input),
+  caseCourtNumberUnbind: (input) => ipcRenderer.invoke('case:courtNumberUnbind', input),
   partySave: (input) => ipcRenderer.invoke('party:save', input),
   partyList: (opts) => ipcRenderer.invoke('party:list', opts),
   partyVerify: (input) => ipcRenderer.invoke('party:verify', input),

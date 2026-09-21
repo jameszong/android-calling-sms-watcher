@@ -37,6 +37,9 @@ const TABLES = [
   'related_case',
   // M4（五切片②a）：todo 物化表并入（13→14）；读写唯一出处仍是 caseDomain.ts
   'todo',
+  // ⑩c-1（2026-09-21 设计 §5.3 态 2）：court_numbers 并入（14→15）；
+  // 读写唯一出处仍是 caseDomain.ts + DDL 出处 schema.ts/domainMigration.ts——白名单不扩。
+  'court_numbers',
 ];
 /** 白名单 = DDL 三处 + M2 起案件域读写服务（第四出处）+ 卡⑨ 法院回填（第五出处，§4-4 预裁） */
 const WHITELIST = new Set([

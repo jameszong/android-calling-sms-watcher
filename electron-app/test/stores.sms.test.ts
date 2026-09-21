@@ -49,6 +49,8 @@ function identityRow(number: string, raws: string[] = [number], partyName = '张
     bindings: [
       { partyId: 1, boundPartyId: 1, contactId: 9, partyName, side: 'plaintiff', caseNumbers: ['（2026）京01民初1号'] },
     ],
+    // ⑩c-1 纯增量字段：本 mock 无法院绑定
+    courtBindings: [],
   };
 }
 

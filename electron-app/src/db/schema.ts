@@ -453,6 +453,36 @@ export const TODO_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_todo_status ON todo(status, kind)`,
 ];
 
+/* ==========================================================================
+ * ⑩c-1（2026-09-21 代办流程细化设计 §5.3 态 2，用户拍板 Q2）：court_numbers
+ * 号码级法院绑定——与 party_contacts 同类的**号码级持久绑定**，主体从当事人换成法院
+ * （诉讼服务号/承办法官/书记员座机等「这号是哪个法院的」身份）。
+ *
+ * 由 applyDomainSchema()（initDb 接线）幂等执行；读写唯一出处 src/db/caseDomain.ts
+ * （domainGrepGuard 白名单不扩）。归一单一出处 db/partyContact.normalizePhoneNumber，
+ * 本表只存归一后串（④ contact.normalized_number 同口径）。
+ *
+ * FK：`REFERENCES court(id)` 为默认 RESTRICT——本驱动 foreign_keys 默认 ON
+ * （⑤ P0 修复已取证）；**现状全仓无 court 表删除路径**（saveCourt 只插/改、
+ * 法院合并未实现），故 FK 暂无实际拦截面，留作未来删除路径的护栏：
+ * court 行被绑号引用时欲删 ⇒ SQLITE_CONSTRAINT_FOREIGNKEY，绝不级联删绑定。
+ * ========================================================================== */
+
+export const CREATE_COURT_NUMBERS_TABLE = `
+CREATE TABLE IF NOT EXISTS court_numbers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  court_id INTEGER NOT NULL REFERENCES court(id),
+  normalized_number TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(court_id, normalized_number)
+)
+`;
+
+/** idx_court_numbers_norm：case:numberIdentity / getCaseComms 法院窗按归一号反查 */
+export const COURT_NUMBERS_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_court_numbers_norm ON court_numbers(normalized_number)`,
+];
+
 /** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */
 export function allCreateStatements(): string[] {
   return [

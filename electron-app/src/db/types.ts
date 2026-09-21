@@ -237,8 +237,26 @@ export interface NumberIdentityBinding {
 }
 
 /**
- * 身份卡行。**只含「有生效绑定 ∪ 服务号」的号码**：
- * 未绑定的非服务号、归一失败的号码都不出现在 rows（前端按缺席渲染「未绑定」徽标）。
+ * ⑩c-1（设计 §5.3 态 2）：一条**号码级法院绑定**（court_numbers 行）在身份卡上的投影。
+ * 与 NumberIdentityBinding（当事人绑）并列的另一种归属——主体是法院而非当事人。
+ */
+export interface NumberIdentityCourtBinding {
+  courtId: number;
+  courtName: string;
+  /**
+   * 该法院**当前归属案件数**。口径单一出处（James 终裁，注释钉死）=
+   * `COUNT(DISTINCT case_id) FROM case_court WHERE court_id=? AND is_current=1`
+   * （当前归属，非历史；DISTINCT 冗余保险——idx_case_court_current 部分唯一索引
+   * 本就保证每案至多一行 is_current=1）。
+   */
+  caseCount: number;
+}
+
+/**
+ * 身份卡行。**含「有生效当事人绑定 ∪ 服务号 ∪ 有法院绑定（⑩c-1）」的号码**
+ * （⑩c-1 行集扩展：纯法院绑号须出现在 rows，否则「法院号」徽标态不可达——
+ * 设计 §5.3 态 2 身份徽标第四态）：
+ * 三者皆无的号码、归一失败的号码不出现在 rows（前端按缺席渲染「未绑定」徽标）。
  */
 export interface NumberIdentityRow {
   /** 归一后号码（contact.normalized_number 口径） */
@@ -252,6 +270,12 @@ export interface NumberIdentityRow {
   /** isServiceNumber 判定（与绑定守卫同源，B 裁决） */
   isService: boolean;
   bindings: NumberIdentityBinding[];
+  /**
+   * ⑩c-1 号码级法院绑定（按 courtId 升序；无绑定 = 空数组）——
+   * **纯增量**：既有 number/isService/rawNumbers/bindings（含解绑键 boundPartyId+contactId，
+   * ④a 契约）逐字不动。
+   */
+  courtBindings: NumberIdentityCourtBinding[];
 }
 
 /* ============================ 时间线 ============================ */

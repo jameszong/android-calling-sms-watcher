@@ -23,8 +23,8 @@
  *    两侧顶层都只声明函数、不求值对方导出，ESM/rollup 环安全）；
  *  - 未跑 T18 迁移的旧形状库（存量测试库）上 ensure 走 **legacy 降级路径**（无域表 = 纯旧行为），
  *    保证 db.test.ts 等既有零修改全绿；
- *  - 本文件是 14 张表（13 域表 + M4 todo）SQL 的合法出处之一（domainGrepGuard 白名单，
- *    任务书 M2 §3.7 / M4 §3.6「13→14」）。
+ *  - 本文件是 15 张表（13 域表 + M4 todo + ⑩c-1 court_numbers）SQL 的合法出处之一
+ *    （domainGrepGuard 白名单，任务书 M2 §3.7 / M4 §3.6「13→14」/ ⑩c-1「14→15」）。
  */
 import path from 'node:path';
 import { openDb, type DB } from './connection';
@@ -70,6 +70,7 @@ import type {
   CaseStage,
   NumberIdentityRow,
   NumberIdentityBinding,
+  NumberIdentityCourtBinding,
 } from './types';
 
 /* ============================ 对外形状（§4） ============================ */
@@ -217,6 +218,33 @@ export interface CaseCommsResult {
   sms: Record<string, unknown>[];
   mms: Record<string, unknown>[];
   recordings: Record<string, unknown>[];
+}
+
+/**
+ * ⑩c-1（设计 §5.3 态 2「法院号」传导）：getCaseComms **法院窗独占命中行**的身份标记
+ * （字段形态单一出处；循 ⑩c via_recording 先例=布尔+携带归属信息）。
+ * **只在被标记的行上出现这三个键**——其余行（绑号窗/⑩c 派生窗/正文窗/未绑定）形态
+ * 与本卡之前逐字一致（纯增量，既有测试原样绿）。
+ * 标记条件＝归一号码命中本案当前法院（case_court is_current=1）的 court_numbers 绑定集，
+ * 且**不在绑号窗**（calls 还须不在 ⑩c 派生集）——双窗同命中不标，绑号窗优先（⑩c 同构）。
+ */
+export interface CaseCommCourtMark {
+  via_court: true;
+  courtId: number;
+  courtName: string;
+}
+
+/** ⑩c-1 写通道（case:courtNumberBind / case:courtNumberUnbind）成功信封 */
+export interface CourtNumberWriteResult {
+  ok: true;
+  /** changed = 实际写入/删除行数 > 0；重复绑定 = { ok:true, changed:false } */
+  changed: boolean;
+}
+
+/** ⑩c-1 写通道失败信封（⑩-0A 先例：未达写层 = { ok:false, error }，**无 changed 键**） */
+export interface CourtNumberWriteFailure {
+  ok: false;
+  error: string;
 }
 
 export interface CourtRow {
@@ -1889,8 +1917,11 @@ const NUMBER_IDENTITY_MAX = 500;
  *  - `rawNumbers`（D-3）：收敛到本归一号码的**全部**输入原始串（trim 后形态，
  *    '+86…'/'0086…'/'裸号' 三者全收，非仅首见），按入参首见序——④b store 靠它建
  *    原始串→行 的 map，**不得自行再归一**（归一唯一出处 partyContact.ts）；
- *  - rows 只含「有生效绑定 ∪ 服务号」（§4.2 测试口径「未绑定=不出现在 rows」；
- *    服务号必出——前端「服务号」徽标靠 isService）；不在 rows 中 = 未绑定/未解析；
+ *  - rows 含「有生效当事人绑定 ∪ 服务号 ∪ 有法院绑定（⑩c-1）」（§4.2 测试口径
+ *    「未绑定=不出现在 rows」；服务号必出——前端「服务号」徽标靠 isService；
+ *    ⑩c-1 起纯法院绑号也出行——身份徽标第四态「法院号」的设计 §5.3 依赖，
+ *    courtBindings 为空数组的行形态与 ④a 逐字一致，纯增量）；
+ *    三者皆无 = 未绑定/未解析，不在 rows 中；
  *  - bindings：party_contacts(valid_to IS NULL) JOIN contact，party_id 经
  *    resolveTerminalMap **终态重定向**后取姓名（P1-2 口径：跨案合并留行绑号在终态名下）；
  *    同一号码对同一终态主体去重（合并撞双活行时只出**首见键对**，pc.id 升序=先绑行）；
@@ -2039,15 +2070,138 @@ export function lookupNumberIdentity(
       }
     }
 
-    // rows：按入参首见顺序装配；只出「有绑定 ∪ 服务号」（头注释口径）
+    // ⑩c-1（设计 §5.3 态 2）：号码级法院绑定反查（走 idx_court_numbers_norm 的
+    // IN 窗形态——按归一号集合过滤，非全表扫）；caseCount 口径单一出处见
+    // types.ts NumberIdentityCourtBinding 注释（is_current=1 当前归属，非历史）。
+    // 同号绑多法院 → 多条（UNIQUE(court_id, normalized_number) 保证对内不重）；
+    // court_id 升序 = 稳定序。court JOIN：孤儿绑定行（理论不可达，FK 拦截）不出。
+    const courtBindRows = db
+      .prepare(
+        `SELECT cn.normalized_number AS number, cn.court_id AS court_id, ct.name AS court_name,
+                (SELECT COUNT(DISTINCT cc.case_id) FROM case_court cc
+                  WHERE cc.court_id = cn.court_id AND cc.is_current = 1) AS case_count
+           FROM court_numbers cn JOIN court ct ON ct.id = cn.court_id
+          WHERE cn.normalized_number IN (${inPh})
+          ORDER BY cn.court_id ASC`,
+      )
+      .all(...norms) as Array<{
+      number: string;
+      court_id: number;
+      court_name: string;
+      case_count: number;
+    }>;
+    const courtBindingsByNumber = new Map<string, NumberIdentityCourtBinding[]>();
+    for (const r of courtBindRows) {
+      let list = courtBindingsByNumber.get(r.number);
+      if (!list) {
+        list = [];
+        courtBindingsByNumber.set(r.number, list);
+      }
+      list.push({ courtId: r.court_id, courtName: r.court_name, caseCount: r.case_count });
+    }
+
+    // rows：按入参首见顺序装配；出「有当事人绑定 ∪ 服务号 ∪ 有法院绑定（⑩c-1）」
+    // （头注释口径；⑩c-1 行集扩展——纯法院绑号不出行则「法院号」徽标态不可达）。
     const rows: NumberIdentityRow[] = [];
     for (const norm of norms) {
       const bindings = bindingsByNumber.get(norm) ?? [];
+      const courtBindings = courtBindingsByNumber.get(norm) ?? [];
       const isService = isServiceNumber(norm);
-      if (bindings.length === 0 && !isService) continue;
-      rows.push({ number: norm, isService, rawNumbers: rawByNorm.get(norm) ?? [], bindings });
+      if (bindings.length === 0 && courtBindings.length === 0 && !isService) continue;
+      rows.push({
+        number: norm,
+        isService,
+        rawNumbers: rawByNorm.get(norm) ?? [],
+        bindings,
+        courtBindings,
+      });
     }
     return { rows };
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== ⑩c-1 号码级法院绑定（court_numbers，设计 §5.3 态 2） ==================== */
+
+/**
+ * 绑定/解绑共用入参守卫（**未达写层即返回 { ok:false, error }，无 changed 键**，
+ * ⑩-0A 信封先例）。四分支口径：
+ *  - courtId 非正整数（Number 宽容后再核整数性——IPC 层 input 是 unknown 形态）；
+ *  - number trim 后为空；
+ *  - normalizePhoneNumber 归一失败（清洗后无数字，如「未知」/纯字母 → 空串）。
+ * 「court 表查无该行」需要库连接，归各通道内检查（同守卫消息文案）。
+ * 归一**唯一出处 partyContact.normalizePhoneNumber**（红线：渲染层零归一，
+ * court_numbers.normalized_number 只存本函数输出，④ contact.normalized_number 同口径）。
+ */
+function validateCourtNumberInput(
+  input: { courtId: number; number: string } | undefined,
+): { ok: true; courtId: number; norm: string } | CourtNumberWriteFailure {
+  const courtId = Number(input?.courtId);
+  if (!Number.isInteger(courtId) || courtId <= 0) return { ok: false, error: 'courtId 必须为正整数' };
+  const raw = String(input?.number ?? '').trim();
+  if (!raw) return { ok: false, error: 'number 不能为空' };
+  const norm = normalizePhoneNumber(raw);
+  if (!norm) return { ok: false, error: 'number 无法归一（清洗后无有效数字）' };
+  return { ok: true, courtId, norm };
+}
+
+/** 归一通过后再核 court 行存在（两通道同谓词）；不存在返回错误信封 */
+function courtRowGuard(db: DB, courtId: number): CourtNumberWriteFailure | null {
+  const hit = db.prepare('SELECT 1 AS x FROM court WHERE id = ?').get(courtId);
+  return hit ? null : { ok: false, error: '法院不存在' };
+}
+
+/**
+ * `case:courtNumberBind`：把一个号码绑为某法院的号（持久、号码级，态 2）。
+ * 归一（单一出处见 validateCourtNumberInput）→ `INSERT OR IGNORE`（UNIQUE(court_id,
+ * normalized_number) 去重：重复绑定 = { ok:true, changed:false }，幂等）→ { ok, changed }。
+ * created_at 用 nowCst（caseDomain 时间戳助手同形，域内时间口径唯一）。
+ */
+export function bindCourtNumber(
+  input: { courtId: number; number: string },
+  dbPath?: string,
+): CourtNumberWriteResult | CourtNumberWriteFailure {
+  const v = validateCourtNumberInput(input);
+  if (!v.ok) return v;
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return { ok: false, error: '领域数据层未就位（请先完成启动迁移）' };
+    const missing = courtRowGuard(db, v.courtId);
+    if (missing) return missing;
+    const info = db
+      .prepare(
+        `INSERT OR IGNORE INTO court_numbers (court_id, normalized_number, created_at)
+         VALUES (?, ?, ?)`,
+      )
+      .run(v.courtId, v.norm, nowCst());
+    return { ok: true, changed: info.changes > 0 };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * `case:courtNumberUnbind`：解除某号的法院归属（按归一键 DELETE，与绑定同归一
+ * 形态入参——'+86…' 与裸号解同一行）。重复解绑 = { ok:true, changed:false }。
+ * 解绑后该号通信退出案件 comms 法院窗、new_number_claim 代办下次 todo:list 重现
+ * （派生不落库，todoRules 无本卡变更）。
+ */
+export function unbindCourtNumber(
+  input: { courtId: number; number: string },
+  dbPath?: string,
+): CourtNumberWriteResult | CourtNumberWriteFailure {
+  const v = validateCourtNumberInput(input);
+  if (!v.ok) return v;
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return { ok: false, error: '领域数据层未就位（请先完成启动迁移）' };
+    const missing = courtRowGuard(db, v.courtId);
+    if (missing) return missing;
+    const info = db
+      .prepare('DELETE FROM court_numbers WHERE court_id = ? AND normalized_number = ?')
+      .run(v.courtId, v.norm);
+    return { ok: true, changed: info.changes > 0 };
   } finally {
     db.close();
   }
@@ -2395,6 +2549,12 @@ export function getCaseTimelineV2(
  *  - recordings 只出绑号行（IN 窗后 JS 归一判定，未绑号不出）；calls = 绑号行 ∪
  *    ⑩c 派生行（本案归案录音 call_id 命中的通话，读时派生 union、通话侧零写；
  *    派生独有行归属取案件当事人、标 via_recording=true，双窗同命中不标）；
+ *  - ⑩c-1（设计 §5.3 态 2）**第三窗＝法院窗**（读时派生零写）：本案当前法院
+ *    （case_court is_current=1，单一出处见实现内注释）的 court_numbers 归一集三形态
+ *    变体并入号码预筛窗，**calls/sms/mms 三表共用**（recordings 仍绑号专用）；
+ *    法院窗**独占**命中行（不在绑号窗；calls 还须不在 ⑩c 派生集）加法院身份标记
+ *    `via_court/courtId/courtName`（形态单一出处 CaseCommCourtMark），双窗同命中不标
+ *    （绑号窗优先，⑩c 先例逐字同构）；无 current 法院行 ⇒ 法院窗空＝本卡前行为；
  *  - sms/mms 另 `OR content LIKE '%本案任一规范案号%'`：绑号行与正文行取**并集**
  *    （屏 3 通信 tab「行显当事人标记」要求绑号个人短信必出；服务号走 content 径，
  *    party_name=null 显示「未绑定」）；绑号集为空退化为纯 LIKE，两者皆空不发查询；
@@ -2454,7 +2614,37 @@ export function getCaseComms(
     ).map((r) => r.case_number);
     // §4：四表号码列是写路径直存的裸串（零归一，见函数头注释），SQL 窗用三形态展平去重。
     const numWindow = [...new Set([...bound.keys()].flatMap((n) => numberRawVariants(n)))];
-    const inPh = numWindow.map(() => '?').join(',');
+
+    // ⑩c-1（设计 §5.3 态 2 号码级法院归属落地后的传导）：**第三窗＝法院窗**，
+    // 读时派生、零写 calls/sms/mms。案件法院归属单一出处（James 终裁，注释钉死）
+    // = `case_court WHERE case_id=? AND is_current=1` 的 court_id（与 caseCourtTransfer
+    // 的 current 判定同一谓词；idx_case_court_current 部分唯一 ⇒ 至多一行）。
+    // 案件无 current 法院行 ⇒ 法院窗空（本块全部退化，行为=⑩c 收口态逐字）。
+    // 法院号集 = 该法院 court_numbers 归一绑定的 numberRawVariants 三形态展平去重
+    // （与绑号窗 numWindow 构造处同形技术，**三表共用**——calls/sms/mms 合一个预筛窗；
+    // recordings 窗仍绑号专用零变更）。
+    const courtOwn = db
+      .prepare(
+        `SELECT ct.id AS court_id, ct.name AS court_name
+           FROM case_court cc JOIN court ct ON ct.id = cc.court_id
+          WHERE cc.case_id = ? AND cc.is_current = 1
+          LIMIT 1`,
+      )
+      .get(caseId) as { court_id: number; court_name: string } | undefined;
+    const courtByNorm = new Map<string, { courtId: number; courtName: string }>();
+    if (courtOwn) {
+      const courtNumRows = db
+        .prepare('SELECT normalized_number FROM court_numbers WHERE court_id = ?')
+        .all(courtOwn.court_id) as Array<{ normalized_number: string }>;
+      for (const r of courtNumRows) {
+        courtByNorm.set(r.normalized_number, { courtId: courtOwn.court_id, courtName: courtOwn.court_name });
+      }
+    }
+    const courtWindow = [...new Set([...courtByNorm.keys()].flatMap((n) => numberRawVariants(n)))];
+    // 三表共用的预筛窗＝绑号窗 ∪ 法院窗（去重）；recordings 仍用绑号窗 numWindow。
+    const commsWindow = [...new Set([...numWindow, ...courtWindow])];
+    const inPh = commsWindow.map(() => '?').join(',');
+    const boundPh = numWindow.map(() => '?').join(',');
 
     const pickParty = (raw: string | null | undefined) => {
       const n = normalizePhoneNumber(raw);
@@ -2493,14 +2683,15 @@ export function getCaseComms(
     })();
 
     const calls: Record<string, unknown>[] = [];
-    if (numWindow.length || recCallIds.size) {
-      // 单查询 OR 双窗：合并与去重（按 calls.id）由 SQL 天然完成，time DESC 与 limit
-      // 截断对合并后集合统一生效（沿用「每类各取 limit 条」口径）。
+    if (commsWindow.length || recCallIds.size) {
+      // 单查询 OR 双窗（号码窗＝绑号∪法院合一预筛窗 + ⑩c 派生 id 窗）：合并与去重
+      //（按 calls.id）由 SQL 天然完成，time DESC 与 limit 截断对合并后集合统一生效
+      //（沿用「每类各取 limit 条」口径）。
       const clauses: string[] = [];
       const params: unknown[] = [];
-      if (numWindow.length) {
+      if (commsWindow.length) {
         clauses.push(`number IN (${inPh})`);
-        params.push(...numWindow);
+        params.push(...commsWindow);
       }
       if (recCallIds.size) {
         clauses.push(`id IN (${[...recCallIds].map(() => '?').join(',')})`);
@@ -2514,15 +2705,29 @@ export function getCaseComms(
         .all(...params, limit) as Array<Record<string, unknown>>;
       for (const r of rows) {
         const p = pickParty(r.number as string | null);
+        const courtHit = courtByNorm.get(normalizePhoneNumber(r.number as string | null));
         if (p.party_name) {
           // 绑号窗命中即走号码径归属；同时在派生集也**不标** via_recording
-          //（号码归属已覆盖该行的案件来源，标记无增量信息——⑩c 规格 2）。
+          //（号码归属已覆盖该行的案件来源，标记无增量信息——⑩c 规格 2）；
+          // 同时在法院窗也不标 via_court（绑号窗优先，⑩c 先例逐字同构，双窗同命中不标）。
           calls.push({ ...r, ...p, via_recording: false });
         } else if (recCallIds.has(r.id as number)) {
-          // 仅经派生集进来（number 未绑/「未知」/IN 窗判不出）→ 案件当事人 + 标记
+          // 仅经派生集进来（number 未绑/「未知」/IN 窗判不出）→ 案件当事人 + 标记；
+          // 派生行即便号码也在法院窗，归属信息 via_recording 优先（分支序钉死）。
           calls.push({ ...r, ...caseParty, via_recording: true });
+        } else if (courtHit) {
+          // ⑩c-1 法院窗独占命中（不在绑号窗、不在派生集）→ 法院身份标记（CaseCommCourtMark
+          // 形态单一出处）；party_name 保持未绑定态（号码归属当事人不成立）。
+          calls.push({
+            ...r,
+            party_name: null,
+            party_side: null,
+            via_court: true,
+            courtId: courtHit.courtId,
+            courtName: courtHit.courtName,
+          });
         }
-        // 两窗皆判不出（理论不可达：OR 窗只含这两集）→ 不出行，沿用旧 continue 兜底语义。
+        // 三窗皆判不出（理论不可达：OR 窗只含这三集）→ 不出行，沿用旧 continue 兜底语义。
       }
     }
 
@@ -2533,12 +2738,12 @@ export function getCaseComms(
         table === 'sms'
           ? 'id, time, direction, number, content'
           : 'id, time, direction, number, subject, content, attachment_count';
-      if (numWindow.length === 0 && serials.length === 0) return out;
+      if (commsWindow.length === 0 && serials.length === 0) return out;
       const clauses: string[] = [];
       const params: unknown[] = [];
-      if (numWindow.length) {
+      if (commsWindow.length) {
         clauses.push(`number IN (${inPh})`);
-        params.push(...numWindow);
+        params.push(...commsWindow);
       }
       for (const s of serials) {
         clauses.push('content LIKE ?');
@@ -2549,23 +2754,38 @@ export function getCaseComms(
         .all(...params, limit) as Array<Record<string, unknown>>;
       for (const r of rows) {
         const p = pickParty(r.number as string | null);
+        const courtHit = courtByNorm.get(normalizePhoneNumber(r.number as string | null));
         if (p.party_name) {
-          out.push({ ...r, ...p }); // 绑号径（或绑号+正文双命中）→ 填当事人
+          out.push({ ...r, ...p }); // 绑号径（或绑号+正文/法院多窗命中）→ 当事人优先，不标 via_court
+        } else if (courtHit) {
+          // ⑩c-1 法院窗命中且非绑号行 → 法院身份标记（正文串同时命中时法院标记优先——
+          // 携带比「未绑定」更多的身份信息，party_name 两态同为 null，无归属损失）。
+          out.push({
+            ...r,
+            party_name: null,
+            party_side: null,
+            via_court: true,
+            courtId: courtHit.courtId,
+            courtName: courtHit.courtName,
+          });
         } else if (contentHit(r.content as string | null)) {
           out.push({ ...r, party_name: null, party_side: null }); // 正文径未绑 → 「未绑定」
         }
-        // IN 窗命中但归一判不出归属且正文无串：理论不可达（IN 只含绑号集变体），不出行。
+        // IN 窗命中但归一判不出归属（既非绑号也非法院号）且正文无串：理论不可达
+        //（IN 窗只含绑号∪法院两集变体），不出行。
       }
       return out;
     };
 
     const recordings: Record<string, unknown>[] = [];
+    // ⑩c-1 零变更：recordings 窗仍绑号专用（法院窗三表共用不含录音表，任务书 §4；
+    // pickParty 判不出的行照旧不出——即便号码也在法院窗，本块 IN 只含绑号变体）。
     if (numWindow.length) {
       const rows = db
         .prepare(
           `SELECT id, device_serial, number, call_id, direction, call_start_ms, bill_duration_sec,
                   master_path, status, asr_status, asr_text
-             FROM call_recordings WHERE number IN (${inPh}) ORDER BY call_start_ms DESC LIMIT ?`,
+             FROM call_recordings WHERE number IN (${boundPh}) ORDER BY call_start_ms DESC LIMIT ?`,
         )
         .all(...numWindow, limit) as Array<Record<string, unknown>>;
       for (const r of rows) {
@@ -2946,14 +3166,23 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
       normalized_number: string;
     }>
   ).map((r) => r.normalized_number);
-  const boundNumbers = (
-    db
-      .prepare(
-        `SELECT c.normalized_number AS n FROM party_contacts pc JOIN contact c ON c.id = pc.contact_id
-          WHERE pc.valid_to IS NULL`,
-      )
-      .all() as Array<{ n: string }>
-  ).map((r) => r.n);
+  // ⑩c-1 代办抑制（设计 §5.3 态 2「绑定后代办自动消失」）：new_number_claim 的
+  // 「非已绑号」输入集**并入法院绑定**——号码级法院归属与当事人绑定同为已认领态。
+  // todoRules 谓词零变更（boundNumbers 只加料不分支，输入集扩展=调用方职责）；
+  // 解绑后集合回落 → 代办下次 todo:list 重现（派生不落库，现机制）。
+  const boundNumbers = [
+    ...(
+      db
+        .prepare(
+          `SELECT c.normalized_number AS n FROM party_contacts pc JOIN contact c ON c.id = pc.contact_id
+            WHERE pc.valid_to IS NULL`,
+        )
+        .all() as Array<{ n: string }>
+    ).map((r) => r.n),
+    ...(
+      db.prepare('SELECT normalized_number AS n FROM court_numbers').all() as Array<{ n: string }>
+    ).map((r) => r.n),
+  ];
 
   const input: TodoRulesInput = {
     docs,

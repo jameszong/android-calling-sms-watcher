@@ -128,6 +128,8 @@ describe('lookupNumberIdentity · 绑定查得', () => {
           caseNumbers: [NUM_C, NUM_A],
         },
       ],
+      // ⑩c-1 纯增量键：无法院绑定时为空数组（既有字段形态逐字不动）
+      courtBindings: [],
     });
   });
 
@@ -148,7 +150,14 @@ describe('lookupNumberIdentity · 绑定查得', () => {
     expect(rows[0].bindings).toHaveLength(2);
     expect(rows[0].bindings.every((b) => b.caseNumbers.length === 1 && b.caseNumbers[0] === NUM_A)).toBe(true);
     // 服务号行排在入参给它的位上（本例第二）；rawNumbers 同样收录服务号入参原串
-    expect(rows[1]).toEqual({ number: '12368', rawNumbers: ['12368'], isService: true, bindings: [] });
+    //（⑩c-1 纯增量键 courtBindings 一并钉整行形态）
+    expect(rows[1]).toEqual({
+      number: '12368',
+      rawNumbers: ['12368'],
+      isService: true,
+      bindings: [],
+      courtBindings: [],
+    });
   });
 
   it('撤销绑定后回落到「不在 rows」；再绑恢复', () => {

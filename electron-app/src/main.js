@@ -1934,6 +1934,17 @@ ipcMain.handle('case:numberIdentity', async (_e, input = {}) => {
   return lookupNumberIdentity(input);
 });
 
+// ⑩c-1 号码级法院绑定写通道（设计 §5.3 态 2；归一/校验唯一出处 caseDomain，注册点零逻辑）
+ipcMain.handle('case:courtNumberBind', async (_e, input = {}) => {
+  const { bindCourtNumber } = await import('./db/caseDomain');
+  return bindCourtNumber(input);
+});
+
+ipcMain.handle('case:courtNumberUnbind', async (_e, input = {}) => {
+  const { unbindCourtNumber } = await import('./db/caseDomain');
+  return unbindCourtNumber(input);
+});
+
 // ---- 文书分类与学习规则 ----
 ipcMain.handle('doc:classifyAll', async () => {
   const { backfillDocumentHashesAndClassification } = await import('./db/documentService');

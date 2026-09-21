@@ -31,6 +31,7 @@ import type {
   CommQueryResult as _CommQueryResult,
   NumberIdentityRow as _NumberIdentityRow,
   NumberIdentityBinding as _NumberIdentityBinding,
+  NumberIdentityCourtBinding as _NumberIdentityCourtBinding,
 } from './db/types';
 // 第五红线配套（①b ambient 统一）：M2 形状**唯一事实源仍是 src/db/caseDomain.ts**，
 // 这里只做别名转发进全局，.vue/组件层不再（也不得）import ../db/*。
@@ -42,6 +43,9 @@ import type {
   PartyMembershipRow as _PartyMembershipRow,
   CaseWorkspaceDetail as _CaseWorkspaceDetail,
   CaseCommsResult as _CaseCommsResult,
+  CaseCommCourtMark as _CaseCommCourtMark,
+  CourtNumberWriteResult as _CourtNumberWriteResult,
+  CourtNumberWriteFailure as _CourtNumberWriteFailure,
   TimelineEventV2 as _TimelineEventV2,
   CourtRow as _CourtRow,
   PartyLibraryRow as _PartyLibraryRow,
@@ -425,12 +429,25 @@ interface ElectronAPI {
   /**
    * ④a 号码身份批量反查（case:numberIdentity，任务书 §4.1-5 + ④a 终裁 D-2/D-3/D-4）：
    * trim→去重→上限 500（超限回 { error:'号码数量超过上限' }）；归一失败号码丢弃；
-   * rows **只含「有生效绑定 ∪ 服务号」**——不在 rows 中 = 未绑定/未解析（前端徽标口径）；
+   * rows 含「有生效当事人绑定 ∪ 服务号 ∪ **有法院绑定（⑩c-1，courtBindings 非空）**」
+   * ——不在 rows 中 = 未绑定/未解析（前端徽标口径；⑩c-1 起「法院号」为第四徽标态）；
    * number=归一后号码，rawNumbers=收敛到它的全部输入原始串（store 按其建 map，
    * 禁 import ../db/* 归一）；bindings 经终态重定向（合并留行绑号在终态名下），
-   * 解绑键 = binding.boundPartyId + binding.contactId（勿用终态 partyId 对准行）。
+   * 解绑键 = binding.boundPartyId + binding.contactId（勿用终态 partyId 对准行）；
+   * courtBindings（⑩c-1 纯增量，无绑定=空数组）：courtId/courtName/caseCount
+   * （caseCount=该法院**当前归属**案件数，is_current=1 口径，形状单一出处
+   * db/types.NumberIdentityCourtBinding）。
    */
   caseNumberIdentity: (input: { numbers: string[] }) => Promise<{ rows: NumberIdentityRow[] } | CaseDomainError>;
+  /**
+   * ⑩c-1 号码级法院绑定（设计 §5.3 态 2；实现 src/db/caseDomain.bindCourtNumber）。
+   * 归一在 service 层（partyContact 单一出处，渲染层零归一）；重复绑定 =
+   * { ok:true, changed:false }；校验失败（courtId 非正整数/court 查无/空号/归一失败）
+   * = { ok:false, error }（无 changed 键，⑩-0A 信封先例）。
+   */
+  caseCourtNumberBind: (input: { courtId: number; number: string }) => Promise<CourtNumberWriteResult | CourtNumberWriteFailure>;
+  /** ⑩c-1 解除法院绑定：按归一键解（'+86…' 与裸号解同一行）；重复解绑 changed:false */
+  caseCourtNumberUnbind: (input: { courtId: number; number: string }) => Promise<CourtNumberWriteResult | CourtNumberWriteFailure>;
 
   // ---- M4 工作台待办中心（五切片②a；实现在 src/db/caseDomain.ts，纯逻辑 src/db/todoRules.ts）----
   /** windowDays：缺省=7；0/null=不限（②b「全部」档） */
@@ -742,6 +759,11 @@ declare global {
   //（归一唯一出处 src/db/partyContact.ts，渲染层零归一逻辑）。
   type NumberIdentityRow = _NumberIdentityRow;
   type NumberIdentityBinding = _NumberIdentityBinding;
+  // ⑩c-1：身份卡法院绑定投影 + comms 法院窗行标记 + 写通道信封（唯一出处 db/types / caseDomain）
+  type NumberIdentityCourtBinding = _NumberIdentityCourtBinding;
+  type CaseCommCourtMark = _CaseCommCourtMark;
+  type CourtNumberWriteResult = _CourtNumberWriteResult;
+  type CourtNumberWriteFailure = _CourtNumberWriteFailure;
   // ---- ⑤a 转发规则渲染层全局形状别名（唯一出处 src/ruleService.ts，纯转发）----
   type ForwardRuleView = _ForwardRuleView;
   type ForwardRuleInput = _ForwardRuleInput;
