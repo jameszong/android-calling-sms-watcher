@@ -1029,6 +1029,130 @@ describe('case:comms', () => {
   });
 });
 
+/* ==================== ⑩c 录音归案 ⇒ 通话传导（读时派生 union） ==================== */
+
+describe('⑩c comms：录音归案⇒通话传导（calls 分支派生 union，通话侧零写）', () => {
+  function seedCase(): { caseId: number; partyId: number } {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    const p = cd.addCaseParty({ caseId: ca.id, side: 'plaintiff', newParty: { name: '张三' } }, dbFile);
+    const pid = (p as { partyId: number }).partyId;
+    cd.addPartyContact({ partyId: pid, rawNumber: '13800000001' }, dbFile);
+    return { caseId: ca.id, partyId: pid };
+  }
+  function insCall(number: string, time = '2026-03-01 10:00:00'): number {
+    const db = open();
+    try {
+      return db
+        .prepare("INSERT INTO calls (time, direction, number, duration) VALUES (?,'in',?,60)")
+        .run(time, number).lastInsertRowid as number;
+    } finally {
+      db.close();
+    }
+  }
+  function insRecording(
+    caseId: number | null,
+    callId: number | null,
+    over: { status?: string; keep?: number | null } = {},
+  ): number {
+    const db = open();
+    try {
+      return db
+        .prepare(
+          `INSERT INTO call_recordings
+             (device_serial, number, call_start_ms, status, keep_decision, case_id, call_id)
+           VALUES ('S1','未知',1772000000000,?,?,?,?)`,
+        )
+        .run(over.status ?? 'ready', over.keep ?? null, caseId, callId).lastInsertRowid as number;
+    } finally {
+      db.close();
+    }
+  }
+  function commsCalls(caseId: number): Array<Record<string, unknown>> {
+    const r = cd.getCaseComms({ caseId }, dbFile) as { calls: Array<Record<string, unknown>> };
+    return r.calls;
+  }
+
+  it('录音归案（case_id 命中 + call_id 命中）→ 通话行出现：via_recording=true、party_name=案件当事人', () => {
+    const { caseId } = seedCase();
+    const callId = insCall('未知'); // 未绑号裸串「未知」：绑号窗必不进，只能经派生集
+    insRecording(caseId, callId);
+    const rows = commsCalls(caseId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: callId,
+      number: '未知',
+      party_name: '张三',
+      party_side: 'plaintiff',
+      via_recording: true,
+    });
+  });
+
+  it('移出案件（case_id 置 NULL）→ 通话行消失（该通话不在绑号窗）', () => {
+    const { caseId } = seedCase();
+    const callId = insCall('未知');
+    const rid = insRecording(caseId, callId);
+    expect(commsCalls(caseId)).toHaveLength(1);
+    x('UPDATE call_recordings SET case_id = NULL WHERE id = ?', rid);
+    expect(commsCalls(caseId)).toHaveLength(0); // 读时派生：撤销归案天然收敛，零回写
+  });
+
+  it('丢弃录音（keep_decision=0）仍传导 —— 钉死 James 裁决 2：谓词不加 keep_decision', () => {
+    const { caseId } = seedCase();
+    const callId = insCall('未知');
+    insRecording(caseId, callId, { keep: 0 });
+    const rows = commsCalls(caseId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id: callId, via_recording: true, party_name: '张三' });
+  });
+
+  it('失败录音（status 非 ready）仍传导（同裁决 2：也不加 status 条件）', () => {
+    const { caseId } = seedCase();
+    const callId = insCall('未知');
+    insRecording(caseId, callId, { status: 'failed' });
+    const rows = commsCalls(caseId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].via_recording).toBe(true);
+  });
+
+  it('call_id NULL（匹配 miss）→ 不传导（规格 5：回收口=UI 重跑匹配）', () => {
+    const { caseId } = seedCase();
+    insCall('未知');
+    insRecording(caseId, null); // 归案了但没接上通话
+    expect(commsCalls(caseId)).toHaveLength(0);
+  });
+
+  it('同一通话同时在绑号窗 + 派生集 → 1 行、via_recording=false、归属走号码径', () => {
+    const { caseId } = seedCase();
+    const callId = insCall('13800000001'); // 绑号窗命中
+    insRecording(caseId, callId);
+    const rows = commsCalls(caseId);
+    expect(rows).toHaveLength(1); // 按 calls.id 去重（单查询 OR 双窗天然完成）
+    expect(rows[0]).toMatchObject({ id: callId, party_name: '张三', via_recording: false });
+  });
+
+  it('一通话两采集行归同一案 → 1 行（多采集行对一通话去重）', () => {
+    const { caseId } = seedCase();
+    const callId = insCall('未知');
+    insRecording(caseId, callId);
+    insRecording(caseId, callId, { status: 'finalized' });
+    const rows = commsCalls(caseId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].via_recording).toBe(true);
+  });
+
+  it('派生行号码为「未知」时不再套 pickParty：他案绑号也归本案当事人（规格 3）', () => {
+    const { caseId } = seedCase();
+    // 同号码通话在另一案件名下也归案：各案 comms 各自 union（规格 4 语义）
+    const cb = upsertCaseFromCaseNumber(NUM_B, {}, dbFile);
+    const pb = cd.addCaseParty({ caseId: cb.id, side: 'defendant', newParty: { name: '王五公司' } }, dbFile);
+    const callId = insCall('未知');
+    insRecording(caseId, callId);
+    insRecording(cb.id, callId);
+    expect(commsCalls(caseId)[0]).toMatchObject({ id: callId, party_name: '张三', via_recording: true });
+    expect(commsCalls(cb.id)[0]).toMatchObject({ id: callId, party_name: '王五公司', via_recording: true });
+  });
+});
+
 /* ==================== ⑩ hearings ==================== */
 
 describe('case:hearings', () => {

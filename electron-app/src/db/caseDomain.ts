@@ -2392,7 +2392,9 @@ export function getCaseTimelineV2(
  *    `number: logData.number || '未知'`，从 content provider/通知栏解析直取；
  *    database.js addCalls/addSms/addMms 原样透传）**零归一**——库内是裸串，
  *    可带 +86/0086 前缀，甚至字面量「未知」，SQL 窗必须把三种历史形态都罩住；
- *  - calls/recordings 只出绑号行（IN 窗后 JS 归一判定，未绑号不出，`continue` 兜底）；
+ *  - recordings 只出绑号行（IN 窗后 JS 归一判定，未绑号不出）；calls = 绑号行 ∪
+ *    ⑩c 派生行（本案归案录音 call_id 命中的通话，读时派生 union、通话侧零写；
+ *    派生独有行归属取案件当事人、标 via_recording=true，双窗同命中不标）；
  *  - sms/mms 另 `OR content LIKE '%本案任一规范案号%'`：绑号行与正文行取**并集**
  *    （屏 3 通信 tab「行显当事人标记」要求绑号个人短信必出；服务号走 content 径，
  *    party_name=null 显示「未绑定」）；绑号集为空退化为纯 LIKE，两者皆空不发查询；
@@ -2465,18 +2467,62 @@ export function getCaseComms(
       return serials.some((s) => text.includes(s));
     };
 
+    // ⑩c：录音归案⇒通话传导，读时派生 union（通话侧零写；裁决：不加 keep_decision/status
+    // 条件——丢弃、失败录音仍传导；撤销归案走显式「移出案件」、删录音行，天然收敛。
+    // call_id IS NULL（匹配 miss）不传导，回收口=UI「重跑匹配/手动补号」）。
+    // 多采集行对同一通话（同 call_id）经 Set 收成一份；分属不同案时各案 comms 各自 union。
+    const recCallIds = new Set(
+      (
+        db
+          .prepare(
+            'SELECT call_id FROM call_recordings WHERE case_id = ? AND call_id IS NOT NULL',
+          )
+          .all(caseId) as Array<{ call_id: number }>
+      ).map((r) => r.call_id),
+    );
+    // ⑩c 规格 3：派生集独有行的归属 = 归案案件当事人（谓词已是 case_id 等值，
+    // **勿再套 pickParty**——录音侧 number 可为「未知」/裸串零归一，号码归属不成立；
+    // 取本案任一位当事人，与函数头注释绑号窗「party_name 取任一命中当事人」同口径）。
+    const caseParty: { party_name: string | null; party_side: string | null } = (() => {
+      for (const m of memRows) {
+        const t = terminalOf.get(m.party_id) ?? m.party_id;
+        const name = boundNames.get(t);
+        if (name) return { party_name: name, party_side: m.side };
+      }
+      return { party_name: null, party_side: null };
+    })();
+
     const calls: Record<string, unknown>[] = [];
-    if (numWindow.length) {
+    if (numWindow.length || recCallIds.size) {
+      // 单查询 OR 双窗：合并与去重（按 calls.id）由 SQL 天然完成，time DESC 与 limit
+      // 截断对合并后集合统一生效（沿用「每类各取 limit 条」口径）。
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (numWindow.length) {
+        clauses.push(`number IN (${inPh})`);
+        params.push(...numWindow);
+      }
+      if (recCallIds.size) {
+        clauses.push(`id IN (${[...recCallIds].map(() => '?').join(',')})`);
+        params.push(...recCallIds);
+      }
       const rows = db
         .prepare(
           `SELECT id, time, direction, number, duration, recording_file FROM calls
-            WHERE number IN (${inPh}) ORDER BY time DESC LIMIT ?`,
+            WHERE ${clauses.join(' OR ')} ORDER BY time DESC LIMIT ?`,
         )
-        .all(...numWindow, limit) as Array<Record<string, unknown>>;
+        .all(...params, limit) as Array<Record<string, unknown>>;
       for (const r of rows) {
         const p = pickParty(r.number as string | null);
-        if (!p.party_name) continue; // IN 窗命中后 JS 归一判定兜底（三形态互盖，见函数头注释）
-        calls.push({ ...r, ...p });
+        if (p.party_name) {
+          // 绑号窗命中即走号码径归属；同时在派生集也**不标** via_recording
+          //（号码归属已覆盖该行的案件来源，标记无增量信息——⑩c 规格 2）。
+          calls.push({ ...r, ...p, via_recording: false });
+        } else if (recCallIds.has(r.id as number)) {
+          // 仅经派生集进来（number 未绑/「未知」/IN 窗判不出）→ 案件当事人 + 标记
+          calls.push({ ...r, ...caseParty, via_recording: true });
+        }
+        // 两窗皆判不出（理论不可达：OR 窗只含这两集）→ 不出行，沿用旧 continue 兜底语义。
       }
     }
 
