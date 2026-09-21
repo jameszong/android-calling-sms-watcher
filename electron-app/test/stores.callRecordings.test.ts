@@ -147,3 +147,66 @@ describe('callRecordings store：设置读写归口（T11c）', () => {
     }
   });
 });
+
+/**
+ * ⑩a §3：统计条「待确认」改走后端现成参数 pendingOnly（与 stats.pending 同 SQL 口径）。
+ * 钉三件事：showPending 置位且清其余筛选、buildOpts 仅在该位时产 pendingOnly、
+ * resetFilters 复位该位（旧 decision='pending' 深链口径不再复用）。
+ */
+describe('callRecordings store：⑩a pendingOnly 口径', () => {
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+  });
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  it('showPending：清其余筛选 + 发 pendingOnly:true，不再发 keepDecision:null', async () => {
+    let opts: Record<string, unknown> | null = null;
+    mockElectronAPI({
+      callAudioList: async (o: Record<string, unknown>) => {
+        opts = o;
+        return { ok: true, rows: [], total: 0 };
+      },
+    });
+    const store = useCallRecordingsStore();
+    store.filters.deviceSerial = 'S1';
+    store.filters.decision = 'discarded';
+    await store.showPending();
+    expect(opts).not.toBeNull();
+    expect(opts!.pendingOnly).toBe(true);
+    expect('keepDecision' in opts!).toBe(false);
+    expect(opts!.deviceSerial).toBeUndefined();
+    expect(store.filters.deviceSerial).toBe('');
+    expect(store.filters.decision).toBe('');
+    expect(store.filters.pendingOnly).toBe(true);
+  });
+
+  it('普通 load 不带 pendingOnly 键；decision=pending（下拉旧筛选项）仍走 keepDecision:null', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    mockElectronAPI({
+      callAudioList: async (o: Record<string, unknown>) => {
+        seen.push(o);
+        return { ok: true, rows: [], total: 0 };
+      },
+    });
+    const store = useCallRecordingsStore();
+    await store.load();
+    store.filters.decision = 'pending';
+    await store.load();
+    expect('pendingOnly' in seen[0]).toBe(false);
+    expect(seen[1].keepDecision).toBeNull();
+    expect('pendingOnly' in seen[1]).toBe(false);
+  });
+
+  it('resetFilters 复位 pendingOnly（「总计」点击回全量）', async () => {
+    mockElectronAPI({ callAudioList: async () => ({ ok: true, rows: [], total: 0 }) });
+    const store = useCallRecordingsStore();
+    await store.showPending();
+    store.resetFilters();
+    expect(store.filters.pendingOnly).toBe(false);
+    await store.load();
+    expect(store.filters.pendingOnly).toBe(false);
+  });
+});

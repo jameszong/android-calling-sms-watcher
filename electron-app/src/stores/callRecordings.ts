@@ -98,6 +98,9 @@ interface Filters {
   asrStatus: AsrStatus | '';
   /** '' 不限 | 'pending' 待确认 | 'kept' 已保存 | 'discarded' 已丢弃 */
   decision: '' | 'pending' | 'kept' | 'discarded';
+  /** ⑩a §3：与统计条「待确认」同口径的后端参数（keep_decision IS NULL ∧ status ∈ finalized/ready），
+   *  比 decision='pending'（仅判 keep_decision IS NULL）略严——showPending 走这里，二者不混用。 */
+  pendingOnly: boolean;
   q: string;
   /** el-date-picker 的 [from, to]，'YYYY-MM-DD' */
   range: [string, string] | null;
@@ -130,6 +133,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     deviceSerial: '',
     asrStatus: '',
     decision: '',
+    pendingOnly: false,
     q: '',
     range: null,
     caseId: null,
@@ -284,6 +288,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     if (filters.decision === 'pending') opts.keepDecision = null;
     else if (filters.decision === 'kept') opts.keepDecision = 1;
     else if (filters.decision === 'discarded') opts.keepDecision = 0;
+    if (filters.pendingOnly) opts.pendingOnly = true;
     if (filters.range?.[0]) opts.fromMs = new Date(`${filters.range[0]}T00:00:00`).getTime();
     if (filters.range?.[1]) opts.toMs = new Date(`${filters.range[1]}T23:59:59.999`).getTime();
     return opts;
@@ -341,16 +346,22 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     filters.deviceSerial = '';
     filters.asrStatus = '';
     filters.decision = '';
+    filters.pendingOnly = false;
     filters.q = '';
     filters.range = null;
     filters.caseId = null;
     page.value = 1;
   }
 
-  /** 首页卡片"待确认 N 条"点进来的深链 */
+  /**
+   * 首页卡片"待确认 N 条"点进来的深链 & 统计条「待确认」点击。
+   * ⑩a §3：改走后端现成参数 pendingOnly——与 stats.pending 同 SQL 口径
+   * （keep_decision IS NULL ∧ status IN (finalized, ready)），消掉旧 decision='pending'
+   * 的 status 微差：旧口径会把录制中（尚未封存、不可能确认）的行也列出来，与统计数字对不上。
+   */
   async function showPending(): Promise<void> {
     resetFilters();
-    filters.decision = 'pending';
+    filters.pendingOnly = true;
     await load();
   }
 

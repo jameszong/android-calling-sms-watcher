@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   formatDateTime,
+  formatDateDay,
   formatLocaleDateTime,
   formatChatTime,
   formatFileSizeKb,
@@ -97,6 +98,16 @@ describe('rendererUtil/format · formatElapsedMmSs（原 Page/HomeCard 逐字同
     [10_000, 5_000, '00:00'], // now < start 钳到 0
   ])('elapsed(%i, now=%i) → %s', (start, nowMs, expected) => {
     expect(formatElapsedMmSs(start, nowMs)).toBe(expected);
+  });
+});
+
+describe('rendererUtil/format · formatDateDay（⑩a 统计条「今日」筛选值）', () => {
+  it.each([
+    [local(2026, 9, 21, 0, 0, 0), '2026-09-21'],
+    [local(2026, 9, 21, 23, 59, 59), '2026-09-21'],
+    [local(2026, 1, 2, 3, 4, 5), '2026-01-02'],
+  ])('%s → %s（formatDateTime 同源的日期段）', (ms, expected) => {
+    expect(formatDateDay(ms)).toBe(expected);
   });
 });
 

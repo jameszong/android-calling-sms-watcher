@@ -20,6 +20,15 @@ export function formatDateTime(ms: number | null | undefined): string {
 }
 
 /**
+ * 毫秒时间戳 → 'YYYY-MM-DD'（本地时区，取 formatDateTime 前 10 字符——同源保证）。
+ * 用途是**筛选条件值**（el-date-picker 的 value-format 同形），不是用户文案。
+ * ⑩a §3：统计条「今日」置 filters.range 用。
+ */
+export function formatDateDay(ms: number): string {
+  return formatDateTime(ms).slice(0, 10);
+}
+
+/**
  * 日期 → `toLocaleString()`（系统区域格式）；空值 '-'。
  * 出处：App.vue formatTime（通信模板搬走后仍服务 iOS 备份表行）。
  * 与 formatDateTime（固定 'YYYY-MM-DD HH:mm:ss'）口径不同，各按原点保留。

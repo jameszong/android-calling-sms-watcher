@@ -587,6 +587,32 @@ export const useCasesStore = defineStore('cases', () => {
     return (res as { rows: CaseListRowV2[] }).rows.filter((r) => r.id !== currentCaseId.value);
   }
 
+  // ==================== 选案薄转发（⑩a CasePickerField 唯一取数口） ====================
+
+  /**
+   * 案号远程搜索（caseListV2 薄转发，limit 默认 30 与复核弹窗旧内联块同口径）。
+   * DomainError/异常 → 空集：搜索失败 ≠ 建案失败（③b D-5 口径，由调用方组件呈现）。
+   * 与 searchCasesForReassign 的区别：不过滤 currentCaseId（归案目标不受工作区语境约束）。
+   */
+  async function searchCaseOptions(keyword: string, limit = 30): Promise<CaseListRowV2[]> {
+    const caseListV2 = need('caseListV2');
+    const res = await caseListV2.call(window.electronAPI, {
+      keyword: keyword.trim() || undefined,
+      limit,
+    });
+    return isErr(res) ? [] : res.rows;
+  }
+
+  /** 按案号就地建案（caseEnsureByNumber 薄转发；旧桥回 CaseRow 形状，不合成 V2 行） */
+  async function ensureCaseByNumber(
+    rawNumber: string,
+  ): Promise<{ ok: boolean; id?: number; caseNumber?: string; error?: string }> {
+    const fn = need('caseEnsureByNumber');
+    const res = await fn.call(window.electronAPI, rawNumber);
+    if (isErr(res)) return { ok: false, error: res.error };
+    return { ok: true, id: res.id, caseNumber: res.case_number };
+  }
+
   // ==================== 文书 / 卷宗（学习规则归 ③b documents store） ====================
 
   /**
@@ -705,6 +731,8 @@ export const useCasesStore = defineStore('cases', () => {
     createCase, updateFields, closeWithMethod, reopen,
     // 案号
     addNumber, setPrimary, reassignNumber, searchCasesForReassign, parseNumberPreview,
+    // 选案薄转发（⑩a）
+    searchCaseOptions, ensureCaseByNumber,
     // 当事人
     partyAdd, partyExit, partyAgents,
     // 法院

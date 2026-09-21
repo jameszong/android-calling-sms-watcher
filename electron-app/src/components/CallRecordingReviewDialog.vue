@@ -9,8 +9,9 @@
       时必须红条警示——律师拿半截录音当证据是事故。
    3. 丢弃是软删（keep_decision=0），文件按 rawKeepDays 到期才清理，弹窗内必须写明。
 
-  案件数据不借用 stores/cases：那个 store 持有「案件」页的 keyword/rows/current
-  状态，在这里改它会污染别的页面，故本组件自带一份只读查询状态。
+  ⑩a §4：选案块（远程搜索 + 就地建案）收敛进共用组件 CasePickerField——
+  本组件不再自带一份案件查询状态；该组件只经 cases store 薄转发做只读搜索，
+  不触碰「案件」页 store 持有的 keyword/rows/current 状态，污染顾虑同样不存在。
 -->
 <template>
   <el-dialog
@@ -152,31 +153,9 @@
           </div>
 
           <h4 class="crd-h4">归入案件</h4>
-          <div class="crd-case">
-            <el-select
-              v-model="caseId"
-              filterable
-              clearable
-              remote
-              reserve-keyword
-              placeholder="按案号搜索（如 (2026)沪01民初1234号）"
-              :remote-method="searchCases"
-              :loading="caseLoading"
-              class="crd-case-select"
-            >
-              <el-option
-                v-for="c in caseOptions"
-                :key="c.id"
-                :label="caseLabel(c)"
-                :value="c.id"
-              />
-            </el-select>
-            <el-button size="small" @click="createVisible = !createVisible">新建</el-button>
-          </div>
-          <div v-if="createVisible" class="crd-create">
-            <el-input v-model="newCaseNumber" size="small" placeholder="输入完整案号后自动建案并归档" @keyup.enter="ensureCase" />
-            <el-button size="small" type="primary" :loading="creating" @click="ensureCase">建案并选中</el-button>
-          </div>
+          <!-- ⑩a §4：选案块收敛进共用组件（远程搜索/就地建案/清空语义逐条保留），
+               本组件不再内联第二份案件远程搜索块（P4 一个出处） -->
+          <CasePickerField v-model="caseId" />
 
           <h4 class="crd-h4">备注</h4>
           <el-input v-model="note" type="textarea" :rows="3" resize="none" placeholder="例：对方承认欠款事实，出现在第 3 分钟" />
@@ -203,14 +182,10 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
-import { caseOptionFullLabel, type CaseOptionRow } from './caseOptionDisplay';
+import CasePickerField from './CasePickerField.vue';
 // T15c：skipped 兜底文案收编进 rendererUtil/format（与 CallRecordingsPage 曾是逐字同的两份）
 import { ASR_SKIPPED_HINT } from '../rendererUtil/format';
 import type { CallRecordingRow } from '../db/types';
-
-/** 案件下拉行（③b 换源 case:listV2）：最小形状与标签/匹配口径唯一出处在 caseOptionDisplay，
- *  与录音页共用，不在此另写一份（旧 CaseOption.case_number/court_name 单列随 case:list 退役） */
-type CaseOption = CaseOptionRow;
 
 const props = withDefaults(
   defineProps<{ modelValue: boolean; id?: number | null }>(),
@@ -388,72 +363,9 @@ const discardHint = computed(() => {
   return `「标记丢弃」只是软删：仅从待处理列表移出，文件仍保留 ${days} 天后才清理，可随时改回保存`;
 });
 
-/* ---------- 案件选择 ---------- */
-const caseOptions = ref<CaseOption[]>([]);
-const caseLoading = ref(false);
-const createVisible = ref(false);
-const newCaseNumber = ref('');
-const creating = ref(false);
-
-function api(): any {
-  return (window as any).electronAPI;
-}
-
-function caseLabel(c: CaseOption): string {
-  // ③b：标签口径转发唯一出口（主案号/「诉前」/court→current_court_name），本组件不再自拼
-  return caseOptionFullLabel(c);
-}
-
-const selectedCase = computed<CaseOption | undefined>(() =>
-  caseOptions.value.find((c) => c.id === caseId.value),
-);
-
-async function searchCases(kw: string): Promise<void> {
-  caseLoading.value = true;
-  try {
-    // ③b：换源 case:listV2（旧 case:list 随本卡摘除）。api() 是 any 桥，
-    // DomainError 显式判错（按失败处理清空，与录音页同口径），不再裸取 res.rows。
-    const res = await api().caseListV2({ keyword: kw || undefined, limit: 30 });
-    const list: CaseOption[] = res && !('error' in res) ? (res.rows ?? []) : [];
-    // 已归入的案件即使不在搜索结果里也要留在选项中，否则下拉会显示空 ID
-    const cur = caseId.value;
-    if (cur != null && !list.some((c) => c.id === cur) && selectedCase.value) {
-      list.unshift(selectedCase.value);
-    }
-    caseOptions.value = list;
-  } finally {
-    caseLoading.value = false;
-  }
-}
-
-async function ensureCase(): Promise<void> {
-  const num = newCaseNumber.value.trim();
-  if (!num) {
-    ElMessage.warning('请输入完整案号');
-    return;
-  }
-  creating.value = true;
-  try {
-    const created = await api().caseEnsureByNumber(num);
-    if (!created?.id) throw new Error(created?.error || '建案失败');
-    // ③b：caseEnsureByNumber 仍回旧 CaseRow 形状，不合成 V2 行——新案必命中
-    // 「按案号搜索」，用远程刷新把它带进选项。搜索失败只让下拉暂缺行（案件已建成，
-    // 保存仍按 id 生效），不得误报「建案失败」，caseId 赋值必须照跑（③b 收口 D-5）。
-    if (!caseOptions.value.some((c) => c.id === created.id)) {
-      try {
-        await searchCases(num);
-      } catch { /* 下拉暂缺行：不影响建案结果 */ }
-    }
-    caseId.value = created.id;
-    newCaseNumber.value = '';
-    createVisible.value = false;
-    ElMessage.success(`已建案：${created.case_number}`);
-  } catch (e: any) {
-    ElMessage.error(`建案失败：${e?.message || e}`);
-  } finally {
-    creating.value = false;
-  }
-}
+/* 案件选择：⑩a §4 起为 CasePickerField（其内部经 cases store 薄转发；
+   口径与行为——远程搜索/就地建案/清空/③b D-5「搜索失败≠建案失败」——逐条保留在组件内）。
+   caseId 仍是本弹窗的归案草稿，随 save/discard 经 store.confirm 写回。 */
 
 /* ---------- 决策 ---------- */
 function finalNote(): string | undefined {
@@ -591,8 +503,6 @@ async function copy(s: string | null): Promise<void> {
     ElMessage.warning('复制失败，请手动选中');
   }
 }
-
-void searchCases('');
 </script>
 
 <style scoped>
@@ -720,19 +630,6 @@ void searchCases('');
 .crd-err {
   color: var(--el-color-danger);
   word-break: break-all;
-}
-.crd-case {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-.crd-case-select {
-  flex: 1;
-}
-.crd-create {
-  display: flex;
-  gap: 8px;
-  margin-top: 8px;
 }
 .crd-empty {
   padding: 30px 0;

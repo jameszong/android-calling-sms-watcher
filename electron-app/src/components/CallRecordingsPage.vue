@@ -65,19 +65,19 @@
     <el-alert v-if="store.notice" :type="store.notice.level === 'error' ? 'error' : 'warning'" show-icon class="cr-alert"
       :closable="true" :title="store.notice.text" @close="store.clearNotice()" />
 
-    <!-- 统计条 -->
+    <!-- 统计条（⑩a §3：五项可点=带预设的筛选入口；「转写中/排队」「占用」保持纯统计——Q5 已拍板） -->
     <el-card shadow="never" class="cr-stats">
-      <span>总计 <b>{{ store.stats?.total ?? 0 }}</b></span>
+      <el-link type="primary" :underline="false" @click="filterAll">总计 <b>{{ store.stats?.total ?? 0 }}</b></el-link>
       <el-divider direction="vertical" />
-      <span>今日 <b>{{ store.stats?.today ?? 0 }}</b></span>
+      <el-link type="primary" :underline="false" @click="filterToday">今日 <b>{{ store.stats?.today ?? 0 }}</b></el-link>
       <el-divider direction="vertical" />
       <el-link type="primary" :underline="false" @click="pendingFilter">待确认 <b>{{ store.pendingCount }}</b></el-link>
       <el-divider direction="vertical" />
-      <span>已保存 <b>{{ store.stats?.kept ?? 0 }}</b></span>
+      <el-link type="primary" :underline="false" @click="filterKept">已保存 <b>{{ store.stats?.kept ?? 0 }}</b></el-link>
       <el-divider direction="vertical" />
       <span>转写中/排队 <b>{{ store.asrBusy }}</b></span>
       <el-divider direction="vertical" />
-      <span>失败 <b>{{ store.stats?.asrFailed ?? 0 }}</b></span>
+      <el-link type="primary" :underline="false" @click="filterAsrFailed">失败 <b>{{ store.stats?.asrFailed ?? 0 }}</b></el-link>
       <el-divider direction="vertical" />
       <span>占用 <b>{{ mb(store.storage?.masterBytes) }}</b> MB
         <em class="cr-dim">（原始件 {{ mb(store.storage?.rawBytes) }} MB / {{ store.storage?.rawFiles ?? 0 }} 个，到期自动清理）</em>
@@ -266,6 +266,14 @@
 
     <!-- 人工复核弹窗：试听 + 校订转写 + 保存/丢弃 + 归案 -->
     <CallRecordingReviewDialog v-model="reviewVisible" :id="reviewId" />
+
+    <!-- 归案对话框（⑩a §4）：保存→「去归案」 与 更多→「归入案件…」 两入口共用 -->
+    <CaseAssignDialog
+      v-model="assignVisible"
+      :recording-id="assignRow?.id ?? null"
+      :current-case-id="assignRow?.case_id ?? null"
+      :current-row="assignCurrentRow"
+    />
   </div>
 </template>
 
@@ -276,15 +284,15 @@ import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
 import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
 import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
+import CaseAssignDialog from './CaseAssignDialog.vue';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import MirrorModeControl from './MirrorModeControl.vue';
 import {
   caseNumberCellLabel,
-  findCaseRowByNumber,
   type CaseOptionRow,
 } from './caseOptionDisplay';
 // T15c：#15 点名手抄口径收编进 rendererUtil/format（本组件只转发）
-import { formatDateTime, formatElapsedMmSs, formatMb, ASR_SKIPPED_HINT } from '../rendererUtil/format';
+import { formatDateTime, formatElapsedMmSs, formatDateDay, formatMb, ASR_SKIPPED_HINT } from '../rendererUtil/format';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -402,8 +410,36 @@ function onFilterChange() {
   store.load();
 }
 
+/* ---- 统计条可点项（⑩a §3）：先清全部筛选再置该项预设，与统计数字同口径 ---- */
+
+function filterAll() {
+  store.resetFilters();
+  void store.load();
+}
+
+/** 「今日」= 今天 00:00–24:00（走既有 range 字段，buildOpts 产 fromMs/toMs；
+ *  统计数字 today 只有下界无上界——点出的行数 ≤ 数字属预期，未来时间的脏行不混入） */
+function filterToday() {
+  store.resetFilters();
+  const day = formatDateDay(Date.now());
+  filters.range = [day, day];
+  void store.load();
+}
+
 function pendingFilter() {
   store.showPending();
+}
+
+function filterKept() {
+  store.resetFilters();
+  filters.decision = 'kept';
+  void store.load();
+}
+
+function filterAsrFailed() {
+  store.resetFilters();
+  filters.asrStatus = 'failed';
+  void store.load();
 }
 
 async function toggleEnabled(v: any) {
@@ -437,7 +473,7 @@ async function doKeep(row: CallRecordingRow) {
       const r = await store.confirm(row.id, { keep: true });
       if (r.ok) ElMessage.success('已保存');
     } catch {
-      openCasePicker(row);
+      openCaseAssign(row);
     }
     return;
   }
@@ -455,29 +491,28 @@ async function doDiscard(row: CallRecordingRow) {
   if (r.ok) ElMessage.success('已标记丢弃');
 }
 
-async function openCasePicker(row: CallRecordingRow) {
-  try {
-    const { value } = await ElMessageBox.prompt('输入案号（可留空以移出案件）', `归入案件 · #${row.id}`, {
-      inputPlaceholder: caseOptions.value[0] ? caseNumberCellLabel(caseOptions.value[0]) : '(2024)沪0110民初1234号',
-      inputValue: row.case_id != null ? caseNoOf(row.case_id) : '',
-    });
-    // ③b：任一案号串命中即算（多号案件输入副号不再误报未找到）——口径见 caseOptionDisplay
-    const hit = findCaseRowByNumber(caseOptions.value, (value || '').trim());
-    if (!hit) {
-      ElMessage.warning(value ? '未找到该案号的案件，请先在「案件」页创建' : '已取消归案');
-      return;
-    }
-    const r = await store.assignCase(row.id, hit.id);
-    if (r.ok) ElMessage.success(`已归入 ${caseNumberCellLabel(hit)}`);
-  } catch {
-    /* 用户取消 */
-  }
+/* ---- 归案对话框（⑩a §4）----
+ * 旧归案流程 = ElMessageBox.prompt(案号自由文本) + 本地 300 行缓存逐字全等匹配：
+ * 大库搜不到、未命中还提示「请先在案件页创建」（断链）。现收敛到 CaseAssignDialog
+ * （远程搜索优先 / 就地新建次之 / 清空=移出案件），写路径不变：对话框内部走
+ * store.assignCase(id, caseId|null)。 */
+const assignVisible = ref(false);
+const assignRow = ref<CallRecordingRow | null>(null);
+const assignCurrentRow = computed<CaseOptionRow | null>(() => {
+  const id = assignRow.value?.case_id;
+  if (id == null) return null;
+  return caseOptions.value.find((c) => c.id === id) ?? null;
+});
+
+function openCaseAssign(row: CallRecordingRow) {
+  assignRow.value = row;
+  assignVisible.value = true;
 }
 
 async function onRowCommand(row: CallRecordingRow, cmd: string) {
   if (cmd === 'file') return void (await store.openFile(row.id, 'file'));
   if (cmd === 'folder') return void (await store.openFile(row.id, 'folder'));
-  if (cmd === 'case') return void openCasePicker(row);
+  if (cmd === 'case') return void openCaseAssign(row);
   if (cmd === 'uncase') {
     const r = await store.assignCase(row.id, null);
     if (r.ok) ElMessage.success('已移出案件');
