@@ -168,7 +168,7 @@
       </div>
       <div class="card">
         <div class="q">③ 陌生号码待认领要分情况</div>
-        <div class="a">拆成三态认领：<b>号码级·当事人</b>（既有）、<b>号码级·法院</b>（新通道）、<b>通话级·单次归案</b>（二期，需新裁决）。入口从「切短信 tab」死链接改为<b>预填号码的对话框</b>。</div>
+        <div class="a">拆成三态认领：<b>号码级·当事人</b>（既有）、<b>号码级·法院</b>（新通道）、<b>通话级＝录音归案 ⇒ 通话传导</b>（⑩c 本期，链接已存在）。入口从「切短信 tab」死链接改为<b>预填号码的对话框</b>。</div>
       </div>
     </div>
   </section>
@@ -203,8 +203,7 @@
         <span class="item click">已保存 <b>110</b></span><span class="sep"></span>
         <span class="item">转写中/排队 <b>2</b></span><span class="sep"></span>
         <span class="item click">失败 <b>3</b></span><span class="sep"></span>
-        <span class="item">占用 <b>486</b> MB</span><span class="sep"></span>
-        <span class="sw">录音总开关</span>
+        <span class="item">占用 <b>486</b> MB</span>
       </div>
     </div>
     <div class="notes">
@@ -213,7 +212,8 @@
       <div class="note n-blue"><i></i><span><b>待确认</b> ＝ 改用后端现成 <span class="mono">pendingOnly</span> 参数，与统计数字<b>同口径</b>（现走的是另一条略宽的口径）</span></div>
       <div class="note n-blue"><i></i><span><b>已保存</b> ＝ decision=kept；<b>失败</b> ＝ asrStatus=failed（两个筛选项 store 里已有，纯前端接线）</span></div>
       <div class="note n-gray"><i></i><span><b>转写中/排队</b> 保持纯统计：ASR 是瞬时态，且后端筛选是单值、装不下「排队∪转写中」两态（要可点需另卡加多值参数，见 Q5）</span></div>
-      <div class="note n-gray"><i></i><span><b>占用</b> 是存储量不是分类，保持纯展示；录音总开关不动</span></div>
+      <div class="note n-gray"><i></i><span><b>占用</b> 是存储量不是分类，保持纯展示</span></div>
+      <div class="note n-blue"><i></i><span><b>录音总开关</b>移出横幅（⑩-0）：首页「采集状态」设备行、监测开关旁每设备一个（未监测/离线时禁用）；设置页同义开关与死组件一并清理</span></div>
     </div>
   </section>
 
@@ -290,7 +290,7 @@
         <div class="tabs" role="tablist">
           <button type="button" class="tab active" role="tab" aria-selected="true" data-k="party">态 1 · 号码级·当事人 <span class="tbadge badge ok">既有</span></button>
           <button type="button" class="tab" role="tab" aria-selected="false" data-k="court">态 2 · 号码级·法院 <span class="tbadge badge new">新</span></button>
-          <button type="button" class="tab" role="tab" aria-selected="false" data-k="call">态 3 · 通话级 <span class="tbadge badge next">二期</span></button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-k="call">态 3 · 通话级 <span class="tbadge badge new">⑩c 本期</span></button>
         </div>
 
         <div class="tabpane active" data-k="party">
@@ -324,14 +324,13 @@
         </div>
 
         <div class="tabpane" data-k="call">
-          <p style="font-size:13px;"><b>不改变号码的长期归属</b>，只对「这一次」通信关联案件——A 法院同一电话，上午打的是案 1、下午打的是案 2，就各归各案。</p>
-          <div class="wf-lab">该号码最近通信（点某条 → 选案件）</div>
-          <div class="comm-row"><span class="ts">09-21 09:12</span> 来电 <span class="mono">021-XXXX</span> <span style="flex:1"></span> <span class="wf-select" style="padding:4px 8px;">归入案件…<span class="caret">▾</span></span></div>
-          <div class="comm-row"><span class="ts">09-21 15:40</span> 来电 <span class="mono">021-XXXX</span> <span style="flex:1"></span> <span class="wf-select" style="padding:4px 8px;">归入案件…<span class="caret">▾</span></span></div>
-          <div class="comm-row"><span class="ts">09-20 16:03</span> 短信 <span class="mono">021-XXXX</span> <span style="flex:1"></span> <span class="wf-select" style="padding:4px 8px;">归入案件…<span class="caret">▾</span></span></div>
+          <p style="font-size:13px;"><b>不改变号码的长期归属</b>，只对「这一次」通话关联案件——A 法院同一电话，上午打的是案 1、下午打的是案 2，就各归各案。<b>用户改法（2026-09-21）</b>：录音↔通话链接<b>已存在</b>（录音封存时自动匹配，≤60s 时间窗），当录音被关联了案件，<b>对应的通话就被关联了</b>（⑩c，提前本期）。</p>
+          <div class="wf-lab">传导路径（读时派生，通话侧零写）</div>
+          <div class="comm-row"><span class="ts">录音 #12</span> 归案 → (2026) 沪 0115 民初 88 号 <span style="flex:1"></span></div>
+          <div class="comm-row"><span class="ts">09-21 09:12</span> 来电 <span class="mono">021-XXXX</span>（call_id → 该通话行）<span style="flex:1"></span> <span class="badge new">经录音</span></div>
           <div class="notes">
-            <div class="note n-red"><i></i><span>现状缺口：calls / sms / mms <b>没有行级 case_id</b>（④ 裁决 A：归案＝号码→当事人，非行级）；录音域已有 <span class="mono">call_recordings.case_id</span>，本态不需要</span></div>
-            <div class="note n-amber" style="color:var(--amber);"><i style="background:var(--amber);"></i><span>需<b>新裁决</b>：「用户显式的单次归案」作为号码级默认机制的例外；实现＝新链接表 <span class="mono">comms_case_link</span>（不动三张大表）</span></div>
+            <div class="note n-blue"><i></i><span>实现＝<span class="mono">getCaseComms</span> 通信窗 calls 分支加读时 union（<span class="mono">call_recordings.case_id=? AND call_id IS NOT NULL</span> → 按 id 取通话行、去重合并）；撤销归案/删录音天然收敛，零新表零迁移</span></div>
+            <div class="note n-gray"><i></i><span>边界：call_id NULL（匹配 miss）不传导——用既有「重跑匹配/手动补号」回收；丢弃录音仍传导（James 裁决）；未录音通话仍只靠绑号窗</span></div>
           </div>
         </div>
 
@@ -361,10 +360,10 @@
           </tr>
           <tr>
             <td>3 · 通话级</td>
-            <td>单次通信关联某案件，不动号码归属</td>
-            <td class="mono-cell">comms_case_link 新链接表（新）</td>
-            <td><span class="badge now">无行级 case_id</span></td>
-            <td>二期，需新裁决（见 Q3）</td>
+            <td>单次通话关联某案件，不动号码归属</td>
+            <td class="mono-cell">call_recordings.call_id（既有链接）+ getCaseComms 读时 union（新）</td>
+            <td><span class="badge ok">链接已存在</span> <span class="badge now">传导缺失</span></td>
+            <td>本期 ⑩c（用户改法，提前；见 Q3）</td>
           </tr>
         </tbody>
       </table>
@@ -457,29 +456,29 @@
 
   <section class="panel">
     <div class="sec-head"><span class="sec-no">S5</span><h2>拍板点 + 拆卡</h2></div>
-    <div class="sec-sub">确认以下 5 点后即可按拆卡顺序派单实现。</div>
+    <div class="sec-sub"><b style="color:var(--ok);">五点已于 2026-09-21 全部拍板：全按建议</b>（Q3 改为用户改法＝⑩c 录音传导，提前本期）；另新增 ⑩-0＝录音开关每设备（见 S1 注记）。按下方波次派单。</div>
     <div class="qlist">
-      <div class="q"><span class="qn">Q1</span><span class="qt">认领入口形态：首页待办行「去处理」直接打开<b>预填号码的对话框</b>（而不是切到短信 tab）？</span><span class="rec">建议：是</span></div>
-      <div class="q"><span class="qn">Q2</span><span class="qt">「号码级·法院」绑定（新表 + 号码→法院反查 + 身份徽标第 4 态）<b>本期做</b>？</span><span class="rec">建议：本期</span></div>
-      <div class="q"><span class="qn">Q3</span><span class="qt">「通话级·仅本次归案」（calls/sms/mms 行级 case 关联）：<b>本期 / 二期 / 不做</b>？涉及新裁决 + 新链接表。</span><span class="rec">建议：二期</span></div>
-      <div class="q"><span class="qn">Q4</span><span class="qt">「传票未安排开庭」的「去处理」目的地：文书库 → <b>本案工作区</b>（动作是安排开庭）？</span><span class="rec">建议：改</span></div>
-      <div class="q"><span class="qn">Q5</span><span class="qt">统计条「转写中/排队」「占用」<b>保持纯统计不可点</b>？（若要可点需另卡加后端多值筛选参数）</span><span class="rec">建议：保持</span></div>
+      <div class="q"><span class="qn">Q1</span><span class="qt">认领入口形态：首页待办行「去处理」直接打开<b>预填号码的对话框</b>（而不是切到短信 tab）？</span><span class="rec">已拍板：是</span></div>
+      <div class="q"><span class="qn">Q2</span><span class="qt">「号码级·法院」绑定（新表 + 号码→法院反查 + 身份徽标第 4 态）<b>本期做</b>？</span><span class="rec">已拍板：本期</span></div>
+      <div class="q"><span class="qn">Q3</span><span class="qt">「通话级·仅本次归案」（calls/sms/mms 行级 case 关联）：<b>本期 / 二期 / 不做</b>？涉及新裁决 + 新链接表。</span><span class="rec">已拍板：用户改法→⑩c</span></div>
+      <div class="q"><span class="qn">Q4</span><span class="qt">「传票未安排开庭」的「去处理」目的地：文书库 → <b>本案工作区</b>（动作是安排开庭）？</span><span class="rec">已拍板：改</span></div>
+      <div class="q"><span class="qn">Q5</span><span class="qt">统计条「转写中/排队」「占用」<b>保持纯统计不可点</b>？（若要可点需另卡加后端多值筛选参数）</span><span class="rec">已拍板：保持</span></div>
     </div>
     <div class="tbl-wrap">
       <table style="min-width: 560px;">
         <thead><tr><th>卡</th><th>内容</th><th>角色</th><th>规模 / 评审</th><th>前置</th></tr></thead>
         <tbody>
-          <tr><td class="mono-cell">⑩-1</td><td>统计条五项可点 + pendingOnly 口径对齐</td><td>Mary（前端 + store）</td><td>小卡 · R4 单评审</td><td>Q5 确认</td></tr>
-          <tr><td class="mono-cell">⑩-2</td><td>归案对话框 + 共用「选案件/新建」组件抽取</td><td>Mary</td><td>中卡 · 双评审</td><td>无</td></tr>
-          <tr><td class="mono-cell">⑩c-1</td><td>认领深链 + 号码级·法院绑定（后端表/通道 → 前端对话框/徽标）</td><td>Nick → Mary</td><td>大卡 · 双评审</td><td>Q1 / Q2 拍板</td></tr>
-          <tr><td class="mono-cell">⑩c-2</td><td>通话级行级归案（链接表 + 三页行入口 + 工作区徽标）</td><td>Nick → Mary</td><td>大卡 · 二期</td><td>Q3 拍板 + 新裁决落文档</td></tr>
+          <tr><td class="mono-cell">⑩a</td><td>统计条五项可点 + 归案对话框（共用组件抽取）合并一卡</td><td>Mary</td><td>中卡 · 双评审</td><td>波 1</td></tr>
+          <tr><td class="mono-cell">⑩-0</td><td>录音开关每设备：KV + 服务门禁 + 新 IPC + 首页开关 + 设置开关删 + 死组件删</td><td>Nick → Mary</td><td>大卡 · 双评审</td><td>波 1 后端 ∥ a → 波 2 前端</td></tr>
+          <tr><td class="mono-cell">⑩c</td><td>录音归案 ⇒ 通话传导（getCaseComms 读时 union + 经录音标记）</td><td>Nick → Mary</td><td>小卡 · 双评审</td><td>波 1 后端 ∥ ⑩a → 波 2 标记</td></tr>
+          <tr><td class="mono-cell">⑩c-1</td><td>认领深链 + 号码级·法院绑定（后端表/通道 → 前端对话框/徽标）</td><td>Nick → Mary</td><td>大卡 · 双评审</td><td>波 3（⑩c 完成后，同文件 caseDomain）</td></tr>
         </tbody>
       </table>
     </div>
   </section>
 
   <footer>
-    规格单一出处：docs/代办流程细化设计-2026-09-21.md · 本页为视觉线框（v1，2026-09-21）· 拍板后按 ⑩-1 → ⑩-2 → ⑩c-1 → ⑩c-2 拆卡派单
+    规格单一出处：docs/代办流程细化设计-2026-09-21.md · 本页为视觉线框（v2，2026-09-21 已拍板）· 派单波次：波1 ⑩a ∥ ⑩-0A ∥ ⑩cA → 波2 ⑩-0B ∥ ⑩cB → 波3 ⑩c-1
   </footer>
 
 </div>
