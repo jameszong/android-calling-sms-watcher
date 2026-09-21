@@ -155,7 +155,7 @@
           <h4 class="crd-h4">归入案件</h4>
           <!-- ⑩a §4：选案块收敛进共用组件（远程搜索/就地建案/清空语义逐条保留），
                本组件不再内联第二份案件远程搜索块（P4 一个出处） -->
-          <CasePickerField v-model="caseId" />
+          <CasePickerField v-model="caseId" :current-row="pickerCurrentRow" />
 
           <h4 class="crd-h4">备注</h4>
           <el-input v-model="note" type="textarea" :rows="3" resize="none" placeholder="例：对方承认欠款事实，出现在第 3 分钟" />
@@ -180,9 +180,11 @@
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import CasePickerField from './CasePickerField.vue';
+import type { CaseOptionRow } from './caseOptionDisplay';
 // T15c：skipped 兜底文案收编进 rendererUtil/format（与 CallRecordingsPage 曾是逐字同的两份）
 import { ASR_SKIPPED_HINT } from '../rendererUtil/format';
 import type { CallRecordingRow } from '../db/types';
@@ -209,6 +211,17 @@ const originalText = ref('');
 const busy = ref(false);
 
 const row = computed<CallRecordingRow | null>(() => store.current);
+
+/* T-5（⑩cB 附项，廉价路径）：已绑案件行取自 cases store 的全量选案读（宿主录音页
+   onMounted 已加载过该列表——本组件零新取数、零新 IPC），让远程搜索窗口外的
+   当前案件在下拉里保持可读标签而非裸 id（CaseAssignDialog 的 currentRow 同法）。
+   列表未加载或案件落在 300 行窗外 → null，下拉行为与改动前一致（诚实降级不谎报）。 */
+const casesStore = useCasesStore();
+const pickerCurrentRow = computed<CaseOptionRow | null>(() => {
+  const id = row.value?.case_id;
+  if (id == null) return null;
+  return casesStore.caseSelectRows.find((c) => c.id === id) ?? null;
+});
 
 /* ---------- 打开时取数，并把行数据同步进编辑区 ---------- */
 /**

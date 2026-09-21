@@ -223,6 +223,40 @@ export function recordingPlayable(r: Record<string, unknown>): boolean {
   return !!r.master_path && (st === 'finalized' || st === 'ready');
 }
 
+/* ==================== ⑩cB：通信 tab「通话」行归属徽标（via_recording 呈现派生） ==================== */
+
+/** 派生行（⑩cA 读时投影：录音归案 ⇒ 通话传导）的中性轻标记文案；勿强绑当事人 */
+export const VIA_RECORDING_LABEL = '经录音';
+
+export interface CommCallBadge {
+  text: string;
+  type: 'success' | 'info';
+}
+
+/**
+ * 「通话」行尾归属列徽标序列（唯一出处，组件只转发）。
+ * **分支顺序 = ⑩cB 评审硬约束：先判 via_recording，再落 party_name 空态兜底**——
+ *  - via_recording=true 且归属为空 → 只出中性「经录音」，**不得**进入「未绑定」类
+ *    待认领兜底：派生行按 ⑩c 规格 3 取案件任一当事人作归属，案件暂无人名行时才为
+ *    null（caseDomain.ts caseParty 兜底），此时展示成「未绑定」会误导用户去认领；
+ *  - via_recording=true 且归属有值 → 保留原 success 当事人徽标（位置/形态不挪动），
+ *    其后追加「经录音」轻徽标（标记只陈述来源，不替代归属）；
+ *  - 非派生（号码径，含后端显式 false）→ 原形态逐字保留：单枚 success 当事人徽标
+ *    （party 空时即旧的虚空徽标，本卡不改该旧口径）。
+ */
+export function commCallBadges(r: Record<string, unknown>): CommCallBadge[] {
+  const party = String(r.party_name ?? '').trim();
+  if (r.via_recording) {
+    return party
+      ? [
+          { text: party, type: 'success' },
+          { text: VIA_RECORDING_LABEL, type: 'info' },
+        ]
+      : [{ text: VIA_RECORDING_LABEL, type: 'info' }];
+  }
+  return [{ text: party, type: 'success' }];
+}
+
 /** 转写动作按钮文案（done → 组件直接展开文本、无按钮；'__running__' 表示禁用态） */
 export function asrActionLabel(s: unknown): string {
   switch (String(s ?? '')) {

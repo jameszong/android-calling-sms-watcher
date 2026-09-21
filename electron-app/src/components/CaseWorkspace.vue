@@ -323,14 +323,17 @@
               <div v-loading="store.commsLoading" class="comms-wrap">
                 <template v-if="store.comms">
                   <h4 class="sec-h">通话（{{ store.comms.calls.length }}）</h4>
-                  <div v-if="!store.comms.calls.length" class="mini muted">当事人绑号无通话记录</div>
+                  <div v-if="!store.comms.calls.length" class="mini muted">暂无通话记录（绑号或经录音归案）</div>
                   <div v-for="(r, i) in store.comms.calls" :key="`c${i}`" class="comm-row">
                     <span class="comm-time">{{ fmtMin(str(r, 'time')) }}</span>
                     <span>{{ commDirectionLabel(r.direction) }}</span>
                     <span class="muted">{{ str(r, 'number') }}</span>
                     <span>{{ fmtDurationSec(r.duration) }}</span>
                     <span class="spacer"></span>
-                    <el-tag size="small" type="success" effect="plain">{{ str(r, 'party_name') }}</el-tag>
+                    <!-- ⑩cB：归属徽标序列单一出处 commCallBadges（先判 via_recording、
+                         再落 party 空态——派生行出「经录音」不出空徽标/「未绑定」） -->
+                    <el-tag v-for="(b, bi) in commCallBadges(r)" :key="bi" size="small" :type="b.type" effect="plain">{{
+                      b.text }}</el-tag>
                   </div>
 
                   <h4 class="sec-h">通话录音（{{ store.comms.recordings.length }}）</h4>
@@ -600,6 +603,7 @@ import {
   STAGE_OPTIONS,
   agentScopeLabel,
   asrActionLabel,
+  commCallBadges,
   commDirectionLabel,
   epochMsToText,
   exitLabel,
