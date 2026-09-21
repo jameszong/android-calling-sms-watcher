@@ -141,7 +141,6 @@ const createWindow = () => {
       ? MAIN_WINDOW_VITE_DEV_SERVER_URL
       : 'http://localhost:5173';
     mainWindow.loadURL(devUrl);
-    mainWindow.webContents.openDevTools();
   } else {
     // Production: load renderer from disk
     mainWindow.loadFile(path.join(__dirname, '../../renderer/main_window/index.html'));
@@ -184,13 +183,25 @@ const getAppIcon = () => {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'app-icon.ico');
   }
-  return path.join(__dirname, '../app-icon.ico');
+  // plugin-vite 开发态主进程运行于 .vite/build/（__dirname=build 目录），
+  // 旧 '../app-icon.ico' 解析到 .vite/app-icon.ico（不存在）→ 空图托盘不可见；
+  // 候选级联覆盖 build 目录布局与未打包 src/ 布局（先近后远，命中即返）。
+  const candidates = [
+    path.join(__dirname, 'app-icon.ico'),
+    path.join(__dirname, '../app-icon.ico'),
+    path.join(__dirname, '../../app-icon.ico'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return candidates[2];
 };
 
 const createTray = () => {
   // Use the app icon for the tray
   const iconPath = getAppIcon();
   const icon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+  if (icon.isEmpty()) console.warn(`[Tray] 图标加载失败: ${iconPath}`);
   tray = new Tray(icon);
   tray.setToolTip('Android Phone Monitor');
   const contextMenu = Menu.buildFromTemplate([
