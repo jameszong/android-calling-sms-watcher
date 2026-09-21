@@ -280,6 +280,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 写族 7 桥（query/count/smsCounts + upload..pickFiles）；旧方法名保留于上方旧段（内部指新通道）。
   documentsQuery: (opts) => ipcRenderer.invoke('documents:query', opts),
   documentsCount: (opts) => ipcRenderer.invoke('documents:count', opts),
+  // main 线收尾卡③：按案号分组汇总（documents:groups；组内行读仍走 documentsQuery）
+  documentsGroups: (opts) => ipcRenderer.invoke('documents:groups', opts),
   documentsSmsCounts: (smsIds) => ipcRenderer.invoke('documents:smsCounts', { smsIds }),
   documentsUpload: (items) => ipcRenderer.invoke('documents:upload', items),
   documentsDelete: (id, removeFile) => ipcRenderer.invoke('documents:delete', id, removeFile),

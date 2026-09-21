@@ -56,6 +56,7 @@ import type {
   DocumentQueryResult as _DocumentQueryResult,
   DocumentCountOptions as _DocumentCountOptions,
   DecoratedDocRow as _DecoratedDocRow,
+  DocumentGroupRow as _DocumentGroupRow,
 } from './db/documentService';
 // ⑤a 转发规则形状（第五红线同口径）：唯一事实源＝src/ruleService.ts，
 // 这里只做别名转发进全局，渲染层不得 import ../ruleService。
@@ -450,6 +451,11 @@ interface ElectronAPI {
   documentsQuery: (opts?: DocumentQueryOptions) => Promise<DocumentQueryResult | CaseDomainError>;
   /** 总数唯一出口（unlinked/sourceType 可组合；缺省=全表计数） */
   documentsCount: (opts?: DocumentCountOptions) => Promise<number>;
+  /**
+   * 按案号分组汇总（main 线收尾卡③；组键＝case_number 原始串，case_number:null＝案号串空未识别组；
+   * 排序 last_download=MAX(download_time) DESC；limit 默认 200。组内行读仍走 documentsQuery）
+   */
+  documentsGroups: (opts?: { limit?: number }) => Promise<DocumentGroupRow[] | CaseDomainError>;
   /** 按短信 id 批量聚合文书数（旧 getCourtDocCountsBySms 改名薄转发；④ 通信组接手） */
   documentsSmsCounts: (smsIds: number[]) => Promise<Record<number, number>>;
   /** 上传文书入库（旧 uploadLegalDocuments 的新名；渲染层新代码只准用本桥） */
@@ -711,6 +717,7 @@ declare global {
   type DocumentCountOptions = _DocumentCountOptions;
   type DocumentQueryOptions = _DocumentQueryOptions;
   type DocumentQueryResult = _DocumentQueryResult;
+  type DocumentGroupRow = _DocumentGroupRow;
   // ---- ④a 通信组渲染层全局形状别名（唯一出处 src/db/types.ts，纯转发）----
   type CommCallRow = _CommCallRow;
   type CommSmsRow = _CommSmsRow;

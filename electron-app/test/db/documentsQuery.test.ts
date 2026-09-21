@@ -9,7 +9,10 @@
  *  - count 三口径（全量 / unlinked / sourceType，含 AND）；
  *  - 薄转发零逻辑复制 + 3 个 decorate grandfather 点消除（main.js/preload 静态守卫）；
  *  - 守卫计数同步（MEMORY_QUERY_GRANDFATHER 已摘除三条文书读通道条目）；
- *  - getDownloadDir 口径对齐 §4.4（db 值透传 / 无值回退同一纯函数 / 未接线安全回退）。
+ *  - getDownloadDir 口径对齐 §4.4（db 值透传 / 无值回退同一纯函数 / 未接线安全回退）；
+ *  - main 线收尾卡③：queryDocumentGroups（documents:groups 分组汇总，口径 A–D）+
+ *    queryDocuments 新参 caseNumberEmpty（口径 B/E/F，与 caseNumber 互斥）+
+ *    EMPTY_CASE_NUMBER_* 常量锁定 + 五层同步守卫（main/preload/types）。
  *
  * 零真实网络/设备/electron：临时 SQLite + setTestDbPath（test/db.test.ts 同款 fixture）。
  */
@@ -32,11 +35,15 @@ import {
   queryDocuments,
   countDocuments,
   decorateDocRow,
+  queryDocumentGroups,
   UNLINKED_WHERE_SQL,
   DOC_ORDER_BY_SQL,
   DOC_QUERY_DEFAULT_LIMIT,
   LEGACY_UNRECOGNIZED_GROUP_LABEL,
+  EMPTY_CASE_NUMBER_KEY_SQL,
+  EMPTY_CASE_NUMBER_WHERE_SQL,
   type DecoratedDocRow,
+  type DocumentGroupRow,
   type DocumentQueryOptions,
 } from '../../src/db/documentService';
 import { getDownloadDir } from '../../src/db/caseService';
@@ -519,5 +526,147 @@ describe('caseService.getDownloadDir（T17③a §4.4）', () => {
     } finally {
       db.close();
     }
+  });
+});
+
+/* ================================================================== */
+/* ⑨ main 线收尾卡③：documents:groups 分组汇总 + caseNumberEmpty        */
+/* ================================================================== */
+
+/**
+ * 分组种子集（口径 A/B/C 全维度一张表）：
+ *  甲1号×2（01-01、01-05）→ count=2、last=01-05；乙2号×1（01-03）；
+ *  NULL（01-04）与 ''（01-02）→ 并入同一 case_number:null 组，count=2、last=01-04。
+ * 期望组序（last_download DESC）：甲1号 → null 组 → 乙2号。
+ */
+function seedGroups(): void {
+  insertDoc({ document_name: '甲早.pdf', case_number: '（2026）甲1号', download_time: '2026-01-01T00:00:00.000Z' });
+  insertDoc({ document_name: '甲晚.pdf', case_number: '（2026）甲1号', download_time: '2026-01-05T00:00:00.000Z' });
+  insertDoc({ document_name: '乙.pdf', case_number: '（2026）乙2号', download_time: '2026-01-03T00:00:00.000Z' });
+  insertDoc({ document_name: 'NULL案号.pdf', case_number: null, download_time: '2026-01-04T00:00:00.000Z' });
+  insertDoc({ document_name: '空串案号.pdf', case_number: '', download_time: '2026-01-02T00:00:00.000Z' });
+}
+
+/** caseNumberEmpty 种子集：标准 4 行 + E（'' 串空，keyword 可命中名）+ F（'' 但已归案） */
+function seedEmptyCase(): void {
+  seedStandard();
+  insertDoc({
+    document_name: 'E民初1号串空.pdf', file_path: 'D:\\d\\E.pdf',
+    download_time: '2026-01-04T00:00:00.000Z', case_number: '',
+  });
+  insertDoc({
+    document_name: 'F串空已归案.pdf', file_path: 'D:\\d\\F.pdf',
+    download_time: '2026-01-03T00:00:00.000Z', case_number: '', case_id: 1,
+  });
+}
+
+describe('queryDocumentGroups（收尾卡③ documents:groups，口径 A–D）', () => {
+  it('同案号合并计数 / NULL 与 \'\' 并入 null 组 / last_download=MAX / 组间 DESC', () => {
+    seedGroups();
+    const res = queryDocumentGroups();
+    expect(Array.isArray(res)).toBe(true);
+    expect(res as DocumentGroupRow[]).toEqual([
+      { case_number: '（2026）甲1号', count: 2, last_download: '2026-01-05T00:00:00.000Z' },
+      { case_number: null, count: 2, last_download: '2026-01-04T00:00:00.000Z' },
+      { case_number: '（2026）乙2号', count: 1, last_download: '2026-01-03T00:00:00.000Z' },
+    ]);
+  });
+
+  it('显式 limit 截断组数（保序：last_download DESC 头部保留）', () => {
+    seedGroups();
+    const res = queryDocumentGroups(2) as DocumentGroupRow[];
+    expect(res.map((g) => g.case_number)).toEqual(['（2026）甲1号', null]);
+  });
+
+  // 批量 201 插行负载敏感，同 ②「limit 缺省」用例先例显式放宽
+  it('默认 limit=200（种 201 个不同案号 → 截断为 200 组）', { timeout: 15000 }, () => {
+    for (let i = 0; i < DOC_QUERY_DEFAULT_LIMIT + 1; i++) {
+      insertDoc({ case_number: `（2026）截${String(i).padStart(3, '0')}号` });
+    }
+    const res = queryDocumentGroups();
+    expect(Array.isArray(res)).toBe(true);
+    expect((res as DocumentGroupRow[]).length).toBe(DOC_QUERY_DEFAULT_LIMIT);
+  });
+
+  const BAD_LIMIT: Array<[string, number]> = [
+    ['limit 负数', -1],
+    ['limit NaN 形态', Number.NaN],
+  ];
+  it.each(BAD_LIMIT)('%s → {error}（校验同 queryDocuments，口径 D）', (_label, limit) => {
+    const res = queryDocumentGroups(limit);
+    expect('error' in res).toBe(true);
+    expect((res as { error: string }).error).toContain('limit 必须为非负整数');
+  });
+
+  it('空表 → []；limit=0 合法 → []（非错误形态）', () => {
+    expect(queryDocumentGroups()).toEqual([]);
+    seedGroups();
+    expect(queryDocumentGroups(0)).toEqual([]);
+  });
+});
+
+describe('queryDocuments · caseNumberEmpty（收尾卡③ 口径 B/E/F）', () => {
+  const TABLE: Array<[string, DocumentQueryOptions, string[]]> = [
+    ['仅案号串空行（NULL 与 \'\' 都在；已归案但串空者同样命中）',
+      { caseNumberEmpty: true }, ['D回执.pdf', 'E民初1号串空.pdf', 'F串空已归案.pdf']],
+    ['与 keyword AND 叠加',
+      { caseNumberEmpty: true, keyword: '民初1号' }, ['E民初1号串空.pdf']],
+    ['与 unlinked AND 叠加（串空 ∩ 未归案＝两口径交集，各自单一出处）',
+      { caseNumberEmpty: true, unlinked: true }, ['D回执.pdf', 'E民初1号串空.pdf']],
+  ];
+  it.each(TABLE)('%s', (_label, opts, expected) => {
+    seedEmptyCase();
+    const res = queryDocuments(opts);
+    expect('error' in res).toBe(false);
+    const r = res as { rows: DecoratedDocRow[]; total: number };
+    expect(sorted(names(r.rows))).toEqual(sorted(expected));
+    expect(r.total).toBe(expected.length);
+  });
+
+  it('与 caseNumber 互斥：同传 → {error}（缺省时既有行为零变化）', () => {
+    seedEmptyCase();
+    const res = queryDocuments({ caseNumber: '（2026）云01民初1号', caseNumberEmpty: true });
+    expect('error' in res).toBe(true);
+    expect((res as { error: string }).error).toContain('不能同时指定');
+  });
+});
+
+describe('收尾卡③ 常量锁定与五层同步守卫', () => {
+  it('EMPTY_CASE_NUMBER_KEY_SQL / EMPTY_CASE_NUMBER_WHERE_SQL 逐字锁定（口径 B 防漂移）', () => {
+    // ⚠ 对任务书字面值 COALESCE(NULLIF(case_number, '')) 的规格修正：SQLite COALESCE 要求 ≥2 参，
+    //   单参形态运行期直接报错（交付实测）；口径 B 无兜底串 ⇒ 逐字等价合法形态 NULLIF。见 service 注释。
+    expect(EMPTY_CASE_NUMBER_KEY_SQL).toBe("NULLIF(case_number, '')");
+    expect(EMPTY_CASE_NUMBER_WHERE_SQL).toBe("(case_number IS NULL OR case_number = '')");
+  });
+
+  it('GROUP BY/WHERE 均引用常量，裸 NULLIF(case_number 字面量全文件恰一处（无手抄第二份）', () => {
+    const svc = readSrc('src/db/documentService.ts');
+    expect((svc.match(/NULLIF\(case_number/g) || []).length).toBe(1);
+    expect(svc).toContain('GROUP BY ${EMPTY_CASE_NUMBER_KEY_SQL}');
+    expect(svc).toContain('conds.push(EMPTY_CASE_NUMBER_WHERE_SQL)');
+  });
+
+  it('main.js documents:groups handler 存在且薄转发零逻辑 / preload 桥就位', () => {
+    const main = readSrc('src/main.js');
+    const idx = main.indexOf("ipcMain.handle('documents:groups'");
+    expect(idx, 'main.js 缺 documents:groups handler').toBeGreaterThan(-1);
+    const body = main.slice(idx, main.indexOf('});', idx) + 3);
+    expect(body).toContain("await import('./db/documentService')");
+    expect(body).toContain('queryDocumentGroups(opts?.limit)');
+    // 零逻辑：注册点内不得出现行整形/装饰/排序（口径 E：行读仍唯一走 documents:query）
+    expect(body).not.toMatch(/\.map\(|decorateDocRow|\.sort\(|queryDocuments/);
+    const preload = readSrc('src/preload.js');
+    const pIdx = preload.indexOf('documentsGroups:');
+    expect(pIdx, 'preload 缺 documentsGroups 桥').toBeGreaterThan(-1);
+    expect(preload.slice(pIdx, pIdx + 100)).toContain("ipcRenderer.invoke('documents:groups', opts)");
+  });
+
+  it('types.d.ts：import 别名 + documentsGroups 成员 + 全局别名三层就位', () => {
+    const types = readSrc('src/types.d.ts');
+    expect(types).toContain('DocumentGroupRow as _DocumentGroupRow');
+    expect(types).toContain(
+      'documentsGroups: (opts?: { limit?: number }) => Promise<DocumentGroupRow[] | CaseDomainError>',
+    );
+    expect(types).toContain('type DocumentGroupRow = _DocumentGroupRow;');
   });
 });

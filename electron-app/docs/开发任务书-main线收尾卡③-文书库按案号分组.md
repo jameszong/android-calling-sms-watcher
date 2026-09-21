@@ -41,7 +41,7 @@
 
 **改动 1 · documentService.ts**：
 - 新 SQL 常量（与 `UNLINKED_WHERE_SQL`/`DOC_ORDER_BY_SQL` 同区同模式，同文件单一出处）：
-  - `export const EMPTY_CASE_NUMBER_KEY_SQL = "COALESCE(NULLIF(case_number, ''))";`（分组键；NULL/'' → NULL）
+  - ~~`export const EMPTY_CASE_NUMBER_KEY_SQL = "COALESCE(NULLIF(case_number, ''))";`~~ **③a 校准（2026-09-21 James 终裁）**：上列字面值在 SQLite 非法（COALESCE 要求 ≥2 参，运行期 `wrong number of arguments to function COALESCE()`，Jerry 独立 in-memory 复现）；老版本用 COALESCE 的唯一理由＝第二参兜底串「未识别案号」，而口径 B 已把显示串移到渲染层 ⇒ 实现取语义逐字等价的合法形态 `export const EMPTY_CASE_NUMBER_KEY_SQL = "NULLIF(case_number, '')";`（分组键；NULL/'' → NULL，即老 SQL 第一参形态。见 §9 执行注记）
   - `export const EMPTY_CASE_NUMBER_WHERE_SQL = "(case_number IS NULL OR case_number = '')";`（queryDocuments 空案号条件）
 - 新接口 `export interface DocumentGroupRow { case_number: string | null; count: number; last_download: string | null; }`（`case_number: null` = 未识别组，见口径 B）。
 - 新函数 `export function queryDocumentGroups(limit?: number, dbPath?: string): DocumentGroupRow[] | DomainError`：
@@ -103,7 +103,7 @@ ipcMain.handle('documents:groups', async (_e, opts = {}) => {
 **改动 2 · stores/documents.ts 新增（分组读面；`DocumentGroupRow` 用全局别名，不 import ../db/*）**：
 - 状态：`groups = ref<DocumentGroupRow[]>([])`；`groupsLoading = ref(false)`；`groupDocs = reactive<Record<string, DecoratedDocRow[]>>({})`（键＝`groupKeyOf` 产物）；`groupDocsLoading = reactive<Record<string, boolean>>({})`；`expandedGroups = ref<string[]>([])`。
 - `async loadGroups()`：`api.documentsGroups({})` → 成功则**先重置**（`groupDocs` 清空、`groupDocsLoading` 清空）再写 `groups`，并 `expandedGroups = [first identified key]`（无 identified 组则为 `[]`）；失败静默保旧值（同 refreshCounts 口径）。
-- `async loadGroupDocs(key: string)`：`key === UNLINKED_GROUP_KEY` → `documentsQuery({ caseNumberEmpty: true, limit: DOC_GROUP_FETCH_LIMIT })`，否则 `documentsQuery({ caseNumber: key, limit: DOC_GROUP_FETCH_LIMIT })`；per-key loading 旗标；in-flight 去重（同 key 在途不重发）；`{error}` 静默保旧值。
+- `async loadGroupDocs(key: string)`：`key === UNLINKED_GROUP_KEY` → `documentsQuery({ caseNumberEmpty: true, limit: DOC_GROUP_FETCH_LIMIT })`，否则 `documentsQuery({ caseNumber: key, limit: DOC_GROUP_FETCH_LIMIT })`；per-key loading 旗标；in-flight 去重（同 key 在途不重发）；`{error}` 静默保旧值。**已知边界（Jerry ③a 疑点 1，本卡不修）**：key 恰为 `LEGACY_UNRECOGNIZED_GROUP_LABEL` 字面值「未识别案号」（用户可经编辑对话框写入该串、归一正则不剥离）时，组行读会被 `queryDocuments:150` 兼容映射拦成未归案（case_id 空）行集，组头计数与展开行不符——按 identified 组走 caseNumber 分支理解即可，**不得写切换到 caseNumberEmpty 的特判防御**（会造口径第二出处）；根治吸收进 LEGACY 映射退役另卡（复测项 §6-9）。
 - `toggleGroup(key: string)`：在 expanded 中则移除；不在则加入，且该组 docs 未加载时触发 `loadGroupDocs(key)`。
 - 接线（只改两处既有函数体）：`refreshPage()` 的 `Promise.all([...])` 追加 `loadGroups()`；`afterWrite()` 末尾追加 `resetGroupView()`（＝`groups=[]`+`groupDocs` 清空+`groupDocsLoading` 清空+`expandedGroups=[]`）后 `void loadGroups()`（口径 H）。
 - **禁触碰**：写族、attach/detach、suggestions、rules、`load()`/`buildDocumentQuery`/`DocFilterState`/平铺分页（③b 只**加**，不改既有读面行为）。
@@ -153,6 +153,7 @@ ipcMain.handle('documents:groups', async (_e, opts = {}) => {
 6. 切换「列表」：既有平铺表格/筛选/分页一切如常；切回「按案号」：分组视图恢复；分组视图下不出现关键词/来源/类型/归档项/归案三态控件。
 7. 归案（手动/AI/采纳建议）后回到文书库：组卡头计数与「未识别案号」tab 数随之变化。
 8. **口径 F 说明项（非缺陷）**：侧栏「未识别 N」徽标（＝未归案 case_id 空）与分组 tab 的「未识别案号 (N)」（＝案号串空）可能数值不同——例如「有案号串但未归案」的文书计在徽标、不计在分组 tab。两口径有意并存（老版本分组口径 + 新归案口径），复测时见到差值属预期。
+9. **已知边界观察项（LEGACY 字面量错配，本卡不修）**：若库中曾有文书的案号被**字面录入为「未识别案号」四字**（编辑对话框可写入，案号归一正则不剥离），分组视图会出现**两张同名卡**（null 组 + 字面值组），且展开字面值组时显示的实为「未识别（case_id 空）」行集、与组头计数不符（`queryDocuments:150` 兼容映射拦截）。此为已知边界而非回归；根治在 LEGACY 映射退役另卡。
 
 ## 7. 有意偏离老版本（记账，不必修）
 
@@ -165,3 +166,11 @@ ipcMain.handle('documents:groups', async (_e, opts = {}) => {
 ## 8. 禁触碰总清单（两卡共用）
 
 `database.js`（无 DB 变更）；`UNLINKED_WHERE_SQL`/`DOC_ORDER_BY_SQL`/`LEGACY_UNRECOGNIZED_GROUP_LABEL` 及 `queryDocuments:150` 兼容映射（另卡）；`WorkbenchAcceptDialog.vue`/`stores/workbench.ts`/`CasesPage.vue`/App.vue；③a 不动渲染层、③b 不动 `documentService.ts`/`main.js`/`preload.js`/`types.d.ts`（五层同步只在 ③a 一次做全）。
+
+## 9. 执行注记 ③a（James 收口，2026-09-21）
+
+- **交付（Nick，磁盘为准）**：恰 5 文件。numstat＝documentService **+71/−0** · main.js **+6/−0** · preload **+2/−0** · types.d.ts **+7/−0** · test **+150/−1**（唯一 −1＝头注释一行；Nick 自报 test +151 为口算漂移第九例，磁盘为准）。新增 14 用例＝9 it + 2 it.each（BAD_LIMIT 2 行 + TABLE 3 行），全加既有文件，既有用例零改动零弱化（diff 全文件唯一 − 行即该头注释）。
+- **规格修正（James 终裁：批准，定性=任务书规格空洞，非执行偏差）**：§3-改动1 常量字面值校准（见该行注记）：SQLite 单参 COALESCE 非法；老版本 COALESCE 的唯一理由＝第二参兜底串，口径 B 已移显示串到渲染层 ⇒ 老 SQL 第一参形态语义逐字等价。三点记账＝service 常量 JSDoc + 测试逐字锁定（含修正理由内联注释）+ 本注记。
+- **评审**：Jerry 取证 a–i **零执行偏差**（独立 in-memory 复现规格修正技术成立性：单参 COALESCE 报错 + 同种子老/新 SQL 输出逐行相等【兜底串归一 null】；红线面更强证据=四个 src 文件删除行全为 0）+ 五门禁 ×2 全绿两遍一致（92f/2448+1skip，flake 未复现；lint 18w 全落未改动行）；Tom 大卡**通过，零必修**，P2×3 全记账（T-1 组排序无 tiebreak＝口径 C 混格式记账同族，复测见抖动再另卡／T-2 与 Jerry 疑点 1 同根合并／T-3 preload 段头「写族 7 桥」注释漂移，随后续卡顺收）。
+- **裁决**：Jerry 疑点 1（case_number 恰为 LEGACY 字面量的行可经编辑对话框写入可达：新分组产独立同名组 + 兼容映射拦组行读 ⇒ 组头与展开行错配）＝③a 不修（映射为红线，0 删除已证），③b 派单随边界注记（§4-改动2 已钉），复测清单 §6-9 增项，根治吸收进 LEGACY 映射退役另卡。Jerry 疑点 2（任务书与实现磁盘分叉）＝本注记 + §3 校准句关闭。
+- **新基线：18w / 92f / 2448 passed + 1 skip**（＝2434+14）。

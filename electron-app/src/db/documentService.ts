@@ -73,6 +73,20 @@ export const DOC_ORDER_BY_SQL = 'ORDER BY download_time DESC, id DESC';
 export const DOC_QUERY_DEFAULT_LIMIT = 200;
 
 /**
+ * main 线收尾卡③「未识别案号」**分组键** SQL 片段（任务书 §2-口径 B）：
+ * NULL 与 '' 归并为 NULL 一组（service 返回该组 case_number: null，显示串归渲染层 documentsDisplay）。
+ * ⚠ 对任务书字面值（单参 COALESCE 包 NULLIF）的**规格修正**：SQLite 的 COALESCE 要求 ≥2 参，
+ * 单参形态运行期报 `wrong number of arguments to function COALESCE()`（交付实测）；
+ * 任务书写 COALESCE 的唯一理由是老版本需要第二参兜底串『未识别案号』，而口径 B 已把显示串移到渲染层，
+ * 故取语义等价的合法形态 NULLIF(x, '')（本列上 NULL/'' → NULL）。
+ * 与 UNLINKED_WHERE_SQL（口径 F：未归案 case_id IS NULL）是**不同概念的两个出处**，不是重复。
+ */
+export const EMPTY_CASE_NUMBER_KEY_SQL = "NULLIF(case_number, '')";
+
+/** queryDocuments 的「案号串空」条件（与 EMPTY_CASE_NUMBER_KEY_SQL 同区同模式，同文件单一出处） */
+export const EMPTY_CASE_NUMBER_WHERE_SQL = "(case_number IS NULL OR case_number = '')";
+
+/**
  * 旧分组通道的『未识别案号』显示串（database.js getCourtDocumentGroups 的 COALESCE 值）。
  * 旧读通道 getCourtDocumentsByCaseNumber 的薄转发在 ③b 删除前仍会收到这个字面量
  * （App.vue 未识别分组展开即传它），故 queryDocuments 把它**兼容映射**回 §3.3 新口径；
@@ -94,6 +108,11 @@ export interface DocumentQueryOptions {
   onlySubpoena?: boolean;
   /** 未识别＝未归案（UNLINKED_WHERE_SQL 单一常量） */
   unlinked?: boolean;
+  /**
+   * main 线收尾卡③（口径 B）：仅案号**串空**行（NULL 或 ''，EMPTY_CASE_NUMBER_WHERE_SQL 单一常量）。
+   * 与 unlinked（case_id IS NULL）是不同概念（口径 F）；与 caseNumber 互斥，同传 → {error}。
+   */
+  caseNumberEmpty?: boolean;
   /** 默认 DOC_QUERY_DEFAULT_LIMIT(200)；须为非负整数 */
   limit?: number;
   /** 默认 0；须为非负整数 */
@@ -111,6 +130,16 @@ export interface DocumentQueryResult {
   total: number;
 }
 
+/**
+ * documents:groups 组行形状（main 线收尾卡③ 口径 A/B/C）：
+ * `case_number: null` ＝ 未识别组（案号串空），显示串『未识别案号』归渲染层单一出口。
+ */
+export interface DocumentGroupRow {
+  case_number: string | null;
+  count: number;
+  last_download: string | null;
+}
+
 const isNonNegInt = (v: unknown): v is number =>
   v === undefined || v === null || (typeof v === 'number' && Number.isInteger(v) && v >= 0);
 
@@ -118,6 +147,7 @@ const isNonNegInt = (v: unknown): v is number =>
  * court_documents 行读**唯一通道**（任务书 §3.1）；main.js 的新旧读 handler 一律薄转发到这里。
  *
  * - WHERE 组合：unlinked(§3.3 常量) / caseNumber(精确，兼容映射旧分组字面量) /
+ *   caseNumberEmpty(收尾卡③ 口径 B，与 caseNumber 互斥) /
  *   keyword(case_number|document_name|doc_title 三字段 LIKE，单条 SQL) /
  *   sourceType / docType / archiveItem / smsId / onlySubpoena(db.function→isSubpoenaFile) —— 全部 AND；
  * - 排序唯一 = DOC_ORDER_BY_SQL；
@@ -146,6 +176,11 @@ export function queryDocuments(
     const params: (string | number)[] = [];
 
     if (opts.unlinked) conds.push(UNLINKED_WHERE_SQL);
+    if (opts.caseNumberEmpty) {
+      // 口径 B/F（收尾卡③）：串空筛选与精确案号互斥；与 unlinked 可 AND 叠加（交集合法）
+      if (opts.caseNumber != null) return { error: 'caseNumber 与 caseNumberEmpty 不能同时指定' };
+      conds.push(EMPTY_CASE_NUMBER_WHERE_SQL);
+    }
     if (opts.caseNumber != null) {
       if (opts.caseNumber === LEGACY_UNRECOGNIZED_GROUP_LABEL) conds.push(UNLINKED_WHERE_SQL);
       else {
@@ -192,6 +227,42 @@ export function queryDocuments(
       .all(...params, limit, offset) as DocumentRow[];
 
     return { rows: rows.map((r) => decorateDocRow(r)), total: totalRow.total };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * court_documents **按案号分组汇总**唯一读通道（main 线收尾卡③ documents:groups；口径 A–D）。
+ *
+ * - 组键＝case_number 原始串（写入侧零归一，分组口径不得另做归一第二出处）；
+ *   NULL 与 '' 经 EMPTY_CASE_NUMBER_KEY_SQL 并入同一 `case_number: null` 未识别组（口径 B）；
+ * - 排序 last_download = MAX(download_time) DESC（老版本逐字口径，混格式行字典序漂移
+ *   与 DOC_ORDER_BY_SQL 既有记账同口径，不特判，口径 C）；
+ * - limit 校验与默认值同 queryDocuments（口径 D）；组内行读**不开新通道**，
+ *   复用 documents:query（caseNumber / caseNumberEmpty，口径 E）。
+ *
+ * 同步实现（better-sqlite3 短连接，开闭同 queryDocuments）；空表返回 []。
+ */
+export function queryDocumentGroups(
+  limit?: number,
+  dbPath?: string,
+): DocumentGroupRow[] | DomainError {
+  if (!isNonNegInt(limit)) return { error: 'limit 必须为非负整数' };
+  const groupLimit = limit ?? DOC_QUERY_DEFAULT_LIMIT;
+  const db = openDb(dbPath);
+  try {
+    return db
+      .prepare(
+        `SELECT ${EMPTY_CASE_NUMBER_KEY_SQL} AS case_number,
+                COUNT(*) AS count,
+                MAX(download_time) AS last_download
+           FROM court_documents
+          GROUP BY ${EMPTY_CASE_NUMBER_KEY_SQL}
+          ORDER BY last_download DESC
+          LIMIT ?`,
+      )
+      .all(groupLimit) as DocumentGroupRow[];
   } finally {
     db.close();
   }

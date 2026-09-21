@@ -2018,6 +2018,12 @@ ipcMain.handle('documents:count', async (_e, opts = {}) => {
   return countDocuments(opts);
 });
 
+// main 线收尾卡③：文书库按案号分组汇总（任务书 §2-口径 A–D；行读仍唯一走 documents:query）
+ipcMain.handle('documents:groups', async (_e, opts = {}) => {
+  const { queryDocumentGroups } = await import('./db/documentService');
+  return queryDocumentGroups(opts?.limit);
+});
+
 // 按短信聚合文书数：与旧 getCourtDocCountsBySms 通道共用 database.js 查询（改名薄转发，④ 接手）
 ipcMain.handle('documents:smsCounts', async (_e, opts = {}) => {
   return getCourtDocCountsBySms((opts && opts.smsIds) || []);
