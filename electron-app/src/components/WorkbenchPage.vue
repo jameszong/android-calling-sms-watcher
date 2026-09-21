@@ -17,6 +17,8 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { useWorkbenchStore } from '../stores/workbench';
 import { useHearingsStore } from '../stores/hearings';
 import { useDevicesStore } from '../stores/devices';
+import { useCallRecordingsStore } from '../stores/callRecordings';
+import type { PhysicalDeviceView } from '../deviceIdentity/transportRegistry';
 import WorkbenchTodoDialog from './WorkbenchTodoDialog.vue';
 import WorkbenchAcceptDialog from './WorkbenchAcceptDialog.vue';
 import {
@@ -63,6 +65,9 @@ const emit = defineEmits<{
 const store = useWorkbenchStore();
 const hearingStore = useHearingsStore();
 const deviceStore = useDevicesStore();
+/** ⑩-0B：每设备录音开关的状态唯一来源 = callRecordings store 的 deviceEnabledMap
+ *  （callAudioGetState().deviceEnabled 视图）；本组件不另立状态，写也只经 store 动作。 */
+const recStore = useCallRecordingsStore();
 
 /** 统计卡「待办」点击：页内锚点滚动（DOM 行为留在组件，store 不碰 DOM） */
 function scrollToTodo(): void {
@@ -73,9 +78,22 @@ function scrollToTodo(): void {
 watch(
   () => props.visible,
   (v) => {
-    if (v) void store.refreshAll(props.nowEpochMs);
+    if (v) {
+      void store.refreshAll(props.nowEpochMs);
+      // ⑩-0B：录音回显 state 未取到才补一次（App 根 attach 一般已首拉，不重复打 IPC）
+      if (recStore.state === null) void recStore.loadState();
+    }
   },
   { immediate: true },
+);
+
+/* ⑩-0B：设备列表刷新后同步刷新录音回显（deviceEnabled 键=registry 全设备，新设备接入会出新键）。
+   watch 源是 join 出的原始字符串（值比较，守「源不得返回新建数组/对象」红线；CLAUDE.md 第 4 节）。 */
+watch(
+  () => deviceStore.devices.map((d) => `${d.canonicalId}:${d.online ? 1 : 0}`).join('|'),
+  () => {
+    if (recStore.state !== null) void recStore.loadState();
+  },
 );
 
 /* ==================== 头部 ==================== */
@@ -237,6 +255,28 @@ async function onToggleMonitor(canonicalId: string, on: boolean): Promise<void> 
   } else {
     await deviceStore.stopMonitoring(canonicalId);
   }
+  // ⑩-0B：监测集合变了，聚合 enabled（任一 tracked 设备开）与承接结果都可能变，回读一次
+  void recStore.loadState();
+}
+
+/* ---- ⑩-0B：每设备录音开关（值=callAudioGetState().deviceEnabled 视图，写=store 动作） ---- */
+
+/** R3 禁用条件：未监测或未在线（采集通路不成立时开关无效；文案提示给出下一步） */
+function recordingBlocked(d: PhysicalDeviceView): boolean {
+  return !d.online || !isMonitored(d.canonicalId);
+}
+function recordingTip(d: PhysicalDeviceView): string {
+  if (recordingBlocked(d)) {
+    return !d.online ? '设备离线：先连接设备' : '需先开启监测';
+  }
+  return '该设备的通话录音：开启后每一通蜂窝通话自动录制并异步转写';
+}
+async function onToggleRecording(d: PhysicalDeviceView, on: boolean): Promise<void> {
+  const r = await recStore.setDeviceEnabled(d.canonicalId, on);
+  // persisted=false ⇔ 设备身份未识别（legacy 裸 serial 且 registry 查无 canonical）= 未落 KV、仅运行态 no-op，如实 warning；
+  // 离线只落 KV 的正确组合 = persisted=true + polling=false（契约单一出处 types.d.ts:511-512）；polling 不参与本组件任何判定。
+  if (!r.ok) ElMessage.error(r.error || '切换录音开关失败');
+  else if (r.persisted === false) ElMessage.warning('设备身份未识别，设置未持久化');
 }
 
 /* ==================== 新到材料 ==================== */
@@ -481,6 +521,25 @@ function onArrival(item: NewArrivalItem): void {
                   @update:model-value="onToggleMonitor(d.canonicalId, $event as boolean)"
                 />
               </el-tooltip>
+              <!-- ⑩-0B：每设备录音开关（与监测开关并排）。tooltip 触发面包一层 span：
+                   事实（EP 2.14.2 源码级）——el-switch 根=div.el-switch，disabled 只落 .el-switch__input
+                   （CSS opacity:0/零面积，永非 hover 目标），实际命中面 .el-switch__core 为普通 span、
+                   事件照常冒泡（旁证：同排监测开关无包裹，禁用 tooltip 亦工作；「原生 button 不吃鼠标
+                   事件」是 el-button 结构，不适用 el-switch）。span 保留=无害防御层：保证 el-tooltip
+                   在任意 EP 版本结构下都有可 hover 的触发节点（R3） -->
+              <div class="wb-dev-rec">
+                <span class="wb-dev-rec-cap">录音</span>
+                <el-tooltip :content="recordingTip(d)" placement="top">
+                  <span>
+                    <el-switch
+                      :model-value="recStore.deviceEnabledMap[d.canonicalId] === true"
+                      :disabled="recordingBlocked(d)"
+                      size="small"
+                      @update:model-value="onToggleRecording(d, $event as boolean)"
+                    />
+                  </span>
+                </el-tooltip>
+              </div>
             </div>
             <div v-if="store.pendingTransportCount > 0" class="wb-dev-sub" style="margin-top:8px;">
               {{ store.pendingTransportCount }} 个连接待身份识别（到设备页确认）
@@ -546,6 +605,8 @@ function onArrival(item: NewArrivalItem): void {
 .wb-hear-court { font-size: 13px; color: #303133; }
 .wb-hear-sub { font-size: 12px; color: #909399; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wb-dev { display: flex; align-items: center; gap: 8px; padding: 7px 2px; border-bottom: 1px dashed #f0f0f0; }
+.wb-dev-rec { display: flex; align-items: center; gap: 4px; flex: none; }
+.wb-dev-rec-cap { font-size: 11px; color: #909399; }
 .wb-dev-main { flex: 1; min-width: 0; font-size: 13px; }
 .wb-dev-sub { font-size: 11px; color: #909399; }
 .wb-dev-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }

@@ -27,11 +27,8 @@
     <el-card shadow="never" class="crs-card">
       <template #header><span class="crs-h">通话采集</span></template>
       <el-form label-width="150px" label-position="left">
-        <el-form-item label="启用通话录音">
-          <el-switch v-model="form.enabled" />
-          <span class="crs-tip">开启后每台受监控手机的每一通蜂窝通话自动录音，需保持连接电脑。</span>
-        </el-form-item>
-
+        <!-- ⑩-0B：旧全局同义开关项已删——录音改为每设备一个开关，入口在首页
+             「采集状态」设备行；旧全局键降为后端内部兜底，不再需要用户入口。 -->
         <el-form-item label="采集源">
           <el-select v-model="form.source" style="width: 250px">
             <el-option label="系统通话源 voice-call（本机实测：同一条流已分好左右声道）" value="voice-call" />
@@ -322,9 +319,11 @@ const testRows = ref<TestRow[]>([]);
 
 const SOURCES = ['voice-call', 'voice-call-downlink', 'voice-call-uplink', 'voice-performance'];
 
-/** 会写回服务端的字段（asrConsentAt 单独处理，asrApiKey 走输入框） */
+/** 会写回服务端的字段（asrConsentAt 单独处理，asrApiKey 走输入框）。
+ *  ⑩-0B：'enabled' 已移出——录音总开关不再是用户入口（每设备开关在首页写
+ *  callAudio.enabled.<canonicalId>；旧全局键仅作后端 R1 读法兜底），
+ *  设置页保存 patch 不得再带 enabled，避免腐蚀回路（⑤a F-1 同类）。 */
 const KEYS = [
-  'enabled',
   'source',
   'dir',
   'rawKeepDays',

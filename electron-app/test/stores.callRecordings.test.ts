@@ -210,3 +210,104 @@ describe('callRecordings store：⑩a pendingOnly 口径', () => {
     expect(store.filters.pendingOnly).toBe(false);
   });
 });
+
+/**
+ * ⑩-0B：每设备录音开关写出口（首页设备行开关经 store，组件零直调 IPC）。
+ * F-1 收口（契约单一出处 types.d.ts:511-512）：persisted=false ⇔ 设备身份未识别
+ * （legacy 裸 serial 且 registry 查无 canonical）= 未落 KV、仅运行态 no-op——
+ * 本层同样不据此判败（成败判定只看 r.ok），但必须如实上浮（组件层按 warning 呈现，
+ * 不得渲染为「已保存」）；无在线通道（仅 KV 落库）的正确组合 = persisted=true +
+ * polling=false，同属成功。polling 不参与本层判败（未监测时轮询由 trackDevice 在
+ * 设备接入时承接）。成功/失败后都重取 getState（回显弹回真值）。
+ */
+describe('callRecordings store：⑩-0B setDeviceEnabled（每设备录音开关）', () => {
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+  });
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  it('入参形状：{canonicalId, enabled} 原样透传（typed electronAPI，不走 api() any 桥）', async () => {
+    let args: Record<string, unknown> | null = null;
+    mockElectronAPI({
+      callAudioSetDeviceEnabled: async (o: Record<string, unknown>) => {
+        args = o;
+        return { ok: true, error: null, persisted: true, polling: true };
+      },
+      callAudioGetState: async () => ({ ok: true, deviceEnabled: {} }),
+    });
+    const store = useCallRecordingsStore();
+    await store.setDeviceEnabled('CANON-1', true);
+    expect(args).toEqual({ canonicalId: 'CANON-1', enabled: true });
+  });
+
+  it('polling=false + persisted=false 的成功回显：ok:true 原样上浮，不判败、不抛', async () => {
+    mockElectronAPI({
+      callAudioSetDeviceEnabled: async () => ({ ok: true, error: null, persisted: false, polling: false }),
+      callAudioGetState: async () => ({ ok: true, deviceEnabled: { 'CANON-1': true } }),
+    });
+    const store = useCallRecordingsStore();
+    const r = await store.setDeviceEnabled('CANON-1', true);
+    expect(r.ok).toBe(true);
+    expect(r.error).toBeUndefined();
+    expect(r.polling).toBe(false); // 只透传事实，判定留在调用方且只准看 r.ok
+    expect(r.persisted).toBe(false);
+  });
+
+  it('离线只落 KV 的正确组合（persisted=true + polling=false）：判成功不判败不抛（F-1 收口，Tom 点 8）', async () => {
+    mockElectronAPI({
+      callAudioSetDeviceEnabled: async () => ({ ok: true, error: null, persisted: true, polling: false }),
+      callAudioGetState: async () => ({ ok: true, deviceEnabled: { 'CANON-1': true } }),
+    });
+    const store = useCallRecordingsStore();
+    const r = await store.setDeviceEnabled('CANON-1', true);
+    expect(r.ok).toBe(true);
+    expect(r.error).toBeUndefined();
+    expect(r.persisted).toBe(true); // 离线≠未持久化：persisted=false 只对应身份未识别（types.d.ts:511-512）
+    expect(r.polling).toBe(false); // 轮询未起由 trackDevice 承接，不参与判定
+  });
+
+  it('成功后重取 callAudioGetState：deviceEnabled 视图刷新到 deviceEnabledMap', async () => {
+    let stateCalls = 0;
+    mockElectronAPI({
+      callAudioSetDeviceEnabled: async () => ({ ok: true, error: null, persisted: true, polling: true }),
+      callAudioGetState: async () => {
+        stateCalls += 1;
+        return { ok: true, deviceEnabled: { 'CANON-1': true, 'CANON-2': false } };
+      },
+    });
+    const store = useCallRecordingsStore();
+    await store.setDeviceEnabled('CANON-1', true);
+    expect(stateCalls).toBe(1);
+    expect(store.deviceEnabledMap['CANON-1']).toBe(true);
+    expect(store.deviceEnabledMap['CANON-2']).toBe(false);
+  });
+
+  it('校验失败（未达写层）：ok:false + error 上浮，无 persisted/polling 键也归 undefined；仍回读 getState 弹回真值', async () => {
+    let stateCalls = 0;
+    mockElectronAPI({
+      callAudioSetDeviceEnabled: async () => ({ ok: false, error: 'canonicalId 不能为空' }),
+      callAudioGetState: async () => {
+        stateCalls += 1;
+        return { ok: true, deviceEnabled: { 'CANON-1': false } };
+      },
+    });
+    const store = useCallRecordingsStore();
+    const r = await store.setDeviceEnabled('', false);
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe('canonicalId 不能为空');
+    expect(r.persisted).toBeUndefined();
+    expect(r.polling).toBeUndefined();
+    expect(stateCalls).toBe(1);
+  });
+
+  it('deviceEnabledMap：state 未取到给恒定空对象（UI 不判空也不炸）；键缺失按 false 消费', async () => {
+    mockElectronAPI({ callAudioGetState: async () => ({ ok: true }) });
+    const store = useCallRecordingsStore();
+    expect(store.deviceEnabledMap).toEqual({});
+    await store.loadState();
+    expect(store.deviceEnabledMap).toEqual({});
+  });
+});

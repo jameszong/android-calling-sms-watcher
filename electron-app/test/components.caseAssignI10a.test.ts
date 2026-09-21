@@ -40,7 +40,9 @@ describe('CallRecordingsPage · 统计条五项可点（⑩a §3）', () => {
     for (const fn of ['function filterAll', 'function filterToday', 'function filterKept', 'function filterAsrFailed']) {
       expect(src).toContain(fn);
     }
-    const fns = src.slice(src.indexOf('/* ---- 统计条可点项'), src.indexOf('async function toggleEnabled'));
+    // ⑩-0B 收口注记：旧终点锚 'async function toggleEnabled' 随全局录音开关面删除，
+    // 终点改钉下一个存活函数 doTranscribe（切片语义不变：统计条可点项函数段）
+    const fns = src.slice(src.indexOf('/* ---- 统计条可点项'), src.indexOf('async function doTranscribe'));
     // 除 pendingFilter 转 store.showPending 外，其余四个清筛选调用齐备
     expect(fns.match(/store\.resetFilters\(\)/g)?.length).toBeGreaterThanOrEqual(3);
     expect(fns).toContain('store.showPending()');

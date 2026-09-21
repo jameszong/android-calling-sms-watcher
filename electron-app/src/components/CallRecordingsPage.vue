@@ -82,14 +82,7 @@
       <span>占用 <b>{{ mb(store.storage?.masterBytes) }}</b> MB
         <em class="cr-dim">（原始件 {{ mb(store.storage?.rawBytes) }} MB / {{ store.storage?.rawFiles ?? 0 }} 个，到期自动清理）</em>
       </span>
-      <el-divider direction="vertical" />
-      <el-switch
-        v-model="enabledSw"
-        size="small"
-        active-text="录音总开关"
-        :loading="toggling"
-        @change="toggleEnabled"
-      />
+      <!-- ⑩-0B：旧全局开关面已删，录音改为每设备一个，入口在首页「采集状态」设备行 -->
     </el-card>
 
     <!-- 批量操作 -->
@@ -299,8 +292,6 @@ const store = useCallRecordingsStore();
 // T11-C：设备显示名单一出处 = devices store 的 labelFor（本组件只转发，不建映射）
 const devicesStore = useDevicesStore();
 const filters = store.filters;
-const enabledSw = ref(false);
-const toggling = ref(false);
 const batching = ref(false);
 const batchCaseId = ref<number | null>(null);
 const tableRef = ref<any>(null);
@@ -353,14 +344,14 @@ function openReview(row: CallRecordingRow): void {
 const emptyText = computed(() => {
   if (store.loading) return '加载中…';
   if (store.unavailable) return '未找到 scrcpy —— 放好 resources/scrcpy/scrcpy.exe 或在设置里指定路径';
-  if (!store.enabled) return '通话录音未开启 —— 打开右上角「录音总开关」后，每通蜂窝通话会自动录制通话音频（默认仅对端）并异步转写';
+  // ⑩-0B：录音开关改为「每设备一个」（首页采集状态区），旧全局总开关面已删
+  if (!store.enabled) return '通话录音未开启 —— 请到首页「采集状态」为该设备开启「录音」开关，开启后每通蜂窝通话会自动录制通话音频（默认仅对端）并异步转写';
   return '暂无录音 —— 功能已开启，接通下一通电话后会自动出现在这里';
 });
 
 onMounted(async () => {
   ensureTick(); // 只在真的有录音在跑时才起 1s 计时器（本组件是 v-show 常驻）
   await Promise.all([store.refresh(), loadCaseOptions()]);
-  enabledSw.value = store.enabled;
 });
 
 /* 案件号映射：无过滤全量读取归 cases store（收尾卡 §2-F——不用 casesStore.rows 的
@@ -440,22 +431,6 @@ function filterAsrFailed() {
   store.resetFilters();
   filters.asrStatus = 'failed';
   void store.load();
-}
-
-async function toggleEnabled(v: any) {
-  toggling.value = true;
-  try {
-    const r = await store.updateSettings({ enabled: Boolean(v) });
-    if (!r.ok) {
-      enabledSw.value = !v;
-      ElMessage.error(r.error || '切换失败');
-      return;
-    }
-    ElMessage.success(v ? '已开启：每通通话自动录制' : '已关闭：不再录制新通话');
-    await store.refresh();
-  } finally {
-    toggling.value = false;
-  }
 }
 
 async function doTranscribe(row: CallRecordingRow) {

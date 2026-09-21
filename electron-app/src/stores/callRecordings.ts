@@ -58,7 +58,12 @@ export interface CallAudioActiveInfo {
 }
 
 export interface CallAudioState {
+  /** ⑩-0A R6：派生聚合（任一 tracked 设备开 ⇒ true），仅作总览/空态回显；
+   *  逐设备真值看 deviceEnabled，写入口在首页设备行（callAudioSetDeviceEnabled） */
   enabled: boolean;
+  /** ⑩-0A：每设备录音开关回显，键 = canonicalId（值 = R1 生效读法：每设备键 ?? 旧全局键 ?? false）。
+   *  首页设备行开关的唯一来源（⑩-0B：组件不另立第二状态源）。 */
+  deviceEnabled?: Record<string, boolean>;
   unavailable: string | null;
   devices: string[];
   active: CallAudioActiveInfo[];
@@ -111,8 +116,9 @@ interface Filters {
 export type TestCaptureEnvelope = Awaited<ReturnType<typeof window.electronAPI.callAudioTestCapture>>;
 
 /**
- * 首页「最近 3 条」行类型：从 bridge 签名推导（与 CallRecordingHomeCard 旧
- * BridgeRow 同源）。刻意不用 db/types 的 CallRecordingRow：两套声明的
+ * 首页「最近 3 条」行类型：从 bridge 签名推导（与原 CallRecordingHomeCard
+ * BridgeRow 同源；组件已随 ⑩-0B R6 删除，recent/loadRecent 待 M4 清理卡回收）。
+ * 刻意不用 db/types 的 CallRecordingRow：两套声明的
  * asr_status/asr_attempts 可空性不一致，首页消费形状以 bridge 为准。
  */
 export type CallAudioListRow = Awaited<
@@ -144,7 +150,8 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   const hasMore = ref(false);
   const selectedIds = ref<number[]>([]);
   /**
-   * T11c：首页「最近 3 条」（CallRecordingHomeCard 消费）。
+   * T11c：首页「最近 3 条」（原 CallRecordingHomeCard 消费；组件已随 ⑩-0B R6 删除，
+   * recent/loadRecent 待 M4 清理卡回收）。
    * 刻意独立于 rows（那是控制台页带筛选的分页列表，共用会互相污染），
    * 但 IPC 出口归本 store：组件不再自发 callAudioList。
    */
@@ -181,6 +188,8 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   const pendingCount = computed(() => stats.value?.pending ?? 0);
   const asrBusy = computed(() => (stats.value?.asrQueued ?? 0) + (stats.value?.asrRunning ?? 0));
   const enabled = computed(() => state.value?.enabled === true);
+  /** ⑩-0B：每设备开关回显视图（state 未取到给恒定空对象，UI 不用到处判空） */
+  const deviceEnabledMap = computed<Record<string, boolean>>(() => state.value?.deviceEnabled ?? {});
   const unavailable = computed(() => state.value?.unavailable ?? null);
 
   /** 设备下拉：运行态里的受控设备 ∪ 历史里出现过的设备（含已拔线的）。
@@ -512,6 +521,31 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     return { ok: res?.ok === true, error: res?.error ?? undefined, view: res?.view };
   }
 
+  /**
+   * ⑩-0B：单设备录音开/关（首页设备行开关的唯一写出口，组件不直调 IPC）。
+   * 契约（单一出处 = types.d.ts :509-516，⑩-0A）：
+   *  - 成功（r.ok）后**重取 getState**——回显 deviceEnabled 与聚合 enabled 一起刷新，
+   *    失败同样回读一次（写未生效时让开关弹回真值，不靠组件本地回滚）；
+   *  - **polling 不参与判败**（设备未监测时轮询由 trackDevice 在接入时承接）；
+   *    离线只落 KV 的正确组合 = persisted=true + polling=false，同属成功；
+   *  - persisted=false ⇔ 设备身份未识别（legacy 裸 serial 且 registry 查无 canonical）
+   *    = 未落 KV、仅运行态 no-op；本层仍只按 r.ok 判败不抛（F-1 收口：如实上浮，
+   *    由组件层按 warning 呈现「未持久化」，不得渲染为已保存）。
+   */
+  async function setDeviceEnabled(
+    canonicalId: string,
+    enabled: boolean,
+  ): Promise<{ ok: boolean; error?: string; persisted?: boolean; polling?: boolean }> {
+    const res = await window.electronAPI.callAudioSetDeviceEnabled({ canonicalId, enabled });
+    await loadState();
+    return {
+      ok: res?.ok === true,
+      error: res?.error ?? undefined,
+      persisted: res?.persisted,
+      polling: res?.polling,
+    };
+  }
+
   /** 采集自检薄转发（含失败原因；调用方逐源串行使用）。归口后组件不再直调。 */
   async function testCapture(
     serial: string,
@@ -668,12 +702,13 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     current, currentPlayable, currentPath, detailLoading, dialogVisible, busyIds,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
+    deviceEnabledMap,
     deviceOptions, mismatchSec, integrityHints, parseIntegrity, coverageLabel, coverageNote, asrStateText,
     mirror, mirrorBusy,
     // actions
     load, loadRecent, loadState, loadStats, refresh, resetFilters, showPending, goPage,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
-    getSettings, updateSettings, testCapture, mirrorStart, mirrorStop,
+    getSettings, updateSettings, setDeviceEnabled, testCapture, mirrorStart, mirrorStop,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,
   };
