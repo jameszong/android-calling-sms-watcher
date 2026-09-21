@@ -42,6 +42,16 @@ const docSuggestion = computed(() => doc.suggestions.find((s) => s.id === props.
 const suggestion = computed(() => wbSuggestion.value ?? docSuggestion.value);
 const mode = computed<'case' | 'court'>(() => (suggestion.value?.subjectKind === 'court_document' ? 'case' : 'court'));
 
+/**
+ * court 分支下拉选项（main 线收尾卡②：打开卡顿修复）。旧模板对 3710 个法院行
+ * 一次性渲染 3710 个 el-option DOM，主线程阻塞 1–3s；改 el-select-v2（虚拟化，
+ * 只渲染可视区）后选项数据走本 computed：纯对象映射开销可忽略，computed 缓存
+ * ⇒ 仅在 courts 缓存（⑦ 不变量：恒全量或空）变化时重算一次。
+ */
+const courtOptions = computed(() =>
+  casesStore.courts.map((c) => ({ value: c.id, label: c.name })),
+);
+
 const draft = reactive({
   selectedCaseId: null as number | null,
   caseQuery: '',
@@ -169,9 +179,18 @@ async function confirm(): Promise<void> {
         </el-select>
       </template>
       <template v-else>
-        <el-select v-model="draft.selectedCourtId" filterable placeholder="选择法院主数据中的法院" clearable style="width:100%;">
-          <el-option v-for="c in casesStore.courts" :key="c.id" :label="c.name" :value="c.id" />
-        </el-select>
+        <!-- 虚拟化下拉（收尾卡②）：EP2.14.2 el-select-v2 未设 value-on-clear 时清空产
+             undefined（非 ''），仍会被 confirm 的 ==null 守卫拦住，但为守住
+             draft.selectedCourtId: number|null 的声明类型，显式钉 null。 -->
+        <el-select-v2
+          v-model="draft.selectedCourtId"
+          :options="courtOptions"
+          filterable
+          placeholder="选择法院主数据中的法院"
+          clearable
+          :value-on-clear="null"
+          style="width:100%;"
+        />
         <el-divider>或新建法院</el-divider>
         <div style="display:flex;gap:8px;">
           <el-input v-model="draft.newCourtName" placeholder="法院全称" />
