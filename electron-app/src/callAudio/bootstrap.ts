@@ -46,15 +46,21 @@ import {
   pendingAsrIds,
   purgeExpiredRaw,
   readCallAudioSettings,
+  readDeviceRecordingEnabledMap,
+  readDeviceRecordingEnabledOverride,
   requeueStaleAsr,
   statsCallRecordings,
   storageStats,
   toSettingsView,
   updateAsr,
   writeCallAudioSettings,
+  writeDeviceRecordingEnabled,
   type AsrPatch,
   type FinalizeInput,
 } from '../db/callRecordingService';
+// ⑩-0A：serial⇄canonicalId 边界读（deviceRepository 是 .ts，可按本层既有约定直连
+// 同一 SQLite 文件，不构成对 .js 的反向 import）。
+import { getCanonicalByTransport, listDevices } from '../deviceIdentity/deviceRepository';
 import type { CallAudioSettings, CallAudioSettingsView, CallRecordingListOptions } from '../db/types';
 
 /** main.js 注入的一行式适配器（纯转发，不含逻辑） */
@@ -241,6 +247,14 @@ async function dumpTelephony(serial: string): Promise<string> {
 function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
   return {
     loadSettings: () => loadSettingsResolved(),
+    /**
+     * ⑩-0A R1 服务侧读端口：serial → canonicalId（transport 表反查，含 legacy 裸 serial
+     * 监控路径）→ 每设备显式键；查无 canonical / 查无键一律返回 null ⇒ 服务回落旧全局键。
+     */
+    readDeviceEnabledOverride(serial: string): boolean | null {
+      const hit = getCanonicalByTransport(serial);
+      return hit ? readDeviceRecordingEnabledOverride(hit.canonicalId) : null;
+    },
     async readCallState(serial: string): Promise<CallState> {
       return parseCallStateMax(await dumpTelephony(serial));
     },
@@ -394,12 +408,52 @@ export interface CallAudioStateView {
   root: string;
   /** 投影模式（单实例镜像）当前状态；UI 靠它渲染按钮/状态牌，不另开 IPC 轮询 */
   mirror: MirrorState;
+  /**
+   * ⑩-0A（R4）：每设备录音开关回显，**键 = canonicalId**（与首页设备行同维）。
+   * 值 = R1 生效读法（每设备键 ?? 旧全局键 ?? false）；覆盖 registry 里全部已知设备
+   * （未监测设备的开关也须可见其保存值——UI 禁用态是 R3 的事）。
+   */
+  deviceEnabled: Record<string, boolean>;
 }
 
 export function callAudioState(host: HostAdapters = {}): CallAudioStateView {
   const svc = getCallAudio(host);
   const cfg = loadSettingsResolved();
-  return { ...svc.getState(), settings: toSettingsView(cfg), root: cfg.dir, mirror: getMirror(host).status() };
+  return {
+    ...svc.getState(),
+    deviceEnabled: readDeviceRecordingEnabledMap(listDevices().map((d) => d.canonical_id)),
+    settings: toSettingsView(cfg),
+    root: cfg.dir,
+    mirror: getMirror(host).status(),
+  };
+}
+
+/**
+ * ⑩-0A（R4/R5）：每设备录音开关的编排口（main.js 把 canonicalId 解析成 active serial 后进来）。
+ * 持久化按 canonicalId（KV 单键写），运行态按 serial（仅当有 active 通道）——两个维度各自落位：
+ *  - 无 active 通道（未监测/离线）：只落 KV，设备接入时 trackDevice → seedDeviceEnabled 承接；
+ *  - 无 canonicalId（legacy 裸 serial 且 registry 查无）：只改运行态，持久无从挂键（返回值如实标 persisted:false）。
+ */
+export async function callAudioSetDeviceEnabled(
+  canonicalId: string | null,
+  serial: string | null,
+  enabled: boolean,
+  host: HostAdapters = {},
+): Promise<{ ok: boolean; error: string | null; persisted: boolean; polling: boolean }> {
+  let persisted = false;
+  try {
+    if (canonicalId) {
+      writeDeviceRecordingEnabled(canonicalId, enabled);
+      persisted = true;
+    }
+    if (serial) {
+      const r = await getCallAudio(host).setDeviceEnabled(serial, enabled);
+      return { ok: true, error: null, persisted, polling: r.polling };
+    }
+    return { ok: true, error: null, persisted, polling: false };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), persisted, polling: false };
+  }
 }
 
 /** 开/换投影窗口（单实例：同设备幂等、异设备先收旧的） */

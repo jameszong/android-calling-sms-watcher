@@ -59,6 +59,7 @@ import {
   callAudioStats, callAudioReadSettings,
   callAudioWriteSettings, callAudioOpen, callAudioTestCapture,
   callAudioMirrorStart, callAudioMirrorStop, callAudioUntrackDevice,
+  callAudioSetDeviceEnabled,
 } from './callAudio/bootstrap';
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
@@ -741,6 +742,35 @@ ipcMain.handle('callAudio:testCapture', async (_e, args) => { try { return { ok:
 // 投影模式（单实例镜像）：开/收。镜像状态本身随 callAudio:getState 一起返回，不另开轮询。
 ipcMain.handle('callAudio:mirrorStart', async (_e, serial) => { try { return { ok: true, ...(await callAudioMirrorStart(String(serial ?? ''), callAudioHost)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:mirrorStop', async () => { try { return { ok: true, ...(await callAudioMirrorStop()) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+
+// ⑩-0A（R4）：每设备录音开关。canonicalId 进、**在本边界解析为 active serial**
+//（与监测开关 startMonitoringInternal/stopMonitoringInternal 同一先例：优先监控实例
+// currentSerial，其次 registry 选路）。无通道（未监测/离线）不是错误：设定照常落 KV，
+// 设备接入时 trackDevice 按 R1 读法承接（service.seedDeviceEnabled）。KV 写与服务调用在
+// bootstrap 包装层（本函数只做边界解析，零业务）。
+async function callAudioSetDeviceEnabledChannel(input) {
+  const raw = input && input.canonicalId;
+  const enabled = input && input.enabled;
+  if (typeof raw !== 'string' || !raw.trim()) return { ok: false, error: 'canonicalId 不能为空' };
+  if (typeof enabled !== 'boolean') return { ok: false, error: 'enabled 必须是布尔' };
+  // 收口 T-3：canonical 身份匹配前先 trim（纯空白按空串走既有拒绝）；
+  // legacy 裸 serial 分支的 transport 原样不 trim（transport 原样先例）。
+  let canonicalId = raw.trim();
+  let serial = null;
+  if (isKnownCanonicalId(canonicalId)) {
+    const monitor = monitorManager.getPhysicalMonitor(canonicalId);
+    serial = (monitor && monitor.currentSerial) || resolveActiveTransport(canonicalId) || null;
+  } else {
+    // legacy 裸 serial 兼容（与 device:monitorStart 的 legacy 分支同形态）：反查 canonical；
+    // 查无则只改运行态（persisted:false 如实回标）。
+    const hit = deviceRepository.getCanonicalByTransport(raw);
+    canonicalId = hit ? hit.canonicalId : null;
+    serial = raw;
+  }
+  if (!canonicalId && !serial) return { ok: false, error: `设备不存在或 canonical id 非法: ${String(raw)}` };
+  return callAudioSetDeviceEnabled(canonicalId, serial, enabled, callAudioHost);
+}
+ipcMain.handle('callAudio:setDeviceEnabled', async (_e, input) => { try { return await callAudioSetDeviceEnabledChannel(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 
 // 通话态 → 采集状态机。独立监听，不动既有 callStateChanged 处理（通知/已读/入库照旧）。
 monitorManager.on('callStateChanged', (state, serial, callData) => {

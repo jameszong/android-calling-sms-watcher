@@ -179,6 +179,11 @@ interface Options {
   settings?: Partial<CallAudioSettings>;
   /** 注入的话单候选集：让服务层测试走真实的 pickNearestCall 时间窗口匹配 */
   calls?: Array<{ id: number; time: string; number: string; duration: string | null; direction: string | null; android_id?: string; device_id?: string }>;
+  /**
+   * ⑩-0A：模拟 KV 里的每设备显式键（serial → true/false；null 或未列 = 无键，回落旧全局键）。
+   * 走 deps.readDeviceEnabledOverride 端口，与生产 bootstrap 同一形状。
+   */
+  deviceEnabled?: Record<string, boolean | null>;
 }
 
 type SettingsLike = Partial<CallAudioSettings>;
@@ -189,7 +194,8 @@ function makeFake(opts: Options = {}) {
   const inserted: unknown[] = [];
   const patches: Array<{ id: number; patch: Record<string, unknown> }> = [];
   const events: CallAudioEvent[] = [];
-  const timers: Array<{ ms: number; run: () => void }> = [];
+  /** cancelled 由取消回调置位：⑩-0A 用它钉「全关停轮询 / 任一开恢复」 */
+  const timers: Array<{ ms: number; run: () => void; cancelled: boolean }> = [];
   const enqueued: number[] = [];
   const sessions: CaptureSession[] = [];
   // 双路改造后每通会有两路：主路（对方）与 mic 路（我方）。
@@ -310,6 +316,8 @@ function makeFake(opts: Options = {}) {
       ...(opts.settings ?? {}),
     } as SettingsLike),
     readCallState: async () => -1,
+    // ⑩-0A：每设备显式键端口（未列的 serial = 无键 → null → 回落旧全局键）
+    readDeviceEnabledOverride: (serial) => opts.deviceEnabled?.[serial] ?? null,
     deviceInfo: (serial) => ({ name: serial === 'A' ? '手机A' : '手机B', ownNumber: '13800000000', simSlot: 0 }),
     resolveExe: () => ({ exe: 'D:/scrcpy/scrcpy.exe', source: 'repo', tried: ['D:/scrcpy/scrcpy.exe'] }),
     startCapture: async (input) => {
@@ -365,8 +373,9 @@ function makeFake(opts: Options = {}) {
     // 固定时钟会让这个量恒为 0，测不出「起录偏晚」这类真缺陷。
     now: () => clockMs,
     setTimer: (ms, run) => {
-      timers.push({ ms, run });
-      return () => undefined;
+      const t = { ms, run, cancelled: false };
+      timers.push(t);
+      return () => { t.cancelled = true; };
     },
     log: () => undefined,
     emit: (ev) => events.push(ev),
@@ -1236,5 +1245,116 @@ describe('relink / setNumber（真机「对方=未知」的人工回收）', () 
     const ok = await svc.setNumber(id, '13800001111');
     expect(ok.ok).toBe(true);
     expect(f.rows.get(id)!.number).toBe('13800001111');
+  });
+});
+
+/* ============================ ⑩-0A 每设备录音开关（R5 门禁） ============================ */
+
+describe('CallAudioService 每设备开关（⑩-0A：off 只封一路 / 全关停轮询 / R1 播种）', () => {
+  /** 轮询假设计时器：fake deps 的 pollMs=500，其余 setTimer 用于 sleep（1000ms 步进） */
+  const pollTimers = (f: ReturnType<typeof makeFake>) => f.timers.filter((t) => t.ms === 500);
+
+  it('两台在录，关其中一台：只封存该设备一路，另一台不受牵连', async () => {
+    const f = makeFake({ deviceEnabled: { A: true, B: true } });
+    const svc = new CallAudioService(f.deps);
+    svc.trackDevice('A');
+    svc.trackDevice('B');
+    await svc.boot();
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('B', CALL_STATE.OFFHOOK);
+    expect(svc.getState().active.map((a) => a.serial)).toEqual(['A', 'B']);
+
+    const res = await svc.setDeviceEnabled('A', false);
+    expect(res.enabled).toBe(false);
+    // A 被封存（走 finalize 'disabled'），B 仍在录
+    expect(svc.getState().active.map((a) => a.serial)).toEqual(['B']);
+    expect(f.patches.some((p) => p.patch.status === 'finalized')).toBe(true);
+    const idA = Number((f.events.find((e) => e.type === 'capturing') as { id: number }).id);
+    expect(f.rows.get(idA)!.device_serial).toBe('A');
+  });
+
+  it('聚合轮询：仍有一台开 → 轮询续；全关 → 轮询计时器被取消；再开一台 → 重新排定', async () => {
+    const f = makeFake({ deviceEnabled: { A: true, B: true } });
+    const svc = new CallAudioService(f.deps);
+    svc.trackDevice('A');
+    svc.trackDevice('B');
+    await svc.boot();
+    expect(pollTimers(f).filter((t) => !t.cancelled)).toHaveLength(1);
+
+    await svc.setDeviceEnabled('A', false);
+    expect(pollTimers(f).filter((t) => !t.cancelled)).toHaveLength(1); // B 还开着 ⇒ 不停
+
+    await svc.setDeviceEnabled('B', false);
+    expect(pollTimers(f).filter((t) => !t.cancelled)).toHaveLength(0); // 全关 ⇒ adb 不空转
+
+    const res = await svc.setDeviceEnabled('A', true);
+    expect(res.polling).toBe(true);
+    expect(pollTimers(f).filter((t) => !t.cancelled)).toHaveLength(1); // 新计时器排定
+  });
+
+  it('tick 逐设备门禁：关掉的那台连一次 readCallState 都不发（省 adb），开着的照常采', async () => {
+    const f = makeFake({ deviceEnabled: { A: false, B: true } });
+    const seen: string[] = [];
+    f.deps.readCallState = async (serial) => {
+      seen.push(serial);
+      return -1;
+    };
+    const svc = new CallAudioService(f.deps);
+    svc.trackDevice('A');
+    svc.trackDevice('B');
+    await svc.boot();
+    await svc['tick']();
+    expect(seen).toEqual(['B']);
+    // tick 尾部自动续排：boot 的第 1 个计时器（视作已触发）+ finally 里新排的第 2 个，均未被 cancel
+    expect(pollTimers(f)).toHaveLength(2);
+    expect(pollTimers(f).at(-1)!.cancelled).toBe(false);
+  });
+
+  it('boot 逐设备恢复：旧全局开着，但某设备有显式关键 → 该设备不起录，其它设备照录', async () => {
+    // loadSettings 默认 enabled:true（旧全局键=1）；B 有显式 0 键
+    const f = makeFake({ deviceEnabled: { B: false } });
+    const svc = new CallAudioService(f.deps);
+    svc.trackDevice('A'); // 无键 ⇒ 兜底全局（存量设备升级后不静默停录）
+    svc.trackDevice('B'); // 显式 0 ⇒ 盖过全局
+    const res = await svc.boot();
+    expect(res.enabled).toBe(true); // 聚合：仍有一台开
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('B', CALL_STATE.OFFHOOK);
+    expect(f.sessions.map((s) => s.serial)).toEqual(['A']);
+    expect(svc.getState().active.map((a) => a.serial)).toEqual(['A']);
+  });
+
+  it('键跨 untrack 保留：断开→重连（track→untrack→track）后仍按持久键恢复，不回落默认关', async () => {
+    // 全局关 + A 有显式开键：若 untrack 误清持久面，重连后 A 将不再起录
+    const f = makeFake({ settings: { enabled: false }, deviceEnabled: { A: true } });
+    const svc = new CallAudioService(f.deps);
+    svc.trackDevice('A');
+    await svc.boot();
+    await svc.untrackDevice('A');
+    svc.trackDevice('A');
+    expect(svc.getState().enabled).toBe(true);
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    expect(f.sessions.map((s) => s.serial)).toEqual(['A']);
+  });
+
+  it('旧全局总开关只作用「无显式键」的设备（R1 优先级在运行态同样成立）', async () => {
+    const f = makeFake({ deviceEnabled: { A: false, B: true } });
+    const svc = new CallAudioService(f.deps);
+    svc.trackDevice('A');
+    svc.trackDevice('B');
+    await svc.boot();
+
+    // 全局关：显式开的 B 不受牵连
+    const off = await svc.setEnabled(false);
+    expect(off.enabled).toBe(false); // 返回值仍是全局值（视图兼容）
+    await svc.onCallState('B', CALL_STATE.OFFHOOK);
+    expect(svc.getState().active.map((a) => a.serial)).toEqual(['B']);
+
+    // 全局开：显式关的 A 不受复活；无键的 C 兜底跟全局
+    await svc.setEnabled(true);
+    svc.trackDevice('C');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('C', CALL_STATE.OFFHOOK);
+    expect(f.sessions.map((s) => s.serial)).toEqual(['B', 'C']);
   });
 });

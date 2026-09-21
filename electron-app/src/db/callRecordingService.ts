@@ -1027,6 +1027,11 @@ const SETTINGS_STR_KEYS = [
   'asrConsentAt',
 ] as const;
 
+/** 布尔 KV 值解析单一口径（'1'/'true' → true；其余一律 false，与历史读法逐字节一致） */
+function parseBoolSetting(v: string | null | undefined): boolean {
+  return v === '1' || v === 'true';
+}
+
 /** 读取全部 callAudio.* 设置（缺失的键不出现，交由 applySettingsDefaults 兜底） */
 export function readCallAudioSettings(): Partial<CallAudioSettings> {
   return withDb((db) => {
@@ -1037,7 +1042,7 @@ export function readCallAudioSettings(): Partial<CallAudioSettings> {
     for (const r of rows) {
       const k = r.key.slice(SETTINGS_PREFIX.length);
       const v = r.value ?? '';
-      if ((SETTINGS_BOOL_KEYS as readonly string[]).includes(k)) out[k] = v === '1' || v === 'true';
+      if ((SETTINGS_BOOL_KEYS as readonly string[]).includes(k)) out[k] = parseBoolSetting(v);
       else if ((SETTINGS_NUM_KEYS as readonly string[]).includes(k)) out[k] = Number(v);
       else if ((SETTINGS_STR_KEYS as readonly string[]).includes(k)) out[k] = v;
       // 未知键丢弃：宁可用默认值，也不让脏数据进类型化对象
@@ -1062,6 +1067,109 @@ export function writeCallAudioSettings(patch: Partial<CallAudioSettings>): Parti
     }
   });
   return readCallAudioSettings();
+}
+
+/* ===================== 每设备录音开关 KV（⑩-0A，R1 单一出处） ===================== */
+
+/**
+ * 键形态 `callAudio.enabled.<canonicalId>`（每设备一条，布尔存 '1'/'0'，与 SETTINGS_BOOL_KEYS 同形）。
+ * **读法（口径唯一出处，服务侧兜底读与此一致）**：每设备键 ?? 旧全局键 `callAudio.enabled` ?? false。
+ * 旧全局键自 ⑩-0 起降级为纯内部兜底：存量设备升级后不静默停录，新设备默认关（与现行默认一致）。
+ * 注意：readCallAudioSettings 对本白名单外的键（含 `enabled.<id>` 后缀形态）一律丢弃，
+ * 每设备读**必须**走下面这组专用函数，不得硬复用通用读（任务书 R1 点名）。
+ */
+export function deviceEnabledKey(canonicalId: string): string {
+  return `${SETTINGS_PREFIX}enabled.${canonicalId}`;
+}
+
+/** 单键写入（用户拨一次才写一次；无批量写） */
+export function writeDeviceRecordingEnabled(
+  canonicalId: string,
+  enabled: boolean,
+  dbPath?: string,
+): void {
+  withDb((db) => {
+    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(
+      deviceEnabledKey(canonicalId),
+      enabled ? '1' : '0',
+    );
+  }, dbPath);
+}
+
+/** 显式层单独读：每设备键的值；**键不存在返回 null**（= 未显式设定，调用方回落旧全局键）。
+ *  供 CallAudioService 运行时播种（trackDevice/boot）用——服务侧要区分“没键”与“键=false”。 */
+export function readDeviceRecordingEnabledOverride(
+  canonicalId: string,
+  dbPath?: string,
+): boolean | null {
+  return withDb((db) => {
+    const row = db
+      .prepare('SELECT value FROM settings WHERE key = ?')
+      .get(deviceEnabledKey(canonicalId)) as { value: string | null } | undefined;
+    return row ? parseBoolSetting(row.value) : null;
+  }, dbPath);
+}
+
+/**
+ * R1 读法内核（**口径唯一出处**，收口 T-2：单读与批量回显共用，杜绝 precedence 两处各写一遍）：
+ * 每设备键行存在 → 其值（行在但 value 为 NULL 按 false，与 parseBoolSetting 既有语义一致）；
+ * 否则旧全局键行存在 → 其值；皆无 → false。`callAudioService.effectiveEnabled` 是同语义的
+ * 内存版，因必须走端口（服务零 DB 依赖）而豁免，交叉一致由 test/callAudioDb.test.ts 钉哨。
+ */
+function resolveDeviceRecordingEnabled(
+  explicitRow: { value: string | null } | undefined,
+  globalRow: { value: string | null } | undefined,
+): boolean {
+  if (explicitRow) return parseBoolSetting(explicitRow.value);
+  if (globalRow) return parseBoolSetting(globalRow.value);
+  return false;
+}
+
+/** R1 生效值单读：每设备键 ?? 旧全局键 ?? false；canonicalId 传 null = 只读全局（无 canonical 可配每设备键） */
+export function readDeviceRecordingEnabled(
+  canonicalId: string | null,
+  dbPath?: string,
+): boolean {
+  return withDb((db) => {
+    const explicit = canonicalId === null
+      ? undefined
+      : db.prepare('SELECT value FROM settings WHERE key = ?').get(deviceEnabledKey(canonicalId)) as
+          | { value: string | null }
+          | undefined;
+    const g = db.prepare('SELECT value FROM settings WHERE key = ?').get(`${SETTINGS_PREFIX}enabled`) as
+      | { value: string | null }
+      | undefined;
+    return resolveDeviceRecordingEnabled(explicit, g);
+  }, dbPath);
+}
+
+/** 批量生效值读（getState 回显投影专用，单连接；“无批量写”不限制读）。ids 为空不连库。 */
+export function readDeviceRecordingEnabledMap(
+  canonicalIds: readonly string[],
+  dbPath?: string,
+): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  if (!canonicalIds.length) return out;
+  withDb((db) => {
+    const explicit = new Map<string, { value: string | null }>();
+    const rows = db
+      .prepare('SELECT key, value FROM settings WHERE key LIKE ?')
+      .all(`${SETTINGS_PREFIX}enabled.%`) as Array<{ key: string; value: string | null }>;
+    for (const r of rows) {
+      // JS 严格前缀复筛（收口 T-8 校准）：当前 pattern 不含 LIKE 通配符（`callAudio` 的 `_`
+      // 在此字面为下划线本身、pattern 亦无 `%`），并无实际多捞；保留复筛是对「日后键名
+      // 改动引入 `_`」的防御性双保险，按 canonicalId 原文入表。
+      if (!r.key.startsWith(`${SETTINGS_PREFIX}enabled.`)) continue;
+      const id = r.key.slice(`${SETTINGS_PREFIX}enabled.`.length);
+      if (id) explicit.set(id, { value: r.value });
+    }
+    const g = db.prepare('SELECT value FROM settings WHERE key = ?').get(`${SETTINGS_PREFIX}enabled`) as
+      | { value: string | null }
+      | undefined;
+    // 回落段走 R1 内核（与单读同一出处，收口 T-2）
+    for (const id of canonicalIds) out[id] = resolveDeviceRecordingEnabled(explicit.get(id), g);
+  }, dbPath);
+  return out;
 }
 
 /**

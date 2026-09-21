@@ -327,6 +327,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 投影模式（单实例镜像 + 录音并存）
   callAudioMirrorStart: (serial) => ipcRenderer.invoke('callAudio:mirrorStart', serial),
   callAudioMirrorStop: () => ipcRenderer.invoke('callAudio:mirrorStop'),
+  // ⑩-0A：每设备录音开关（canonicalId 入，active serial 由主进程边界解析；R4）
+  callAudioSetDeviceEnabled: (input) => ipcRenderer.invoke('callAudio:setDeviceEnabled', input),
   // 录制中 / 已封存 / 转写进度 / 失败 都走这一条事件；返回反订阅函数避免监听器堆积
   onCallRecordingEvent: (callback) => {
     const listener = (_event, data) => callback(data);

@@ -506,6 +506,14 @@ interface ElectronAPI {
   callAudioMirrorStart: (serial: string) => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState; alreadyRunning?: boolean; movedFrom?: string | null }>;
   /** 投影模式：收掉本工具自己开的镜像窗口 */
   callAudioMirrorStop: () => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState }>;
+  /**
+   * ⑩-0A（R4）：单设备录音开/关。canonicalId 入参（与首页设备行同维），主进程边界解析为
+   * active serial；无通道（未监测/离线）时只落 KV，接入时承接。persisted=false 表示
+   * legacy 裸 serial 且 registry 查无 canonical、未持久化。回显走 callAudioGetState().deviceEnabled。
+   * 校验失败（canonicalId/enabled 非法、设备不存在）=调用未达写层，不返回 persisted/polling
+   * （收口 D2：声明与实返对齐，同邻 callAudioMirrorStart 的可缺字段先例）；消费方 falsy 兜底。
+   */
+  callAudioSetDeviceEnabled: (input: { canonicalId: string; enabled: boolean }) => Promise<{ ok: boolean; error: string | null; persisted?: boolean; polling?: boolean }>;
   onCallRecordingEvent: (callback: (ev: CallRecordingEvent) => void) => () => void;
 
   // ===== T4 设备身份归一（物理设备折叠视图；⑤ parity 后旧 getDevices 已删，本块为设备读唯一出口）=====
@@ -634,6 +642,11 @@ interface CallAudioState {
   root: string;
   /** 投影模式（单实例镜像）状态；随 getState 一起返回，前端不另开轮询 */
   mirror: CallAudioMirrorState;
+  /**
+   * ⑩-0A：每设备录音开关回显，键 = canonicalId（与首页设备行同维，devices store 消费）。
+   * 值 = R1 生效读法（每设备键 `callAudio.enabled.<canonicalId>` ?? 旧全局键 ?? false）。
+   */
+  deviceEnabled: Record<string, boolean>;
 }
 
 /** 与 src/callAudio/mirrorService.ts 的 MirrorState 对齐 */

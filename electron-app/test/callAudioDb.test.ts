@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
 import { CREATE_CASES_TABLE } from '../src/db/schema.js';
+import { setTestDbPath } from '../src/db/connection';
 import {
   applySettingsDefaults,
   normalizeUplinkMode,
@@ -38,6 +39,12 @@ import {
   listUnlinkedForDevice,
   renameRecording,
   toSettingsView,
+  deviceEnabledKey,
+  readDeviceRecordingEnabled,
+  readDeviceRecordingEnabledMap,
+  readDeviceRecordingEnabledOverride,
+  writeCallAudioSettings,
+  writeDeviceRecordingEnabled,
 } from '../src/db/callRecordingService.js';
 
 let tmpDir: string;
@@ -52,11 +59,20 @@ const CREATE_CALLS_MIN = `
   )
 `;
 
+/** 最小 settings KV 表（⑩-0A 每设备开关读写的载体；形状与 database.js:97 一致） */
+const CREATE_SETTINGS_MIN = `
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+  )
+`;
+
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-db-'));
   dbFile = path.join(tmpDir, 'test.db');
   const db = new Database(dbFile);
   db.exec(CREATE_CALLS_MIN);
+  db.exec(CREATE_SETTINGS_MIN);
   db.exec(CREATE_CASES_TABLE);
   ensureCallRecordingSchema(db);
   db.close();
@@ -871,5 +887,112 @@ describe('R1 关联：真机行错位反例', () => {
       dbFile,
     );
     expect(hit).toBe(id1902);
+  });
+});
+
+/* ============================ ⑩-0A 每设备录音开关 KV（R1） ============================ */
+
+describe('⑩-0A 每设备开关 KV：R1 读法 = 每设备键 ?? 旧全局键 ?? false', () => {
+  /** 直接写全局键（模拟旧版本存量；'1'/'0' 与 SETTINGS_BOOL_KEYS 同形） */
+  function seedGlobal(v: string | null): void {
+    const db = new Database(dbFile);
+    if (v === null) db.prepare('DELETE FROM settings WHERE key = ?').run('callAudio.enabled');
+    else db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('callAudio.enabled', v);
+    db.close();
+  }
+  function rawValue(key: string): string | null {
+    const db = new Database(dbFile);
+    const r = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string | null } | undefined;
+    db.close();
+    return r ? r.value : null;
+  }
+
+  // writeCallAudioSettings 无 dbPath 形参（生产写口），走 connection 的测试注入钩子，
+  // 保证本 describe 也只落临时夹具库，绝不触碰 %APPDATA% 真实库（documentsQuery.test.ts 先例）。
+  beforeEach(() => setTestDbPath(dbFile));
+  afterEach(() => setTestDbPath(null));
+
+  it('只有每设备键：命中其值；别的设备不受牵连（皆无 → false）', () => {
+    writeDeviceRecordingEnabled('canon-A', true, dbFile);
+    expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(true);
+    expect(readDeviceRecordingEnabled('canon-B', dbFile)).toBe(false);
+    // 键形态钉死：每设备一条，不写旧全局键（旧 UI 删开关前不得被这里带偏）
+    expect(rawValue(deviceEnabledKey('canon-A'))).toBe('1');
+    expect(rawValue('callAudio.enabled')).toBeNull();
+  });
+
+  it('只有旧全局键：所有设备（含新设备外的存量）兜底读全局值；全局=0 也是显式 0', () => {
+    seedGlobal('1');
+    expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(true);
+    expect(readDeviceRecordingEnabled(null, dbFile)).toBe(true);
+    seedGlobal('0');
+    expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(false);
+  });
+
+  it('两者都有：每设备键优先（存量设备不静默停录 ⇒ 反过来全局开着也拦不住显式关掉的设备）', () => {
+    seedGlobal('1');
+    writeDeviceRecordingEnabled('canon-A', false, dbFile);
+    expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(false);
+    expect(readDeviceRecordingEnabled('canon-B', dbFile)).toBe(true); // 无每设备键 ⇒ 兜底全局
+    seedGlobal('0');
+    writeDeviceRecordingEnabled('canon-A', true, dbFile);
+    expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(true);
+  });
+
+  it('皆无 → false（与现行默认关一致）；override 读把「没键」与「键=0」区分开', () => {
+    expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(false);
+    expect(readDeviceRecordingEnabledOverride('canon-A', dbFile)).toBeNull();
+    writeDeviceRecordingEnabled('canon-A', false, dbFile);
+    expect(readDeviceRecordingEnabledOverride('canon-A', dbFile)).toBe(false); // 显式 0 ≠ 没键
+    writeDeviceRecordingEnabled('canon-A', true, dbFile);
+    expect(readDeviceRecordingEnabledOverride('canon-A', dbFile)).toBe(true);
+  });
+
+  it('override 读不吃全局键（服务侧播种必须区分「未显式设定」）', () => {
+    seedGlobal('1');
+    expect(readDeviceRecordingEnabledOverride('canon-A', dbFile)).toBeNull();
+  });
+
+  it('批量读（getState 回显投影）：逐 id 走 R1 读法；空集合不连库', () => {
+    seedGlobal('1');
+    writeDeviceRecordingEnabled('canon-A', false, dbFile);
+    const m = readDeviceRecordingEnabledMap(['canon-A', 'canon-B'], dbFile);
+    expect(m).toEqual({ 'canon-A': false, 'canon-B': true });
+    expect(readDeviceRecordingEnabledMap([], dbFile)).toEqual({});
+  });
+
+  it('单读 × 批量交叉一致（收口 T-2 漂移哨兵）：显式1/显式0/无键+全局开/无键+全局关/无键+无全局 逐 id 相等且期望值独立钉死', () => {
+    writeDeviceRecordingEnabled('canon-A', true, dbFile); // 显式 1
+    writeDeviceRecordingEnabled('canon-B', false, dbFile); // 显式 0
+    const ids = ['canon-A', 'canon-B', 'canon-C']; // C = 无键，吃全局兜底
+    for (const gv of ['1', '0', null] as const) {
+      seedGlobal(gv);
+      const map = readDeviceRecordingEnabledMap(ids, dbFile);
+      for (const id of ids) expect(map[id]).toBe(readDeviceRecordingEnabled(id, dbFile));
+      // 双路各自再对独立期望值断言：防「两处同错」让交叉断言失去哨兵意义
+      const g = gv === null ? false : gv === '1';
+      expect(map).toEqual({ 'canon-A': true, 'canon-B': false, 'canon-C': g });
+    }
+  });
+
+  it('键跨 untrack 保留：本层没有任何删键出口（写一次→读一次→再读还是它）', () => {
+    writeDeviceRecordingEnabled('canon-A', true, dbFile);
+    // 服务侧 untrackDevice 只清运行态；这里钉持久面：重复读不变、且不受 settings 通用写口牵连
+    expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(true);
+    writeCallAudioSettings({ rawKeepDays: 3 });
+    expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(true);
+    expect(rawValue(deviceEnabledKey('canon-A'))).toBe('1');
+  });
+
+  it('R2 边界钉：旧全局键的既有写路径不受影响（enabled 仍走 writeCallAudioSettings 白名单）', () => {
+    writeCallAudioSettings({ enabled: true });
+    expect(rawValue('callAudio.enabled')).toBe('1');
+    // 通用读丢弃 `enabled.<id>` 形态（这正是任务书点名「专用读、勿硬复用」的原因）
+    writeDeviceRecordingEnabled('canon-A', true, dbFile);
+    const db = new Database(dbFile);
+    db.prepare('DELETE FROM settings WHERE key = ?').run('callAudio.enabled');
+    db.close();
+    // readCallAudioSettings 的键过滤：专用读仍然命中
+    expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(true);
   });
 });

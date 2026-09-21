@@ -279,6 +279,12 @@ export interface CallAudioDbPort {
 
 export interface CallAudioDeps {
   loadSettings(): Partial<CallAudioSettings>;
+  /**
+   * ⑩-0A R1（服务侧端口）：按 serial 读**每设备显式键**（`callAudio.enabled.<canonicalId>`，
+   * canonicalId↔serial 边界解析在接线层端口实现内完成）。null/不返回 = 无显式键 ⇒ 回落旧全局键。
+   * 未提供该端口时等价于「所有设备都无显式键」（纯旧全局兜底读法，行为与 ⑩-0 之前一致）。
+   */
+  readDeviceEnabledOverride?(serial: string): boolean | null;
   /** 设备是否处于 dialing/未接通拨号态（去电预启动用；未提供则不启用） */
   readDialingState?(serial: string): Promise<boolean>;
   /** 同一份 telephony dump 里数出的各态数量（用于双卡第二路来电/呼叫等待） */
@@ -353,7 +359,16 @@ interface ActiveState {
 export class CallAudioService {
   private readonly deps: CallAudioDeps;
   private readonly pollMs: number;
-  private enabled = false;
+  /**
+   * ⑩-0A（R1/R5）：旧全局键 `callAudio.enabled` 的内存镜像。每设备开关引入后它**只作兜底**：
+   * 仅对「无每设备显式键」的设备生效（显式键优先，见 effectiveEnabled）。
+   */
+  private globalEnabled = false;
+  /**
+   * 每设备显式设定（**运行态按 serial 记账**；持久化按 canonicalId，在 KV 层与包装层完成）。
+   * 键不在表中 = 未显式设定 ⇒ 回落 globalEnabled。
+   */
+  private deviceEnabled = new Map<string, boolean>();
   private devices: string[] = [];
   private lastState = new Map<string, CallState>();
   private active = new Map<string, ActiveState>();
@@ -385,20 +400,49 @@ export class CallAudioService {
     this.pollMs = deps.pollMs ?? 250;
   }
 
+  /* ---------- 每设备开关（⑩-0A R1/R5）---------- */
+
+  /** R1 读法的服务侧等价：每设备显式键 ?? 旧全局键（与 KV 层 readDeviceRecordingEnabled 同口径） */
+  private effectiveEnabled(serial: string): boolean {
+    const explicit = this.deviceEnabled.get(serial);
+    return explicit === undefined ? this.globalEnabled : explicit;
+  }
+
+  /** R5 聚合规则：任一 tracked 设备开 → 轮询必须活着；全关 → 停轮询（保 adb 不空转） */
+  private anyDeviceEnabled(): boolean {
+    return this.devices.some((s) => this.effectiveEnabled(s));
+  }
+
+  /** trackDevice/boot 共用：从 R1 读端口播种显式键（端口缺失或读失败 = 视作无键，回落旧全局） */
+  private seedDeviceEnabled(serial: string): void {
+    if (this.deviceEnabled.has(serial)) return;
+    const read = this.deps.readDeviceEnabledOverride;
+    if (!read) return;
+    try {
+      const ov = read(serial);
+      if (ov !== null && ov !== undefined) this.deviceEnabled.set(serial, ov);
+    } catch (e) {
+      this.deps.log(`读每设备录音开关失败（${serial}），本设备回落旧全局键：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   /* ---------- 生命周期 ---------- */
 
-  /** 主进程启动时调用：恢复残留 → 起轮询（是否真录由 enabled 决定） */
+  /** 主进程启动时调用：恢复残留 → 起轮询（是否真录由每设备开关聚合决定，见 anyDeviceEnabled） */
   async boot(): Promise<StartResult> {
     if (this.booted || this.starting) {
       // 已恢复过：只补一次可用性检查，绝不重复跑恢复流程
       this.unavailable = this.exeCheck();
-      return { enabled: this.enabled, unavailable: this.unavailable, requeuedAsr: 0, repairedOnBoot: 0, purgedRawFiles: 0 };
+      return { enabled: this.anyDeviceEnabled(), unavailable: this.unavailable, requeuedAsr: 0, repairedOnBoot: 0, purgedRawFiles: 0 };
     }
     this.starting = true;
     this.booted = true;
     try {
       const cfg = this.settings();
-      this.enabled = cfg.enabled;
+      this.globalEnabled = cfg.enabled;
+      // ⑩-0A（R1）：boot 延迟 4s，期间用户可能已开监控（trackDevice 先于 boot）——
+      // 对这些已跟踪设备按 R1 读法（每设备键 ?? 全局键）逐设备恢复显式键。
+      for (const serial of this.devices) this.seedDeviceEnabled(serial);
       const asrRes = this.deps.asr.start();
       const aborted = this.deps.db.markAbortedOnBoot();
       if (aborted.markedAborted) {
@@ -409,10 +453,10 @@ export class CallAudioService {
         if (this.repairRow(row.id, row.raw_path, row.device_serial, row.call_start_ms)) repairedOnBoot++;
       }
       const purged = this.deps.db.purgeExpiredRaw();
-      if (this.enabled) this.startPolling();
+      if (this.anyDeviceEnabled()) this.startPolling();
       this.unavailable = this.exeCheck();
       return {
-        enabled: this.enabled,
+        enabled: this.anyDeviceEnabled(),
         unavailable: this.unavailable,
         requeuedAsr: asrRes.requeued,
         repairedOnBoot,
@@ -437,29 +481,63 @@ export class CallAudioService {
     this.deps.asr.stop();
   }
 
+  /**
+   * ⑩-0A：**旧全局总开关**的遗留通路（`callAudio:updateSettings` 的 enabled 字段仍会打到这里；
+   * 设置页 UI 开关在 ⑩-0B 移除）。每设备键引入后它只作兜底默认：开=恢复所有「无显式键」设备，
+   * 关=只封存「无显式键」设备——**显式开着的每设备键优先，不受总开关牵连**（R1 读法，
+   * 与 KV 层 readDeviceRecordingEnabled 同口径）。返回的 enabled 仍为全局值（视图兼容）。
+   */
   async setEnabled(on: boolean): Promise<{ enabled: boolean; unavailable: string | null }> {
-    this.enabled = on;
+    this.globalEnabled = on;
     if (on) {
       this.unavailable = this.exeCheck();
-      if (!this.unavailable) this.startPolling();
+      if (!this.unavailable && this.anyDeviceEnabled()) this.startPolling();
     } else {
-      for (const serial of [...this.active.keys()]) await this.finalize(serial, 'disabled');
-      this.stopPolling();
+      for (const serial of [...this.active.keys()]) {
+        if (!this.deviceEnabled.has(serial)) await this.finalize(serial, 'disabled');
+      }
+      if (!this.anyDeviceEnabled()) this.stopPolling();
     }
-    return { enabled: this.enabled, unavailable: this.unavailable };
+    return { enabled: this.globalEnabled, unavailable: this.unavailable };
   }
 
-  /** 设备开始/停止监控时由 main.js 通知（多手机：逐台登记） */
+  /**
+   * ⑩-0A（R5）：单设备录音开/关的**运行态**面。
+   *  off = 只封存该设备在录路（复用 finalize 'disabled'，他设备不动）+ 重估聚合轮询；
+   *  on  = 该设备已 tracked 则确保轮询继续（未 tracked 只记设定，trackDevice 时承接）。
+   * 持久化（`callAudio.enabled.<canonicalId>` 单键写）在 bootstrap 包装层做——
+   * 运行态按 serial、持久按 canonicalId 是两个维度，边界归一见 main.js（R4 同一先例）。
+   */
+  async setDeviceEnabled(
+    serial: string,
+    enabled: boolean,
+  ): Promise<{ enabled: boolean; polling: boolean }> {
+    this.deviceEnabled.set(serial, enabled);
+    if (!enabled) {
+      if (this.active.has(serial)) await this.finalize(serial, 'disabled');
+      if (!this.anyDeviceEnabled()) this.stopPolling();
+    } else if (this.devices.includes(serial)) {
+      this.unavailable = this.exeCheck();
+      if (!this.unavailable && !this.disposed) this.startPolling();
+    }
+    return { enabled: this.effectiveEnabled(serial), polling: this.cancelPoll !== null };
+  }
+
+  /** 设备开始/停止监控时由 main.js 通知（多手机：逐台登记；初值按 R1 读法播种） */
   trackDevice(serial: string): void {
     if (!this.devices.includes(serial)) this.devices.push(serial);
-    if (this.enabled) this.startPolling();
+    this.seedDeviceEnabled(serial);
+    if (this.anyDeviceEnabled()) this.startPolling();
   }
 
   async untrackDevice(serial: string): Promise<void> {
     this.devices = this.devices.filter((s) => s !== serial);
     this.lastState.delete(serial);
+    // ⑩-0A（R5）：只清**运行态**；持久化按 canonicalId 的每设备键不清——
+    // 重连（可能换了 adb serial）时 trackDevice → seedDeviceEnabled 按 R1 恢复，不回落默认。
+    this.deviceEnabled.delete(serial);
     if (this.active.has(serial)) await this.finalize(serial, 'device-gone');
-    if (!this.devices.length) this.stopPolling();
+    if (!this.anyDeviceEnabled()) this.stopPolling();
   }
 
   /** deviceMonitor 事件的第二路输入：与自轮询互为兜底（幂等，重复事件不会重复起录） */
@@ -490,7 +568,9 @@ export class CallAudioService {
   } {
     const cfg = this.settings();
     return {
-      enabled: this.enabled,
+      // ⑩-0A（R6）：derived 语义「任一 tracked 设备开」（回显用；逐设备粒度由 bootstrap
+      // 投影的 deviceEnabled[canonicalId] 承担，本字段不再等于旧全局键）。
+      enabled: this.anyDeviceEnabled(),
       unavailable: this.unavailable,
       devices: [...this.devices],
       active: [...this.active.values()].map((a) => ({
@@ -530,7 +610,8 @@ export class CallAudioService {
 
   private async tick(): Promise<void> {
     this.cancelPoll = null;
-    if (!this.enabled || !this.devices.length) return;
+    // R5 聚合：全关（或无设备）不进轮询体——adb 不空转
+    if (!this.devices.length || !this.anyDeviceEnabled()) return;
     if (this.polling) {
       this.startPolling();
       return;
@@ -538,6 +619,8 @@ export class CallAudioService {
     this.polling = true;
     try {
       for (const serial of this.devices) {
+        // 关断设备连一次 dumpsys 都不发（别的设备开着时轮询仍在跑）
+        if (!this.effectiveEnabled(serial)) continue;
         const st = await this.deps.readCallState(serial);
         await this.checkMultiCall(serial);
         // 去电没有 RINGING，只能靠 dialing 态提前预启动（否则前 3.4s 冷启动必被吃掉）。
@@ -581,7 +664,8 @@ export class CallAudioService {
   private async apply(serial: string, prev: CallState, next: CallState): Promise<void> {
     const a = this.active.get(serial);
     const t = planTransitions(prev, next, {
-      enabled: this.enabled,
+      // ⑩-0A：门禁从单全局值改为**该设备**的生效值（planTransitions 签名不变，逐设备传入）
+      enabled: this.effectiveEnabled(serial),
       hasActive: !!a,
       preArmed: !!a?.preArmed,
     });
