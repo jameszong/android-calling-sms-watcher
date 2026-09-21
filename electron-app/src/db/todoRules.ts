@@ -150,7 +150,7 @@ export interface TodoRulesInput {
   courts: Array<{ id: number; standard_code: string | null }>;
   /** contact.is_service=1 的归一号码（公用号不产认领待办） */
   serviceNumbers: string[];
-  /** party_contacts 当前有效绑定的归一号码（valid_to IS NULL） */
+  /** party_contacts 当前有效绑定的归一号码（valid_to IS NULL）；调用方另并入 court_numbers（⑩c-1） */
   boundNumbers: string[];
 }
 

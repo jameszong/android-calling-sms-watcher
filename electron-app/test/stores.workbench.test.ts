@@ -21,6 +21,7 @@ import { useHearingsStore } from '../src/stores/hearings';
 import {
   ARRIVAL_WINDOW_MS,
   arrivalNav,
+  claimNumberFromTodoKey,
   docArrivals,
   mergeArrivals,
   mmsArrivals,
@@ -304,8 +305,21 @@ describe('workbenchDisplay：todoNavTarget / arrivalNav 跳转目的地', () => 
     expect(todoNavTarget(todo({ kind: 'summons_unscheduled' }))).toEqual({ tab: 'court-docs' });
     expect(todoNavTarget(todo({ kind: 'rec_pending' }))).toEqual({ tab: 'call-recordings', preset: 'pending' });
     expect(todoNavTarget(todo({ kind: 'rec_asr_failed' }))).toEqual({ tab: 'call-recordings' });
+    // ⑩c-1B：todoKey 可提取号码（生产形态 new_number:<归一>）→ 认领深链预填；
+    // 提取不到（此处 todoKey='k'，畸形防御）→ 旧行为兜底（有案开案 / 无案切短信 tab）
     expect(todoNavTarget(todo({ kind: 'new_number_claim', caseId: 9 }))).toEqual({ tab: 'cases', openCaseId: 9 });
     expect(todoNavTarget(todo({ kind: 'new_number_claim' }))).toEqual({ tab: 'sms' });
+    expect(
+      todoNavTarget(
+        todo({ kind: 'new_number_claim', todoKey: 'new_number:02112368', detail: '通话 3 / 短信 2 / 彩信 0' }),
+      ),
+    ).toEqual({ tab: 'sms', claim: { number: '02112368', hint: '通话 3 / 短信 2 / 彩信 0' } });
+    expect(
+      todoNavTarget(todo({ kind: 'new_number_claim', todoKey: 'new_number:02112368' })),
+    ).toEqual({ tab: 'sms', claim: { number: '02112368', hint: '' } });
+    expect(claimNumberFromTodoKey('new_number:13800000000')).toBe('13800000000');
+    expect(claimNumberFromTodoKey('doc:7')).toBe('');
+    expect(claimNumberFromTodoKey('new_number:')).toBe('');
     expect(todoNavTarget(todo({ kind: 'checklist_missing', caseId: 4 }))).toEqual({ tab: 'cases', openCaseId: 4 });
     expect(todoNavTarget(todo({ kind: 'manual' }))).toBeNull();
     expect(todoNavTarget(todo({ kind: 'manual', caseId: 4 }))).toEqual({ tab: 'cases', openCaseId: 4 });

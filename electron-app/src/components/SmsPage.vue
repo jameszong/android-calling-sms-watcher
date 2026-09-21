@@ -9,9 +9,10 @@
  * 组件零直调 IPC：组/会话/搜索/pin/角标/身份卡走 stores/sms；本案文书 dialog 的
  * 「打开」复用 documents store 的 shell 转发 openLocalPath（同一口径不另立第二出处；
  * openFilePath 无新契约等价物，④a 边界内由任务书 §5.1 点名沿用）。
- * T15a：attach/detach 在本页；App「短信到达」事件流 UI 经 eventHooks 承接。本页无 watch。
+ * T15a：attach/detach 在本页；App「短信到达」事件流 UI 经 eventHooks 承接。
+ * 本页唯一 watch=⑩c-1 认领深链（源为原始串 props.claim?.number，非新对象）。
  */
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useSmsStore, type SmsEventOptions, type SmsGroupRow } from '../stores/sms';
 import { useDocumentsStore } from '../stores/documents';
@@ -19,10 +20,19 @@ import { useDevicesStore } from '../stores/devices';
 import { formatChatTime, formatLocaleDateTime, formatFileSizeKb } from '../rendererUtil/format';
 import { describeNumberIdentity } from '../rendererUtil/identityDisplay';
 import { identityBadgeTag, smsDirectionTag } from './commDisplay';
+import type { NumberClaimTarget } from './workbenchDisplay';
 import NumberBindDialog from './NumberBindDialog.vue';
 
-const props = defineProps<{ eventHooks?: SmsEventOptions }>();
-const emit = defineEmits<{ (e: 'navigate', nav: { tab: 'court-docs' }): void }>();
+/**
+ * claim=⑩c-1 认领深链（工作台 new_number_claim「去处理」→ App 切页并下传递号号码）：
+ * 消费即上抛 claim-handled 让 App 复位（同一号码二次认领还能再触发）。
+ * watch 源=props.claim?.number **原始字符串**（引用比较红线，CLAUDE.md 第 4 节）。
+ */
+const props = defineProps<{ eventHooks?: SmsEventOptions; claim?: NumberClaimTarget | null }>();
+const emit = defineEmits<{
+  (e: 'navigate', nav: { tab: 'court-docs' }): void;
+  (e: 'claim-handled'): void;
+}>();
 
 const store = useSmsStore();
 const documentsStore = useDocumentsStore();
@@ -41,6 +51,25 @@ function onClear(): void {
 
 // ---------- 归案弹窗（原始值 ref：null=关闭） ----------
 const bindNumber = ref<string | null>(null);
+/** ⑩c-1 认领深链头部提示（待办 detail 原样）；仅 claim 打开时有值，常规入口 openBind 清零 */
+const claimHint = ref('');
+
+function openBind(number: string): void {
+  if (!number) return; // 空号不弹窗（旧 `bindNumber = store.currentNumber` 置 null 即不开的语义保留）
+  claimHint.value = '';
+  bindNumber.value = number;
+}
+
+// 认领深链消费：先落提示与预填号（弹窗自身 open watcher 负责复位+取数），再上抛复位
+watch(
+  () => props.claim?.number,
+  (n) => {
+    if (!n) return;
+    claimHint.value = props.claim?.hint ?? '';
+    bindNumber.value = n;
+    emit('claim-handled');
+  },
+);
 
 function identityFor(number: string) {
   return describeNumberIdentity({ number, identities: store.identities });
@@ -207,7 +236,7 @@ onBeforeUnmount(() => {
               >
                 📌
               </el-button>
-              <el-button size="small" link title="归案（绑定当事人）" @click.stop="bindNumber = g.number">⚖</el-button>
+              <el-button size="small" link title="归案（绑定当事人）" @click.stop="openBind(g.number)">⚖</el-button>
             </div>
           </div>
           <div v-if="store.groupsTotal > store.groupPageSize" style="padding:10px;display:flex;justify-content:center;">
@@ -237,7 +266,7 @@ onBeforeUnmount(() => {
               </el-tag>
             </div>
             <div style="display:flex;gap:8px;">
-              <el-button size="small" @click="bindNumber = store.currentNumber">归案</el-button>
+              <el-button size="small" @click="openBind(store.currentNumber ?? '')">归案</el-button>
               <el-button size="small" @click="store.loadMessages(store.currentNumber!)">刷新</el-button>
             </div>
           </div>
@@ -293,7 +322,8 @@ onBeforeUnmount(() => {
     <NumberBindDialog
       :model-value="bindNumber != null"
       :raw-number="bindNumber ?? ''"
-      @update:model-value="(v: boolean) => { if (!v) bindNumber = null }"
+      :claim-hint="claimHint"
+      @update:model-value="(v: boolean) => { if (!v) { bindNumber = null; claimHint = '' } }"
     />
   </div>
 </template>

@@ -12,7 +12,8 @@
  * （且 ④b 绑定不传 label），此处无可显示——偏差已报 James/Tom。
  */
 
-export type NumberIdentityBadge = 'party' | 'unbound' | 'service';
+/** 徽标优先级（James 终裁，⑩c-1B：显式绑定压过启发式）：party > court > service > unbound */
+export type NumberIdentityBadge = 'party' | 'court' | 'unbound' | 'service';
 
 export interface NumberIdentityDisplay {
   badge: NumberIdentityBadge;
@@ -66,24 +67,40 @@ export function describeNumberIdentity(input: {
 }): NumberIdentityDisplay {
   const row = findIdentityRow(input.number, input.identities);
 
-  if (!row || row.bindings.length === 0) {
-    // 后端契约 rows = 「有绑定 ∪ 服务号」；无绑定行只应是服务号。
-    // 防御：万一出现「无绑定且非服务号」的畸形行（不该发生），按未绑定处理而非误标服务号。
-    if (row?.isService) {
-      return { badge: 'service', text: '服务号', tooltip: '运营商/银行等公共服务号码，不参与归案绑定' };
-    }
-    return { badge: 'unbound', text: '未绑定', tooltip: '该号码尚未绑定当事人，可通过「归案」绑定' };
+  if (row && row.bindings.length > 0) {
+    const first = row.bindings[0];
+    const side = sideLabel(first.side);
+    const who = side ? `${first.partyName}（${side}）` : first.partyName;
+    const short = row.bindings.length > 1
+      ? `${row.bindings.length} 个当事人`
+      : `${who} · ${caseNumbersShort(first.caseNumbers)}`;
+    return {
+      badge: 'party',
+      text: short.trim(),
+      tooltip: row.bindings.map(bindingLine).join('\n'),
+    };
   }
 
-  const first = row.bindings[0];
-  const side = sideLabel(first.side);
-  const who = side ? `${first.partyName}（${side}）` : first.partyName;
-  const short = row.bindings.length > 1
-    ? `${row.bindings.length} 个当事人`
-    : `${who} · ${caseNumbersShort(first.caseNumbers)}`;
-  return {
-    badge: 'party',
-    text: short.trim(),
-    tooltip: row.bindings.map(bindingLine).join('\n'),
-  };
+  // 第四态「法院号（法院名）」（⑩c-1 态 2）：纯法院绑定行 bindings=[] 但 courtBindings 非空。
+  // 行序按后端 courtId 升序，首个为展示主体，全量进 tooltip（caseCount=该法院当前归属案件数）。
+  const courtBindings = row?.courtBindings ?? []; // 防御：旧形状行缺键按无法院绑定处理
+  if (courtBindings.length > 0) {
+    const first = courtBindings[0];
+    const text = courtBindings.length > 1
+      ? `法院号（${first.courtName}）等${courtBindings.length}法院`
+      : `法院号（${first.courtName}）`;
+    return {
+      badge: 'court',
+      text,
+      tooltip: courtBindings.map((cb) => `${cb.courtName}：当前 ${cb.caseCount} 案`).join('\n'),
+    };
+  }
+
+  if (row?.isService) {
+    return { badge: 'service', text: '服务号', tooltip: '运营商/银行等公共服务号码，不参与归案绑定' };
+  }
+  // 后端契约 rows = 「有当事人绑定 ∪ 服务号 ∪ 有法院绑定（⑩c-1 行集扩展）」；
+  // 不在 rows = 未绑定。防御：万一出现「零绑定、零法院绑定且非服务号」的畸形行（不该发生），
+  // 按未绑定处理而非误标服务号。
+  return { badge: 'unbound', text: '未绑定', tooltip: '该号码尚未绑定当事人，可通过「归案」绑定' };
 }

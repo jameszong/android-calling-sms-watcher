@@ -13,6 +13,8 @@
  * caseListV2（搜索）/ caseEnsureByNumber（建档，③b D-5 口径由 dialog 呈现）/
  * caseWorkspace（当事人列表）/ partyContactAdd（不传 label，M 裁决）/ partyContactRevoke
  * （**partyId 用绑定行 boundPartyId，D-2**；回值转发 changed——④a 记账 1 的解法）。
+ * ⑩c-1 归法院写路径（同区触点）：caseCourtNumberBind/Unbind（{ok,changed} 信封，
+ * 成功即重取该号身份卡——courtBindings 回显与徽标第四态同源刷新）。
  *
  * 事件（T15a）：sms-arrived（载荷无 number ⇒ 组列表+当前会话整表重取，F 裁决定语）/
  * court-docs-arrived（角标+组刷新）/ sync-completed（组+会话）。App 的「短信到达」
@@ -268,6 +270,50 @@ export const useSmsStore = defineStore('sms', () => {
     identities.value = out;
   }
 
+  // ==================== ⑩c-1 号码级法院绑定（NumberBindDialog「归法院」区唯一触点，无状态） ====================
+
+  /**
+   * 绑定到法院（case:courtNumberBind，入参 number=对话框所持原始串，归一唯一出处在后端）。
+   * 成功信封 {ok,changed}；changed=false=该号已绑该法院（幂等，UI 提示「已绑定」）；
+   * 失败信封 {ok:false,error} **无 changed 键**（校验四分支未达写层）——按 ok 窄化。
+   * 写成功必重取该号身份卡（courtBindings 回显与徽标第四态同步刷新，同 bindNumberToParty 纪律）。
+   */
+  async function bindNumberToCourt(input: {
+    courtId: number;
+    rawNumber: string;
+  }): Promise<{ ok: true; changed: boolean } | { ok: false; error: string }> {
+    const api = el();
+    if (!api) return { ok: false, error: '渲染层未注入 electronAPI' };
+    try {
+      const res = await api.caseCourtNumberBind({ courtId: input.courtId, number: input.rawNumber });
+      if (!res.ok) return { ok: false, error: res.error };
+      await refreshIdentity([input.rawNumber]);
+      return { ok: true, changed: res.changed === true };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
+   * 解除法院绑定（case:courtNumberUnbind，按归一键解——'+86…' 与裸号解同一行）。
+   * changed=false=已无该绑定（幂等）；成功同样重取身份卡刷新回显。
+   */
+  async function unbindNumberFromCourt(input: {
+    courtId: number;
+    rawNumber: string;
+  }): Promise<{ ok: true; changed: boolean } | { ok: false; error: string }> {
+    const api = el();
+    if (!api) return { ok: false, error: '渲染层未注入 electronAPI' };
+    try {
+      const res = await api.caseCourtNumberUnbind({ courtId: input.courtId, number: input.rawNumber });
+      if (!res.ok) return { ok: false, error: res.error };
+      await refreshIdentity([input.rawNumber]);
+      return { ok: true, changed: res.changed === true };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
   // ==================== 本案文书 dialog ====================
 
   async function loadCourtDocsForSms(
@@ -465,6 +511,8 @@ export const useSmsStore = defineStore('sms', () => {
     partiesOfCase,
     bindNumberToParty,
     revokeBinding,
+    bindNumberToCourt,
+    unbindNumberFromCourt,
     // 刷新与事件
     refresh,
     attach,

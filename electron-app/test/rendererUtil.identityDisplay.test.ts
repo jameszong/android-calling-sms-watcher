@@ -20,8 +20,16 @@ const row = (over: Partial<NumberIdentityRow> = {}): NumberIdentityRow => ({
   rawNumbers: ['13800000000'],
   isService: false,
   bindings: [],
-  // ⑩c-1 纯增量字段：本文案测试不涉法院态（徽标第四态接线归 ⑩c-1B/Mary 卡）
   courtBindings: [],
+  ...over,
+});
+
+const courtBinding = (
+  over: Partial<NumberIdentityCourtBinding> = {},
+): NumberIdentityCourtBinding => ({
+  courtId: 1,
+  courtName: '上海市浦东新区人民法院',
+  caseCount: 2,
   ...over,
 });
 
@@ -45,6 +53,56 @@ describe('rendererUtil/identityDisplay · describeNumberIdentity', () => {
     });
     expect(d.badge).toBe('service');
     expect(d.text).toBe('服务号');
+  });
+
+  /* ---------- ⑩c-1B 徽标第四态「法院号（法院名）」（设计 §5.3 态 2） ---------- */
+
+  it('纯法院绑定行（bindings 空 + courtBindings 非空）→ court 徽标，不再降级「未绑定」', () => {
+    const d = describeNumberIdentity({
+      number: '02112368',
+      identities: [row({ number: '02112368', rawNumbers: ['021-12368'], courtBindings: [courtBinding()] })],
+    });
+    expect(d.badge).toBe('court');
+    expect(d.text).toBe('法院号（上海市浦东新区人民法院）');
+    expect(d.tooltip).toContain('当前 2 案');
+  });
+
+  it('优先级：当事人绑定 > 法院绑定（同行两态并存在 bindings 非空时出 party）', () => {
+    const d = describeNumberIdentity({
+      number: '13800000000',
+      identities: [row({ bindings: [binding()], courtBindings: [courtBinding()] })],
+    });
+    expect(d.badge).toBe('party');
+  });
+
+  it('优先级：法院绑定 > 服务号（显式绑定压过启发式，12368 类服务号被用户标法院后出 court）', () => {
+    const d = describeNumberIdentity({
+      number: '12368',
+      identities: [row({ number: '12368', rawNumbers: ['12368'], isService: true, courtBindings: [courtBinding()] })],
+    });
+    expect(d.badge).toBe('court');
+  });
+
+  it('多法院绑定 → text 首个 + 「等N法院」，tooltip 逐行（courtId 升序由后端保证）', () => {
+    const d = describeNumberIdentity({
+      number: '13800000000',
+      identities: [row({
+        courtBindings: [
+          courtBinding(),
+          courtBinding({ courtId: 2, courtName: '北京市第一中级人民法院', caseCount: 5 }),
+        ],
+      })],
+    });
+    expect(d.text).toBe('法院号（上海市浦东新区人民法院）等2法院');
+    expect(d.tooltip.split('\n')).toHaveLength(2);
+    expect(d.tooltip).toContain('北京市第一中级人民法院：当前 5 案');
+  });
+
+  it('防御：旧形状行缺 courtBindings 键 ⇒ 按无法院绑定处理（service/unbound 旧口径不回归）', () => {
+    const legacy = { number: '95588', rawNumbers: ['95588'], isService: true, bindings: [] } as unknown as NumberIdentityRow;
+    expect(describeNumberIdentity({ number: '95588', identities: [legacy] }).badge).toBe('service');
+    const legacy2 = { number: '13800000000', rawNumbers: ['13800000000'], bindings: [] } as unknown as NumberIdentityRow;
+    expect(describeNumberIdentity({ number: '13800000000', identities: [legacy2] }).badge).toBe('unbound');
   });
 
   it('单绑定单案 → 姓名（side）· 案号', () => {
@@ -129,9 +187,10 @@ describe('rendererUtil/identityDisplay · findIdentityRow（T-5：谓词唯一�
     for (const n of ['+8613800000000', '95588', '13900000000']) {
       const d = describeNumberIdentity({ number: n, identities });
       const r = findIdentityRow(n, identities);
-      // unbound ⇔ 行缺席，或在场但零绑定且非服务号（与 describe 防御分支同口径）
+      // unbound ⇔ 行缺席，或在场但零当事人绑定、零法院绑定且非服务号（与 describe 防御分支同口径，
+      // ⑩c-1B 起判据补 courtBindings 一段；本组号码均无法院绑定，结论不变）
       expect(d.badge === 'unbound').toBe(
-        r === undefined || (r.bindings.length === 0 && !r.isService),
+        r === undefined || (r.bindings.length === 0 && (r.courtBindings?.length ?? 0) === 0 && !r.isService),
       );
     }
   });

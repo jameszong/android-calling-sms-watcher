@@ -46,7 +46,12 @@
         <CallsPage :event-hooks="{ onCallStateChanged: onCallStateChangedUi }" />
       </div>
       <div v-show="activeTab === 'sms'">
-        <SmsPage :event-hooks="{ onSmsArrived: onSmsArrivedUi }" @navigate="onWbNavigate" />
+        <SmsPage
+          :event-hooks="{ onSmsArrived: onSmsArrivedUi }"
+          :claim="smsClaim"
+          @claim-handled="smsClaim = null"
+          @navigate="onWbNavigate"
+        />
       </div>
       <div v-show="activeTab === 'mms'">
         <MmsPage :event-hooks="{ onMmsArrived: onMmsArrivedUi }" />
@@ -101,7 +106,7 @@ import SettingsPage from './components/SettingsPage.vue'
 import SmsPage from './components/SmsPage.vue'
 import SyncProgressDialog from './components/SyncProgressDialog.vue'
 import WorkbenchPage from './components/WorkbenchPage.vue'
-import type { WorkbenchNav } from './components/workbenchDisplay'
+import type { NumberClaimTarget, WorkbenchNav } from './components/workbenchDisplay'
 import { useCallRecordingsStore } from './stores/callRecordings'
 import { useCallsStore, type CallsEventOptions } from './stores/calls'
 import { useCasesStore } from './stores/cases'
@@ -151,9 +156,19 @@ const onMenuSelect = (index: string) => {
   activeTab.value = index
 }
 
+// ⑩c-1 认领深链载荷（null=无进行中的认领）：SmsPage 消费后经 claim-handled 复位，
+// 保证同一号码二次「去处理」仍能触发（watch 源是原始串，值不变不复发）。壳只持导航态，
+// 弹窗实例与取数全在 SmsPage/NumberBindDialog（④b 消费者守卫：NumberBindDialog 恰三屏）。
+const smsClaim = ref<NumberClaimTarget | null>(null)
+
 // 工作台点击导航（目的地口径唯一出处=workbenchDisplay.todoNavTarget，App 只切 tab/复用装载器）
 const onWbNavigate = (nav: WorkbenchNav) => {
   activeTab.value = nav.tab === 'cases' ? 'cases' : nav.tab
+  if (nav.tab === 'sms') {
+    // 先复位再投递（⑩a 统计条 handler 模式）：非认领类切页清掉陈旧 claim
+    smsClaim.value = null
+    if (nav.claim) smsClaim.value = { number: nav.claim.number, hint: nav.claim.hint }
+  }
   if (nav.tab === 'cases') {
     if (nav.openCaseId != null) {
       void casesStore.openWorkspace(nav.openCaseId)

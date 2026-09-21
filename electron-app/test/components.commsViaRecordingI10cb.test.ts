@@ -64,8 +64,9 @@ describe('CaseWorkspace · 通话行消费 commCallBadges（静态钉）', () =>
     expect(src).toContain("commCallBadges,");
   });
 
-  it('通话段空态文案不再宣称「绑号无通话」（收口 C-1：⑩c 传导后通话可经录音关联出现）', () => {
-    expect(callsBlock).toContain('暂无通话记录（绑号或经录音归案）');
+  it('通话段空态文案不再宣称「绑号无通话」（收口 C-1：⑩c 传导后通话可经录音关联出现；'
+    + '⑩c-1B 收口 C-2 扩「经法院」——法院绑号通话同样进此段，D-2.3 精确串同步）', () => {
+    expect(callsBlock).toContain('暂无通话记录（绑号/经录音/经法院归案）');
     expect(callsBlock).not.toContain('当事人绑号无通话记录');
   });
 

@@ -175,6 +175,8 @@ describe('sms store · 组列表与身份卡', () => {
     expect(await s.bindNumberToParty({ partyId: 1, rawNumber: 'x' })).toEqual({ ok: false, error: '渲染层未注入 electronAPI' });
     expect(await s.revokeBinding({ boundPartyId: 1, contactId: 2, rawNumber: 'x' })).toEqual({ ok: false, error: '渲染层未注入 electronAPI' });
     expect(await s.partiesOfCase(1)).toEqual({ ok: false, error: '渲染层未注入 electronAPI' });
+    expect(await s.bindNumberToCourt({ courtId: 1, rawNumber: 'x' })).toEqual({ ok: false, error: '渲染层未注入 electronAPI' });
+    expect(await s.unbindNumberFromCourt({ courtId: 1, rawNumber: 'x' })).toEqual({ ok: false, error: '渲染层未注入 electronAPI' });
   });
 });
 
@@ -398,6 +400,88 @@ describe('sms store · 归案写路径', () => {
     expect(ensured).toEqual({ id: 42, case_number: '（2026）京01民初1号' });
     await s.searchCaseOptions('  民初1号  ');
     expect(h.caseListV2).toHaveBeenCalledWith({ keyword: '民初1号', limit: 50 });
+  });
+});
+
+describe('sms store · ⑩c-1 归法院写路径（caseCourtNumberBind/Unbind）', () => {
+  /** 写成功后身份卡回显带 courtBindings 的行（courtBindings→徽标第四态的取数闭环） */
+  function courtIdentityServer() {
+    return vi.fn(async () => ({
+      rows: [
+        {
+          number: '13800000000',
+          rawNumbers: ['+8613800000000', '13800000000'],
+          isService: false,
+          bindings: [],
+          courtBindings: [{ courtId: 3, courtName: '上海市浦东新区人民法院', caseCount: 2 }],
+        },
+      ],
+    }));
+  }
+
+  it('bindNumberToCourt：入参 {courtId, number=原始串（渲染层零归一）}；changed:true ⇒ 重取身份卡且 courtBindings 落卡', async () => {
+    const h = baseHandlers({
+      caseCourtNumberBind: vi.fn(async () => ({ ok: true, changed: true })),
+      caseNumberIdentity: courtIdentityServer(),
+    });
+    mockElectronAPI(h);
+    const s = useSmsStore();
+    const res = await s.bindNumberToCourt({ courtId: 3, rawNumber: '+8613800000000' });
+    expect(h.caseCourtNumberBind).toHaveBeenCalledWith({ courtId: 3, number: '+8613800000000' });
+    expect(res).toEqual({ ok: true, changed: true });
+    expect(h.caseNumberIdentity).toHaveBeenCalledWith({ numbers: ['+8613800000000'] });
+    expect(s.identities[0].courtBindings).toHaveLength(1);
+    expect(s.identities[0].courtBindings[0].courtName).toBe('上海市浦东新区人民法院');
+  });
+
+  it('bind 幂等（重复绑定）→ {ok:true, changed:false}，仍重取身份卡（回显口径统一）', async () => {
+    const h = baseHandlers({
+      caseCourtNumberBind: vi.fn(async () => ({ ok: true, changed: false })),
+    });
+    mockElectronAPI(h);
+    const s = useSmsStore();
+    const res = await s.bindNumberToCourt({ courtId: 3, rawNumber: '13800000000' });
+    expect(res).toEqual({ ok: true, changed: false });
+    expect(h.caseNumberIdentity).toHaveBeenCalledWith({ numbers: ['13800000000'] });
+  });
+
+  it('bind 校验失败信封（{ok:false,error} 无 changed 键）→ 错误上浮且**不重取身份卡**（假成功零传染）', async () => {
+    const h = baseHandlers({
+      caseCourtNumberBind: vi.fn(async () => ({ ok: false, error: '法院不存在' })),
+      caseNumberIdentity: vi.fn(async () => ({ rows: [] })),
+    });
+    mockElectronAPI(h);
+    const s = useSmsStore();
+    const res = await s.bindNumberToCourt({ courtId: 999, rawNumber: '13800000000' });
+    expect(res).toEqual({ ok: false, error: '法院不存在' });
+    expect(h.caseNumberIdentity).not.toHaveBeenCalled();
+  });
+
+  it('unbindNumberFromCourt：按归一键解、成功重取身份卡；重复解绑 changed:false 如实转发', async () => {
+    const h = baseHandlers({
+      caseCourtNumberUnbind: vi.fn(async () => ({ ok: true, changed: false })),
+    });
+    mockElectronAPI(h);
+    const s = useSmsStore();
+    const res = await s.unbindNumberFromCourt({ courtId: 3, rawNumber: '13800000000' });
+    expect(h.caseCourtNumberUnbind).toHaveBeenCalledWith({ courtId: 3, number: '13800000000' });
+    expect(res).toEqual({ ok: true, changed: false });
+    expect(h.caseNumberIdentity).toHaveBeenCalledWith({ numbers: ['13800000000'] });
+  });
+
+  it('unbind 失败信封不重取身份卡；异常走 catch 结构化（规范⑦不静默吞错）', async () => {
+    const h = baseHandlers({
+      caseCourtNumberUnbind: vi.fn(async () => ({ ok: false, error: '参数非法' })),
+      caseNumberIdentity: vi.fn(async () => ({ rows: [] })),
+    });
+    mockElectronAPI(h);
+    const s = useSmsStore();
+    expect(await s.unbindNumberFromCourt({ courtId: 0, rawNumber: 'x' })).toEqual({ ok: false, error: '参数非法' });
+    expect(h.caseNumberIdentity).not.toHaveBeenCalled();
+    h.caseCourtNumberUnbind = vi.fn(async () => {
+      throw new Error('桥炸了');
+    });
+    expect(await s.unbindNumberFromCourt({ courtId: 3, rawNumber: 'x' })).toEqual({ ok: false, error: '桥炸了' });
   });
 });
 

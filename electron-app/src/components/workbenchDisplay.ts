@@ -354,10 +354,29 @@ export const ACT = {
 
 /* ==================== 跳转目标（统计卡 / 待办行 / 新到材料点击语义唯一出口） ==================== */
 
+/**
+ * ⑩c-1 认领深链载荷：号码取自待办 `todoKey=new_number:<归一号码>`（todoRules 唯一生成口，
+ * 渲染层零归一，串直传 NumberBindDialog 后由 findIdentityRow 按 number 精确回显）；
+ * hint=待办 detail 原样（「通话 a / 短信 b / 彩信 c」窗口通信计数，行自带、勿二造）。
+ */
+export interface NumberClaimTarget {
+  number: string;
+  hint: string;
+}
+
+/** new_number_claim 的 todoKey 前缀（与 src/db/todoRules.ts 生成侧同串——消费面唯一点名处） */
+export const NEW_NUMBER_TODO_PREFIX = 'new_number:';
+
+/** 从 todoKey 提取认领号码；非该前缀回 ''（调用方按假值退旧行为，不抛） */
+export function claimNumberFromTodoKey(todoKey: string): string {
+  return todoKey.startsWith(NEW_NUMBER_TODO_PREFIX) ? todoKey.slice(NEW_NUMBER_TODO_PREFIX.length) : '';
+}
+
 export type WorkbenchNav =
   | { tab: 'court-docs' }
   | { tab: 'call-recordings'; preset?: 'pending' }
-  | { tab: 'sms' }
+  /** claim=⑩c-1 认领深链（预填 NumberBindDialog）；省略=只切短信 tab（旧行为/无号可提取时兜底） */
+  | { tab: 'sms'; claim?: NumberClaimTarget }
   /** ④b：新到材料里的彩信 → 导航「通信记录/彩信」（原先无目的地返回 null） */
   | { tab: 'mms' }
   | { tab: 'court-calendar' }
@@ -379,8 +398,13 @@ export function todoNavTarget(t: TodoRow): WorkbenchNav | null {
       return { tab: 'call-recordings', preset: 'pending' };
     case 'rec_asr_failed':
       return { tab: 'call-recordings' };
-    case 'new_number_claim':
+    case 'new_number_claim': {
+      // ⑩c-1 态 2（设计 §5.3「死链接→预填对话框」）：号码可从 todoKey 提取 → 认领深链；
+      // 提取不到（畸形 key 防御）退回旧行为（有案开案 / 无案切短信 tab）。
+      const number = claimNumberFromTodoKey(t.todoKey);
+      if (number) return { tab: 'sms', claim: { number, hint: t.detail ?? '' } };
       return t.caseId != null ? openCase(t.caseId) : { tab: 'sms' };
+    }
     default:
       return t.caseId != null ? openCase(t.caseId) : null;
   }

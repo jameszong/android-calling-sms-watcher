@@ -323,7 +323,7 @@
               <div v-loading="store.commsLoading" class="comms-wrap">
                 <template v-if="store.comms">
                   <h4 class="sec-h">通话（{{ store.comms.calls.length }}）</h4>
-                  <div v-if="!store.comms.calls.length" class="mini muted">暂无通话记录（绑号或经录音归案）</div>
+                  <div v-if="!store.comms.calls.length" class="mini muted">暂无通话记录（绑号/经录音/经法院归案）</div>
                   <div v-for="(r, i) in store.comms.calls" :key="`c${i}`" class="comm-row">
                     <span class="comm-time">{{ fmtMin(str(r, 'time')) }}</span>
                     <span>{{ commDirectionLabel(r.direction) }}</span>
@@ -387,8 +387,10 @@
                     <span class="muted">{{ str(r, 'number') }}</span>
                     <span class="sms-content" :title="str(r, 'content')">{{ str(r, 'content') }}</span>
                     <span class="spacer"></span>
-                    <el-tag size="small" :type="str(r, 'party_name') ? 'success' : 'info'" effect="plain">
-                      {{ str(r, 'party_name') || '未绑定' }}
+                    <!-- ⑩c-1B 收口 C-1：法院窗独占行显「经法院（法院名）」（判定唯一出口
+                         commRowViaCourt，===true 严判防 str() 串化 false 陷阱）；其余原形态逐字 -->
+                    <el-tag size="small" :type="commRowViaCourt(r) ? 'primary' : str(r, 'party_name') ? 'success' : 'info'" effect="plain">
+                      {{ commRowViaCourt(r) ? viaCourtLabel(str(r, 'courtName')) : str(r, 'party_name') || '未绑定' }}
                     </el-tag>
                   </div>
 
@@ -400,8 +402,9 @@
                     <span>{{ str(r, 'subject') || '（无标题）' }}</span>
                     <span class="mini muted">附件 {{ num(r, 'attachment_count') }}</span>
                     <span class="spacer"></span>
-                    <el-tag size="small" :type="str(r, 'party_name') ? 'success' : 'info'" effect="plain">
-                      {{ str(r, 'party_name') || '未绑定' }}
+                    <!-- ⑩c-1B 收口 C-1：同短信段（commRowViaCourt 唯一判定出口） -->
+                    <el-tag size="small" :type="commRowViaCourt(r) ? 'primary' : str(r, 'party_name') ? 'success' : 'info'" effect="plain">
+                      {{ commRowViaCourt(r) ? viaCourtLabel(str(r, 'courtName')) : str(r, 'party_name') || '未绑定' }}
                     </el-tag>
                   </div>
                 </template>
@@ -605,6 +608,7 @@ import {
   asrActionLabel,
   commCallBadges,
   commDirectionLabel,
+  commRowViaCourt,
   epochMsToText,
   exitLabel,
   fmtDurationSec,
@@ -616,6 +620,7 @@ import {
   stageLabel,
   TIMELINE_KIND_ICONS,
   TIMELINE_KIND_LABELS,
+  viaCourtLabel,
 } from './caseDisplay';
 import CasePartyDialog from './CasePartyDialog.vue';
 import PartyLibraryDialog from './PartyLibraryDialog.vue';
