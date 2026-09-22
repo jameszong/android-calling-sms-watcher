@@ -19,17 +19,32 @@
  */
 
 /** 一个说话片段：ch 0=物理左声道(本端)、1=物理右声道(对端)，时间相对主档起点 */
+export interface DialogueWord {
+  text: string;
+  startSec: number;
+  endSec: number;
+  blankSec?: number;
+}
+
 export interface DialogueSegment {
   ch: 0 | 1;
   startSec: number;
   endSec: number;
   text: string;
+  /** 豆包 ASR：字级时间戳（MiMo 路径无） */
+  words?: DialogueWord[];
+  /** 单声道聚类时豆包给的原始说话人编号（身份待人工绑定） */
+  rawSpeaker?: string;
 }
 
 /** 存在 `call_recordings.asr_dialogue_json` 里的结构 */
 export interface DialogueTranscript {
   /** 生成时的模式；mono = 没走对话路径，UI 要说明为什么 */
   mode: 'dialogue' | 'mono';
+  /** ASR 供应商标识（豆包/MiMo） */
+  provider?: 'doubao' | 'mimo';
+  /** 豆包资源 ID */
+  resourceId?: string;
   /** 降级/未走对话的原因（mode=mono 时必填，UI 原样呈现） */
   reason?: DialogueFallbackReason | '';
   /** 声道语义（写给事后读库的人看，不要靠猜） */
@@ -120,7 +135,7 @@ function mergeRuns(runs: VoicedRun[], ch: 0 | 1) {
 function sortItems(
   xs: Array<{ ch: 0 | 1; startSec: number; endSec: number; text?: string }>,
 ): Array<{ ch: 0 | 1; startSec: number; endSec: number; text?: string }> {
-  return [...xs].sort((a, b) => a.startSec - b.startSec || a.ch - b.ch);
+  return orderSegments(xs as Array<{ ch: 0 | 1; startSec: number }>) as typeof xs;
 }
 
 /**
@@ -185,15 +200,25 @@ export function segmentKey(ch: 0 | 1, startSec: number, endSec: number): string 
   return `${ch}@${startSec.toFixed(2)}-${endSec.toFixed(2)}`;
 }
 
-/** 解 asr_dialogue_json：脏值/半截 JSON 一律当"没有"，不抛（UI 会退回整片文本） */
+/**
+ * 片段按时间升序排列（startSec 相同则 ch 小的在前）。**排序唯一出处**：
+ * parseDialogue 只做合法性过滤不排序，写库/气泡/导出统一先过本函数。
+ */
+export function orderSegments<T extends { startSec: number; ch: 0 | 1 }>(segments: T[]): T[] {
+  return [...segments].sort((a, b) => a.startSec - b.startSec || a.ch - b.ch);
+}
+
+/** 解 asr_dialogue_json：脏值/半截 JSON 一律当“没有”，不抛（UI 会退回整片文本） */
 export function parseDialogue(raw: string | null | undefined): DialogueTranscript | null {
   if (!raw) return null;
   try {
     const v = JSON.parse(raw) as DialogueTranscript;
     if (!v || (v.mode !== 'dialogue' && v.mode !== 'mono') || !Array.isArray(v.segments)) return null;
-    const segments = v.segments.filter(
-      (s) => s && typeof s.text === 'string' && s.text.trim() && (s.ch === 0 || s.ch === 1)
-        && Number.isFinite(s.startSec) && Number.isFinite(s.endSec),
+    const segments = orderSegments(
+      v.segments.filter(
+        (s) => s && typeof s.text === 'string' && s.text.trim() && (s.ch === 0 || s.ch === 1)
+          && Number.isFinite(s.startSec) && Number.isFinite(s.endSec),
+      ),
     );
     return segments.length ? { ...v, segments } : null;
   } catch {
@@ -223,7 +248,7 @@ export function toBubbles(
   mergeGapSec = BUBBLE_MERGE_GAP_SEC,
 ): DialogueBubble[] {
   const out: DialogueBubble[] = [];
-  for (const s of sortItems(segments) as DialogueSegment[]) {
+  for (const s of orderSegments(segments)) {
     const last = out[out.length - 1];
     if (last && last.ch === s.ch && s.startSec - last.endSec <= mergeGapSec) {
       last.endSec = Math.max(last.endSec, s.endSec);

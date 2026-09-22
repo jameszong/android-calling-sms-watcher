@@ -64,6 +64,7 @@ import {
   callAudioWriteSettings, callAudioOpen, callAudioTestCapture,
   callAudioMirrorStart, callAudioMirrorStop, callAudioUntrackDevice,
   callAudioSetDeviceEnabled,
+  callAudioSaveTranscript, callAudioRetrySummary,
 } from './callAudio/bootstrap';
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
@@ -751,6 +752,12 @@ ipcMain.handle('callAudio:testCapture', async (_e, args) => { try { return { ok:
 // 投影模式（单实例镜像）：开/收。镜像状态本身随 callAudio:getState 一起返回，不另开轮询。
 ipcMain.handle('callAudio:mirrorStart', async (_e, serial) => { try { return { ok: true, ...(await callAudioMirrorStart(String(serial ?? ''), callAudioHost)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:mirrorStop', async () => { try { return { ok: true, ...(await callAudioMirrorStop()) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:saveTranscript', (_e, id) => {
+  try { return callAudioSaveTranscript(Number(id)); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+ipcMain.handle('callAudio:retrySummary', (_e, id) => {
+  try { return callAudioRetrySummary(Number(id)); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
 
 // ⑩-0A（R4）：每设备录音开关。canonicalId 进、**在本边界解析为 active serial**
 //（与监测开关 startMonitoringInternal/stopMonitoringInternal 同一先例：优先监控实例

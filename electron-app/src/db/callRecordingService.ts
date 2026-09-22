@@ -395,6 +395,8 @@ export interface AsrPatch {
   asr_completed_at?: number | null;
   /** 对话式转写结果（JSON 串）；null = 清空（重新转写时先清，避免旧的对话结构挂着新文本） */
   asr_dialogue_json?: string | null;
+  /** 豆包任务 UUID */
+  asr_task_id?: string | null;
   integrity?: CallRecordingIntegrity | null;
 }
 
@@ -413,6 +415,7 @@ const ASR_COLUMNS = [
   'asr_requested_at',
   'asr_completed_at',
   'asr_dialogue_json',
+  'asr_task_id',
 ] as const;
 
 /** 局部更新 ASR 字段；只写传入的列，未传的保持原值 */
@@ -623,6 +626,85 @@ export function requeueStaleAsr(maxAgeMs = 10 * 60_000, dbPath?: string): number
       .run(NOW(), cutoff);
     return info.changes;
   }, dbPath);
+}
+
+/* ============================ 纪要 ============================ */
+
+export interface SummaryPatch {
+  summary_status?: 'none' | 'queued' | 'running' | 'done' | 'failed';
+  summary_text?: string | null;
+  summary_error?: string | null;
+  summary_requested_at?: number | null;
+  summary_completed_at?: number | null;
+}
+
+const SUMMARY_COLUMNS = [
+  'summary_status', 'summary_text', 'summary_error',
+  'summary_requested_at', 'summary_completed_at',
+] as const;
+
+/** 局部更新纪要字段 */
+export function updateSummary(id: number, patch: SummaryPatch, dbPath?: string): void {
+  withDb((db) => {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    for (const col of SUMMARY_COLUMNS) {
+      if (patch[col] !== undefined) {
+        sets.push(`${col} = ?`);
+        params.push(patch[col]);
+      }
+    }
+    if (!sets.length) return;
+    sets.push('updated_at = ?');
+    params.push(NOW(), id);
+    db.prepare(`UPDATE call_recordings SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+  }, dbPath);
+}
+
+/**
+ * 待纪要任务：ASR 完成（done）、有文本、未丢弃、纪要未成功（none/failed）。
+ * 历史“已转写无纪要”行由此自动补挂。
+ */
+export function pendingSummaryIds(limit = 20, dbPath?: string): number[] {
+  return withDb((db) => {
+    const rows = db
+      .prepare(
+        `SELECT id FROM call_recordings
+          WHERE status IN ('finalized','ready')
+            AND keep_decision IS NOT 0
+            AND asr_status = 'done'
+            AND IFNULL(asr_text,'') <> ''
+            AND IFNULL(summary_status,'none') IN ('none','failed')
+          ORDER BY asr_completed_at ASC, id ASC
+          LIMIT ?`,
+      )
+      .all(limit) as Array<{ id: number }>;
+    return rows.map((r) => r.id);
+  }, dbPath);
+}
+
+/** boot：崩溃遗留的纪要 running → queued */
+export function requeueStaleSummary(maxAgeMs = 10 * 60_000, dbPath?: string): number {
+  return withDb((db) => {
+    const cutoff = Date.now() - Math.max(0, maxAgeMs);
+    const info = db
+      .prepare(
+        `UPDATE call_recordings
+            SET summary_status = 'queued'
+          WHERE summary_status = 'running'
+            AND (summary_requested_at IS NULL OR summary_requested_at <= ?)`,
+      )
+      .run(cutoff);
+    return info.changes;
+  }, dbPath);
+}
+
+/** 读取语音服务 key：callAudio.asrApiKey 优先，为空则回退全局 ai_api_key */
+export function resolveAsrApiKey(
+  callAudioKey: string | null | undefined,
+  fallbackKey: string | null | undefined,
+): string {
+  return (callAudioKey || '').trim() || (fallbackKey || '').trim();
 }
 
 /** 是否存在“退避等待中”的转写任务（供队列自驱动重泵） */
@@ -963,9 +1045,15 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
     rawKeepDays: Number.isFinite(s.rawKeepDays) ? Math.max(0, Number(s.rawKeepDays)) : 7,
     scrcpyPath: s.scrcpyPath || '',
     asrEnabled: s.asrEnabled ?? false,
+    asrProvider: s.asrProvider === 'mimo' ? 'mimo' : 'doubao',
     asrApiKey: s.asrApiKey || '',
     asrBase: s.asrBase || '',
     asrModel: s.asrModel || '',
+    asrSpeakerInfo: s.asrSpeakerInfo ?? true,
+    asrEnablePunc: s.asrEnablePunc ?? true,
+    asrEnableItn: s.asrEnableItn ?? true,
+    asrEnableDdc: s.asrEnableDdc ?? false,
+    summaryEnabled: s.summaryEnabled ?? true,
     asrLanguage: s.asrLanguage || 'zh',
     /**
      * 上限 200 秒不是拍脑袋：16k 单声道 PCM16 分片后走 base64，
@@ -1013,7 +1101,10 @@ export function normalizeUplinkMode(v: unknown): 'off' | 'mic-fallback' {
  */
 export const SETTINGS_PREFIX = 'callAudio.';
 
-const SETTINGS_BOOL_KEYS = ['enabled', 'asrEnabled', 'warnOnConflict', 'pauseMirrorHint', 'asrDialogue'] as const;
+const SETTINGS_BOOL_KEYS = [
+  'enabled', 'asrEnabled', 'warnOnConflict', 'pauseMirrorHint', 'asrDialogue',
+  'asrSpeakerInfo', 'asrEnablePunc', 'asrEnableItn', 'asrEnableDdc', 'summaryEnabled',
+] as const;
 const SETTINGS_NUM_KEYS = ['rawKeepDays', 'asrMaxSec', 'asrRpm', 'asrTpm'] as const;
 const SETTINGS_STR_KEYS = [
   'source',
@@ -1023,6 +1114,7 @@ const SETTINGS_STR_KEYS = [
   'asrApiKey',
   'asrBase',
   'asrModel',
+  'asrProvider',
   'asrLanguage',
   'asrConsentAt',
 ] as const;
@@ -1189,8 +1281,14 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
     rawKeepDays: cfg.rawKeepDays,
     scrcpyPath: cfg.scrcpyPath,
     asrEnabled: cfg.asrEnabled,
+    asrProvider: cfg.asrProvider,
     asrBase: cfg.asrBase,
     asrModel: cfg.asrModel,
+    asrSpeakerInfo: cfg.asrSpeakerInfo,
+    asrEnablePunc: cfg.asrEnablePunc,
+    asrEnableItn: cfg.asrEnableItn,
+    asrEnableDdc: cfg.asrEnableDdc,
+    summaryEnabled: cfg.summaryEnabled,
     asrLanguage: cfg.asrLanguage,
     asrMaxSec: cfg.asrMaxSec,
     asrConsentAt: cfg.asrConsentAt,

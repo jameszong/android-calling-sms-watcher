@@ -330,6 +330,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 投影模式（单实例镜像 + 录音并存）
   callAudioMirrorStart: (serial) => ipcRenderer.invoke('callAudio:mirrorStart', serial),
   callAudioMirrorStop: () => ipcRenderer.invoke('callAudio:mirrorStop'),
+  callAudioSaveTranscript: (id) => ipcRenderer.invoke('callAudio:saveTranscript', id),
+  callAudioRetrySummary: (id) => ipcRenderer.invoke('callAudio:retrySummary', id),
   // ⑩-0A：每设备录音开关（canonicalId 入，active serial 由主进程边界解析；R4）
   callAudioSetDeviceEnabled: (input) => ipcRenderer.invoke('callAudio:setDeviceEnabled', input),
   // 录制中 / 已封存 / 转写进度 / 失败 都走这一条事件；返回反订阅函数避免监听器堆积

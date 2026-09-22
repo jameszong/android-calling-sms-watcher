@@ -110,6 +110,36 @@
           <span class="crs-tip">关闭时录音仍然完整保存，只是不出文字。</span>
         </el-form-item>
 
+        <el-form-item label="ASR 服务商">
+          <el-radio-group v-model="form.asrProvider">
+            <el-radio value="doubao">豆包录音文件识别标准版（模型 2.0）</el-radio>
+            <el-radio value="mimo">MiMo-V2.5（兼容）</el-radio>
+          </el-radio-group>
+          <div class="crs-sub">
+            豆包：整段音频提交一次，<b>由模型返回每句/每字的真实时间戳与说话人</b>，
+            默认压缩成 MP3 上传（体积约 PCM 5%），几乎所有通话一通一个任务，
+            不再依赖本地能量切片、不会把句中停顿误切成两段。
+          </div>
+        </el-form-item>
+
+        <template v-if="form.asrProvider === 'doubao'">
+          <el-form-item label="说话人分离">
+            <el-switch v-model="form.asrSpeakerInfo" />
+            <span class="crs-tip">仅单声道主档需要：模型聚类区分说话人（立体声自动按声道区分）。</span>
+          </el-form-item>
+          <el-form-item label="标点 / 数字规整">
+            <div class="crs-inline">
+              <el-switch v-model="form.asrEnablePunc" /> <span>标点</span>
+              <el-switch v-model="form.asrEnableItn" /> <span>数字规整（ITN）</span>
+              <el-switch v-model="form.asrEnableDdc" /> <span>顺滑（去嗯啊重复）</span>
+            </div>
+          </el-form-item>
+          <el-form-item label="通话纪要">
+            <el-switch v-model="form.summaryEnabled" />
+            <span class="crs-tip">转写完成后异步调用火山方舟文本模型生成不超过 200 字纪要（复用下方 AI Key）。</span>
+          </el-form-item>
+        </template>
+
         <el-form-item label="对话式转写">
           <el-switch v-model="form.asrDialogue" />
           <div class="crs-sub">
@@ -125,9 +155,9 @@
         <el-form-item label="本机限流（滑窗）">
           <div class="crs-inline">
             <span>每分钟请求数 ≤</span>
-            <el-input-number v-model="form.asrRpm" :min="1" :max="600" :disabled="!form.asrDialogue" />
+            <el-input-number v-model="form.asrRpm" :min="1" :max="600" :disabled="form.asrProvider === 'doubao' || !form.asrDialogue" />
             <span>每分钟 token ≤</span>
-            <el-input-number v-model="form.asrTpm" :min="500" :max="200000" :step="500" :disabled="!form.asrDialogue" />
+            <el-input-number v-model="form.asrTpm" :min="500" :max="200000" :step="500" :disabled="form.asrProvider === 'doubao' || !form.asrDialogue" />
           </div>
           <div class="crs-sub">
             默认 80 / 9000，按上游公布值（<b>RPM 100、TPM 10K</b>）留余量。超限就在本机排队等待，
@@ -145,15 +175,15 @@
             :placeholder="form.asrKeyConfigured ? `已配置（${form.asrApiKeyMasked}），留空则不修改` : 'sk-...'"
             style="width: 420px"
           />
-          <span class="crs-tip">明文密钥不穿 IPC、不回显，界面只保留后 4 位。</span>
+          <span class="crs-tip">语音服务专用 Key；留空则复用 AI(火山方舟) Key。明文不回显。</span>
         </el-form-item>
 
         <el-form-item label="接口地址">
-          <el-input v-model="form.asrBase" style="width: 420px" />
+          <el-input v-model="form.asrBase" :disabled="form.asrProvider === 'doubao'" style="width: 420px" />
         </el-form-item>
 
         <el-form-item label="模型">
-          <el-input v-model="form.asrModel" style="width: 260px" />
+          <el-input v-model="form.asrModel" :disabled="form.asrProvider === 'doubao'" style="width: 260px" />
         </el-form-item>
 
         <el-form-item label="语种">
@@ -291,6 +321,12 @@ const form = reactive<CallAudioSettingsView>({
   rawKeepDays: 7,
   scrcpyPath: '',
   asrEnabled: false,
+  asrProvider: 'doubao',
+  asrSpeakerInfo: true,
+  asrEnablePunc: true,
+  asrEnableItn: true,
+  asrEnableDdc: false,
+  summaryEnabled: true,
   asrBase: 'https://api.xiaomimimo.com/v1',
   asrModel: 'mimo-v2.5-asr',
   asrLanguage: 'zh',
@@ -329,6 +365,12 @@ const KEYS = [
   'rawKeepDays',
   'scrcpyPath',
   'asrEnabled',
+  'asrProvider',
+  'asrSpeakerInfo',
+  'asrEnablePunc',
+  'asrEnableItn',
+  'asrEnableDdc',
+  'summaryEnabled',
   'asrBase',
   'asrModel',
   'asrLanguage',

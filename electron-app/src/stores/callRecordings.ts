@@ -94,6 +94,7 @@ export type CallRecordingEvent =
   | { type: 'unavailable'; serial: string; error: string }
   /** 投影模式状态变更（开/收/失败） */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
+  | { type: 'summary-event'; id: number; phase: 'running' | 'done' | 'failed' }
   | { type: 'asr-progress'; id: number; phase: 'start' | 'gating-skipped' | 'chunk-start' | 'chunk-done' | 'done' | 'failed' | 'retry-scheduled'; chunkIndex?: number; chunkCount?: number; error?: string };
 
 /** 列表筛选条件（界面态）；'' 表示不限 */
@@ -499,6 +500,18 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     return { ok: res?.ok === true, error: res?.error ?? undefined };
   }
 
+  /** 导出带行号+时间区间的转写文本（确定性落盘） */
+  async function saveTranscript(id: number): Promise<{ ok: boolean; error?: string; path?: string }> {
+    const res = await api().callAudioSaveTranscript(id);
+    return { ok: res?.ok === true, error: res?.error ?? undefined, path: res?.path };
+  }
+
+  /** 纪要失败手动重试 */
+  async function retrySummary(id: number): Promise<{ ok: boolean; error?: string }> {
+    const res = await api().callAudioRetrySummary(id);
+    return { ok: res?.ok === true, error: res?.error ?? undefined };
+  }
+
   /**
    * T11c：录音设置读写的唯一出口（组件不再直调 callAudio:* 设置 IPC）。
    * getSettings 薄转发后端 envelope；masked 语义在后端（asrApiKeyMasked
@@ -648,6 +661,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
         if (ev.type === 'unavailable') notice.value = { level: 'error', text: `${ev.serial}：${ev.error}` };
         refresh();
         break;
+      case 'summary-event':
+        refresh();
+        break;
       case 'asr-progress':
         if (ev.phase === 'done' || ev.phase === 'failed' || ev.phase === 'gating-skipped') {
           if (ev.phase === 'failed') notice.value = { level: 'warn', text: `转写失败（#${ev.id}）：${ev.error || '未知原因'}` };
@@ -705,6 +721,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     // actions
     load, loadRecent, loadState, loadStats, refresh, resetFilters, showPending, goPage,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
+    saveTranscript, retrySummary,
     getSettings, updateSettings, setDeviceEnabled, testCapture, mirrorStart, mirrorStop,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,

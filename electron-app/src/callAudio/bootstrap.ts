@@ -20,9 +20,13 @@ import { app, BrowserWindow, shell } from 'electron';
 import { CallAudioService, parseDialingActive, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
 import { MirrorManager, MIRROR_OFF, type MirrorActionResult, type MirrorState } from './mirrorService';
 import { AsrQueue, createDefaultAsrPorts, type AsrQueueDeps } from './asrQueue';
+import { SummaryQueue, createDefaultSummaryDeps } from './summaryQueue';
 import { resolveScrcpy, type ScrcpyResolution } from './paths';
 import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren } from './scrcpyRunner';
 import type { AsrParsed } from './mimoAsr';
+import { loadVisionApiConfig } from '../settingsService';
+import { parseDialogue } from './dialogue';
+import { buildLinedTranscript, type TranscriptHeaderInfo } from './transcriptExport';
 import {
   applySettingsDefaults,
   assignCase,
@@ -136,6 +140,7 @@ function sendToAll(channel: string, payload: unknown): void {
 
 let service: CallAudioService | null = null;
 let queue: AsrQueue | null = null;
+let summaryQueue: SummaryQueue | null = null;
 let mirror: MirrorManager | null = null;
 
 /**
@@ -167,12 +172,46 @@ export function getMirror(host: HostAdapters = {}): MirrorManager {
   return mirror;
 }
 
+/** 读取全局 AI key（语音 key 回退链）：复用 loadVisionApiConfig */
+function loadGlobalAiKey(): string {
+  try {
+    return loadVisionApiConfig().apiKey;
+  } catch {
+    return '';
+  }
+}
+
+function buildSummaryQueue0(): SummaryQueue {
+  const deps = createDefaultSummaryDeps({
+    loadEnabled: () => loadSettingsResolved().summaryEnabled,
+    loadChatConfig: () => loadVisionApiConfig(),
+    loadJob: (id) => {
+      const r = getCallRecording(id);
+      if (!r) return null;
+      return {
+        id: r.id, asrStatus: r.asr_status, asrText: r.asr_text,
+        summaryStatus: r.summary_status ?? 'none',
+      };
+    },
+    setTimer: (ms, run) => {
+      const t = setTimeout(run, ms);
+      t.unref?.();
+      return () => clearTimeout(t);
+    },
+    log: (msg) => console.log(`[CallSummary] ${msg}`),
+    onEvent: (ev) => sendToAll('call-recording-event', ev),
+  });
+  return new SummaryQueue(deps, { limit: 20 });
+}
+
 function buildAsrQueue(): AsrQueue {
   const ports = createDefaultAsrPorts({
     loadSettings: () => loadSettingsResolved(),
     updateAsr: (id: number, patch: AsrPatch) => updateAsr(id, patch),
     onEvent: (ev) => sendToAll('call-recording-event', ev),
     log: (msg) => console.log(`[CallASR] ${msg}`),
+    loadFallbackKey: () => loadGlobalAiKey(),
+    enqueueSummary: (id) => summaryQueue?.enqueue(id),
   });
   const deps: AsrQueueDeps = {
     ...ports,
@@ -213,6 +252,7 @@ function buildAsrQueue(): AsrQueue {
         voicedTotalSec,
         channelPeaks,
         asr_dialogue_json: r.asr_dialogue_json ?? null,
+        asr_task_id: r.asr_task_id ?? null,
       };
     },
     requeueStale: (maxAgeMs) => requeueStaleAsr(maxAgeMs),
@@ -362,6 +402,8 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
 /** 单例：主进程只持一个 service（内部按 serial 分设备，多手机互不串号） */
 export function getCallAudio(host: HostAdapters = {}): CallAudioService {
   if (service) return service;
+  // 纪要队列先建：ASR 端口的 enqueueSummary 闭包引用它
+  summaryQueue = buildSummaryQueue0();
   queue = buildAsrQueue();
   service = new CallAudioService(buildDeps(host, queue));
   return service;
@@ -369,7 +411,10 @@ export function getCallAudio(host: HostAdapters = {}): CallAudioService {
 
 /** 启动：boot 内部已做「遗留 ASR 恢复 + 未封存录音修头 + 过期原始件清理」 */
 export async function bootCallAudio(host: HostAdapters = {}): Promise<StartResult> {
-  return getCallAudio(host).boot();
+  getCallAudio(host);   // 确保两个队列已实例化
+  summaryQueue?.start();
+  const r = await service?.boot();
+  return r as StartResult;
 }
 
 /** 退出：停轮询与队列 → 封存所有在录 → 收掉投影窗口 → 兜底杀掉仍活着的子进程 */
@@ -379,6 +424,8 @@ export async function shutdownCallAudio(): Promise<{ activeFinalized: number; ki
     activeFinalized = service.getState().active.length;
     await service.shutdown();
   }
+  // 纪要队列先停（不接受新任务）
+  summaryQueue?.stop();
   // 投影窗口是本工具开的 ⇒ 退出前必须自己收干净（只能按 PID+scid，不得按名字杀）
   if (mirror) await mirror.shutdown();
   const killed = killAllLiveChildren();
@@ -558,6 +605,63 @@ export async function callAudioSetNumber(id: number, number: string) {
 
 export function callAudioStats() {
   return { stats: statsCallRecordings(), storage: storageStats() };
+}
+
+/**
+ * 生成行式转写并确定性落盘：<主档基名>.转写.txt（UTF-8 BOM）。
+ * 只允许对已封存、未丢弃的记录操作；文件名走 sanitize、重名 _2。
+ */
+export function callAudioSaveTranscript(id: number): { ok: boolean; error: string | null; path?: string } {
+  const row = getCallRecording(id);
+  if (!row || !row.master_path) return { ok: false, error: '记录不存在或未封存' };
+  if (row.keep_decision === 0) return { ok: false, error: '该记录已丢弃' };
+  const parsed = parseDialogue(row.asr_dialogue_json);
+  if (!parsed) return { ok: false, error: '该记录暂无可导出的分句转写' };
+  const header: TranscriptHeaderInfo = {
+    peerNumber: row.number ?? undefined,
+    callStartText: formatClockMs(row.call_start_ms),
+    callDurationText: row.captured_sec != null ? `${row.captured_sec.toFixed(0)}秒` : undefined,
+    fileName: path.basename(row.master_path),
+    fileDurationText: undefined,
+    deviceName: row.device_name ?? undefined,
+  };
+  const { text } = buildLinedTranscript(parsed.segments, { header });
+  const baseName = path.basename(row.master_path, path.extname(row.master_path));
+  const outPath = uniquePathLike(path.join(path.dirname(row.master_path), `${baseName}.转写.txt`));
+  fs.writeFileSync(outPath, `\uFEFF${text}`, 'utf8');
+  return { ok: true, error: null, path: outPath };
+}
+
+/** ms → YYYY-MM-DD HH:mm:ss（本地时区） */
+function formatClockMs(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  const datePart = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  const timePart = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `${datePart} ${timePart}`;
+}
+
+/** 重名避让：已存在则追加 _2/_3 */
+function uniquePathLike(p: string): string {
+  if (!fs.existsSync(p)) return p;
+  const ext = path.extname(p);
+  const stem = p.slice(0, p.length - ext.length);
+  for (let i = 2; i < 100; i++) {
+    const cand = `${stem}_${i}${ext}`;
+    if (!fs.existsSync(cand)) return cand;
+  }
+  return `${stem}_x${ext}`;
+}
+
+/** 失败纪要手动重试（插队） */
+export function callAudioRetrySummary(id: number): { ok: boolean; error: string | null } {
+  if (!summaryQueue) getCallAudio();
+  const row = getCallRecording(id);
+  if (!row) return { ok: false, error: '记录不存在' };
+  if (row.asr_status !== 'done') return { ok: false, error: '转写尚未完成，无法生成纪要' };
+  summaryQueue?.enqueueNow(id);
+  return { ok: true, error: null };
 }
 
 export function callAudioReadSettings(): CallAudioSettingsView {
