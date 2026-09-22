@@ -362,6 +362,8 @@ export interface CallRecordingRow {
    * null = 没走过分轨路径；ASR 接口不返时间戳，所以气泡结构只能单独存。
    */
   asr_dialogue_json: string | null;
+  /** 豆包任务 UUID（重启续查）；MiMo 路径为空 */
+  asr_task_id: string | null;
   asr_error: string | null;
   asr_provider: string | null;
   asr_model: string | null;
@@ -372,6 +374,12 @@ export interface CallRecordingRow {
   /** 列是 INTEGER DEFAULT 0，但历史行/外部写入可为 NULL；asrQueue 已按 `?? 0` 防御，
    *  类型上如实标可空，避免渲染层拿它做算术时被类型系统骗过。 */
   asr_attempts: number | null;
+  /** 异步纪要 */
+  summary_status: 'none' | 'queued' | 'running' | 'done' | 'failed';
+  summary_text: string | null;
+  summary_error: string | null;
+  summary_requested_at: number | null;
+  summary_completed_at: number | null;
   asr_next_retry_ms: number | null;
   asr_requested_at: number | null;
   asr_completed_at: number | null;
@@ -535,9 +543,19 @@ export interface CallAudioSettings {
   rawKeepDays: number;
   scrcpyPath: string;
   asrEnabled: boolean;
+  /** ASR 供应商：豆包录音文件识别标准版（默认）/ MiMo（兼容） */
+  asrProvider: 'doubao' | 'mimo';
   asrApiKey: string;
   asrBase: string;
   asrModel: string;
+  /** 豆包：单声道说话人聚类分离 */
+  asrSpeakerInfo: boolean;
+  /** 豆包：标点 / ITN / 顺滑 */
+  asrEnablePunc: boolean;
+  asrEnableItn: boolean;
+  asrEnableDdc: boolean;
+  /** ASR 完成后异步生成 ≤200 字纪要（复用 ai_api_key） */
+  summaryEnabled: boolean;
   asrLanguage: 'auto' | 'zh' | 'en';
   asrMaxSec: number;
   asrConsentAt: string;

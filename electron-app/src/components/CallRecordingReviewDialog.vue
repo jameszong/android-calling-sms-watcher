@@ -97,6 +97,11 @@
           <div class="crd-actions">
             <el-button size="small" @click="store.openFile(row.id, 'file')">打开文件</el-button>
             <el-button size="small" @click="store.openFile(row.id, 'folder')">打开所在目录</el-button>
+            <el-button
+              size="small" type="primary" plain
+              :disabled="!hasDialogue"
+              @click="doExport"
+            >导出转写 .txt</el-button>
           </div>
           <div v-if="rawExpiresText" class="crd-sub">{{ rawExpiresText }}</div>
         </section>
@@ -128,6 +133,21 @@
             empty-text="转写完成后，这里会出现按左右声道分开的对话文本"
             @seek="onSeek"
           />
+
+          <!-- 通话纪要：ASR 完成后异步生成（≤200 字） -->
+          <div class="crd-summary">
+            <div class="crd-row-between">
+              <h4>通话纪要</h4>
+              <el-tag size="small" :type="summaryTagType">{{ summaryLabel }}</el-tag>
+            </div>
+            <div v-if="row.summary_status === 'done'" class="crd-summary-text">{{ row.summary_text }}</div>
+            <div v-else-if="row.summary_status === 'running'" class="crd-sub">正在生成纪要…</div>
+            <div v-else-if="row.summary_status === 'failed'" class="crd-summary-fail">
+              {{ row.summary_error || '纪要生成失败' }}
+              <el-button size="small" type="primary" link @click="doRetrySummary">重试</el-button>
+            </div>
+            <div v-else class="crd-sub">转写完成后将自动生成（不超过 200 字）</div>
+          </div>
 
           <details class="crd-edit">
             <summary>校对 / 编辑整片文本</summary>
@@ -177,6 +197,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseDialogue } from '../callAudio/dialogue';
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
@@ -473,6 +494,46 @@ function close(): void {
   emit('update:modelValue', false);
 }
 /** 点气泡跳到那句话：主档与气泡用同一个时间基准（切片位置） */
+/** 是否有可导出的分句结构（parseDialogue 在渲染层调用） */
+const hasDialogue = computed(() => {
+  const r = row.value;
+  return !!r && !!parseDialogue(r.asr_dialogue_json);
+});
+
+const summaryLabel = computed(() => {
+  switch (row.value?.summary_status) {
+    case 'done': return '已生成';
+    case 'running': return '生成中';
+    case 'failed': return '失败';
+    default: return '待生成';
+  }
+});
+
+const summaryTagType = computed(() => {
+  switch (row.value?.summary_status) {
+    case 'done': return 'success';
+    case 'running': return 'warning';
+    case 'failed': return 'danger';
+    default: return 'info';
+  }
+});
+
+async function doExport(): Promise<void> {
+  const r = row.value;
+  if (!r) return;
+  const res = await store.saveTranscript(r.id);
+  if (res.ok) ElMessage.success(`已导出：${res.path}`);
+  else ElMessage.error(res.error || '导出失败');
+}
+
+async function doRetrySummary(): Promise<void> {
+  const r = row.value;
+  if (!r) return;
+  const res = await store.retrySummary(r.id);
+  if (!res.ok) ElMessage.error(res.error || '重试失败');
+  else ElMessage.success('已重新提交纪要生成');
+}
+
 function onSeek(sec: number): void {
   const el = audioEl.value as HTMLAudioElement | null;
   if (!el) {

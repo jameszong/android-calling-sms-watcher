@@ -56,6 +56,15 @@ import {
   type AsrParsed,
   type FetchLike,
 } from './mimoAsr';
+import {
+  buildDoubaoSubmit,
+  buildDoubaoQuery,
+  submitDoubaoTask,
+  queryDoubaoTask,
+  utterancesToSegments,
+  newTaskId,
+} from './doubaoAsr';
+import { encodeMp3FromPcm } from './mp3Encode';
 import type { AsrStatus, CallAudioSettings } from '../db/types';
 import { applySettingsDefaults, type AsrPatch } from '../db/callRecordingService';
 
@@ -74,12 +83,19 @@ export interface AsrGating {
   reason: GatingReason;
 }
 
-/** 三重门禁（纯函数） */
-export function resolveGating(raw: Partial<CallAudioSettings> | null | undefined): AsrGating {
+/**
+ * 三重门禁（纯函数）。`fallbackKey` = 全局 settings.ai_api_key：
+ * callAudio.asrApiKey 为空时回退（火山语音 key 与方舟 key 复用）。
+ */
+export function resolveGating(
+  raw: Partial<CallAudioSettings> | null | undefined,
+  fallbackKey?: string,
+): AsrGating {
   const cfg = applySettingsDefaults(raw ?? {});
   if (!cfg.asrEnabled) return { allowed: false, reason: 'asrDisabled' };
   if (!cfg.asrConsentAt.trim()) return { allowed: false, reason: 'noConsent' };
-  if (!cfg.asrApiKey.trim()) return { allowed: false, reason: 'noApiKey' };
+  const key = (cfg.asrApiKey || '').trim() || (fallbackKey || '').trim();
+  if (!key) return { allowed: false, reason: 'noApiKey' };
   return { allowed: true, reason: '' };
 }
 
@@ -140,6 +156,8 @@ export interface AsrJobRow {
   channelPeaks?: number[];
   /** 上一次的对话结构（断点续传用） */
   asr_dialogue_json?: string | null;
+  /** 豆包任务 UUID（重启续查；已存在则只 query 不重提） */
+  asr_task_id?: string | null;
 }
 
 export type AsrPhase =
@@ -168,6 +186,10 @@ export type SleepFn = (ms: number) => Promise<void>;
 
 export interface AsrPorts {
   loadSettings(): Partial<CallAudioSettings>;
+  /** 全局 settings.ai_api_key（asrApiKey 为空时回退；语音 key 与方舟 key 复用） */
+  loadFallbackKey?(): string;
+  /** ASR 完成后触发纪要队列 */
+  enqueueSummary?(id: number): void;
   /** 等待（限流窗口与片段重试用）。未提供 = 不等待（单测里通常不需要限流） */
   sleep?(ms: number): Promise<void>;
   readMasterWav(path: string): Buffer;
@@ -241,7 +263,7 @@ export async function transcribeOne(
     return finish(false, '', noVoice, 0);
   }
 
-  const gating = resolveGating(cfg);
+  const gating = resolveGating(cfg, ports.loadFallbackKey?.());
   if (!gating.allowed) {
     ports.updateAsr(row.id, { asr_status: 'skipped', asr_error: `门禁未通过：${gating.reason}` });
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'gating-skipped', error: gating.reason });
@@ -272,6 +294,11 @@ export async function transcribeOne(
     ports.updateAsr(row.id, { asr_status: 'failed', asr_error: msg });
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'failed', error: msg });
     return finish(false, '', msg, 0);
+  }
+
+  // 供应商分发：豆包录音文件识别（默认）走独立的 submit→query 异步路径。
+  if (cfg.asrProvider !== 'mimo') {
+    return await transcribeDoubao(row, ports, cfg, buf, duration);
   }
 
   /**
@@ -422,6 +449,140 @@ function monoMarker(d: {
     mergeLabel: d.tried?.length ? d.tried.map((x) => `${x.label}→${x.segments}段`).join(' | ') : undefined,
     budget: d.budget,
   };
+}
+
+/* ==================== 豆包录音文件识别（submit→query） ==================== */
+
+/**
+ * 豆包标准版转写。与 MiMo 路径的根本区别：**音频整段提交一次，
+ * 句级/字级时间戳由大模型在完整音频上产出**，不依赖本地能量切片，
+ * 因此不会把句中停顿误切成两段。任务 UUID 落 asr_task_id，重启只 query 不重提。
+ *
+ * 默认提交 MP3（体积 ≈ PCM 5%，几乎所有通话「一通一任务」）；
+ * MP3 编码失败则回退 WAV（base64 较大，超大文件后续走分片）。
+ */
+async function transcribeDoubao(
+  row: AsrJobRow,
+  ports: AsrPorts,
+  cfg: CallAudioSettings,
+  buf: Buffer,
+  duration: number,
+): Promise<TranscribeOutcome> {
+  const safe = (s: string | null | undefined) => scrubSecret(s, cfg.asrApiKey);
+  const base: Omit<TranscribeOutcome, 'ok' | 'text' | 'error' | 'chunks'> = {
+    seconds: 0, tokens: 0,
+    attemptsUsed: Math.max(0, row.asr_attempts ?? 0), nextRetryMs: null,
+  };
+  const finish = (ok: boolean, text: string, error: string | null, chunks: number,
+    extra: Partial<TranscribeOutcome> = {}): TranscribeOutcome =>
+    ({ ok, text, error, chunks, ...base, ...extra });
+
+  const apiKey = (cfg.asrApiKey || '').trim() || (ports.loadFallbackKey?.() ?? '').trim();
+  if (!apiKey) {
+    ports.updateAsr(row.id, { asr_status: 'skipped', asr_error: '门禁未通过：noApiKey' });
+    return finish(false, '', '门禁未通过：noApiKey', 0);
+  }
+
+  /* ---- 准备音频容器：优先 MP3 ---- */
+  let dataB64: string;
+  let format: 'wav' | 'mp3';
+  let info: ReturnType<typeof parseWav>;
+  let pcm: Int16Array;
+  try {
+    info = parseWav(buf);
+    pcm = readPcm16(buf, info);
+    const channels = info.channels;
+    // 默认码率：立体声 48/单声道 24（kbps=总码率）
+    const mp3Buf = encodeMp3FromPcm({ channels, sampleRate: info.sampleRate, samples: pcm });
+    dataB64 = mp3Buf.toString('base64');
+    format = 'mp3';
+  } catch (e) {
+    ports.log(`豆包路径 MP3 编码失败，回退 WAV：${e instanceof Error ? e.message : String(e)}`);
+    info = parseWav(buf);   // 回退路径仍需声道信息；若解析失败会向上抛出由队列捕获
+    dataB64 = buf.toString('base64');
+    format = 'wav';
+  }
+
+  /* ---- submit（已存在 task_id 则跳过，不重复计费） ---- */
+  let taskId = (row.asr_task_id ?? '').trim();
+  if (!taskId) {
+    taskId = newTaskId();
+    const spec = buildDoubaoSubmit({
+      apiKey, taskId, data: dataB64, format,
+      channel: (info.channels === 2 ? 2 : 1) as 1 | 2,
+      language: cfg.asrLanguage === 'en' ? 'en-US' : cfg.asrLanguage === 'zh' ? 'zh-CN' : undefined,
+      req: {
+        speakerInfo: cfg.asrSpeakerInfo,
+        punc: cfg.asrEnablePunc, itn: cfg.asrEnableItn, ddc: cfg.asrEnableDdc,
+      },
+    });
+    ports.updateAsr(row.id, {
+      asr_status: 'running', asr_error: null,
+      asr_provider: 'doubao', asr_model: 'volc.seedasr.auc',
+      asr_chunks: 1, asr_task_id: taskId,
+    });
+    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'start', chunkCount: 1 });
+    const sub = await submitDoubaoTask(spec);
+    if (sub.code !== '20000000') {
+      const msg = safe(`提交失败（${sub.code}）：${sub.message}`);
+      const retry = sub.code !== '45000010' && /^550|^$/.test(sub.code);
+      ports.updateAsr(row.id, { asr_status: retry ? 'queued' : 'failed', asr_error: msg });
+      ports.onEvent({ type: 'asr-progress', id: row.id, phase: retry ? 'retry-scheduled' : 'failed', error: msg });
+      return finish(false, '', msg, 0);
+    }
+  }
+
+  /* ---- query：自适应轮询（2→3→5→8→10s；排队 15→30s；软期限10min降60s；硬30min） ---- */
+  const querySpec = buildDoubaoQuery(apiKey, taskId);
+  const t0 = ports.now();
+  let delay = 2000;
+  while (ports.now() - t0 < 30 * 60_000) {
+    await (ports.sleep ? ports.sleep(delay) : new Promise<void>((r) => setTimeout(r, delay)));
+    const q = await queryDoubaoTask(querySpec);
+    if (q.phase === 'processing' || q.phase === 'queued') {
+      ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'chunk-start', chunkIndex: 0, chunkCount: 1 });
+      delay = q.phase === 'queued'
+        ? (delay >= 15_000 ? 30_000 : 15_000)
+        : (ports.now() - t0 > 10 * 60_000 ? 60_000 : Math.min(10_000, Math.round(delay * 1.6)));
+      continue;
+    }
+    if (q.phase === 'silent') {
+      const msg = '豆包判定为静音音频，没有检测到人声';
+      ports.updateAsr(row.id, { asr_status: 'skipped', asr_error: msg });
+      ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'gating-skipped', error: msg });
+      return finish(false, '', msg, 0);
+    }
+    if (q.phase === 'failed') {
+      const msg = safe(q.message);
+      const retry = q.retryable;
+      ports.updateAsr(row.id, { asr_status: retry ? 'queued' : 'failed', asr_error: msg });
+      ports.onEvent({ type: 'asr-progress', id: row.id, phase: retry ? 'retry-scheduled' : 'failed', error: msg });
+      return finish(false, '', msg, 0);
+    }
+
+    /* done：映射 → 落库 */
+    const isStereo = info.channels === 2;
+    const segments = utterancesToSegments(q.utterances, isStereo ? 'channel' : 'cluster');
+    const t: DialogueTranscript = {
+      mode: 'dialogue', provider: 'doubao', resourceId: 'volc.seedasr.auc',
+      speakers: { self: DIALOGUE_SPEAKERS.self, peer: DIALOGUE_SPEAKERS.peer },
+      segments, requests: 1, partial: false, audioSec: duration,
+    };
+    const asrText = isStereo
+      ? dialogueToText(segments)
+      : segments.map((s) => `说话人${s.rawSpeaker ?? '?'}：${s.text}`).join('\n');
+    ports.updateAsr(row.id, {
+      asr_status: 'done', asr_text: asrText,
+      asr_dialogue_json: JSON.stringify(t), asr_error: null,
+      asr_chunks: 1, asr_completed_at: ports.now(),
+    });
+    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'done', chunkIndex: 0, chunkCount: 1 });
+    ports.enqueueSummary?.(row.id);
+    return finish(true, asrText, null, 1);
+  }
+  const msg = '超过 30 分钟硬期限（任务仍在服务端处理；task_id 已保留，可稍后重试）';
+  ports.updateAsr(row.id, { asr_status: 'failed', asr_error: msg });
+  return finish(false, '', msg, 0);
 }
 
 /**
@@ -850,11 +1011,15 @@ export interface DefaultPortsInput {
   log?: (msg: string) => void;
   fetchImpl?: FetchLike;
   now?: () => number;
+  loadFallbackKey?: () => string;
+  enqueueSummary?: (id: number) => void;
 }
 
 export function createDefaultAsrPorts(input: DefaultPortsInput): AsrPorts {
   return {
     loadSettings: input.loadSettings,
+    ...(input.loadFallbackKey ? { loadFallbackKey: input.loadFallbackKey } : {}),
+    ...(input.enqueueSummary ? { enqueueSummary: input.enqueueSummary } : {}),
     readMasterWav: (p) => fs.readFileSync(p),
     request: (spec) => transcribeChunk(spec, input.fetchImpl),
     updateAsr: input.updateAsr,

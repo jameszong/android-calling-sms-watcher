@@ -523,6 +523,10 @@ interface ElectronAPI {
   callAudioMirrorStart: (serial: string) => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState; alreadyRunning?: boolean; movedFrom?: string | null }>;
   /** 投影模式：收掉本工具自己开的镜像窗口 */
   callAudioMirrorStop: () => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState }>;
+  /** 生成带行号+时间区间的转写文本并确定性落盘 */
+  callAudioSaveTranscript: (id: number) => Promise<{ ok: boolean; error?: string | null; path?: string }>;
+  /** 失败纪要手动重试 */
+  callAudioRetrySummary: (id: number) => Promise<{ ok: boolean; error?: string | null }>;
   /**
    * ⑩-0A（R4）：单设备录音开/关。canonicalId 入参（与首页设备行同维），主进程边界解析为
    * active serial；无通道（未监测/离线）时只落 KV，接入时承接。persisted=false 表示
@@ -714,6 +718,7 @@ type CallRecordingEvent =
   | { type: 'unavailable'; serial: string; error: string }
   /** 投影模式状态变更（开/收/失败）：前端只要重新拉一次 getState 就能拿到完整状态 */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
+  | { type: 'summary-event'; id: number; phase: 'running' | 'done' | 'failed' }
   | {
       type: 'asr-progress';
       id: number;

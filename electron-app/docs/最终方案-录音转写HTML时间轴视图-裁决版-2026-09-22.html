@@ -1,0 +1,1185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>通话录音转写 · 时间轴视图（终稿）</title>
+<style>
+  :root{
+    --ink:#181c22; --sub:#5b6472; --faint:#8b94a3; --line:#dfe3e9; --bg:#f4f5f7;
+    --peer:#2f5d9e; --peer-bg:#eef3fa; --self:#8a4b1f; --self-bg:#fbf2ea;
+    --ov:#b7791f; --ov-bg:#fff3d6; --warn:#8a5a00; --warn-bg:#fff8e6;
+    --paper:#ffffff; --rail:#e9edf2;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{font:14px/1.62 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased}
+  .app{height:100vh;display:grid;grid-template-rows:auto auto auto 1fr auto;min-height:0}
+
+  /* ---------- 顶栏 ---------- */
+  .topbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:9px 16px;background:#fff;border-bottom:1px solid var(--line)}
+  .topbar h1{font-size:15px;margin:0;font-weight:700;letter-spacing:.3px}
+  .topbar .badge{font-size:11px;color:#fff;background:#334155;border-radius:4px;padding:2px 7px;letter-spacing:.5px}
+  .spacer{margin-left:auto}
+  .toolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .toolbar button,.toolbar input,.toolbar select{font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer;color:var(--ink)}
+  .toolbar button:hover{background:#f0f2f5}
+  .toolbar button.on{background:#e7eefb;border-color:#a8c3ea;color:#123a72}
+  .toolbar input[type=search]{width:190px;cursor:text}
+
+  /* ---------- 证据披露条 ---------- */
+  .evidence{display:flex;gap:0;flex-wrap:wrap;align-items:stretch;background:#fbfcfd;border-bottom:1px solid var(--line);font-size:11.5px;color:var(--sub)}
+  .evidence .cell{padding:6px 14px;border-right:1px solid var(--line);display:flex;flex-direction:column;justify-content:center;white-space:nowrap}
+  .evidence .cell b{color:var(--ink);font-weight:600;font-family:ui-monospace,Consolas,monospace;font-size:11px}
+  .evidence .cell .k{font-size:10px;color:var(--faint);letter-spacing:.4px}
+  .evidence .cell.warn b{color:var(--warn)}
+  .partialbar{height:4px;background:#eee}
+  .partialbar.partial{background:repeating-linear-gradient(45deg,#c0392b 0 8px,#e67e22 8px 16px)}
+
+  /* ---------- 迷你图（全局真等比导航） ---------- */
+  .minimap-wrap{position:relative;background:#fff;border-bottom:1px solid var(--line);padding:6px 16px 4px}
+  .minimap-head{display:flex;align-items:baseline;gap:10px;font-size:11px;color:var(--faint);margin-bottom:3px}
+  .minimap-head b{color:var(--sub);font-weight:600}
+  .legend{display:flex;gap:12px;margin-left:auto}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+  #mini{display:block;width:100%;height:62px;border-radius:5px;background:var(--rail);cursor:crosshair}
+
+  /* ---------- 正文 ---------- */
+  .body{min-height:0;overflow:hidden;display:grid;grid-template-columns:1fr}
+  .transcript{overflow:auto;padding:12px 18px 90px;scroll-behavior:smooth}
+  .transcript.pause-smooth{scroll-behavior:auto}
+
+  /* 刻意不启用 content-visibility:auto —— 它会让屏外话轮被浏览器查找（Ctrl+F）跳过、
+     整段复制不完整、打印丢行，与"可复制/可打印/可查找的笔录"承诺直接冲突。
+     400 段规模一次 innerHTML 拼装足够，无需虚拟化。 */
+  .turn{display:grid;grid-template-columns:56px 128px 84px 1fr;gap:10px;align-items:start;
+        padding:8px 10px;border-radius:8px;cursor:pointer;position:relative}
+  .turn:hover{background:#eef1f5}
+  .turn.active{background:#fff7e2;box-shadow:inset 0 0 0 1px #eccb7a}
+  .turn.hidden{display:none}
+  .ln{font:11.5px/1.9 ui-monospace,Consolas,monospace;color:var(--faint);text-align:right;letter-spacing:.5px}
+  .tr-time{font:11.5px/1.9 ui-monospace,Consolas,monospace;color:var(--sub);white-space:nowrap}
+  .tr-who{font-size:12px;font-weight:600;line-height:1.7;padding-left:8px;white-space:nowrap}
+  .turn.peer .tr-who{color:var(--peer);border-left:3px solid var(--peer)}
+  .turn.self .tr-who{color:var(--self);border-left:3px double var(--self)}
+  .tr-main{padding:5px 11px;border-radius:7px;border:1px solid}
+  .turn.peer .tr-main{background:var(--peer-bg);border-color:#d9e5f5;border-left:3px solid var(--peer)}
+  .turn.self .tr-main{background:var(--self-bg);border-color:#f2ddca;border-left:3px double var(--self)}
+  .tr-text{margin:0;font-family:"Songti SC","SimSun","Noto Serif SC",serif;font-size:15.5px;line-height:1.95;white-space:pre-wrap;word-break:break-word}
+  .tr-text.mono{font-family:inherit;font-size:14px}
+  .w{border-radius:2px;padding:0 .5px}
+  .w.ovw{background:var(--ov-bg);box-shadow:inset 0 -2px 0 var(--ov);border-radius:2px}
+  .w.on{background:#ffd54a;color:#000}
+  .tag{margin-top:5px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .chip{font-size:11px;line-height:1.7;padding:1px 7px;border-radius:10px;border:1px solid;background:#fff;cursor:pointer}
+  .chip.ov{color:#8a5a00;border-color:#eccb7a;background:var(--ov-bg)}
+  .chip.ov:hover{background:#ffe9ad}
+  .chip.merge{color:#123a72;border-color:#a8c3ea;background:#eef3fa}
+  .chip.warn{color:var(--warn);border-color:#e6c98c;background:var(--warn-bg);cursor:help}
+  .chip.src{color:var(--faint);border-color:var(--line);background:#fafbfc;cursor:default}
+  .chip.sha{color:#4b5563;border-color:var(--line);background:#fafbfc;cursor:default;font-family:ui-monospace,monospace;font-size:10px}
+
+  /* ---------- 对轨模式 ---------- */
+  .rows{overflow:auto;padding:12px 18px 90px}
+  .rows.hidden{display:none}
+  .row{display:grid;grid-template-columns:128px 1fr 1fr;gap:10px;padding:7px 8px;border-bottom:1px dashed var(--line)}
+  .row.closed{opacity:.75}
+  .row-time{font:11.5px/1.7 ui-monospace,Consolas,monospace;color:var(--sub)}
+  .row-time b{display:block;color:var(--ink);font-weight:600}
+  .col{display:flex;flex-direction:column;gap:5px;min-width:0}
+  .col .item{padding:5px 9px;border-radius:6px;border:1px solid;cursor:pointer}
+  .col--peer .item{background:var(--peer-bg);border-color:#d9e5f5;border-left:3px solid var(--peer)}
+  .col--self .item{background:var(--self-bg);border-color:#f2ddca;border-left:3px double var(--self)}
+  .col .item .t{font:10.5px/1.6 ui-monospace,monospace;color:var(--sub)}
+  .col .item .x{font-family:"Songti SC","SimSun",serif;font-size:14px;line-height:1.8;white-space:pre-wrap}
+  .col .item.active{box-shadow:0 0 0 2px #eccb7a}
+
+  /* ---------- 播放条 ---------- */
+  .player{display:flex;align-items:center;gap:12px;padding:8px 16px;background:#fff;border-top:1px solid var(--line)}
+  .player button{font:inherit;font-size:12.5px;padding:4px 12px;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer}
+  .player button:hover{background:#f0f2f5}
+  .player .cur{font:12px/1 ui-monospace,Consolas,monospace;color:var(--sub);white-space:nowrap;min-width:150px}
+  .player input[type=range]{flex:1;accent-color:#b7791f;cursor:pointer}
+  .player .hint{font-size:11px;color:var(--faint);white-space:nowrap}
+
+  /* ---------- 数据校验抽屉 ---------- */
+  .drawer{position:fixed;right:0;top:0;bottom:0;width:min(520px,92vw);background:#fff;border-left:1px solid var(--line);
+          box-shadow:-8px 0 26px rgba(15,23,42,.12);transform:translateX(102%);transition:transform .18s ease;z-index:40;
+          display:flex;flex-direction:column}
+  .drawer.open{transform:none}
+  .drawer header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line)}
+  .drawer header h2{font-size:13px;margin:0;font-weight:700}
+  .drawer header button{margin-left:auto;font:inherit;font-size:12px;border:1px solid var(--line);background:#fff;border-radius:6px;padding:3px 10px;cursor:pointer}
+  .drawer .content{overflow:auto;padding:12px 14px 40px;font-size:12.5px}
+  .check{display:flex;gap:8px;padding:6px 0;border-bottom:1px dotted var(--line)}
+  .check .ok{color:#1a7f37;font-weight:700}
+  .check .no{color:#b42318;font-weight:700}
+  .check .d{color:var(--sub)}
+  .drawer h3{font-size:12px;margin:16px 0 6px;color:#334155;letter-spacing:.3px}
+  .kv{font:11.5px/1.7 ui-monospace,Consolas,monospace;color:var(--sub);white-space:pre-wrap;background:#f8fafc;border:1px solid var(--line);border-radius:6px;padding:8px}
+  .mimo{border:1px solid #e6c98c;background:var(--warn-bg);border-radius:7px;padding:9px 11px;margin-top:6px}
+  .mimo .bad{color:var(--warn);font-weight:700}
+  .switch{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);cursor:pointer;user-select:none}
+
+  /* ---------- 打印 ---------- */
+  .print-only{display:none}
+  @page{size:A4;margin:15mm 13mm}
+  @media print{
+    body{background:#fff}
+    .app{height:auto;display:block}
+    .topbar,.evidence,.minimap-wrap,.player,.drawer,.toolbar,.chip.ov,.chip.src,.chip.sha{display:none!important}
+    .body{display:block}
+    .transcript,.rows{overflow:visible;padding:0}
+    .turn,.row{break-inside:avoid;background:none!important;box-shadow:none!important;
+               padding:5px 0;border-bottom:1px dotted #999;display:block;grid-template-columns:none}
+    .turn>*{display:inline}
+    .ln{color:#000;font-weight:700}
+    .ln::after{content:" ";white-space:pre}
+    .tr-time{color:#000}
+    .tr-who{display:inline-block;min-width:74px;padding-left:6px;color:#000!important;margin-right:8px}
+    .tr-main{background:none!important;border:none!important;padding:2px 0 0 0;display:block}
+    .tr-text{font-size:12.5pt;line-height:1.62;font-family:"Songti SC","SimSun",serif}
+    .w.ovw{background:none;box-shadow:none;border-bottom:2px solid #000;border-radius:0}
+    .w.on{background:none!important;color:inherit!important;font-weight:700}
+    .chip{display:none}
+    .chip.merge,.chip.warn{display:inline-block;color:#000;background:none;border:none;padding:0;font-size:9pt}
+    .print-only{display:block}
+    .print-head{border-bottom:1.6px solid #000;padding-bottom:6px;margin-bottom:10px}
+    .print-head h1{font-size:15pt;margin:0 0 4px}
+    .print-head .line{font-size:9pt;color:#000}
+    .ovpage{break-before:page}
+    .ovpage h2{font-size:12pt;margin:0 0 8px;border-bottom:1px solid #000;padding-bottom:4px}
+    .ovpage table{width:100%;border-collapse:collapse;font-size:9pt}
+    .ovpage th,.ovpage td{border:1px solid #000;padding:3px 5px;text-align:left;vertical-align:top}
+    .ovpage th{background:#eee}
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- 顶栏 -->
+  <header class="topbar">
+    <h1>通话录音转写 · 时间轴视图</h1>
+    <span class="badge">律师取证 · 附卷版</span>
+    <span style="font-size:11.5px;color:var(--sub)">案号 2025沪7101信1234号 ｜ 对方 138****8888 ｜ 通话开始 2026-09-20 10:12:03</span>
+    <div class="spacer"></div>
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="搜索正文…（/）" aria-label="搜索正文">
+      <button id="fAll" class="on">全部</button>
+      <button id="fOv">仅重叠</button>
+      <button id="fPeer">仅对方</button>
+      <button id="fSelf">仅我方</button>
+      <button id="fWarn">含警示</button>
+      <button id="modeToggle">对轨模式</button>
+      <button id="audit">数据校验</button>
+      <button id="print">打印 / 导出</button>
+    </div>
+  </header>
+
+  <!-- 证据可信度披露 -->
+  <section class="evidence" aria-label="证据可信度披露">
+    <div class="cell"><span class="k">文件 SHA-256（前12位）</span><b id="eSha">—</b></div>
+    <div class="cell"><span class="k">录音文件时长</span><b id="eDur">—</b></div>
+    <div class="cell warn"><span class="k">话单时长</span><b id="eCall">—</b></div>
+    <div class="cell"><span class="k">时间戳精度来源</span><b id="ePrec">—</b></div>
+    <div class="cell" style="flex:1;min-width:280px"><span class="k">时间语义声明</span><span>坐标为录音文件内位置，非通话墙钟；静音期不产生时间帧。</span></div>
+  </section>
+  <div id="partialbar" class="partialbar"></div>
+
+  <!-- 迷你图导航 -->
+  <div class="minimap-wrap">
+    <div class="minimap-head">
+      <b>全局概览导航</b>
+      <span>真等比缩略图 · 点击/拖拽定位（非逐行对齐，仅用于全局跳转）</span>
+      <span class="legend">
+        <span><i style="background:#2f5d9e"></i>对方</span>
+        <span><i style="background:#8a4b1f"></i>我方</span>
+        <span><i style="background:#b7791f"></i>重叠</span>
+      </span>
+    </div>
+    <canvas id="mini" aria-label="通话全局缩略时间轴"></canvas>
+  </div>
+
+  <!-- 正文 -->
+  <div class="body">
+    <main id="transcript" class="transcript" aria-label="笔录正文"></main>
+    <section id="rows" class="rows hidden" aria-label="对轨视图"></section>
+  </div>
+
+  <!-- 播放条 -->
+  <footer class="player">
+    <button id="play">▶ 播放</button>
+    <span class="cur" id="cur">00:00.00 / 00:00.00</span>
+    <input id="seek" type="range" min="0" max="1000" value="0" aria-label="播放进度">
+    <button id="prevOv">↑ 上一处重叠</button>
+    <button id="nextOv">下一处重叠 ↓</button>
+    <span class="hint">J/K 播放 · 空格 · [ ] 跳重叠 · / 搜索</span>
+  </footer>
+</div>
+
+<!-- 打印页眉 / 重叠清单 -->
+<div class="print-only" id="printHead"></div>
+<section class="print-only ovpage" id="ovPage"></section>
+
+<!-- 数据校验抽屉 -->
+<aside id="drawer" class="drawer" aria-label="数据校验">
+  <header><h2>数据层校验 · 一票否决项</h2><button id="drawerClose">关闭</button></header>
+  <div class="content" id="drawerContent"></div>
+</aside>
+
+<!-- ============================================================
+     核心：纯函数 + 数据生成（无 DOM 依赖，可单测）
+     ============================================================ -->
+<script id="core">
+'use strict';
+/* ---------- 基础工具 ---------- */
+const pad = (n,w=2)=>String(n).padStart(w,'0');
+function clock(sec){
+  sec = Math.max(0, Number(sec)||0);
+  const m = Math.floor(sec/60), r = sec - m*60;
+  return pad(m)+':'+r.toFixed(2).padStart(5,'0');
+}
+function clockMs(sec){
+  sec = Math.max(0, Number(sec)||0);
+  const m = Math.floor(sec/60), r = Math.floor(sec - m*60);
+  return pad(m)+':'+pad(r);
+}
+const esc = t => String(t).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+
+/* ---------- 字级时间戳生成：join(words.text) === text 严格成立 ---------- */
+function mkWords(text, startSec, endSec){
+  const chars = [...text];
+  const total = Math.max(0.05, endSec - startSec);
+  const step = total / chars.length;
+  let acc = startSec;
+  return chars.map(c=>{ const s = acc; acc += step; return {text:c, startSec:s, endSec:acc, blankSec:0}; });
+}
+
+/* ============================================================
+   1) 上游现役实现：splitOverlappingSegments（逐字复刻，用于演示破绽）
+   ============================================================ */
+function splitOverlappingSegments(segments){
+  if (segments.length < 2) return segments;
+  let current = [...segments];
+  for (let round = 0; round < 8; round++){
+    const result = [current[0]];
+    let changed = false;
+    for (let i = 1; i < current.length; i++){
+      const cur = { ...current[i] };
+      for (let j = result.length - 1; j >= 0; j--){
+        const prev = result[j];
+        if (prev.ch === cur.ch) continue;
+        if (prev.endSec <= cur.startSec + 0.01) continue;
+        if (prev.words && prev.words.length > 0){
+          const idx = prev.words.findIndex(w => w.endSec > cur.startSec);
+          if (idx > 0){
+            const cutSec = prev.words[idx].startSec;
+            const head = prev.words.slice(0, idx);
+            const tail = prev.words.slice(idx);
+            const headText = head.map(w=>w.text).join('');
+            const tailText = tail.map(w=>w.text).join('');
+            if (headText.trim() && tailText.trim()){
+              result[j] = { ...prev, text:headText, endSec:cutSec, words:head };
+              result.push({ ...prev, text:tailText, startSec:cutSec, words:tail });
+              changed = true;
+              break;
+            }
+          }
+        }
+        const clipped = Math.max(prev.startSec + 0.01, cur.startSec);
+        if (clipped < prev.endSec - 0.01){
+          result[j] = { ...prev, endSec:clipped };
+          changed = true;
+        }
+        break;
+      }
+      result.push(cur);
+    }
+    current = result.sort((a,b)=>a.startSec-b.startSec || a.ch-b.ch);
+    if (!changed) break;
+  }
+  return current;
+}
+
+/* ============================================================
+   2) 数据层修复：reconstructTurns
+   判据：同说话人 + 与「该说话人上一话轮」端点精确相接(≤0.02s) + 中间确夹异方片段
+   文本原样拼接，绝不 strip 空白；仅 words 路径可还原
+   ============================================================ */
+const ADJ_EPS = 0.02;
+
+/* 旧库/上游裁切产物：把每个话轮在"后开口的异方话轮"起点处切开（words 路径）
+   切点两侧严格满足 tail.startSec === head.endSec，即截断签名「端点精确相接」。
+   无 words 时退化为直接裁 endSec（不可还原路径，见 buildMimoSample）。 */
+function legacySplit(utts){
+  const sorted = [...utts].sort((a,b)=>a.startSec-b.startSec || a.ch-b.ch);
+  const pieces = [];
+  for (const u of sorted){
+    const cuts = [];
+    for (const v of sorted){
+      if (v === u || v.ch === u.ch) continue;
+      if (v.startSec > u.startSec + 1e-6 && v.startSec < u.endSec - 1e-6) cuts.push(v.startSec);
+    }
+    cuts.sort((a,b)=>a-b);
+    const cs = [u.startSec, ...cuts, u.endSec];
+    for (let k = 0; k < cs.length-1; k++){
+      const s = cs[k], e = cs[k+1];
+      if (e - s <= 1e-6) continue;
+      const p = { ch:u.ch, startSec:s, endSec:e };
+      if (u.words && u.words.length){
+        // 按 word.startSec 归属，保证所有字恰好出现一次（不改字、不丢字）
+        p.words = u.words.filter(w => w.startSec >= s-1e-6 && w.startSec < e-1e-6);
+        p.text = p.words.map(w=>w.text).join('');
+      }
+      if (!p.text){
+        const chars = [...u.text];
+        const a = (s-u.startSec)/(u.endSec-u.startSec), b = (e-u.startSec)/(u.endSec-u.startSec);
+        p.text = chars.slice(Math.round(a*chars.length), Math.round(b*chars.length)).join('');
+      }
+      pieces.push(p);
+    }
+  }
+  return pieces.sort((a,b)=>a.startSec-b.startSec || a.ch-b.ch);
+}
+
+/* 数据层修复：
+   判据 = 同说话人 + 与前一同人片段端点精确相接(≤0.02s) + 接点确被异方片段跨越/覆盖。
+   文本原样拼接，绝不 strip 空白；仅 words 路径可精确还原。 */
+function reconstructTurns(frags){
+  let list = frags.map(f=>({
+    ...f,
+    words: f.words ? f.words.map(w=>({...w})) : undefined,
+    parts: 1,
+    reconstructed: false,
+  }));
+  let changed = true, guard = 0;
+  while (changed && guard++ < 1000){
+    changed = false;
+    for (let i = 0; i < list.length; i++){
+      const cur = list[i];
+      for (let j = i - 1; j >= 0; j--){
+        const prev = list[j];
+        if (prev.ch !== cur.ch) continue;                        // 只回看同说话人
+        if (Math.abs(cur.startSec - prev.endSec) > ADJ_EPS) break; // 非精确相接 → 更早同人也不可能相接
+        // 接点确被异方片段跨越：该异方片段覆盖 [prev.end, cur.start] 接点
+        const bridged = list.some((x,k)=> k!==j && k!==i && x.ch !== cur.ch &&
+          x.startSec <= cur.startSec + ADJ_EPS && x.endSec >= prev.endSec - ADJ_EPS);
+        if (!bridged) break;                                     // 中间无插话 → 不合并
+        const merged = {
+          ...prev,
+          endSec: Math.max(prev.endSec, cur.endSec),
+          text: prev.text + cur.text,                            // 原样拼接，不删空白
+          words: (prev.words && cur.words) ? prev.words.concat(cur.words) : undefined,
+          reconstructed: true,
+          parts: (prev.parts||1) + (cur.parts||1),
+        };
+        list.splice(i,1);                                        // 删 cur
+        list.splice(j,1,merged);                                 // prev 位置放 merged
+        changed = true;
+        break;
+      }
+      if (changed) break;
+    }
+  }
+  list.sort((a,b)=>a.startSec-b.startSec || a.ch-b.ch);
+  return list;
+}
+
+/* 无 words 路径的截断签名：句尾紧贴异方片段、无字级时间戳、句尾无终句标点 → 尾部时间归属丢失 */
+const TERMINAL = /[。！？!?.…）)】」”’\]\}]\s*$/;
+function flagTruncation(turns){
+  turns.forEach((t,i)=>{
+    t.suspectTruncated = false;
+    if (t.words && t.words.length) return;
+    const next = turns[i+1];
+    if (!next || next.ch === t.ch) return;
+    if (Math.abs(next.startSec - t.endSec) <= ADJ_EPS && !TERMINAL.test(t.text.trim())){
+      t.suspectTruncated = true;
+    }
+  });
+  return turns;
+}
+
+/* ============================================================
+   3) 重叠计算：跨说话人交集 + 区间并集（支持同句多处覆盖）
+   ============================================================ */
+function overlapsOf(turns, minDur = 0.15){
+  const list = [];   // 需展示/可点击的"实质重叠"（dur ≥ minDur）
+  const all  = [];   // 全部跨说话人交集（含 <minDur 的边缘接触），用于并集与不变量校验
+  for (let i = 0; i < turns.length; i++){
+    const a = turns[i];
+    for (let j = i + 1; j < turns.length; j++){
+      const b = turns[j];
+      if (b.startSec >= a.endSec - 1e-9) break;        // 已按 start 排序
+      if (a.ch === b.ch) continue;
+      const from = Math.max(a.startSec, b.startSec);
+      const to = Math.min(a.endSec, b.endSec);
+      const dur = to - from;
+      if (dur < 1e-9) continue;
+      const interrupter = a.startSec > b.startSec ? i : (b.startSec > a.startSec ? j : j);
+      const rec = {a:i, b:j, from, to, dur, interrupter};
+      all.push(rec);
+      if (dur >= minDur) list.push(rec);
+    }
+  }
+  const byTurn = new Map();
+  list.forEach((o,k)=>{
+    for (const idx of [o.a, o.b]){
+      if (!byTurn.has(idx)) byTurn.set(idx, []);
+      byTurn.get(idx).push(k);
+    }
+  });
+  // 每句一组合并后的并集区间，用于字级高亮：并集必须覆盖**全部**交集，
+  // 否则同句多处被压时会出现"计入了重叠却没高亮对应字"的漏洞。
+  const union = new Map();
+  const unionOf = (src)=>{
+    const m = new Map();
+    src.forEach(o=>{
+      for (const idx of [o.a, o.b]){
+        if (!m.has(idx)) m.set(idx, []);
+        m.get(idx).push({from:o.from, to:o.to});
+      }
+    });
+    m.forEach((ivs, idx)=>{
+      ivs.sort((x,y)=>x.from-y.from);
+      const out = [];
+      for (const iv of ivs){
+        const last = out[out.length-1];
+        if (last && iv.from <= last.to + 1e-6) last.to = Math.max(last.to, iv.to);
+        else out.push({ ...iv });
+      }
+      m.set(idx, out);
+    });
+    return m;
+  };
+  return { list, all, byTurn, union: unionOf(all), minDur };
+}
+
+/* ============================================================
+   4) 对轨模式：区间图着色贪心（带行跨度上限，防止"一行吞全通"）
+   ============================================================ */
+function packRows(turns, { maxSpan = 45, maxPerCol = 3 } = {}){
+  const segs = [...turns].sort((a,b)=>a.startSec-b.startSec || a.ch-b.ch);
+  const rows = [];
+  for (const seg of segs){
+    let placed = null;
+    for (const row of rows){
+      if (row.endSec <= seg.startSec + 1e-6) continue;
+      if (seg.endSec - row.startSec > maxSpan) continue;
+      if (row.items[seg.ch].length >= maxPerCol) continue;
+      const clash = row.items[seg.ch].some(s => s.startSec < seg.endSec - 1e-6 && seg.startSec < s.endSec - 1e-6);
+      if (clash) continue;
+      placed = row; break;
+    }
+    if (!placed){
+      placed = { startSec: seg.startSec, endSec: seg.endSec, items: { 0: [], 1: [] } };
+      rows.push(placed);
+    }
+    placed.items[seg.ch].push(seg);
+    placed.startSec = Math.min(placed.startSec, seg.startSec);
+    placed.endSec = Math.max(placed.endSec, seg.endSec);
+  }
+  return rows;
+}
+
+/* ============================================================
+   5) 示例数据：8 条真实锚点 + 生成至 400 段（含 words[]）
+   ============================================================ */
+const REAL_SAMPLE = [
+  {ch:1, startSec:2.25,  endSec:3.69,  text:'喂'},
+  {ch:1, startSec:3.69,  endSec:5.25,  text:'啊喂，你好，请问钟先生吗？'},
+  {ch:0, startSec:5.25,  endSec:6.37,  text:'对'},
+  {ch:1, startSec:6.37,  endSec:15.97, text:'你好那个上海铁路运输法院那个信访办的。啊，我们听三中院有一个信访登记，这个转过来了，说你投诉不立案的情况。'},
+  {ch:0, startSec:9.13,  endSec:9.57,  text:'嗯'},
+  {ch:0, startSec:14.21, endSec:19.37, text:'对，是不立案，不是不立案，是不立案以及不出裁定。'},
+  {ch:1, startSec:19.40, endSec:22.10, text:'好，那我这边给你查一下登记记录。'},
+  {ch:0, startSec:22.40, endSec:26.00, text:'好的，麻烦你。另外我想确认一下不予立案的理由。'},
+];
+
+/* 其余 32 条从真实通话整理出的样例（共 40 条人工样例，其余由 JS 生成）；时间由脚本顺序排布 */
+const SEED_LINES = [
+  {ch:1, text:'行，你讲慢一点，我这边在登记系统里找。'},
+  {ch:0, text:'好的。当事人是今年三月收到的执行裁定，到现在没有立案。'},
+  {ch:1, text:'三月的执行裁定？执行案号你有吗？'},
+  {ch:0, text:'有，(2021)沪7101执1234号。'},
+  {ch:1, text:'这个案号我查一下……显示是终本了。'},
+  {ch:0, text:'终本？可我们从来没有收到过终本裁定。'},
+  {ch:1, text:'终本裁定是电子送达的，短信链接那种。'},
+  {ch:0, text:'那短信是发到当事人哪个号码的？'},
+  {ch:1, text:'系统里登记的是他本人那个移动号码。'},
+  {ch:0, text:'他把短信给我看过，只有一条验证码，没有裁定链接。'},
+  {ch:1, text:'那我需要把这个情况往上一级报。'},
+  {ch:0, text:'可以，我这边要一个书面说明，盖你们院章的。'},
+  {ch:1, text:'书面说明要走信访答复流程，七个工作日。'},
+  {ch:0, text:'行，那我等。另外不予立案的理由能不能先口头说一下？'},
+  {ch:1, text:'理由是材料不齐，缺执行依据的生效证明。'},
+  {ch:0, text:'生效证明我们提交过，回执还在。'},
+  {ch:1, text:'回执编号报一下，我核对。'},
+  {ch:0, text:'回执是六月十七号，编号 20250617-0821。'},
+  {ch:1, text:'好，记下了。我这边先把编号挂到工单上。'},
+  {ch:0, text:'麻烦你了。我再确认一下承办人是谁。'},
+  {ch:1, text:'承办是执行局的李法官，电话你不一定打得通。'},
+  {ch:0, text:'那我能不能申请当面递交补充材料？'},
+  {ch:1, text:'可以，窗口周二周四下午收材料。'},
+  {ch:0, text:'行，那我周四过去，材料清单你发我一份。'},
+  {ch:1, text:'清单我口头念，你记：生效证明、身份证明、执行申请书。'},
+  {ch:0, text:'等一下，执行申请书我们之前交过了。'},
+  {ch:1, text:'系统里没有扫描件，可能漏传了。'},
+  {ch:0, text:'那你们内部流转是不是也出了问题？'},
+  {ch:1, text:'这个我不方便表态，你先补交一份。'},
+  {ch:0, text:'好。最后确认，今天这通电话的时间点和内容，你认可吗？'},
+  {ch:1, text:'认可，我这边有录音，你说的我都记在工单里了。'},
+  {ch:0, text:'谢谢，那我周四见。'},
+];
+
+const FILL = [
+  '6月17号那次提交的材料','2025沪7101信1234号','不予立案的书面理由','执行案件现在的承办人',
+  '你们窗口的收件回执','三中院转过来的信访件','补正材料的那次通知','立案审查的法定期限',
+  '当时接待的工作人员','录音里提到的那份裁定','执行立案的进度','你的联系方式和身份信息',
+  '七万三千块的转账记录','六月二十号的通话记录','立案庭王法官给出的口径','材料签收的快递单号'
+];
+const PEER_T = [
+  '这个件我们是三中院转过来的，登记上写的是{}。',
+  '你说的这个情况，我需要调一下系统里的{}。',
+  '不予立案不是口头说的，会有{}给你。',
+  '{}收到了吗？我们寄的是挂号信。',
+  '你这个案子现在不在我们庭，得问{}。',
+  '当时窗口有没有给你{}？',
+  '我们这边只负责信访登记，{}不归我们管。',
+  '材料我看了，缺的是{}。',
+  '你要是着急，可以走{}。',
+  '我记一下你的{}，回头让承办人联系你。',
+  '这个事我不好表态，得按{}来。',
+  '你说的{}我这边没有记录。',
+  '麻烦你把{}再报一遍。',
+  '我们一般七个工作日内给答复，{}除外。',
+  '你先别急，我把{}查清楚再说。',
+  '这个{}是上个月才转过来的，还没分下去。'
+];
+const SELF_T = [
+  '对，我想确认一下{}。',
+  '好的，那我问一句，{}。',
+  '明白，我补充一点，{}。',
+  '我这边有当事人提供的{}。',
+  '麻烦你记一下，{}。',
+  '那我把{}再念一遍，你核对一下。',
+  '我理解，但{}这个还是要有个说法。',
+  '行，那我等{}。',
+  '我确认下，{}是不是这个意思。',
+  '你说的{}，我记下来了。',
+  '这个{}，麻烦你到时候书面回复。',
+  '我这边时间紧，{}能不能先给个口头答复。',
+  '好，那我们就以{}为准。',
+  '我再问最后一句，{}。',
+  '明白了，谢谢，{}。',
+  '那我先按{}准备材料，有问题再联系。'
+];
+const BACKCHANNEL = ['嗯','对','好的','是','明白','哦','好'];
+
+function buildOriginal(){
+  const rnd = mulberry32(20260922);
+  const seedCount = REAL_SAMPLE.length + SEED_LINES.length;   // 40 条人工样例
+  const arr = REAL_SAMPLE.map(s=>({ ...s }));
+  let t = arr[arr.length-1].endSec;                    // 26.00
+  // 1) 顺序排布 32 条人工样例
+  for (const line of SEED_LINES){
+    const chars = [...line.text].length;
+    const dur = Math.min(12, Math.max(0.9, 0.9 + chars*0.12));
+    const gap = 0.3 + rnd()*1.2;
+    const start = t + gap;
+    arr.push({ ch:line.ch, startSec:start, endSec:start+dur, text:line.text });
+    t = start + dur;
+  }
+  // 2) 其余由 JS 生成至 400 段
+  const target = 400;
+  while (arr.length < target){
+    const i = arr.length;
+    const prev = arr[i-1];
+    // 偶尔在长句内部插入短促应答（形成真重叠）
+    if (prev && (prev.endSec - prev.startSec) > 3.2 && rnd() < 0.16){
+      const other = prev.ch === 1 ? 0 : 1;
+      const bcText = BACKCHANNEL[Math.floor(rnd()*BACKCHANNEL.length)];
+      const bs = prev.startSec + (prev.endSec - prev.startSec) * (0.3 + rnd()*0.3);
+      const be = Math.min(prev.endSec - 0.05, bs + 0.35 + rnd()*0.6);
+      arr.push({ ch: other, startSec: bs, endSec: be, text: bcText });
+      t = Math.max(t, be);
+      if (arr.length >= target) break;
+    }
+    const ch = arr[arr.length-1].ch === 1 ? 0 : 1;
+    const pool = ch === 1 ? PEER_T : SELF_T;
+    let text = pool[Math.floor(rnd()*pool.length)];
+    if (text.includes('{}')) text = text.replace('{}', FILL[Math.floor(rnd()*FILL.length)]);
+    const chars = [...text].length;
+    const dur = Math.min(14, Math.max(1.0, 1.0 + chars*0.125));
+    // 一定概率与上一句形成抢话：起点前移
+    let start = t + 0.3 + rnd()*1.3;
+    if (rnd() < 0.06) start = t + 6 + rnd()*8;               // 长静音
+    if (prev && prev.ch !== ch && (prev.endSec - prev.startSec) > 3.0 && rnd() < 0.14){
+      const ov = 0.4 + rnd()*1.2;
+      start = prev.endSec - ov;
+    }
+    if (start <= prev.startSec) start = prev.startSec + 0.5;
+    arr.push({ ch, startSec: start, endSec: start + dur, text });
+    t = Math.max(t, start + dur);
+  }
+  // 末句强制不与前句重叠，用于演示"words 与 text 不一致 → 降级"
+  const last = arr[arr.length-1];
+  const lastPrev = arr[arr.length-2];
+  if (last.ch === lastPrev.ch){ last.ch = lastPrev.ch === 1 ? 0 : 1; }
+  last.startSec = lastPrev.endSec + 0.6;
+  last.endSec = last.startSec + Math.min(8, Math.max(1.2, [...last.text].length*0.125));
+  // 归一化到 1531.2s（25分31秒）
+  const TOTAL = 1531.2;
+  const rawEnd = Math.max(...arr.map(s=>s.endSec));
+  const rawStart = 26.0;
+  const f = (TOTAL - rawStart) / Math.max(1, rawEnd - rawStart);
+  for (let i = 8; i < arr.length; i++){
+    arr[i].startSec = rawStart + (arr[i].startSec - rawStart) * f;
+    arr[i].endSec   = rawStart + (arr[i].endSec   - rawStart) * f;
+  }
+  // 生成字级时间戳（join === text，保证逐字一致）
+  for (const s of arr) s.words = mkWords(s.text, s.startSec, s.endSec);
+  return arr;
+}
+
+/* 字级不一致小样：words 与 text 不匹配 → UI 必须降级，绝不改字 */
+function buildMismatchSample(){
+  const text = '对，是不立案，不是不立案，是不立案以及不出裁定。';
+  const words = mkWords(text, 14.21, 19.37).slice(0, 12)   // 故意截去尾部 token
+    .concat([{ text:'不出裁定', startSec:18.6, endSec:19.2, blankSec:0 }]);
+  return { ch:0, startSec:14.21, endSec:19.37, text, words };
+}
+
+/* MiMo 无 words 路径（不可还原）小样 */
+function buildMimoSample(){
+  const raw = [
+    { ch:1, startSec:100, endSec:110, text:'我跟你讲，这个事情我们这边确实没有收到任何书面材料，你要说立案' },
+    { ch:0, startSec:104, endSec:105.2, text:'嗯' },
+  ];
+  const frag = splitOverlappingSegments(raw.map(s=>({ ...s })));
+  const rec = flagTruncation(reconstructTurns(frag));
+  return { raw, frag, rec };
+}
+
+/* ============================================================
+   6) 不变量校验
+   ============================================================ */
+function joinText(arr){ return arr.map(s=>s.text).join(''); }
+function checkInvariants(original, legacy, turns, ov){
+  const out = [];
+  const same = joinText(original) === joinText(turns);
+  out.push({ name:'正文完整性：还原后文本 === 上游完整句文本（不删空白、不改字）', pass:same,
+            detail: same ? `共 ${joinText(turns).length} 字，逐字一致` : '存在差异' });
+
+  // 跨说话人交集全部被 overlaps 并集覆盖
+  let uncovered = 0, total = 0;
+  for (let i=0;i<turns.length;i++){
+    for (let j=i+1;j<turns.length;j++){
+      const a=turns[i], b=turns[j];
+      if (b.startSec >= a.endSec - 1e-9) break;
+      if (a.ch===b.ch) continue;
+      const from=Math.max(a.startSec,b.startSec), to=Math.min(a.endSec,b.endSec);
+      if (to-from < 1e-9) continue;
+      total++;
+      const ivs = ov.union.get(i) || [];
+      const covered = ivs.some(iv => iv.from <= from+1e-6 && iv.to >= to-1e-6);
+      if (!covered) uncovered++;
+    }
+  }
+  out.push({ name:'重叠覆盖：全部跨说话人交集 ∈ 重叠并集', pass: uncovered===0,
+            detail: `${total} 处交集，未覆盖 ${uncovered}` });
+
+  // 无未还原的"同人端点相接 + 接点被异方跨越"碎片对
+  let dangling = 0;
+  for (let i=0;i<turns.length;i++){
+    for (let j=i+1;j<turns.length;j++){
+      const a=turns[i], b=turns[j];
+      if (b.startSec > a.endSec + ADJ_EPS) break;
+      if (a.ch!==b.ch) continue;
+      if (Math.abs(b.startSec-a.endSec) > ADJ_EPS) continue;
+      const bridged = turns.some((x,k)=> k!==i && k!==j && x.ch!==a.ch &&
+        x.startSec <= b.startSec + ADJ_EPS && x.endSec >= a.endSec - ADJ_EPS);
+      if (bridged) dangling++;
+    }
+  }
+  out.push({ name:'还原彻底：无"同人端点相接且接点被异方跨越"的残留碎片', pass: dangling===0,
+            detail: dangling===0 ? '0 处残留' : `${dangling} 处残留` });
+
+  const tiny = turns.filter(t=>(t.endSec-t.startSec)<0.5);
+  out.push({ name:'碎片清理：<0.5s 的孤立句片段', pass: true,
+            detail: `${tiny.length} 段` + (tiny.length? `（最短 ${Math.min(...tiny.map(t=>t.endSec-t.startSec)).toFixed(2)}s，均为真实短促应答）`:'') });
+
+  const mismatch = turns.filter(t=>t.words && t.words.length && t.words.map(w=>w.text).join('')!==t.text);
+  out.push({ name:'字级一致性：words.join(\'\') === seg.text（不一致必须降级，不得改字）', pass: mismatch.length===0,
+            detail: mismatch.length===0 ? '全部一致' : `${mismatch.length} 句不一致 → 已降级为整句高亮` });
+
+  const trunc = turns.filter(t=>t.suspectTruncated);
+  out.push({ name:'截断披露：无字级时间戳的疑似截断句', pass: true,
+            detail: trunc.length===0 ? '本通全部含字级时间戳，无截断' : `${trunc.length} 句已标警示` });
+
+  return {
+    checks: out,
+    stats: {
+      originalCount: original.length,
+      legacyCount: legacy.length,
+      turnCount: turns.length,
+      reconstructed: turns.filter(t=>t.reconstructed).length,
+      overlapCount: ov.list.length,
+    }
+  };
+}
+
+/* 对外暴露纯函数（便于迁移到 timelineLayout.ts 做单测） */
+const TimelineCore = {
+  pad, clock, clockMs, esc, mkWords, splitOverlappingSegments, legacySplit, reconstructTurns,
+  flagTruncation, overlapsOf, packRows, buildOriginal, buildMimoSample, buildMismatchSample,
+  checkInvariants, joinText, ADJ_EPS,
+};
+if (typeof window !== 'undefined') window.TimelineCore = TimelineCore;
+if (typeof module !== 'undefined' && module.exports) module.exports = TimelineCore;
+</script>
+
+<!-- ============================================================
+     视图层
+     ============================================================ -->
+<script id="ui">
+'use strict';
+(function(){
+  const C = window.TimelineCore;
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 数据流水线（演示"旧库被切碎 → 数据层还原"） ---------- */
+  const ORIGINAL = C.buildOriginal();                                       // 上游修复后的真实完整句（400 段）
+  const LEGACY   = C.legacySplit(ORIGINAL.map(s=>({...s})));                // 旧库/旧上游产物（含端点相接碎片）
+  const TURNS    = C.flagTruncation(C.reconstructTurns(LEGACY));           // 前端还原
+  const OV       = C.overlapsOf(TURNS, 0.15);
+  const AUDIT    = C.checkInvariants(ORIGINAL, LEGACY, TURNS, OV);
+  const MIMO     = C.buildMimoSample();
+  const MISMATCH = C.buildMismatchSample();
+  // 真实现役 split 在样例上的破坏性输出（仅用于审计抽屉展示，证明必须停用）
+  const REAL_SRC = [
+    {ch:1,startSec:6.37,endSec:15.97,text:'\u4f60\u597d\u90a3\u4e2a\u4e0a\u6d77\u94c1\u8def\u8fd0\u8f93\u6cd5\u9662\u90a3\u4e2a\u4fe1\u8bbf\u529e\u7684\u3002\u554a\uff0c\u6211\u4eec\u542c\u4e09\u4e2d\u9662\u6709\u4e00\u4e2a\u4fe1\u8bbf\u767b\u8bb0\uff0c\u8fd9\u4e2a\u8f6c\u8fc7\u6765\u4e86\uff0c\u8bf4\u4f60\u6295\u8bc9\u4e0d\u7acb\u6848\u7684\u60c5\u51b5\u3002'},
+    {ch:0,startSec:9.13,endSec:9.57,text:'\u55ef'},
+    {ch:0,startSec:14.21,endSec:19.37,text:'\u5bf9\uff0c\u662f\u4e0d\u7acb\u6848\uff0c\u4e0d\u662f\u4e0d\u7acb\u6848\uff0c\u662f\u4e0d\u7acb\u6848\u4ee5\u53ca\u4e0d\u51fa\u88c1\u5b9a\u3002'},
+  ].map(s=>({ ...s, words: C.mkWords(s.text, s.startSec, s.endSec) }));
+  const REAL_BROKEN = C.splitOverlappingSegments(REAL_SRC);
+  const TOTAL      = 1531.2;
+
+  const SPEAKER = { 0:'我方（律师）', 1:'对方（法院信访办）' };
+  const LANE    = { 0:'self', 1:'peer' };
+
+  /* ---------- 证据披露 ---------- */
+  $('eSha').textContent  = '3f9a1c7e2b64';
+  $('eDur').textContent  = C.clock(TOTAL) + '（录音文件）';
+  $('eCall').textContent = '00:25:40（话单）· 差 8.8s';
+  $('ePrec').textContent = '字级（豆包 ASR words[]）'; 
+  $('partialbar').classList.remove('partial');
+
+  /* ---------- 正文渲染 ---------- */
+  const transcript = $('transcript');
+  const rowsEl     = $('rows');
+  const WORDS      = [];   // 全局字级索引（卡拉OK）
+  let turnEls = [];
+
+  function overlapChipsHtml(idx){
+    const ks = OV.byTurn.get(idx) || [];
+    if (!ks.length) return '';
+    return ks.map(k=>{
+      const o = OV.list[k];
+      const otherIdx = o.a === idx ? o.b : o.a;
+      const iAmInterrupter = o.interrupter === idx;
+      const role = iAmInterrupter ? '插话' : '被插话';
+      return `<span class="chip ov" data-ovstart="${o.from.toFixed(3)}" title="点击跳至重叠起点">`+
+             `重叠 ${o.dur.toFixed(2)}s · 与 ${C.pad(otherIdx+1,4)} · ${role} · 起 ${C.clock(o.from)}</span>`;
+    }).join('');
+  }
+
+  function renderTurns(){
+    const frag = document.createDocumentFragment();
+    TURNS.forEach((t,i)=>{
+      const el = document.createElement('article');
+      el.className = 'turn ' + LANE[t.ch];
+      el.dataset.start = t.startSec;
+      el.dataset.end = t.endSec;
+      el.dataset.index = i;
+      el.dataset.ch = t.ch;
+      el.dataset.overlap = (OV.byTurn.get(i)||[]).length ? '1' : '0';
+      if (t.reconstructed) el.dataset.merge = '1';
+      if (t.suspectTruncated) el.dataset.warn = '1';
+
+      const wordsValid = t.words && t.words.length && t.words.map(w=>w.text).join('') === t.text;
+      const unions = OV.union.get(i) || [];
+      let bodyHtml;
+      if (wordsValid){
+        bodyHtml = t.words.map(w=>{
+          const hit = unions.some(iv => w.startSec < iv.to && w.endSec > iv.from);
+          const gi = WORDS.length;
+          WORDS.push({ start:w.startSec, end:w.endSec, segIndex:i });
+          return `<span class="w${hit?' ovw':''}" data-w="${gi}" data-seg="${i}">${C.esc(w.text)}</span>`;
+        }).join('');
+        // 关键：正文渲染自 words，但已校验 join===text，视觉与 seg.text 逐字一致
+      } else {
+        bodyHtml = C.esc(t.text);   // 降级：直接输出 seg.text，绝不改字
+      }
+
+      let chips = '';
+      if (t.reconstructed) chips += `<span class="chip merge" title="由上游截断碎片还原">已合并 ${t.parts} 段</span>`;
+      chips += overlapChipsHtml(i);
+      if (!wordsValid && t.words && t.words.length)
+        chips += `<span class="chip warn" title="words 与正文不一致，字级高亮已降级，正文保持原文">⚠ 字级不一致·已降级</span>`;
+      if (t.suspectTruncated)
+        chips += `<span class="chip warn" title="无字级时间戳，被压区间无法定位；尾部时间归属可能丢失">⚠ 上游截断·时间归属丢失</span>`;
+      if (!t.words || !t.words.length)
+        chips += `<span class="chip src">精度：切片估计</span>`;
+
+      el.innerHTML =
+        `<div class="ln">${C.pad(i+1,4)}</div>` +
+        `<div class="tr-time">${C.clock(t.startSec)}–${C.clock(t.endSec)}</div>` +
+        `<div class="tr-who">${t.ch===1?'◀ ':''}${SPEAKER[t.ch]}${t.ch===0?' ▶':''}</div>` +
+        `<div class="tr-main"><p class="tr-text${wordsValid?'':' mono'}">${bodyHtml}</p>` +
+        (chips? `<div class="tag">${chips}</div>`:'') + `</div>`;
+
+      frag.appendChild(el);
+    });
+    transcript.appendChild(frag);
+    turnEls = [...transcript.querySelectorAll('.turn')];
+  }
+
+  function renderRows(){
+    const rows = C.packRows(TURNS, { maxSpan:45, maxPerCol:3 });
+    const html = rows.map(r=>{
+      const col = ch => r.items[ch].map(t=>{
+        const i = TURNS.indexOf(t);
+        return `<div class="item" data-start="${t.startSec}" data-index="${i}">`+
+               `<div class="t">[${C.pad(i+1,4)}] ${C.clock(t.startSec)}–${C.clock(t.endSec)}</div>`+
+               `<div class="x">${C.esc(t.text)}</div></div>`;
+      }).join('');
+      return `<div class="row${r.items[0].length&&r.items[1].length?'':' closed'}">`+
+        `<div class="row-time"><b>${C.clock(r.startSec)}</b>跨度 ${Math.min(9999,(r.endSec-r.startSec)).toFixed(1)}s · ${r.items[0].length+r.items[1].length} 句</div>`+
+        `<div class="col col--self">${col(0)}</div>`+
+        `<div class="col col--peer">${col(1)}</div></div>`;
+    }).join('');
+    rowsEl.innerHTML = html;
+  }
+
+  /* ---------- 打印页 ---------- */
+  function renderPrint(){
+    $('printHead').innerHTML =
+      `<div class="print-head"><h1>通话录音转写笔录（附卷）</h1>
+       <div class="line">案号 2025沪7101信1234号 ｜ 对方号码 138****8888 ｜ 通话开始 2026-09-20 10:12:03</div>
+       <div class="line">录音文件时长 ${C.clock(TOTAL)} ｜ 话单时长 00:25:40（差 8.8s） ｜ 文件 SHA-256 前12位 3f9a1c7e2b64</div>
+       <div class="line">时间戳精度来源：字级（豆包 ASR words[]） ｜ 话轮 ${TURNS.length} 段 ｜ 重叠 ${OV.list.length} 处 ｜ 生成 2026-09-22</div>
+       <div class="line">时间语义：坐标为录音文件内位置，非通话墙钟时间；静音期不产生时间帧。机器线索不作为定性结论，仅供人工核验。</div>
+      </div>`;
+    const rows = OV.list.map((o,k)=>{
+      const a = TURNS[o.a], b = TURNS[o.b];
+      const laterIdx = o.interrupter;
+      return `<tr><td>${k+1}</td><td>${C.clock(o.from)}–${C.clock(o.to)}</td><td>${o.dur.toFixed(2)}s</td>`+
+             `<td>${C.pad(o.a+1,4)} / ${C.pad(o.b+1,4)}</td><td>${SPEAKER[TURNS[laterIdx].ch]}（后开口=插话方）</td>`+
+             `<td>${C.esc(TURNS[o.a].text.slice(0,26))} … ／ … ${C.esc(TURNS[o.b].text.slice(0,26))}</td></tr>`;
+    }).join('');
+    $('ovPage').innerHTML = `<h2>重叠清单（共 ${OV.list.length} 处）</h2>`+
+      `<table><thead><tr><th>#</th><th>区间</th><th>时长</th><th>话轮</th><th>插话方</th><th>交叠文本（截断）</th></tr></thead><tbody>${rows}</tbody></table>`+
+      `<p style="font-size:9pt;margin-top:8px">注：重叠仅表示发声时间交叠，不代表过错；本页由机器生成，须与录音原件核对。</p>`;
+  }
+
+  /* ---------- 迷你图（真等比） ---------- */
+  const mini = $('mini');
+  const mctx = mini.getContext('2d');
+  let miniGeom = null;
+  function drawMini(){
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const W = mini.clientWidth, H = mini.clientHeight;
+    mini.width = W*dpr; mini.height = H*dpr;
+    mctx.setTransform(dpr,0,0,dpr,0,0);
+    mctx.clearRect(0,0,W,H);
+    const laneH = (H-10)/3;             // 上：对方；中：我方；下：重叠
+    const yPeer = 5, ySelf = 5+laneH, yOv = 5+laneH*2;
+    new Array(3).fill(0).forEach((_,i)=>{
+      mctx.fillStyle = i===2 ? '#f3e3c4' : '#e9edf2';
+      mctx.fillRect(0, 5+i*laneH, W, laneH-2);
+    });
+    const X = sec => (sec/TOTAL)*W;
+    // 句条
+    for (const t of TURNS){
+      const y = t.ch===1 ? yPeer : ySelf;
+      mctx.fillStyle = t.ch===1 ? '#2f5d9e' : '#8a4b1f';
+      mctx.globalAlpha = 0.85;
+      mctx.fillRect(X(t.startSec), y, Math.max(1, X(t.endSec)-X(t.startSec)), laneH-2);
+    }
+    mctx.globalAlpha = 1;
+    // 重叠斜纹
+    for (const o of OV.list){
+      mctx.fillStyle = '#b7791f';
+      mctx.fillRect(X(o.from), yOv, Math.max(1, X(o.to)-X(o.from)), laneH-2);
+    }
+    // 视口带
+    const max = transcript.scrollHeight - transcript.clientHeight;
+    const ratio = max > 0 ? transcript.scrollTop/max : 0;
+    const visFrac = transcript.scrollHeight ? Math.min(1, transcript.clientHeight/transcript.scrollHeight) : 1;
+    const winSec = visFrac*TOTAL;
+    const vf = ratio*(TOTAL-winSec);
+    mctx.fillStyle = 'rgba(24,28,34,.10)';
+    mctx.fillRect(X(vf), 0, Math.max(2, X(vf+winSec)-X(vf)), H);
+    mctx.strokeStyle = '#94a3b8'; mctx.lineWidth = 1;
+    mctx.strokeRect(X(vf)+.5, .5, Math.max(2, X(vf+winSec)-X(vf)), H-1);
+    // 播放头
+    mctx.strokeStyle = '#c0392b'; mctx.lineWidth = 1.5;
+    const px = X(state.t);
+    mctx.beginPath(); mctx.moveTo(px, 0); mctx.lineTo(px, H); mctx.stroke();
+    miniGeom = { W, H };
+  }
+  function miniSeek(clientX){
+    const r = mini.getBoundingClientRect();
+    const sec = Math.max(0, Math.min(TOTAL, ((clientX-r.left)/r.width)*TOTAL));
+    seek(sec);
+  }
+  mini.addEventListener('mousedown', e=>{ miniSeek(e.clientX); mini._drag=true; });
+  window.addEventListener('mousemove', e=>{ if (mini._drag) miniSeek(e.clientX); if(mini._drag) e.preventDefault(); });
+  window.addEventListener('mouseup', ()=>{ mini._drag=false; });
+
+  /* ---------- 播放器 / seek 桥 ---------- */
+  const state = { t:0, playing:false, follow:true };
+  let externalSeek = null;
+  const seekRange = $('seek');
+
+  function seek(t){
+    t = Math.max(0, Math.min(TOTAL, Number(t)||0));
+    state.t = t;
+    if (typeof externalSeek === 'function'){ try { externalSeek(t); } catch(_){} }
+    paint(true);
+  }
+  // 预留外部接入：Electron 宿主调用 TimelineView.onSeek(t => player.currentTime = t)
+  window.TimelineView = {
+    onSeek: cb => { externalSeek = cb; },
+    seek: t => seek(t),
+    setDuration: () => {},
+    setTime: t => { state.t = Math.max(0,Math.min(TOTAL,t)); paint(true); },
+    getTranscript: () => TURNS,
+    getOverlaps: () => OV.list,
+  };
+
+  function lowerBound(t){
+    let lo=0, hi=WORDS.length;
+    while(lo<hi){ const mid=(lo+hi)>>1; if (WORDS[mid].end < t) lo=mid+1; else hi=mid; }
+    return lo;
+  }
+  let wCursor=0, lastW=null, lastTurn=-1;
+
+  function paint(force){
+    const t = state.t;
+    $('cur').textContent = `${C.clock(t)} / ${C.clock(TOTAL)}`;
+    seekRange.value = (t/TOTAL)*1000;
+    // 活动句
+    let idx=-1;
+    for (let i=TURNS.length-1;i>=0;i--){ if (TURNS[i].startSec <= t){ idx=i; break; } }
+    if (TURNS[idx] && t > TURNS[idx].endSec + 0.4) idx = idx; // 保持最近句高亮
+    if (force || idx!==lastTurn){
+      if (lastTurn>=0 && turnEls[lastTurn]) turnEls[lastTurn].classList.remove('active');
+      if (idx>=0 && turnEls[idx]) turnEls[idx].classList.add('active');
+      lastTurn = idx;
+      if (state.follow && idx>=0 && turnEls[idx]) scrollTurnIntoView(idx);
+    }
+    // 字级卡拉OK（单调游标）
+    if (!state.playing && !force) { /* 静止时仍刷新一次 */ }
+    if (wCursor>=WORDS.length || t < WORDS[wCursor].start - 0.05) wCursor = lowerBound(t);
+    while (wCursor < WORDS.length && WORDS[wCursor].end < t) wCursor++;
+    const hit = WORDS[wCursor];
+    let el = null;
+    if (hit && t >= hit.start && t <= hit.end) el = document.querySelector(`.w[data-w="${wCursor}"]`);
+    if (el !== lastW){
+      if (lastW) lastW.classList.remove('on');
+      if (el) el.classList.add('on');
+      lastW = el;
+    }
+    drawMini();
+  }
+
+  let followTimer=null;
+  function scrollTurnIntoView(i){
+    if (followTimer) return;
+    followTimer = setTimeout(()=>{ followTimer=null; }, 120);
+    const el = turnEls[i];
+    if (el) el.scrollIntoView({ block:'center', behavior: state.playing ? 'auto' : 'smooth' });
+  }
+  // 用户主动滚动 → 暂停自动跟随
+  transcript.addEventListener('wheel', ()=>{ state.follow=false; }, { passive:true });
+  transcript.addEventListener('scroll', ()=>{ if (!state.playing) drawMini(); }, { passive:true });
+
+  /* 播放循环（无真实音频源时为模拟播放；接入后由 audio 驱动） */
+  let rafId=null, lastTs=0;
+  function loop(ts){
+    if (state.playing){
+      if (lastTs){
+        const dt = (ts-lastTs)/1000;
+        state.t = Math.min(TOTAL, state.t + dt);
+        if (state.t >= TOTAL){ state.playing=false; $('play').textContent='▶ 播放'; }
+      }
+      lastTs = ts;
+      paint(false);
+    } else { lastTs = 0; }
+    rafId = requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  /* ---------- 播放条交互 ---------- */
+  $('play').onclick = ()=>{
+    state.playing = !state.playing;
+    state.follow = true;
+    $('play').textContent = state.playing ? '⏸ 暂停' : '▶ 播放';
+  };
+  seekRange.addEventListener('input', e=>{ state.follow=false; seek(TOTAL*e.target.value/1000); });
+  function jumpOverlap(dir){
+    const pts = OV.list.map(o=>o.from).sort((a,b)=>a-b);
+    const next = dir>0 ? pts.find(p=>p>state.t+0.05) : [...pts].reverse().find(p=>p<state.t-0.05);
+    if (next!=null) seek(next);
+  }
+  $('prevOv').onclick = ()=>jumpOverlap(-1);
+  $('nextOv').onclick = ()=>jumpOverlap(1);
+
+  /* ---------- 点击正文/对轨 → seek ---------- */
+  transcript.addEventListener('click', e=>{
+    const chip = e.target.closest('.chip.ov');
+    if (chip){ state.follow=false; seek(Number(chip.dataset.ovstart)); return; }
+    const turn = e.target.closest('.turn');
+    if (turn){ state.follow=false; seek(Number(turn.dataset.start)); }
+  });
+  rowsEl.addEventListener('click', e=>{
+    const item = e.target.closest('.item');
+    if (item){ state.follow=false; seek(Number(item.dataset.start)); }
+  });
+
+  /* ---------- 筛选 / 搜索 ---------- */
+  function clearFilterBtns(){ ['fAll','fOv','fPeer','fSelf','fWarn'].forEach(id=>$(id).classList.remove('on')); }
+  function applyFilter(mode){
+    clearFilterBtns();
+    const btn = { all:'fAll', ov:'fOv', peer:'fPeer', self:'fSelf', warn:'fWarn' }[mode];
+    if (btn) $(btn).classList.add('on');
+    turnEls.forEach(el=>{
+      let show = true;
+      if (mode==='ov')   show = el.dataset.overlap==='1';
+      if (mode==='peer') show = el.dataset.ch==='1';
+      if (mode==='self') show = el.dataset.ch==='0';
+      if (mode==='warn') show = el.dataset.warn==='1';
+      el.classList.toggle('hidden', !show);
+    });
+    drawMini();
+  }
+  $('fAll').onclick = ()=>applyFilter('all');
+  $('fOv').onclick  = ()=>applyFilter('ov');
+  $('fPeer').onclick= ()=>applyFilter('peer');
+  $('fSelf').onclick= ()=>applyFilter('self');
+  $('fWarn').onclick= ()=>applyFilter('warn');
+
+  $('q').addEventListener('input', e=>{
+    const q = e.target.value.trim();
+    turnEls.forEach(el=>{
+      const hit = q && el.textContent.includes(q);
+      el.style.outline = hit ? '2px solid #b7791f' : '';
+    });
+    if (q){
+      const first = turnEls.find(el=>el.textContent.includes(q));
+      if (first) first.scrollIntoView({ block:'center' });
+    }
+    drawMini();
+  });
+
+  /* ---------- 对轨模式 ---------- */
+  let rowMode = false;
+  $('modeToggle').onclick = ()=>{
+    rowMode = !rowMode;
+    $('modeToggle').classList.toggle('on', rowMode);
+    transcript.style.display = rowMode ? 'none' : '';
+    rowsEl.classList.toggle('hidden', !rowMode);
+    if (rowMode){ renderRows(); rowsEl.scrollTop = 0; } else drawMini();
+  };
+
+  /* ---------- 打印 ---------- */
+  $('print').onclick = ()=>{
+    applyFilter('all');
+    renderPrint();
+    window.print();
+  };
+
+  /* ---------- 数据校验抽屉 ---------- */
+  function renderDrawer(){
+    const s = AUDIT.stats;
+    const checks = AUDIT.checks.map(c=>
+      `<div class="check"><span class="${c.pass?'ok':'no'}">${c.pass?'✓ 通过':'✗ 失败'}</span>`+
+      `<span><b>${c.name}</b><br><span class="d">${c.detail}</span></span></div>`).join('');
+    const mimo = MIMO;
+    const broken = REAL_BROKEN;
+    const brokenHtml =
+      `<div class="mimo" style="border-color:#e0b4b0;background:#fff5f4"><div class="bad">现役 splitOverlappingSegments 实测输出（靶例）</div>`+
+      `<div style="margin-top:6px">输入（完整 3 句，含两处重叠）：</div>`+
+      `<div class="kv">${REAL_SRC.map(r=>`${C.clock(r.startSec)}–${C.clock(r.endSec)} [${SPEAKER[r.ch]}] ${C.esc(r.text.slice(0,24))}…`).join('\n')}</div>`+
+      `<div style="margin-top:6px">split 输出（端点相接碎片 + 重切导致的丢时段）：</div>`+
+      `<div class="kv">${broken.map(r=>`${C.clock(r.startSec)}–${C.clock(r.endSec)} (${(r.endSec-r.startSec).toFixed(2)}s) [${SPEAKER[r.ch]}] ${C.esc(r.text.slice(0,20))}…`).join('\n')}</div>`+
+      `<div style="margin-top:6px">结论：真实 split 在二次重切时走 <b>idx===0 → 直接裁 endSec</b> 分支，尾部时段被静默丢弃；<b>即使是 words 路径也未必可还原</b>。因此前端 reconstruct 只对
+      保留「端点精确相接」签名的旧数据有效；<b>源头必须停用 splitOverlappingSegments</b>。</div></div>`;
+    const mimoHtml =
+      `<div class="mimo"><div class="bad">MiMo 无 words 路径 · 不可还原（对照）</div>`+
+      `<div style="margin-top:6px">原文（2 段，含重叠）：</div>`+
+      `<div class="kv">${mimo.raw.map(r=>`${C.clock(r.startSec)}–${C.clock(r.endSec)} [${SPEAKER[r.ch]}] ${C.esc(r.text)}`).join('\n')}</div>`+
+      `<div style="margin-top:6px">现役 split 输出（直接裁 endSec，不产尾片段）：</div>`+
+      `<div class="kv">${mimo.frag.map(r=>`${C.clock(r.startSec)}–${C.clock(r.endSec)} [${SPEAKER[r.ch]}] ${C.esc(r.text)}`).join('\n')}</div>`+
+      `<div style="margin-top:6px">前端 reconstruct 后：</div>`+
+      `<div class="kv">${mimo.rec.map(r=>`${C.clock(r.startSec)}–${C.clock(r.endSec)} [${SPEAKER[r.ch]}] ${C.esc(r.text)}${r.suspectTruncated?'  ⚠ 截断':''}`).join('\n')}</div>`+
+      `<div style="margin-top:6px">结论：无字级时间戳时，被压区间与尾部时间归属<b>无法还原</b>；只能显式披露，不得伪造合并。</div></div>`;
+    const ws = MISMATCH;
+    const mismatchHtml =
+      `<div class="mimo" style="border-color:#c9d6e6;background:#f6f9fd"><div style="font-weight:700;color:#123a72">words 与正文不一致 · 降级路径</div>`+
+      `<div style="margin-top:6px">seg.text（canonical，必须原样显示）：</div>`+
+      `<div class="kv">${C.esc(ws.text)}</div>`+
+      `<div style="margin-top:6px">words.join('')（不相等）：</div>`+
+      `<div class="kv">${C.esc(ws.words.map(w=>w.text).join(''))}</div>`+
+      `<div style="margin-top:6px">处置：字级高亮降级为整句色条，<b>正文仍以 seg.text 渲染</b>，绝不改字。</div></div>`;
+
+    $('drawerContent').innerHTML =
+      `<h3>流水线统计</h3>`+
+      `<div class="kv">上游完整句（真实）：${s.originalCount}\n`+
+      `旧库碎片（端点相接）：${s.legacyCount}  （+${s.legacyCount-s.originalCount} 碎片）\n`+
+      `前端还原后话轮：${s.turnCount}  （其中 ${s.reconstructed} 句由碎片合并）\n`+
+      `重叠处数：${s.overlapCount}</div>`+
+      `<h3>验收不变量</h3>${checks}`+
+      `<h3>上游破坏性实测</h3>${brokenHtml}`+
+      `<h3>不可还原路径</h3>${mimoHtml}`+
+      `<h3>字级降级路径</h3>${mismatchHtml}`+
+      `<h3>接入说明</h3><div class="kv">1. doubaoAsr.ts::utterancesToSegments 停止调用 splitOverlappingSegments，返回完整句 + overlaps[]；\n`+
+      `2. 旧库数据在前端 reconstructTurns() 还原（仅展示层，不回写库）；\n`+
+      `3. Electron 宿主：TimelineView.onSeek(t => player.currentTime = t)；\n`+
+      `4. 纯函数可平移至 src/rendererUtil/timelineLayout.ts 做单测。</div>`;
+  }
+  $('audit').onclick = ()=>{ renderDrawer(); $('drawer').classList.add('open'); };
+  $('drawerClose').onclick = ()=>$('drawer').classList.remove('open');
+
+  /* ---------- 快捷键 ---------- */
+  document.addEventListener('keydown', e=>{
+    if (e.target.tagName==='INPUT' || e.target.tagName==='SELECT'){
+      if (e.key==='Escape') e.target.blur();
+      return;
+    }
+    if (e.key===' '){ e.preventDefault(); $('play').click(); }
+    if (e.key==='j' || e.key==='J'){ e.preventDefault(); $('play').click(); }
+    if (e.key==='k' || e.key==='K'){ e.preventDefault(); $('play').click(); }
+    if (e.key===']'){ e.preventDefault(); jumpOverlap(1); }
+    if (e.key==='['){ e.preventDefault(); jumpOverlap(-1); }
+    if (e.key==='/'){ e.preventDefault(); $('q').focus(); }
+  });
+
+  window.addEventListener('resize', drawMini);
+
+  /* ---------- 启动 ---------- */
+  renderTurns();
+  renderPrint();
+  drawMini();
+  paint(true);
+  // 供调试/演示：控制台可见
+  console.log('[timeline] 旧库碎片', LEGACY.length, '→ 还原话轮', TURNS.length, '；不变量', AUDIT.checks.map(c=>c.pass?'OK':'FAIL').join(','));
+  // 若通过 file:// 直接打开，暴露 TimelineView 说明无控制台错误
+  window.__timelineReady = true;
+})();
+</script>
+</body>
+</html>

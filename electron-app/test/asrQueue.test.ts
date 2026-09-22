@@ -60,6 +60,8 @@ function makePorts(opts: {
   const queue = [...(opts.results ?? [])];
   const settings: Partial<CallAudioSettings> = {
     asrEnabled: true,
+    // 既有用例测的是 MiMo 路径：harness 默认 mimo，需要测豆包的用例显式覆盖
+    asrProvider: 'mimo',
     asrConsentAt: '2026-09-11 10:00:00',
     asrApiKey: KEY,
     ...opts.settings,
@@ -106,9 +108,11 @@ describe('resolveGating 三重门禁', () => {
     ['确认串是空白', { ...ok, asrConsentAt: '   ' }, false, 'noConsent'],
     ['没有 key', { ...ok, asrApiKey: '' }, false, 'noApiKey'],
     ['key 是空白', { ...ok, asrApiKey: '  ' }, false, 'noApiKey'],
+    ['asrKey 为空但回退 key 有效', { ...ok, asrApiKey: '' }, true, ''],
     ['什么都没配', {}, false, 'asrDisabled'],
   ])('%s → allowed=%s reason=%s', (_name, s, allowed, reason) => {
-    const g = resolveGating(s as Partial<CallAudioSettings>);
+    const fallback = _name.includes('回退') ? 'fallback-key' : undefined;
+    const g = resolveGating(s as Partial<CallAudioSettings>, fallback);
     expect(g.allowed).toBe(allowed);
     expect(g.reason).toBe(reason);
   });
@@ -510,7 +514,8 @@ describe('transcribeOne 对话式转写路径', () => {
       expect(s.endSec).toBeGreaterThan(s.startSec);
       expect(s.text.trim().length).toBeGreaterThan(0);
     }
-    expect(dlg.speakers).toEqual({ self: '我方', peer: '对方（对端）' });
+    expect(dlg.speakers).toEqual({ self: '我方', peer: '对方（对端）' });
+
     expect(dlg.mergeLabel).toContain('1.2');   // Q3=A：默认第一档
     // 请求次数 = 片段数（成本必须可核对）
     expect(dlg.requests).toBe(h.specs.length);

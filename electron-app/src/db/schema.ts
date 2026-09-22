@@ -159,6 +159,14 @@ export const CALL_RECORDINGS_ADD_COLUMNS: string[] = [
   // calls(physical_device_id, identity_epoch, android_id) 即可，epoch 冗余
   // 在此没有第二个 _id 空间要隔离，写两处只会制造口径分叉。
   'physical_device_id TEXT',
+  // 豆包 ASR：submit 返回的任务 UUID（= X-Api-Request-Id），重启后只 query 不重提。
+  'asr_task_id TEXT',
+  // 异步纪要（none/queued/running/done/failed）。
+  "summary_status TEXT DEFAULT 'none'",
+  'summary_text TEXT',
+  'summary_error TEXT',
+  'summary_requested_at INTEGER',
+  'summary_completed_at INTEGER',
 ];
 
 /* ==========================================================================

@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>通话录音转写 · 时间轴视图（原型）</title>
+<style>
+  :root{
+    --peer:#3f6fb5; --peer-bg:#eef3fb; --peer-line:#dbe6f6;
+    --self:#a15a2a; --self-bg:#fdf3ec; --self-line:#f6e2d2;
+    --ink:#1f2329; --sub:#6b7280; --line:#e3e6eb; --hl:#ffe9a8;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);background:#f7f8fa}
+  .app{height:100vh;display:grid;grid-template-rows:auto 1fr auto}
+
+  /* A 顶栏 */
+  .topbar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:10px 18px;background:#fff;border-bottom:1px solid var(--line)}
+  .topbar h1{font-size:15px;margin:0;font-weight:600}
+  .meta{font-size:12px;color:var(--sub)}
+  .actions{margin-left:auto;display:flex;gap:8px}
+  .actions button,.actions input{font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer}
+  .actions button:hover{background:#f0f2f5}
+  .actions button.on{background:#e6f0ff;border-color:#a9c9ff}
+
+  /* B/C 主体 */
+  .body{display:grid;grid-template-columns:72px 1fr;min-height:0}
+  .ruler{position:relative;overflow:hidden;border-right:1px solid var(--line);background:#fbfcfd}
+  .ruler .bar{position:absolute;height:4px;border-radius:2px}
+  .ruler .bar.peer{left:10px;width:18px;background:var(--peer);opacity:.85}
+  .ruler .bar.self{right:10px;width:18px;background:var(--self);opacity:.85}
+  .ruler .bar.ov{box-shadow:0 0 0 2px #e6a23c inset}
+  .ruler .tick{position:absolute;left:6px;font:10px/1 ui-monospace,monospace;color:#9aa1ab;transform:translateY(-50%)}
+
+  .transcript{overflow:auto;padding:14px 22px 60px}
+  .seg{display:flex;gap:10px;padding:7px 0;cursor:pointer;position:relative;border-radius:8px}
+  .seg:hover{background:#f4f6f9}
+  .seg.active{background:#fff8e8}
+  .seg.active .bubble{outline:2px solid #e6a23c}
+  .time{flex:0 0 56px;font:12px/1.7 ui-monospace,Consolas,monospace;color:var(--sub)}
+  .bubble{flex:1;padding:8px 12px;border-radius:8px;border:1px solid}
+  .who{font-size:11px;color:var(--sub);margin-bottom:1px}
+  .text{margin:0;white-space:pre-wrap}
+  .ovtxt{background:var(--hl);border-radius:2px}
+  .ovbadge{margin-top:5px;font-size:11px;color:#9a6b00}
+  /* 对方=左，我方=右 */
+  .seg.peer .bubble{background:var(--peer-bg);border-color:var(--peer-line);border-left:3px solid var(--peer)}
+  .seg.self{flex-direction:row-reverse}
+  .seg.self .time{text-align:right}
+  .seg.self .bubble{background:var(--self-bg);border-color:var(--self-line);border-right:3px solid var(--self);margin-left:6%}
+  .seg.self .who{text-align:right}
+  .seg.silence{justify-content:center;color:#9aa1ab;font-size:12px;cursor:pointer}
+  .seg.silence .bubble{flex:0 0 auto;border:1px dashed var(--line);background:#fff}
+  .seg.hidden{display:none}
+
+  /* D 播放条 */
+  .player{display:flex;align-items:center;gap:14px;padding:9px 18px;background:#fff;border-top:1px solid var(--line)}
+  .player button{font:inherit;font-size:13px;padding:4px 12px;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer}
+  .player .cur{font:12px/1 ui-monospace,monospace;color:var(--sub);white-space:nowrap}
+  .player input[type=range]{flex:1;accent-color:#e6a23c}
+
+  /* 打印页眉 */
+  .print-head{display:none}
+
+  @page{size:A4;margin:16mm 14mm}
+  @media print{
+    .topbar,.player,.ruler{display:none!important}
+    .body{display:block}
+    .transcript{overflow:visible;padding:0}
+    .app{height:auto;display:block;background:#fff}
+    .print-head{display:block;border-bottom:1.5px solid #000;padding-bottom:5px;margin-bottom:10px;font-size:12px}
+    .print-head h1{font-size:15px;margin:0 0 3px}
+    .seg{break-inside:avoid;background:none!important;padding:5px 0;border-bottom:1px dotted #bbb;counter-increment:line}
+    .seg::before{content:"[" counter(line,decimal-leading-zero) "]";font:11px/1.7 ui-monospace,monospace;color:#000;flex:0 0 34px}
+    .seg.peer .bubble{background:none!important;border:none;border-left:3px solid #000;border-radius:0;padding-left:8px}
+    .seg.self .bubble{background:none!important;border:none;border-left:3px double #000;border-radius:0;padding-left:8px;margin-left:0}
+    .seg.self{flex-direction:row}
+    .ovtxt{background:none;border-bottom:2px solid #000}
+    .seg:hover{background:none}
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <h1>通话录音转写 · 时间轴视图</h1>
+    <span class="meta">案号 2025沪7101信××× · 对方 138****8888 · 录音位置 <b id="durTxt">--:--</b></span>
+    <div class="actions">
+      <input id="q" type="search" placeholder="搜索…（/）">
+      <button id="fAll" class="on">全部</button>
+      <button id="fOv">仅重叠</button>
+      <button id="fPeer">仅对方</button>
+      <button id="fSelf">仅我方</button>
+      <button id="print">打印</button>
+    </div>
+  </header>
+
+  <div class="body">
+    <aside class="ruler" id="ruler" aria-label="时间标尺"></aside>
+    <main class="transcript" id="transcript" aria-label="笔录正文">
+      <div class="print-head">
+        <h1>通话录音转写笔录</h1>
+        <div id="printMeta"></div>
+      </div>
+    </main>
+  </div>
+
+  <footer class="player">
+    <button id="play">▶ 播放</button>
+    <span class="cur" id="cur">00:00.00 / 00:00.00</span>
+    <input id="seek" type="range" min="0" max="1000" value="0">
+    <button id="prevOv">⤒ 上一处重叠</button>
+    <button id="nextOv">下一处重叠 ⤓</button>
+  </footer>
+</div>
+
+<script>
+/* ============================================================
+   1) 演示数据：原始、未被截断的完整句（对方长话 + 我方插话重叠）
+   ============================================================ */
+const peerText = '你好那个上海铁路运输法院那个信访办的。啊，我们听三中院有一个信访登记，这个转过来了，说你投诉不立案的情况。';
+const selfText = '对，是不立案，不是不立案，是不立案以及不出裁定。';
+
+// 简易字级切分（真实数据来自 ASR words[]）
+function mkWords(text, start, end){
+  const chars = [...text];
+  const step = (end - start) / Math.max(1, chars.length);
+  return chars.map((c,i)=>({text:c, startSec:start+i*step, endSec:start+(i+1)*step}));
+}
+
+const DATA = {
+  peerName:'对方', selfName:'我方（律师）',
+  callStartText:'2026-09-20 10:12:03',
+  totalSec: 1531.2,
+  segments: [
+    {ch:1, startSec:2.25,  endSec:3.69,  text:'喂', words:mkWords('喂',2.25,3.69)},
+    {ch:1, startSec:3.69,  endSec:5.25,  text:'啊喂，你好，请问钟先生吗？', words:mkWords('啊喂，你好，请问钟先生吗？',3.69,5.25)},
+    {ch:0, startSec:5.25,  endSec:6.37,  text:'对', words:mkWords('对',5.25,6.37)},
+    {ch:1, startSec:6.37,  endSec:15.97, text:peerText, words:mkWords(peerText,6.37,15.97)},
+    {ch:0, startSec:9.13,  endSec:9.57,  text:'嗯', words:mkWords('嗯',9.13,9.57)},
+    {ch:0, startSec:14.21, endSec:19.37, text:selfText, words:mkWords(selfText,14.21,19.37)},
+    {ch:1, startSec:19.40, endSec:22.10, text:'好，那我这边给你查一下登记记录。', words:mkWords('好，那我这边给你查一下登记记录。',19.40,22.10)},
+    {ch:0, startSec:22.40, endSec:26.00, text:'好的，麻烦你。另外我想确认一下不予立案的理由。', words:mkWords('好的，麻烦你。另外我想确认一下不予立案的理由。',22.40,26.00)}
+  ]
+};
+
+/* ============================================================
+   2) 纯函数：时间格式 / 重叠检测 / 字级标注
+   ============================================================ */
+const clockCs = s => {
+  s = Math.max(0, s);
+  const m = String(Math.floor(s/60)).padStart(2,'0');
+  const r = (s%60).toFixed(2).padStart(5,'0');
+  return `${m}:${r}`;
+};
+const esc = t => t.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+function detectOverlaps(segs, minOverlapSec = 0.20){
+  const list = [];
+  for (let i=0;i<segs.length;i++){
+    for (let j=i+1;j<segs.length;j++){
+      const a=segs[i], b=segs[j];
+      if (b.startSec >= a.endSec) break;
+      const from=Math.max(a.startSec,b.startSec), to=Math.min(a.endSec,b.endSec);
+      const dur=to-from;
+      if (dur >= minOverlapSec){
+        list.push({aIndex:i,bIndex:j,from,to,dur});
+      }
+    }
+  }
+  return list;
+}
+function wordsIn(words=[], from, to){
+  return words.filter(w => w.startSec < to && w.endSec > from).map(w=>w.text);
+}
+
+/* ============================================================
+   3) 渲染
+   ============================================================ */
+const $ = id => document.getElementById(id);
+const transcript = $('transcript'), ruler = $('ruler');
+const segs = DATA.segments;
+const overlaps = detectOverlaps(segs);
+const ovByIndex = new Map();
+overlaps.forEach(o=>{
+  (ovByIndex.get(o.aIndex) || ovByIndex.set(o.aIndex,[]).get(o.aIndex)).push(o);
+  (ovByIndex.get(o.bIndex) || ovByIndex.set(o.bIndex,[]).get(o.bIndex)).push(o);
+});
+
+$('durTxt').textContent = clockCs(DATA.totalSec);
+$('printMeta').innerHTML =
+  `案号 2025沪7101信××× ｜ 对方 138****8888 ｜ 通话开始 ${DATA.callStartText} ｜ 录音位置 00:00–${clockCs(DATA.totalSec)}` +
+  `<br><span style="color:#555">说明：时间为录音文件内位置，非通话墙钟；静音期不产帧。</span>`;
+
+function renderTranscript(){
+  const frag = document.createDocumentFragment();
+  let prevEnd = 0;
+  segs.forEach((s,i)=>{
+    if (s.startSec - prevEnd > 6){                 // 长静音折叠
+      const si = document.createElement('div');
+      si.className='seg silence'; si.dataset.start=s.startSec;
+      si.innerHTML = `<div class="bubble">⏸ 静音 ${(s.startSec-prevEnd).toFixed(1)} 秒（点击滚动到下一句）</div>`;
+      frag.appendChild(si);
+    }
+    const ov = ovByIndex.get(i) || [];
+    const el = document.createElement('article');
+    el.className = `seg ${s.ch===1?'peer':'self'}`;
+    el.dataset.start = s.startSec; el.dataset.index = i;
+    el.dataset.overlap = ov.length ? '1':'0';
+    const who = s.ch===1 ? `◀ ${DATA.peerName}` : `${DATA.selfName} ▶`;
+    const p = document.createElement('p'); p.className='text';
+    if (s.words && ov.length) markOverlapWords(p, s.words, ov);
+    else p.textContent = s.text;
+    const bubble = document.createElement('div'); bubble.className='bubble';
+    bubble.innerHTML = `<div class="who">${who}</div>`;
+    bubble.appendChild(p);
+    if (ov.length){
+      const b=document.createElement('div'); b.className='ovbadge';
+      b.textContent = '重叠 ' + ov.map(o=>`${o.dur.toFixed(2)}s（压在 ${esc(wordsIn(s.words,o.from,o.to).join('')||'—')}）`).join(' · ');
+      bubble.appendChild(b);
+    }
+    const t=document.createElement('time'); t.className='time'; t.textContent=clockCs(s.startSec);
+    el.append(t, bubble);
+    el.addEventListener('click', ()=>seek(s.startSec));
+    frag.appendChild(el);
+    prevEnd = Math.max(prevEnd, s.endSec);
+  });
+  transcript.appendChild(frag);
+}
+function markOverlapWords(p, words, ov){
+  p.innerHTML = words.map(w=>{
+    const hit = ov.some(o=> w.startSec < o.to && w.endSec > o.from);
+    return hit ? `<span class="ovtxt">${esc(w.text)}</span>` : esc(w.text);
+  }).join('');
+}
+
+function renderRuler(){
+  const H = ruler.clientHeight || 1;
+  const y = sec => sec / DATA.totalSec * H;
+  // 刻度
+  for (let t=0;t<=DATA.totalSec;t+=300){
+    const d=document.createElement('div'); d.className='tick'; d.style.top=y(t)+'px';
+    d.textContent=clockCs(t); ruler.appendChild(d);
+  }
+  segs.forEach(s=>{
+    const b=document.createElement('div');
+    b.className=`bar ${s.ch===1?'peer':'self'}`;
+    b.style.top=y(s.startSec)+'px';
+    b.style.height=Math.max(3,y(s.endSec)-y(s.startSec))+'px';
+    b.title=`${clockCs(s.startSec)}–${clockCs(s.endSec)}`;
+    ruler.appendChild(b);
+  });
+  overlaps.forEach(o=>{ // 重叠高亮
+    const b=document.createElement('div');
+    b.className='bar ov';
+    b.style.cssText=`top:${y(o.from)}px;height:${Math.max(3,y(o.to)-y(o.from))}px;left:38px;width:6px`;
+    ruler.appendChild(b);
+  });
+}
+
+/* ============================================================
+   4) 交互：seek / 播放 / 滚动同步 / 筛选 / 快捷键
+   ============================================================ */
+const audio = new Audio();               // 真实场景挂到录音文件
+let duration = DATA.totalSec, playing=false, simT=0;
+
+function seek(sec){
+  sec = Math.max(0, Math.min(duration, sec));
+  try { if (audio.src) audio.currentTime = sec; } catch(_){}
+  simT = sec;
+  updateTime(); scrollToActive(sec);
+}
+function updateTime(){
+  const t = Number.isFinite(audio.currentTime) && audio.src ? audio.currentTime : simT;
+  $('cur').textContent = `${clockCs(t)} / ${clockCs(duration)}`;
+  $('seek').value = duration ? (t/duration*1000) : 0;
+  setActive(t);
+}
+function setActive(t){
+  let best=null;
+  document.querySelectorAll('.seg').forEach(el=>{
+    const s=+el.dataset.start; el.classList.remove('active');
+    if (+el.dataset.start <= t && (!best || +el.dataset.start > +best.dataset.start)) best = el;
+  });
+  if (best) best.classList.add('active');
+}
+function scrollToActive(sec){
+  const el=[...document.querySelectorAll('.seg')]
+    .filter(e=>+e.dataset.start<=sec).pop();
+  if (el) el.scrollIntoView({block:'center',behavior:'smooth'});
+}
+$('play').addEventListener('click',()=>{
+  if (audio.src){ playing ? audio.pause() : audio.play(); playing=!playing; }
+  else { playing=!playing; $('play').textContent = playing?'⏸ 暂停':'▶ 播放'; }
+});
+$('seek').addEventListener('input',e=>{
+  simT = duration*e.target.value/1000;
+  try { if (audio.src) audio.currentTime = simT; } catch(_){}
+  updateTime();
+});
+if ('requestIdleCallback' in window) requestIdleCallback(()=>renderRuler()); else renderRuler();
+renderTranscript();
+updateTime();
+
+// 播放推进动画（无音频源时演示用）
+setInterval(()=>{ if(playing && !audio.src){ simT=Math.min(duration,simT+0.1); updateTime(); if(simT>=duration){playing=false;$('play').textContent='▶ 播放';} } },100);
+audio.addEventListener('timeupdate',updateTime);
+
+// 滚动同步标尺（概览随正文高亮）
+transcript.addEventListener('scroll',()=>{
+  const max = transcript.scrollHeight - transcript.clientHeight;
+  const ratio = max>0 ? transcript.scrollTop/max : 0;
+  ruler.style.transform = ''; // 标尺为全局概览，此处保留占位（缩略图模式可改 transform）
+});
+
+// 重叠跳转
+function jumpOverlap(dir){
+  const t = Number.isFinite(audio.currentTime)&&audio.src?audio.currentTime:simT;
+  const pts = overlaps.map(o=>({t:o.from,from:o.from})).sort((a,b)=>a.from-b.from);
+  const next = dir>0 ? pts.find(p=>p.from>t+0.05) : [...pts].reverse().find(p=>p.from<t-0.05);
+  if (next) seek(next.from);
+}
+$('prevOv').addEventListener('click',()=>jumpOverlap(-1));
+$('nextOv').addEventListener('click',()=>jumpOverlap(1));
+
+// 筛选
+function filter(mode){
+  document.querySelectorAll('.seg').forEach(el=>{
+    let show = true;
+    if (mode==='ov')   show = el.dataset.overlap==='1';
+    if (mode==='peer') show = el.classList.contains('peer');
+    if (mode==='self') show = el.classList.contains('self');
+    if (el.classList.contains('silence')) show = (mode==='all');
+    el.classList.toggle('hidden', !show);
+  });
+  ['fAll','fOv','fPeer','fSelf'].forEach(id=>$(id).classList.remove('on'));
+  ({all:'fAll',ov:'fOv',peer:'fPeer',self:'fSelf'}[mode]) &&
+    $({all:'fAll',ov:'fOv',peer:'fPeer',self:'fSelf'}[mode]).classList.add('on');
+}
+$('fAll').onclick=()=>filter('all');
+$('fOv').onclick=()=>filter('ov');
+$('fPeer').onclick=()=>filter('peer');
+$('fSelf').onclick=()=>filter('self');
+
+// 搜索
+$('q').addEventListener('input',e=>{
+  const q=e.target.value.trim();
+  document.querySelectorAll('.seg').forEach(el=>{
+    const hit = q && el.textContent.includes(q);
+    el.style.outline = hit ? '2px solid #e6a23c' : '';
+  });
+  if (q){ const first=[...document.querySelectorAll('.seg')].find(el=>el.textContent.includes(q)); if(first) first.scrollIntoView({block:'center'}); }
+});
+$('print').onclick=()=>{ filter('all'); window.print(); };
+
+// 快捷键
+document.addEventListener('keydown',e=>{
+  if (e.target.tagName==='INPUT') { if(e.key==='Escape') e.target.blur(); return; }
+  if (e.key===' '){ e.preventDefault(); $('play').click(); }
+  if (e.key===']') jumpOverlap(1);
+  if (e.key==='[') jumpOverlap(-1);
+  if (e.key==='/'){ e.preventDefault(); $('q').focus(); }
+});
+
+// 接入真实录音：拖入/选择文件即可 seek（演示可省略）
+/* audio.src = '录音文件.mp3'; audio.addEventListener('loadedmetadata',()=>{duration=audio.duration;}); */
+</script>
+</body>
+</html>
