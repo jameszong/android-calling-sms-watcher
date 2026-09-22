@@ -3202,16 +3202,23 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
 }
 
 /**
- * A 层两族建议幂等落库（§4.4）：同 (subject_kind, subject_id) 已有 open 行不重复产；
- * 采纳/忽略后（status 离开 open）允许重新命中再产新一轮。engine='rule'、零网络。
+ * A 层两族建议幂等落库（§4.4）：抑制窗口 = status IN ('open','dismissed')，三态契约：
+ * - `open`＝进行中，阻止重产；
+ * - `dismissed`＝用户已忽略，**永不重产**（与派生待办忽略的 D6 语义对齐：用户决策＝持久抑制）。
+ *   2026-09-22 用户报修：旧窗口只挡 open，忽略后 store 自拉 todo:list 即「下一轮」，
+ *   同 subject 立即重产新行＝忽略按钮对规则建议是空操作；
+ * - `accepted`＝**仍允许重新命中再产**（采纳会消解源条件：文书归案后 case_id 非空、
+ *   案号补法院后 court_id 非空，规则自然不再命中；仅当源条件日后真重现时才再产新一轮）。
+ * engine='rule'、零网络。存量库无需迁移：旧窗口遗留的同 subject dismissed+open 并存行
+ * 下 open 照常显示、dismissed 成惰性历史。
  */
 function persistRuleSuggestions(db: DB, input: TodoRulesInput, nowMs: number): void {
-  const open = (
+  const suppressed = (
     db
-      .prepare("SELECT subject_kind, subject_id FROM link_suggestion WHERE status = 'open'")
+      .prepare("SELECT subject_kind, subject_id FROM link_suggestion WHERE status IN ('open', 'dismissed')")
       .all() as Array<{ subject_kind: string; subject_id: number }>
   ).map((r) => ({ subjectKind: r.subject_kind, subjectId: r.subject_id }));
-  const drafts = computeSuggestions(input, open);
+  const drafts = computeSuggestions(input, suppressed);
   if (drafts.length === 0) return;
   const ins = db.prepare(
     `INSERT INTO link_suggestion

@@ -224,6 +224,38 @@ export function seedCourtsFromData(db: DB): CourtSeedResult {
   return out;
 }
 
+/* ==================== 建议抑制遗留态回填（C-2，2026-09-22） ==================== */
+
+/**
+ * 「规则建议忽略按钮空操作」bug（2026-09-22 用户报修，抑制窗口契约已同日修复）
+ * 的存量遗留态一次性幂等回填：旧幂等窗口只挡 open，用户每点一次「忽略」后的
+ * 自拉重算即产新 open 行 ⇒ 已报修真实库内同 subject 大概率「N dismissed + 1 open」
+ * 并存，升级后不处置则用户仍看到被忽略过的建议（报修对象升级后仍现＝修复观感失效）。
+ *
+ * 零误伤论证：全仓 open 行唯一生产者 = caseDomain.persistRuleSuggestions（唯一 INSERT
+ * 点），且它只在「源仍命中且该 subject 无 open 行」时产 ⇒ 与同 subject dismissed 行
+ * 并存的 open 行 100% 是忽略循环产物；翻成 dismissed 是恢复用户最近一次显式意图，
+ * 非代用户决策。accepted+open 并存（采纳后源条件真重现）不在射程——相关子查询只认
+ * dismissed。自引用安全：被翻行 status='open'，不会命中子查询的 d.status='dismissed'。
+ *
+ * 幂等：首跑后并存态消失，后续 boot 恒 0 行（no-op）。返回受影响行数供调用方记日志。
+ */
+export function backfillSuggestionSuppression(db: DB): number {
+  return db
+    .prepare(
+      `UPDATE link_suggestion
+          SET status = 'dismissed'
+        WHERE status = 'open'
+          AND EXISTS (
+            SELECT 1 FROM link_suggestion d
+             WHERE d.subject_kind = link_suggestion.subject_kind
+               AND d.subject_id = link_suggestion.subject_id
+               AND d.status = 'dismissed'
+          )`,
+    )
+    .run().changes;
+}
+
 /* ========================= 存量迁移 migrateCasesToDomain ========================= */
 
 /**

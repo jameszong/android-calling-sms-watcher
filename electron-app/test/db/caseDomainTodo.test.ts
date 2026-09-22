@@ -8,7 +8,7 @@
  *    非存活键拒写（孤儿覆盖防线）；
  *  ③ 窗口：默认 7 天 / windowDays=0 全量 / 窗外遗留建议 subjectTitle 回退；
  *  ④ manual CRUD 边界：仅 manual 可改删；派生行拒删（D6）；manual deferred 拒、done 隐；
- *  ⑤ 建议幂等（open 不重复产 / dismiss 后重产新一轮）与 link:accept 单事务：
+ *  ⑤ 建议幂等（抑制窗口 = open+dismissed 均不重产；accepted 允许再命中）与 link:accept 单事务：
  *    全链＝文书归案(0候选自动建档) → court_pending → 法院建议 override 采纳
  *    （case_number.court_id + case_court 移转 + 缓存同步，courtSet 同一实现）；
  *    负例＝需先建档 / 多候选需指定 / 他案持有冲突 / 已处理二次采纳；效果原子性
@@ -357,17 +357,43 @@ describe('link_suggestion 生命周期', () => {
     expect(list().suggestions.some((s) => s.subjectKind === 'case_number')).toBe(false);
   });
 
-  it('dismiss 隐藏 → 下一轮重产（幂等窗口 = open 行）', () => {
+  it('dismiss 永久抑制（幂等窗口 = open + dismissed 行，2026-09-22 新契约）', () => {
     const docId = addDoc('dm.pdf', { case_number: '（2026）青6666民初1号' });
     const s = list().suggestions.find((x2) => x2.subjectId === docId && x2.subjectKind === 'court_document')!;
     ok(cd.dismissSuggestion({ suggestionId: s.id }, dbFile));
     expect(errMsg(cd.dismissSuggestion({ suggestionId: s.id }, dbFile))).toContain('已处理');
     const r = list();
     expect(r.suggestions.some((x2) => x2.id === s.id), 'dismissed 不再暴露').toBe(false);
-    const fresh = r.suggestions.find((x2) => x2.subjectId === docId && x2.subjectKind === 'court_document');
-    expect(fresh, '源仍未归案 → 重产新一轮').toBeDefined();
-    expect(fresh!.id).not.toBe(s.id);
-    expect(q<{ n: number }>("SELECT COUNT(*) AS n FROM link_suggestion WHERE id IN (?, ?)", s.id, fresh!.id)[0].n).toBe(2);
+    expect(
+      r.suggestions.some((x2) => x2.subjectId === docId && x2.subjectKind === 'court_document'),
+      '用户已忽略＝持久抑制：源仍满足规则也不重产（旧窗口下忽略=空操作的根因钉）',
+    ).toBe(false);
+    expect(
+      q<{ n: number }>("SELECT COUNT(*) AS n FROM link_suggestion WHERE subject_kind = 'court_document' AND subject_id = ?", docId)[0].n,
+      '全表该 subject 仅剩那条 dismissed 行，不产生新行',
+    ).toBe(1);
+  });
+
+  it('accepted 不在抑制窗口：源条件重现时允许再产新一轮', () => {
+    // 族2 对象：case_number 域行 court_id IS NULL（代字 青6666 不在主数据 → 规则恒命中）
+    const caseId = upsertCaseFromCaseNumber('（2026）青6666民初7号', { title: 'accepted 语义钉' }, dbFile).id;
+    const numId = g<{ id: number }>('SELECT id FROM case_number WHERE case_id = ?', caseId)!.id;
+    expect(
+      list().suggestions.some((s) => s.subjectKind === 'case_number' && s.subjectId === numId),
+      '前置：open 建议已产出',
+    ).toBe(true);
+    // 手工置为 accepted（模拟采纳后源条件未消解的重现场景；accepted 不入抑制窗口）
+    x("UPDATE link_suggestion SET status = 'accepted', decided_by = 'user', decided_at = datetime('now') WHERE subject_kind = 'case_number' AND subject_id = ?", numId);
+    const r = list();
+    const fresh = r.suggestions.find((s) => s.subjectKind === 'case_number' && s.subjectId === numId);
+    expect(fresh, 'accepted 不阻止重产：规则重新命中即再产新 open 行').toBeDefined();
+    expect(
+      q<{ n: number }>("SELECT COUNT(*) AS n FROM link_suggestion WHERE subject_kind = 'case_number' AND subject_id = ?", numId)[0].n,
+      '新增一行 open，原 accepted 行留存',
+    ).toBe(2);
+    expect(fresh!.id, '重产的是新行').not.toBe(
+      g<{ id: number }>("SELECT id FROM link_suggestion WHERE status = 'accepted' AND subject_kind = 'case_number' AND subject_id = ?", numId)!.id,
+    );
   });
 
   it('需先建档：案号不可解析的建议采纳拒且零写入', () => {

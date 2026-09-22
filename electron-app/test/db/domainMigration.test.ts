@@ -15,6 +15,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
 import {
   applyDomainSchema,
+  backfillSuggestionSuppression,
   rebuildCasesTableIfLegacy,
   migrateCasesToDomain,
   insertMergeLog,
@@ -669,6 +670,115 @@ describe('P0 回归护栏（@5057f8c：FK=ON + call_recordings 引用 cases 的�
     expect(/UNIQUE/i.test(casesDdl(db))).toBe(false);
     expect(guardCrRows(db)).toHaveLength(2); // 重建段在 applyDomainSchema 内部走完后录音仍在
     expect(fk(db)).toBe(1);
+    db.close();
+  });
+});
+
+/* ============ 建议抑制遗留态回填 backfillSuggestionSuppression（C-2，2026-09-22） ============ */
+
+/**
+ * 旧契约（幂等窗口只挡 open）下「忽略」每次都被 persistRuleSuggestions 重产同
+ * subject open 行 ⇒ 存量库遗留「N dismissed + 1 open」并存。本组钉回填的翻行/
+ * 不翻行边界与幂等。initDb 接线（database.js :606 后一步）沿用本文件
+ * 「applyDomainSchema 直调 = initDb 代表步、initDb 内部步骤测导出函数」的既有
+ * 模式（同 rebuildCasesTableIfLegacy）。
+ */
+describe('backfillSuggestionSuppression：忽略循环遗留并存 open 行翻回 dismissed', () => {
+  const K = 'court_document';
+
+  function sugDb(): Database {
+    return upgradeLegacyDb(false); // 旧形状建库 → applyDomainSchema（link_suggestion 就位）
+  }
+  function addSug(db: Database, subjectId: number, status: string, decided = status !== 'open'): void {
+    db.prepare(
+      `INSERT INTO link_suggestion (subject_kind, subject_id, engine, status, decided_by, decided_at, created_at)
+       VALUES (?, ?, 'rule', ?, ?, ?, datetime('now'))`,
+    ).run(
+      K,
+      subjectId,
+      status,
+      decided ? 'user' : null,
+      decided ? '2026-09-22 10:00:00' : null,
+    );
+  }
+  function statusOf(db: Database, subjectId: number): string[] {
+    return allRows(
+      db,
+      `SELECT status FROM link_suggestion WHERE subject_kind = ? AND subject_id = ? ORDER BY id`,
+      K,
+      subjectId,
+    ).map((r) => String(r.status));
+  }
+
+  it('①并存态（dismissed+open）→ open 翻 dismissed、原行不动、总行数不变', () => {
+    const db = sugDb();
+    addSug(db, 101, 'dismissed');
+    addSug(db, 101, 'open');
+    const totalBefore = count(db, 'link_suggestion');
+    expect(backfillSuggestionSuppression(db)).toBe(1);
+    expect(statusOf(db, 101)).toEqual(['dismissed', 'dismissed']);
+    expect(count(db, 'link_suggestion'), '只翻状态不增删行').toBe(totalBefore);
+    db.close();
+  });
+
+  it('②无并存三态（仅 open / 仅 dismissed / 空表）→ 零行变更', () => {
+    // 三个子态共用同一库文件（本文件 fixture 每 test 一座），用互不相干的
+    // subject id 隔离：任一子态都构不成「同 subject dismissed+open 并存」。
+    const seeds = [
+      { seed: 'open', subjectId: 211 },
+      { seed: 'dismissed', subjectId: 212 },
+      { seed: 'none', subjectId: 213 },
+    ] as const;
+    for (const { seed, subjectId } of seeds) {
+      const db = sugDb();
+      if (seed !== 'none') addSug(db, subjectId, seed);
+      expect(backfillSuggestionSuppression(db), `子态 ${seed} 不应翻行`).toBe(0);
+      expect(statusOf(db, subjectId), `子态 ${seed} 状态不变`).toEqual(
+        seed === 'none' ? [] : [seed === 'open' ? 'open' : 'dismissed'],
+      );
+      db.close();
+    }
+  });
+
+  it('③accepted+open 并存 → 零行变更（规则只看 dismissed 并存，采纳后真重现不受牵连）', () => {
+    const db = sugDb();
+    addSug(db, 303, 'accepted');
+    addSug(db, 303, 'open');
+    expect(backfillSuggestionSuppression(db)).toBe(0);
+    expect(statusOf(db, 303)).toEqual(['accepted', 'open']);
+    db.close();
+  });
+
+  it('④幂等：连跑两遍，第二遍 no-op', () => {
+    const db = sugDb();
+    addSug(db, 404, 'dismissed');
+    addSug(db, 404, 'open');
+    expect(backfillSuggestionSuppression(db)).toBe(1);
+    const snap = statusOf(db, 404);
+    expect(backfillSuggestionSuppression(db), '并存态已消失 → 后续 boot no-op').toBe(0);
+    expect(statusOf(db, 404)).toEqual(snap);
+    db.close();
+  });
+
+  it('⑤用户场景端到端（降级形态）：报修 subject 的遗留 open 行回填后计数=0', () => {
+    // 降级说明（任务书预批）：本文件 legacy fixture 无 calls/mms 等业务表，
+    // listWorkbenchTodos 的读侧投影在此库上跑不起来；读侧「dismissed 入抑制
+    // 窗口 ⇒ 该 subject 零建议」正反钉由 caseDomainTodo.test.ts（真 initDb
+    // fixture）的 dismiss/accepted 两例承担，此处只钉 DB 层遗留态消解。
+    const db = sugDb();
+    db.prepare(
+      `INSERT INTO court_documents (document_name, case_number, status) VALUES ('送达.pdf', '（2026）青6666民初1号', 'completed')`,
+    ).run();
+    const docId = (db.prepare('SELECT id FROM court_documents LIMIT 1').get() as { id: number }).id;
+    addSug(db, docId, 'dismissed'); // 用户历史 N 次忽略
+    addSug(db, docId, 'dismissed');
+    addSug(db, docId, 'open'); // 忽略循环重产的遗留行
+    expect(backfillSuggestionSuppression(db)).toBe(1);
+    const openLeft = db
+      .prepare(`SELECT COUNT(*) AS c FROM link_suggestion WHERE subject_kind = ? AND subject_id = ? AND status = 'open'`)
+      .get(K, docId) as { c: number };
+    expect(openLeft.c, '报修对象（被忽略过的建议）不再以 open 形态存在').toBe(0);
+    expect(statusOf(db, docId)).toEqual(['dismissed', 'dismissed', 'dismissed']);
     db.close();
   });
 });

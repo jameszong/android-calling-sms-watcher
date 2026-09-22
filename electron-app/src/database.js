@@ -8,7 +8,7 @@ import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
 // T18/M1 领域数据层（PRD v0.4 M1）：新表 DDL 与 cases 一次性重建在
 // src/db/domainMigration.ts（可单测），此处只做接线；存量迁移挂 boot 后
 // runPostSchemaMigrations（见下）。重建例外说明见 domainMigration 头注释与 CLAUDE.md 第 4 节。
-import { applyDomainSchema, migrateCasesToDomain } from './db/domainMigration';
+import { applyDomainSchema, backfillSuggestionSuppression, migrateCasesToDomain } from './db/domainMigration';
 import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash, findDocumentByHash, dedupCourtDocumentsByHash, backfillSmsDocCaseNumbers } from './db/documentService';
 // 卡⑨（2026-09-20 夜终裁）：案件法院短信回填（启动自愈链第 6 块）；口径出处 src/db/courtBackfill.ts。
 import { backfillCaseCourtsFromSms } from './db/courtBackfill';
@@ -604,6 +604,15 @@ function initDb() {
   // M1 对旧界面不可见：不新增 IPC，旧 cases 读取路径行为不变。
   // ==========================================================================
   applyDomainSchema(db);
+
+  // 修复卡 C-2（2026-09-22）：「规则建议忽略空操作」bug 的遗留态一次性幂等回填——
+  // 同 subject 与 dismissed 并存的遗留 open 行翻回 dismissed（恢复用户最近一次
+  // 显式意图，零误伤论证与幂等语义见 domainMigration.backfillSuggestionSuppression）。
+  // 紧随 applyDomainSchema：同连接、link_suggestion 表已就位；每 boot 跑，首跑后恒 0 行。
+  const suggestionLegacyRows = backfillSuggestionSuppression(db);
+  if (suggestionLegacyRows > 0) {
+    console.log(`[DB] 建议忽略遗留态回填：${suggestionLegacyRows} 行 open 翻为 dismissed`);
+  }
 
   // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
   // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。

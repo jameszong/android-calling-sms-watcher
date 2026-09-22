@@ -4,7 +4,8 @@
  * 职责（全部零 IO、可表驱动单测；SQL 取快照与覆盖读写在 caseDomain）：
  *  - computeDerivedTodos：九类待办中派生八类的实时计算（D6：派生不入库）；
  *  - computeSuggestions：A 层规则建议两族（文书归案多候选/无案、代字法院缺失），
- *    engine='rule'、零网络；幂等由调用方以 existingOpenSubjects 传入已有 open 主题；
+ *    engine='rule'、零网络；幂等由调用方以 suppressedSubjects 传入抑制窗口主题（open+dismissed；
+ *    三态契约唯一出处 = caseDomain.persistRuleSuggestions JSDoc）；
  *  - kind 优先级 / 排序 / 标题模板（§3.9 展示口径唯一出处，组件不另写映射）；
  *  - 阈值常量 HEARING_SOON_DAYS(N=3) / NEW_NUMBER_MIN_COMMS(K=3)（§2 裁决，测试可注入）。
  *
@@ -402,7 +403,8 @@ export interface SuggestionDraft {
 }
 
 /**
- * 建议两族实时计算（幂等去重输入：现有 open 建议的主题集，服务侧查出传入）。
+ * 建议两族实时计算（幂等去重输入：抑制窗口主题集，服务侧查出传入；
+ * 三态契约唯一出处 = caseDomain.persistRuleSuggestions JSDoc，此处不复述）。
  * - 文书归案：案号可规范化为串但候选 ≠ 1 才产（唯一案件＝高确定路径已覆盖，
  *   卡文 §4.4「唯一案件 → 引擎跳过」照做；未识别案号不产——无建议可采纳）；
  * - 代字法院缺失：courtCodeFromCaseNumber 三态（known→建议该法院；
@@ -410,9 +412,9 @@ export interface SuggestionDraft {
  */
 export function computeSuggestions(
   input: TodoRulesInput,
-  existingOpenSubjects: ReadonlyArray<{ subjectKind: string; subjectId: number }>,
+  suppressedSubjects: ReadonlyArray<{ subjectKind: string; subjectId: number }>,
 ): SuggestionDraft[] {
-  const openSet = new Set(existingOpenSubjects.map((s) => `${s.subjectKind}:${s.subjectId}`));
+  const suppressedSet = new Set(suppressedSubjects.map((s) => `${s.subjectKind}:${s.subjectId}`));
   const out: SuggestionDraft[] = [];
 
   // 族 1：文书归案（§4.4「案号可解析」＝parseCaseNumberParts.matched；
@@ -424,7 +426,7 @@ export function computeSuggestions(
     const candidates = input.numberCases.filter((nc) => nc.caseNumber === canon);
     if (candidates.length === 1) continue; // 唯一案件＝高确定归案路径职责
     const key = `court_document:${d.id}`;
-    if (openSet.has(key)) continue;
+    if (suppressedSet.has(key)) continue;
     if (candidates.length === 0) {
       out.push({
         subjectKind: 'court_document',
@@ -457,7 +459,7 @@ export function computeSuggestions(
   // 族 2：代字法院缺失
   for (const n of input.courtPendingNumbers) {
     const key = `case_number:${n.id}`;
-    if (openSet.has(key)) continue;
+    if (suppressedSet.has(key)) continue;
     const res = courtCodeFromCaseNumber(n.caseNumber, input.courts);
     const parts = parseCaseNumberParts(n.caseNumber);
     const codeLabel = parts.courtCode ?? res.courtCode ?? '（不可解析）';
