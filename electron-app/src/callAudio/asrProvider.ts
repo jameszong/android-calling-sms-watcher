@@ -27,8 +27,8 @@ export function resolveAsrKey(
 export const ASR_KEY_HINT: Record<AsrProvider, string> = {
   doubao:
     '未配置豆包语音 API Key：请填 火山引擎控制台 → 豆包语音 → API Key（UUID 格式）；' +
-    '与 AI(方舟) Key、MiMo Key 均不通用',
-  mimo: '未配置 MiMo API Key：请填 MiMo 语音识别服务的 API Key；与豆包(语音)、AI(方舟) Key 均不通用',
+    '与火山引擎 API Key、MiMo Key 均不通用',
+  mimo: '未配置 MiMo API Key：请填 MiMo 语音识别服务的 API Key；与豆包(语音)、火山引擎 API Key 均不通用',
 };
 
 /** 「所选供应商 key 为空」的用户文案（写入守卫与门禁共用同一条出处） */

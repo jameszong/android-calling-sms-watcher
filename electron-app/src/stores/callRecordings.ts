@@ -94,7 +94,8 @@ export type CallRecordingEvent =
   | { type: 'unavailable'; serial: string; error: string }
   /** 投影模式状态变更（开/收/失败） */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
-  | { type: 'summary-event'; id: number; phase: 'running' | 'done' | 'failed' }
+  /** phase 全集对齐主侧 summaryQueue.SummaryEvent（'skipped'＝未配 AI key 静默跳过，D-SUM 裁决 4） */
+  | { type: 'summary-event'; id: number; phase: 'running' | 'done' | 'failed' | 'skipped' }
   | { type: 'asr-progress'; id: number; phase: 'start' | 'gating-skipped' | 'chunk-start' | 'chunk-done' | 'done' | 'failed' | 'retry-scheduled'; chunkIndex?: number; chunkCount?: number; error?: string };
 
 /** 列表筛选条件（界面态）；'' 表示不限 */
@@ -662,9 +663,22 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
         if (ev.type === 'unavailable') notice.value = { level: 'error', text: `${ev.serial}：${ev.error}` };
         refresh();
         break;
-      case 'summary-event':
+      case 'summary-event': {
+        // D-SUM 事件链渲染层消费（四相位 running/done/failed/skipped）。
+        // 复核弹窗开着且 id 命中 → 重取该行（分级刷新，仿 asr-progress：
+        // 弹窗不关闭也能看到纪要状态变化；纪要正文/归因文案的真源是重取后的行字段）。
+        if (dialogVisible.value && current.value?.id === ev.id) void openDetail(ev.id);
+        // 仿 asr 的 gating-skipped 先例：这两个相位若不吭声，用户会一直等一份永远不会到的纪要。
+        // 横幅只给短指引，完整口径（SUMMARY_NO_KEY_NOTE 等）不在这里复制第二份。
+        if (ev.phase === 'failed') {
+          notice.value = { level: 'warn', text: `纪要生成失败（#${ev.id}）：可在复核弹窗重试` };
+        }
+        if (ev.phase === 'skipped') {
+          notice.value = { level: 'warn', text: `纪要未生成（#${ev.id}）：火山引擎 API Key 未配置，转写文本未上传；配好后可在复核弹窗手动生成` };
+        }
         refresh();
         break;
+      }
       case 'asr-progress':
         if (ev.phase === 'done' || ev.phase === 'failed' || ev.phase === 'gating-skipped') {
           if (ev.phase === 'failed') notice.value = { level: 'warn', text: `转写失败（#${ev.id}）：${ev.error || '未知原因'}` };

@@ -11,7 +11,9 @@
  *    读行已 `done`/`running` ⇒ 终态短路零网络零写；
  *  - **F-2**：配置读取崩 ⇒ failed（可再命）+ 真实原因截断，**不是** skipped；
  *  - **F-3**：enqueue 给 none 行落 queued（缩崩溃窗），done/failed/running/skipped 不碰；
- *  - **F-5**：stop() 后至多一个在途请求完成且被丢弃（零写库零事件）。
+ *  - **F-5**：stop() 后至多一个在途请求完成且被丢弃（零写库零事件）；
+ *  - **wake()（D-UI 修复轮 T-1）**：关闭期滞留 queued ⇒ 翻开后 wake 消费到终态；
+ *    空队列 wake = no-op；泵在途 wake 不引发重复处理（scheduled 单飞 + running 守卫）。
  */
 import { describe, it, expect } from 'vitest';
 import {
@@ -30,6 +32,12 @@ interface H {
   events: SummaryEvent[];
   specs: SummaryRequestSpec[];
   logs: string[];
+  /**
+   * 立刻触发全部待触发的 **0 延时排程回调**（模拟 setTimeout(0) 到期），返回触发个数。
+   * wake()/enqueue/enqueueNow 的 schedule(0) 都走这一收集通道 ⇒ 计数即「排程单飞」证据
+   * （重复 wake 不叠第二定时器；在途 wake 到期被 pump 的 running 守卫挡回）。
+   */
+  flushTimers(): number;
 }
 
 function harness(opts: {
@@ -47,6 +55,8 @@ function harness(opts: {
   const events: SummaryEvent[] = [];
   const specs: SummaryRequestSpec[] = [];
   const logs: string[] = [];
+  /** 待触发的 0 延时排程回调（schedule(0) 通道；flushTimers 手动到期） */
+  const zeroTimers: Array<() => void> = [];
   const remaining = [...(opts.results ?? [])];
   const job: SummaryJobRow | null =
     opts.row === undefined
@@ -67,16 +77,28 @@ function harness(opts: {
       if (opts.requestImpl) return opts.requestImpl(spec);
       return remaining.shift() ?? { ok: true, text: '纪要正文', trimmed: false };
     },
-    // 假时钟：schedule(0) 不自动起泵（测试手动 await q.pump()）；sleep(>0) 立即放行
+    // 假时钟：schedule(0) 不自动起泵（测试手动 await q.pump() 或 flushTimers() 触发）；sleep(>0) 立即放行
     setTimer: (ms, run) => {
-      if (ms > 0) run();
-      return () => undefined;
+      if (ms > 0) {
+        run();
+        return () => undefined;
+      }
+      zeroTimers.push(run);
+      return () => {
+        const i = zeroTimers.indexOf(run);
+        if (i >= 0) zeroTimers.splice(i, 1);
+      };
     },
     now: () => 1000,
     log: (m) => logs.push(m),
     onEvent: (ev) => events.push(ev),
   };
-  return { q: new SummaryQueue(deps, { limit: 5 }), updates, events, specs, logs };
+  const flushTimers = (): number => {
+    const pendingRuns = zeroTimers.splice(0);
+    for (const run of pendingRuns) run();
+    return pendingRuns.length;
+  };
+  return { q: new SummaryQueue(deps, { limit: 5 }), updates, events, specs, logs, flushTimers };
 }
 
 const doneRow = (over: Partial<SummaryJobRow> = {}): SummaryJobRow => ({
@@ -277,5 +299,58 @@ describe('F-5（Tom 评审）：停机纪律——stop() 后至多一个在途�
     expect(h.updates).toHaveLength(writesBefore); // stop 后：零写库
     expect(h.events).toHaveLength(eventsBefore); // stop 后：零事件
     expect(h.updates.some((u) => u.patch.summary_status === 'done')).toBe(false);
+  });
+});
+
+describe('wake()（D-UI 修复轮 T-1，wake-on-enable；根因＝「关了再开」后残留 queued 无唤醒路径）', () => {
+  it('关闭期滞留 queued ⇒ merged 态翻 true 后 wake() 把残留行消费到 done（mock 模型，零真实网络）', async () => {
+    const o: Parameters<typeof harness>[0] = {
+      enabled: false,
+      pending: [7], // queued 残留在 DB（pendingSummaryIds 射程），内存队列为空
+      row: doneRow({ summaryStatus: 'queued' }),
+      results: [{ ok: true, text: '已生成纪要。', trimmed: false }],
+    };
+    const h = harness(o);
+    await h.q.pump(); // 泵顶 loadEnabled=false ⇒ break：滞留真实形态（零写零网络零事件）
+    expect(h.specs).toHaveLength(0);
+    expect(h.updates).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+
+    o.enabled = true; // 设置写库成功后的 merged 态
+    h.q.wake(); // bootstrap 钩子形态：enabled 即唤醒
+    h.flushTimers(); // 0 延时排程到期 ⇒ 起泵
+    await new Promise((r) => setImmediate(r)); // 泵内全为微任务链，一轮宏任务即排空
+    expect(h.specs).toHaveLength(1); // 残留行真被消费
+    expect(h.events.map((e) => e.phase)).toEqual(['running', 'done']);
+    expect(h.updates.at(-1)!.patch.summary_status).toBe('done');
+  });
+
+  it('空队列 wake = no-op：到期后无行可捡 ⇒ 零写零网络零事件', async () => {
+    const h = harness({ pending: [] });
+    h.q.wake();
+    expect(h.flushTimers()).toBe(1);
+    await new Promise((r) => setImmediate(r));
+    expect(h.updates).toHaveLength(0);
+    expect(h.specs).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+  });
+
+  it('泵在途 wake 不引发重复处理：scheduled 单飞（不叠第二定时器）+ running 守卫挡回', async () => {
+    let release: ((r: SummaryParseResult) => void) | null = null;
+    const h = harness({
+      row: doneRow({ summaryStatus: 'queued' }),
+      requestImpl: () => new Promise<SummaryParseResult>((res) => (release = res)),
+    });
+    h.q.enqueue(7);
+    h.q.wake(); // 已排程 ⇒ 幂等 no-op
+    expect(h.flushTimers()).toBe(1); // 唯一回调来自 enqueue（wake 若另起通道此处即 2）
+    await new Promise((r) => setImmediate(r)); // 泵在途（停在 await request）
+    h.q.wake(); // 在途唤醒：新排程一次
+    expect(h.flushTimers()).toBe(1); // 到期回调被 pump() 的 running 守卫直接挡回
+    release!({ ok: true, text: '纪要', trimmed: false });
+    await new Promise((r) => setImmediate(r));
+    expect(h.q.busy).toBe(false);
+    expect(h.specs).toHaveLength(1); // 全程至多一次 POST
+    expect(h.events.map((e) => e.phase)).toEqual(['running', 'done']);
   });
 });

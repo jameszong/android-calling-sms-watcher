@@ -5,6 +5,10 @@ import {
   toTranscriptLines,
   buildLinedTranscript,
   buildSrt,
+  hasClusterSegments,
+  speakerLabelOfSegment,
+  clusterLabelForCh,
+  CLUSTER_HEADER_NOTE,
 } from '../src/callAudio/transcriptExport';
 import type { DialogueSegment } from '../src/callAudio/dialogue';
 
@@ -90,5 +94,85 @@ describe('buildSrt', () => {
   it('零时长字幕补 200ms', () => {
     const srt = buildSrt([{ ch: 0, startSec: 1, endSec: 1, text: '啊' }]);
     expect(srt).toContain('00:00:01,000 --> 00:00:01,200');
+  });
+});
+
+/* ===================== 聚类说话人命名（D-ASR 裁决 7：数据面红线 → 呈现/导出面） ===================== */
+
+/** 豆包单声道聚类件：ch 只是首现序展示槽位，rawSpeaker 才是模型给的聚类号 */
+const clusterSegs: DialogueSegment[] = [
+  { ch: 0, startSec: 0, endSec: 3, text: '喂你好。', rawSpeaker: '0' },
+  { ch: 1, startSec: 3, endSec: 9, text: '您好，这里是法院。', rawSpeaker: '1' },
+  { ch: 1, startSec: 9.2, endSec: 12, text: '请问是李律师吗？', rawSpeaker: '1' },
+];
+
+describe('hasClusterSegments', () => {
+  it.each([
+    ['无 rawSpeaker 字段（MiMo 分轨/立体声件）', [{ ch: 0 as const, startSec: 0, endSec: 1, text: 'a' }], false],
+    ['空串聚类号视为无（异常数据回落旧口径，不造新语义）', [{ ch: 0 as const, startSec: 0, endSec: 1, text: 'a', rawSpeaker: '  ' }], false],
+    ['出现聚类号即 cluster 件', clusterSegs, true],
+    ['空片段集', [], false],
+  ])('%s → %s', (_name, segments, expected) => {
+    expect(hasClusterSegments(segments as DialogueSegment[])).toBe(expected);
+  });
+});
+
+describe('speakerLabelOfSegment（导出行标签）', () => {
+  it.each([
+    ['聚类号 0', { ch: 0 as const, rawSpeaker: '0' }, '说话人0'],
+    ['聚类号 1', { ch: 1 as const, rawSpeaker: '1' }, '说话人1'],
+    ['聚类号带空白也 trim', { ch: 1 as const, rawSpeaker: ' 2 ' }, '说话人2'],
+    ['无聚类号 ch0 → 物理声道语义不变', { ch: 0 as const, rawSpeaker: undefined }, '我方'],
+    ['无聚类号 ch1 → 物理声道语义不变', { ch: 1 as const, rawSpeaker: undefined }, '对方（对端）'],
+    ['空串聚类号（异常）→ 按无处理，回落物理语义', { ch: 0 as const, rawSpeaker: '' }, '我方'],
+  ])('%s → %s', (_name, seg, expected) => {
+    expect(speakerLabelOfSegment(seg)).toBe(expected);
+  });
+});
+
+describe('clusterLabelForCh（气泡面命名，UI 与导出同口径 + 身份注记）', () => {
+  it('槽位仅含一个聚类号 → 说话人N（身份待确认）', () => {
+    expect(clusterLabelForCh(clusterSegs, 0)).toBe('说话人0（身份待确认）');
+    expect(clusterLabelForCh(clusterSegs, 1)).toBe('说话人1（身份待确认）');
+  });
+  it('≥3 簇并进同一槽（首现序 ch1 混装聚类号 1/2）→ 泛称，不挑一个谎称单人', () => {
+    const mixed: DialogueSegment[] = [
+      { ch: 0, startSec: 0, endSec: 1, text: 'a', rawSpeaker: '0' },
+      { ch: 1, startSec: 1, endSec: 2, text: 'b', rawSpeaker: '1' },
+      { ch: 1, startSec: 2, endSec: 3, text: 'c', rawSpeaker: '2' },
+    ];
+    expect(clusterLabelForCh(mixed, 1)).toBe('多个说话人（身份待确认）');
+  });
+  it('聚类件里某槽位拿不到有效聚类号（异常）→ 泛称，**不**回落我方/对方', () => {
+    const onlyCh0: DialogueSegment[] = [{ ch: 0, startSec: 0, endSec: 1, text: 'a', rawSpeaker: '0' }];
+    expect(clusterLabelForCh(onlyCh0, 1)).toBe('说话人（身份待确认）');
+  });
+});
+
+describe('聚类件的导出面红线', () => {
+  it('导出行严禁「我方/对方」：说话人列一律「说话人N」', () => {
+    const lines = toTranscriptLines(clusterSegs);
+    expect(lines.map((l) => l.speaker)).toEqual(['说话人0', '说话人1', '说话人1']);
+    const body = buildLinedTranscript(clusterSegs, { header: {} }).text
+      .split('\n')
+      .filter((l) => /^\d{4}\t/.test(l));
+    for (const line of body) {
+      expect(line).not.toContain('我方');
+      // 「对方（对端）」是标签；表头「对方号码」是话单字段，不在红线射程（只钉正文行）
+      expect(line).not.toContain('对方（对端）');
+    }
+  });
+
+  it('表头追加聚类身份说明（仅聚类件；纯声道件不带）', () => {
+    const { text } = buildLinedTranscript(clusterSegs, { header: { caseNumber: '（2026）云0381民初1号' } });
+    expect(text).toContain(CLUSTER_HEADER_NOTE);
+    expect(text.indexOf(CLUSTER_HEADER_NOTE)).toBeLessThan(text.indexOf('0001\t'));
+    expect(buildLinedTranscript(segs, { header: {} }).text).not.toContain(CLUSTER_HEADER_NOTE);
+  });
+
+  it('SRT 同样走聚类命名（同一出处 toTranscriptLines，字幕不留我方）', () => {
+    const srt = buildSrt(clusterSegs);
+    expect(srt).toContain('说话人0：喂你好。');
+    expect(srt).not.toContain('我方');
   });
 });

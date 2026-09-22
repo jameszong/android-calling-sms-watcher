@@ -4,10 +4,10 @@
     <template v-if="bubbles.length">
       <div class="ctd-legend">
         <span class="ctd-legend-side">
-          <i class="ctd-dot ctd-dot--left" />{{ peerName }}<em>采自右声道</em>
+          <i class="ctd-dot ctd-dot--left" />{{ peerName }}<em>{{ peerNote }}</em>
         </span>
         <span class="ctd-legend-side">
-          <em>采自左声道</em>{{ selfName }}<i class="ctd-dot ctd-dot--right" />
+          <em>{{ selfNote }}</em>{{ selfName }}<i class="ctd-dot ctd-dot--right" />
         </span>
         <span class="ctd-legend-hint">点气泡跳到那句话</span>
       </div>
@@ -59,6 +59,8 @@
  *     `bubbleSide()` 一处；图例同时写出"采自哪条物理声道"，免得以后有人以为写反了。
  *  4. **没有气泡必须说明原因**：降级理由（not-stereo/disabled/too-many-segments/…）与
  *     阶梯尝试、段数、送出音频秒数一起显示，绝不让用户以为"坏了"或"只有一个人说话"。
+ *  5. **聚类轨身份红线（D-ASR 裁决 7）**：豆包单声道声纹聚类件的 ch 只是展示槽位，
+ *     命名走「说话人N（身份待确认）」，严禁「我方/对方」——图例声道注记同步改为聚类口径。
  */
 import { computed, ref } from 'vue';
 import { InfoFilled } from '@element-plus/icons-vue';
@@ -72,6 +74,8 @@ import {
   type DialogueBubble,
   type LadderTry,
 } from '../callAudio/dialogue';
+// 说话人命名与导出面同一出处（transcriptExport，零依赖纯函数、表驱动单测钉）
+import { clusterLabelForCh, hasClusterSegments } from '../callAudio/transcriptExport';
 
 const props = withDefaults(
   defineProps<{
@@ -93,9 +97,22 @@ const parsed = computed(() => parseDialogue(props.dialogueJson));
 const bubbles = computed<DialogueBubble[]>(() => (parsed.value ? toBubbles(parsed.value.segments) : []));
 /** 左右只问这一个函数；物理声道与 UI 惯例的映射不在本文件里重复 */
 const sideOf = bubbleSide;
-const nameOf = speakerOf;
-const selfName = computed(() => speakerOf(0));
-const peerName = computed(() => speakerOf(1));
+/**
+ * 说话人命名（D-ASR 裁决 7：数据面红线 → UI 呈现，单一出处 transcriptExport.clusterLabelForCh）。
+ * 片段带 rawSpeaker ⇒ 豆包单声道声纹聚类，ch 0/1 只是首现序展示槽位，**身份未确认**，
+ * 图例与气泡题头一律「说话人N（身份待确认）」，严禁呈现「我方/对方」。
+ * 物理声道件（立体声 L/R 由 coverage=stereo-self-peer 实测背书）才保留 speakerOf 的我方/对方。
+ */
+const isCluster = computed(() => hasClusterSegments(parsed.value?.segments ?? []));
+function nameOf(ch: 0 | 1): string {
+  const segs = parsed.value?.segments ?? [];
+  return isCluster.value ? clusterLabelForCh(segs, ch) : speakerOf(ch);
+}
+const selfName = computed(() => nameOf(0));
+const peerName = computed(() => nameOf(1));
+/** 图例声道注记：只有物理声道件才谈得上「采自左/右声道」；聚类件是单声道，左右仅是展示惯例 */
+const peerNote = computed(() => (isCluster.value ? '单声道聚类·分不出谁是谁' : '采自右声道'));
+const selfNote = computed(() => (isCluster.value ? '单声道聚类·分不出谁是谁' : '采自左声道'));
 
 /** 成本与进度可见：段数 / 送出音频秒数 / 合并阈值 / 是否未完成 */
 const usageLine = computed(() => {

@@ -14,6 +14,11 @@
  * **未配 AI key ⇒ `skipped`**（D-SUM 裁决 4）：不发网络、不标 failed、不重试；
  * 文案单一出处 `summaryService.SUMMARY_NO_KEY_NOTE`。配好 key 后用户手动生成即可。
  *
+ * **wake()（D-UI 修复轮 T-1，wake-on-enable）**：关了再开后，关闭期滞留的 queued/failed
+ *  行没有任何唤醒路径（旧触发点仅 boot start / ASR done / 手动 enqueueNow）——设置写成功
+ *  且 merged 态 summaryEnabled=true 时由 bootstrap 调 `wake()` 补一次泵排程；
+ *  wake 只唤醒、不绕过泵顶 `loadEnabled` 门禁，与 `schedule` 同通道（幂等，见方法注）。
+ *
  * **防二次 POST 双闸（D-SUM 修复轮）**：`enqueue` 对在途/在队 id 幂等 no-op；
  * `process` 读行即对 `done`/`running` 终态短路。任一闸单独失守仍有另一道兜底。
  * `enqueue` 同时给 `none` 行落 queued（F-3，缩崩溃丢失窗；done 行绝不落标）。
@@ -142,6 +147,19 @@ export class SummaryQueue {
       this.deps.updateSummary(id, { summary_status: 'queued' });
     }
     this.queue.push(id);
+    this.schedule(0);
+  }
+
+  /**
+   * 唤醒队列：**复用 `schedule` 同一排程通道**（单飞语义天然继承，不另起定时器）：
+   *  - 已排程（`scheduled`）或已 `stop()` ⇒ no-op；泵在途时到期的 tick 也被 `pump()`
+   *    的 `running` 守卫直接挡回 ⇒ 多次 wake / wake 与在途泵并发**均不引发重复处理**；
+   *  - 空队列 ⇒ 至多一次空转（泵顶读一次 `pendingIds` 无行即 break），零写零网络；
+   *  - **只唤醒、不解锁**：不绕过泵顶 `loadEnabled()` 门禁，enabled=false 时
+   *    wake 后泵照旧 break（唤醒方无需先态记账，「enabled 即唤醒」形态的依据）。
+   * 用途见文件头 wake() 契约（D-UI 修复轮 T-1）。
+   */
+  wake(): void {
     this.schedule(0);
   }
 

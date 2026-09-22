@@ -61,7 +61,51 @@ export interface TranscriptLine {
   text: string;
 }
 
-/** segments → 导出行（排序 + 空文本过滤） */
+/* ===================== 说话人命名（D-ASR 裁决 7：数据面红线 → 呈现面） ===================== */
+
+/**
+ * 片段里是否出现声纹聚类号：`rawSpeaker` 只在豆包**单声道聚类**模式产生
+ * （asrQueue → utterancesToSegments('cluster')）。该模式下 ch 0/1 只是**首现序展示槽位**，
+ * 聚类号不是身份结论——呈现/导出面严禁译成「我方/对方」（导出是出卷宗的外发材料，
+ * 把聚类号写成「我方」就是把未经确认的身份暗示进证据材料）。
+ */
+export function hasClusterSegments(segments: Array<Pick<DialogueSegment, 'rawSpeaker'>>): boolean {
+  return segments.some((s) => (s.rawSpeaker ?? '').trim() !== '');
+}
+
+/**
+ * 导出行说话人标签：有聚类号 → 「说话人N」；无聚类号（物理声道立体声，
+ * L=本端 R=对端 由 coverage 实测背书）→ dialogue.speakerOf。
+ */
+export function speakerLabelOfSegment(s: Pick<DialogueSegment, 'ch' | 'rawSpeaker'>): string {
+  const raw = (s.rawSpeaker ?? '').trim();
+  return raw ? `说话人${raw}` : speakerOf(s.ch);
+}
+
+/** 导出表头的聚类说明（仅当片段出现聚类号时追加；纯分轨立体声件不带，避免无意义的自我否定） */
+export const CLUSTER_HEADER_NOTE =
+  '说明：正文「说话人N」为模型声纹聚类所得编号，身份未经确认（无法据此判断哪一方是机主本人）。';
+
+/**
+ * 气泡侧的展示槽位命名（CallTranscriptDialogue 图例与气泡题头共用这一出处，
+ * 与导出行的「说话人N」同口径，UI 面追加身份未确认注记）：
+ *  - 槽位只含一个聚类号 → 「说话人N（身份待确认）」；
+ *  - ≥3 簇时 toBubbles 按同 ch 合并会把多个聚类号并进同一槽 → 「多个说话人（身份待确认）」，
+ *    不挑一个编号谎称该气泡只有一个说话人；
+ *  - 聚类模式下槽位竟无有效聚类号（数据异常）→ 泛称「说话人（身份待确认）」，**不回落**我方/对方。
+ */
+export function clusterLabelForCh(segments: DialogueSegment[], ch: 0 | 1): string {
+  const ids = new Set(
+    segments
+      .filter((s) => s.ch === ch && (s.rawSpeaker ?? '').trim() !== '')
+      .map((s) => (s.rawSpeaker as string).trim()),
+  );
+  if (ids.size === 1) return `说话人${[...ids][0]}（身份待确认）`;
+  if (ids.size > 1) return '多个说话人（身份待确认）';
+  return '说话人（身份待确认）';
+}
+
+/** segments → 导出行（排序 + 空文本过滤；说话人命名见上） */
 export function toTranscriptLines(segments: DialogueSegment[]): TranscriptLine[] {
   return orderSegments(segments)
     .filter((s) => s.text.trim())
@@ -70,7 +114,7 @@ export function toTranscriptLines(segments: DialogueSegment[]): TranscriptLine[]
       startSec: s.startSec,
       endSec: s.endSec,
       ch: s.ch,
-      speaker: speakerOf(s.ch),
+      speaker: speakerLabelOfSegment(s),
       text: s.text.trim(),
     }));
 }
@@ -102,8 +146,11 @@ export function buildLinedTranscript(
     const no = String(l.no).padStart(lineWidth, '0');
     return `${no}\t[${secToHms(l.startSec)}-${secToHms(l.endSec)}]\t${l.speaker}：${l.text}`;
   });
+  // 聚类身份说明只随聚类件出现（外发材料自带口径，读的人不依赖本工具也能明白「说话人N」是什么）
+  const headerRows = renderHeader(opts.header);
+  if (hasClusterSegments(segments)) headerRows.push(CLUSTER_HEADER_NOTE);
   return {
-    text: [...renderHeader(opts.header), ''.padEnd(60, '-'), ...body].join('\n') + '\n',
+    text: [...headerRows, ''.padEnd(60, '-'), ...body].join('\n') + '\n',
     lines,
   };
 }

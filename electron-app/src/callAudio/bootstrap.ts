@@ -682,6 +682,14 @@ export function callAudioReadSettings(): CallAudioSettingsView {
  *     （二选一、无回退链；只配了另一家的 key 同样拒存），否则拒绝且**失败路径零触库**；
  *     旧实现只看 `patch.asrEnabled===true`，挡不住「开着切换供应商到无 key 一家」/「清空已启用 key」。
  *  2. 返回一律是 masked 视图，明文 key 不穿 IPC、不回显。
+ *
+ * **wake-on-enable（D-UI 修复轮 T-1，P1）**：写库成功且 merged 态 `summaryEnabled===true`
+ *  ⇒ `summaryQueue.wake()`。根因：旧触发点仅 boot start / ASR done / 手动 enqueueNow，
+ *  「关了再开」后关闭期滞留的 queued 行永久卡「生成中」且无入口。**采「enabled 即唤醒」形态**
+ *  （零先态记账；wake 复用 schedule 单飞通道、空队列至多一次空转、不绕过泵顶 loadEnabled
+ *  门禁，重复保存的代价=一次 pendingIds 空读——读码未发现在途 wake 引重复处理的副作用）；
+ *  拒绝/失败分支（gate.ok=false）**不唤醒**。summaryQueue 未 boot（null）时跳过即可：
+ *  其后 `start()` 自会排程，不存在丢失唤醒窗口。
  */
 export function callAudioWriteSettings(
   patch: Partial<CallAudioSettings>,
@@ -694,6 +702,7 @@ export function callAudioWriteSettings(
   if (!gate.ok) return { ok: false, error: gate.error, view: toSettingsView(before) };
   const after = loadSettingsResolved();
   if (patch.enabled !== undefined) void getCallAudio().setEnabled(after.enabled);
+  if (after.summaryEnabled) summaryQueue?.wake();
   return { ok: true, error: null, view: toSettingsView(after) };
 }
 

@@ -719,7 +719,9 @@ type CallRecordingEvent =
   | { type: 'unavailable'; serial: string; error: string }
   /** 投影模式状态变更（开/收/失败）：前端只要重新拉一次 getState 就能拿到完整状态 */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
-  | { type: 'summary-event'; id: number; phase: 'running' | 'done' | 'failed' }
+  // summary phase 全集与主侧 summaryQueue.SummaryEvent.phase 对齐（D-SUM 裁决 4：
+  // 'skipped'＝未配 AI key 静默跳过，转写文本未上传；渲染层据此显示说明而非报错）
+  | { type: 'summary-event'; id: number; phase: 'running' | 'done' | 'failed' | 'skipped' }
   | {
       type: 'asr-progress';
       id: number;

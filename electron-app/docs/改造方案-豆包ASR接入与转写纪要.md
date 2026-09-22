@@ -293,6 +293,8 @@ poller（全局一个）：取 next_poll_at 到期的在途任务，query 并发
 某分片失败耗尽 → partial=true，只补失败分片（断点续传）
 ```
 
+> **收口注记（2026-09-22，D-UI 修复轮 T-1）**：纪要队列「关了再开」唤醒缺口（关闭期滞留 queued 行无唤醒路径、卡假「生成中」且无入口）暂以 `callAudioWriteSettings` 的 **wake-on-enable 钩子**收口（bootstrap → `summaryQueue.wake()`，复用 schedule 单飞通道、不绕过泵顶 loadEnabled 门禁）——该钩子是现串行队列形态的临时收口，任务注册表卡（D6）落地时随 asr/summary 重试记账一并收编到全局 poller 的唤醒/排期统一出处。
+
 **自适应轮询间隔（取代固定 5s，±20% 抖动）**：提交后首查 2s；处理中 2→3→5→8s 封顶 10s；
 排队中(20000002) 15→30s。状态同时读响应头与 `body.header.code`；空 body 不判失败。
 

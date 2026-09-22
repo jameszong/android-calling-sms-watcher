@@ -95,7 +95,7 @@
 
     <!-- ================= 转写 ================= -->
     <el-card shadow="never" class="crs-card">
-      <template #header><span class="crs-h">云端转写（MiMo ASR）</span></template>
+      <template #header><span class="crs-h">云端转写（{{ providerDisplayName }}）</span></template>
       <el-alert
         type="info"
         show-icon
@@ -122,6 +122,38 @@
           </div>
         </el-form-item>
 
+        <!-- API Key：两供应商各一把、互不通用（D-ASR 二选一契约，无任何回退链）。
+             另一家为空不是异常（boot 形状嗅探迁移后也可能只剩一把已配），故各自独立回显，
+             页面绝不做「空=未配置=报错」的跨字段推断；保存失败时主侧 guard 文案是唯一完整提示出处。 -->
+        <el-form-item v-if="form.asrProvider === 'doubao'" label="豆包语音 API Key">
+          <el-input
+            v-model="doubaoKeyInput"
+            type="password"
+            show-password
+            autocomplete="off"
+            :placeholder="form.asrDoubaoKeyConfigured ? `已配置（${form.asrApiKeyDoubaoMasked}），留空则不修改` : '粘贴豆包语音 API Key'"
+            style="width: 420px"
+          />
+          <div class="crs-sub">
+            获取路径：火山引擎控制台 → 豆包语音 → API Key（36 位小写十六进制 UUID，8-4-4-4-12 分段）。
+            <b>与火山引擎 API Key、MiMo Key 均不通用</b>；明文只在保存时上行，回显只留后 4 位。
+          </div>
+        </el-form-item>
+        <el-form-item v-else label="MiMo API Key">
+          <el-input
+            v-model="mimoKeyInput"
+            type="password"
+            show-password
+            autocomplete="off"
+            :placeholder="form.asrKeyConfigured ? `已配置（${form.asrApiKeyMasked}），留空则不修改` : 'sk-...'"
+            style="width: 420px"
+          />
+          <div class="crs-sub">
+            MiMo 语音识别服务专用 Key，<b>与豆包语音 Key、火山引擎 API Key 均不通用</b>；明文只在保存时上行，回显只留后 4 位。
+          </div>
+        </el-form-item>
+
+        <!-- 豆包参数区：只影响 doubao 提交路径（整段 submit + 模型侧时间戳/聚类） -->
         <template v-if="form.asrProvider === 'doubao'">
           <el-form-item label="说话人分离">
             <el-switch v-model="form.asrSpeakerInfo" />
@@ -134,57 +166,60 @@
               <el-switch v-model="form.asrEnableDdc" /> <span>顺滑（去嗯啊重复）</span>
             </div>
           </el-form-item>
-          <el-form-item label="通话纪要">
-            <el-switch v-model="form.summaryEnabled" />
-            <span class="crs-tip">转写完成后异步调用火山方舟文本模型生成不超过 200 字纪要（复用下方 AI Key）。</span>
-          </el-form-item>
         </template>
 
-        <el-form-item label="对话式转写">
-          <el-switch v-model="form.asrDialogue" />
-          <div class="crs-sub">
-            开：当主档实测为「可分离双声道」时，<b>按声道、按发言片段分开逐句送转写</b>，
-            界面上就能像聊天记录那样按时序左右分开（惯例：对端在左、本端在右），
-            并可点气泡定位到那句话。
-            代价：ASR 接口不返时间戳，时序只能靠切片得到，所以<b>云端请求次数从每通 1 次变成发言次数</b>；
-            预算按通话内容长度算（≈有声秒数/2，保险闸 200 段），额度由下面的本机限流器控住。
-            关（或本条不是可分离双声道）：仍是现在的整片文本，列表摘要与关键词检索两种模式下都可用。
-          </div>
+        <!-- 通话纪要：两供应商都产纪要（D-SUM 裁决 2：done→纪要单一出口在队列泵，
+             与 provider 无关），所以开关必须在供应商参数分区之外恒可见可关 -->
+        <el-form-item label="通话纪要">
+          <el-switch v-model="form.summaryEnabled" />
+          <span class="crs-tip">
+            转写完成后（豆包/MiMo 都可以）异步生成不超过 200 字纪要；用的是「设置 → AI 模型与识别」里配置的
+            火山引擎 API Key，与上面两把 ASR Key 无关。未配那把 Key 时纪要记为「已跳过」，转写文本不会被上传。
+          </span>
         </el-form-item>
 
-        <el-form-item label="本机限流（滑窗）">
-          <div class="crs-inline">
-            <span>每分钟请求数 ≤</span>
-            <el-input-number v-model="form.asrRpm" :min="1" :max="600" :disabled="form.asrProvider === 'doubao' || !form.asrDialogue" />
-            <span>每分钟 token ≤</span>
-            <el-input-number v-model="form.asrTpm" :min="500" :max="200000" :step="500" :disabled="form.asrProvider === 'doubao' || !form.asrDialogue" />
-          </div>
-          <div class="crs-sub">
-            默认 80 / 9000，按上游公布值（<b>RPM 100、TPM 10K</b>）留余量。超限就在本机排队等待，
-            不把请求发出去撞 429；token 按上游回的 <code>usage</code> 实测累计，不靠估算。
-            实际量级：一通 4 分半、约 246 秒人声的通话≈ 40–62 段请求，按 80/分排队约 1–2 分钟跑完。
-          </div>
-        </el-form-item>
+        <!-- MiMo 参数区：分轨对话式转写、限流与分片只存在于 MiMo 路径（豆包整段提交、自带时间戳）。
+             语种是例外——两家都消费（MiMo asr_options.language / 豆包 language→zh-CN 映射），故留在公共区。 -->
+        <template v-if="form.asrProvider === 'mimo'">
+          <el-form-item label="对话式转写">
+            <el-switch v-model="form.asrDialogue" />
+            <div class="crs-sub">
+              开：当主档实测为「可分离双声道」时，<b>按声道、按发言片段分开逐句送转写</b>，
+              界面上就能像聊天记录那样按时序左右分开（惯例：对端在左、本端在右），
+              并可点气泡定位到那句话。
+              代价：ASR 接口不返时间戳，时序只能靠切片得到，所以<b>云端请求次数从每通 1 次变成发言次数</b>；
+              预算按通话内容长度算（≈有声秒数/2，保险闸 200 段），额度由下面的本机限流器控住。
+              关（或本条不是可分离双声道）：仍是现在的整片文本，列表摘要与关键词检索两种模式下都可用。
+            </div>
+          </el-form-item>
 
-        <el-form-item label="API Key">
-          <el-input
-            v-model="apiKeyInput"
-            type="password"
-            show-password
-            autocomplete="off"
-            :placeholder="form.asrKeyConfigured ? `已配置（${form.asrApiKeyMasked}），留空则不修改` : 'sk-...'"
-            style="width: 420px"
-          />
-          <span class="crs-tip">语音服务专用 Key；留空则复用 AI(火山方舟) Key。明文不回显。</span>
-        </el-form-item>
+          <el-form-item label="本机限流（滑窗）">
+            <div class="crs-inline">
+              <span>每分钟请求数 ≤</span>
+              <el-input-number v-model="form.asrRpm" :min="1" :max="600" :disabled="!form.asrDialogue" />
+              <span>每分钟 token ≤</span>
+              <el-input-number v-model="form.asrTpm" :min="500" :max="200000" :step="500" :disabled="!form.asrDialogue" />
+            </div>
+            <div class="crs-sub">
+              默认 80 / 9000，按上游公布值（<b>RPM 100、TPM 10K</b>）留余量。超限就在本机排队等待，
+              不把请求发出去撞 429；token 按上游回的 <code>usage</code> 实测累计，不靠估算。
+              实际量级：一通 4 分半、约 246 秒人声的通话≈ 40–62 段请求，按 80/分排队约 1–2 分钟跑完。
+            </div>
+          </el-form-item>
 
-        <el-form-item label="接口地址">
-          <el-input v-model="form.asrBase" :disabled="form.asrProvider === 'doubao'" style="width: 420px" />
-        </el-form-item>
+          <el-form-item label="接口地址">
+            <el-input v-model="form.asrBase" style="width: 420px" />
+          </el-form-item>
 
-        <el-form-item label="模型">
-          <el-input v-model="form.asrModel" :disabled="form.asrProvider === 'doubao'" style="width: 260px" />
-        </el-form-item>
+          <el-form-item label="模型">
+            <el-input v-model="form.asrModel" style="width: 260px" />
+          </el-form-item>
+
+          <el-form-item label="单次分片上限">
+            <el-input-number v-model="form.asrMaxSec" :min="30" :max="230" :step="10" />
+            <span class="crs-tip">秒。MiMo 接口限制 base64 后 ≤10MB，16kHz 单声道下约 230 秒封顶；长通话会自动按此切片串行上传再拼接。</span>
+          </el-form-item>
+        </template>
 
         <el-form-item label="语种">
           <el-select v-model="form.asrLanguage" style="width: 180px">
@@ -192,12 +227,7 @@
             <el-option label="中文" value="zh" />
             <el-option label="英文" value="en" />
           </el-select>
-          <span class="crs-tip">明确语种可提升准确率。</span>
-        </el-form-item>
-
-        <el-form-item label="单次分片上限">
-          <el-input-number v-model="form.asrMaxSec" :min="30" :max="230" :step="10" />
-          <span class="crs-tip">秒。接口限制 base64 后 ≤10MB，16kHz 单声道下约 230 秒封顶；长通话会自动按此切片串行上传再拼接。</span>
+          <span class="crs-tip">两家服务都使用该设置；明确语种可提升准确率。</span>
         </el-form-item>
 
         <el-form-item label="合规确认">
@@ -340,10 +370,15 @@ const form = reactive<CallAudioSettingsView>({
   uplinkMode: 'off',
   asrApiKeyMasked: '',
   asrKeyConfigured: false,
+  // D-ASR 二选一契约：豆包那把 key 的掩码回显字段（toSettingsView 恒携带，D-UI 起必填）
+  asrApiKeyDoubaoMasked: '',
+  asrDoubaoKeyConfigured: false,
 });
 /** 服务端快照，用于算 dirty 与 diff；null = 尚未加载 */
 const original = ref<CallAudioSettingsView | null>(null);
-const apiKeyInput = ref('');
+/** 两把明文 key 各一个输入口（D9 死锁解除：默认供应商是豆包，页面上必须有豆包 key 的入口） */
+const doubaoKeyInput = ref('');
+const mimoKeyInput = ref('');
 const consentChecked = ref(false);
 const saving = ref(false);
 
@@ -355,7 +390,7 @@ const testRows = ref<TestRow[]>([]);
 
 const SOURCES = ['voice-call', 'voice-call-downlink', 'voice-call-uplink', 'voice-performance'];
 
-/** 会写回服务端的字段（asrConsentAt 单独处理，asrApiKey 走输入框）。
+/** 会写回服务端的字段（asrConsentAt 单独处理；两把明文 key 各走各的输入框，见 save 的 patch）。
  *  ⑩-0B：'enabled' 已移出——录音总开关不再是用户入口（每设备开关在首页写
  *  callAudio.enabled.<canonicalId>；旧全局键仅作后端 R1 读法兜底），
  *  设置页保存 patch 不得再带 enabled，避免腐蚀回路（⑤a F-1 同类）。 */
@@ -385,10 +420,13 @@ const KEYS = [
 
 const dirty = computed(() => {
   if (!original.value) return false;
-  if (apiKeyInput.value.trim()) return true;
+  if (doubaoKeyInput.value.trim() || mimoKeyInput.value.trim()) return true;
   if (consentChecked.value !== Boolean(original.value.asrConsentAt.trim())) return true;
   return KEYS.some((k) => form[k] !== original.value![k]);
 });
+
+/** 卡片标题与短提示用的供应商名（旧固定「云端转写（MiMo ASR）」对豆包用户说谎） */
+const providerDisplayName = computed(() => (form.asrProvider === 'doubao' ? '豆包 ASR' : 'MiMo ASR'));
 
 const mb = formatMb;
 
@@ -407,7 +445,9 @@ function applyView(view: CallAudioSettingsView): void {
   Object.assign(form, view);
   original.value = { ...view };
   consentChecked.value = Boolean(view.asrConsentAt.trim());
-  apiKeyInput.value = '';
+  // 明文 key 永不回显：服务端快照落定即清空两个输入口（保存成功/重置都走这里）
+  doubaoKeyInput.value = '';
+  mimoKeyInput.value = '';
 }
 
 async function reload(): Promise<void> {
@@ -430,13 +470,19 @@ async function save(): Promise<void> {
     ElMessage.error('开启云端转写前必须先勾选合规确认');
     return;
   }
-  if (form.asrEnabled && !form.asrKeyConfigured && !apiKeyInput.value.trim()) {
-    ElMessage.error('开启云端转写前必须先填写 API Key');
+  // 前端预挡按**所选供应商**那把 key 判（旧实现一律按 MiMo 口径，豆包用户配好 key 仍被误挡）。
+  // 这里只留短指引；完整获取路径文案的单一出处是主侧 guard（asrProvider.ASR_KEY_HINT，经 res.error 上浮）。
+  const providerKeyConfigured = form.asrProvider === 'doubao' ? form.asrDoubaoKeyConfigured : form.asrKeyConfigured;
+  const providerKeyDraft = (form.asrProvider === 'doubao' ? doubaoKeyInput.value : mimoKeyInput.value).trim();
+  if (form.asrEnabled && !providerKeyConfigured && !providerKeyDraft) {
+    ElMessage.error(`开启云端转写前必须先填写${providerDisplayName.value}的 API Key`);
     return;
   }
   const patch: Record<string, unknown> = {};
   for (const k of KEYS) if (form[k] !== original.value[k]) patch[k] = form[k];
-  if (apiKeyInput.value.trim()) patch.asrApiKey = apiKeyInput.value.trim();
+  // 二选一契约：两把 key 各走各的键位，未填的那把绝不发空串覆盖（清空已启用 key 由后端 guard 把关）
+  if (doubaoKeyInput.value.trim()) patch.asrApiKeyDoubao = doubaoKeyInput.value.trim();
+  if (mimoKeyInput.value.trim()) patch.asrApiKey = mimoKeyInput.value.trim();
   // 只在"从没确认过、这次刚勾上"时写确认时间；已确认过的不让它倒退
   if (consentChecked.value && !original.value.asrConsentAt.trim()) {
     patch.asrConsentAt = new Date().toISOString();

@@ -601,16 +601,15 @@ export interface CallAudioSettings {
  * 可对外（渲染进程）回显的设置：密钥只留后 4 位。
  * D-ASR（二选一契约）：两把 key 各自 masked/configured——UI 按**当前供应商**取对应字段，
  * `asrApiKeyMasked`/`asrKeyConfigured` 语义收窄为 **MiMo 那把**（旧名不动，防破坏既有消费者）。
+ * D-UI 卡（2026-09-22）起豆包两字段收窄为**必填**：旧过渡注释（「可选只为不炸渲染层
+ * 既有手工兜底字面量」）已失效——设置页草稿基线已补齐，且凡经后端 `toSettingsView`
+ * 出来的视图两字段恒在（callRecordingService.toSettingsView 无条件携带）。
  */
 export interface CallAudioSettingsView extends Omit<CallAudioSettings, 'asrApiKey' | 'asrApiKeyDoubao'> {
   asrApiKeyMasked: string;
   asrKeyConfigured: boolean;
-  /**
-   * 豆包（openspeech UUID）key 的后 4 位掩码。
-   * ⚠ 类型面标可选只为不炸渲染层既有手工兜底字面量（D-UI 卡改造前的过渡）；
-   * **事实面恒在**：凡经后端 `toSettingsView` 出来的视图两字段必然携带。
-   * D-UI 卡把设置页草稿基线补齐后可收窄为必填。
-   */
-  asrApiKeyDoubaoMasked?: string;
-  asrDoubaoKeyConfigured?: boolean;
+  /** 豆包（openspeech UUID）key 的后 4 位掩码（KV：callAudio.asrApiKeyDoubao；明文永不回显） */
+  asrApiKeyDoubaoMasked: string;
+  /** 豆包那把 key 是否已配置（与 MiMo 的 asrKeyConfigured 各自独立，二选一无回退链） */
+  asrDoubaoKeyConfigured: boolean;
 }

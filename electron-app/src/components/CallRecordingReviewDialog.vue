@@ -100,9 +100,11 @@
           <div class="crd-actions">
             <el-button size="small" @click="store.openFile(row.id, 'file')">打开文件</el-button>
             <el-button size="small" @click="store.openFile(row.id, 'folder')">打开所在目录</el-button>
+            <!-- 导出是次要动作：降 default 型；纪要生成中/任一写操作进行中禁点（busy guard） -->
             <el-button
-              size="small" type="primary" plain
-              :disabled="!hasDialogue"
+              size="small"
+              :loading="exporting"
+              :disabled="!hasDialogue || busy || summaryGenerating"
               @click="doExport"
             >导出转写 .txt</el-button>
           </div>
@@ -137,19 +139,36 @@
             @seek="onSeek"
           />
 
-          <!-- 通话纪要：ASR 完成后异步生成（≤200 字） -->
+          <!-- 通话纪要：转写完成后异步生成（两供应商都产，D-SUM 裁决 2；状态变化经 summary-event 分级刷新） -->
           <div class="crd-summary">
             <div class="crd-row-between">
               <h4>通话纪要</h4>
-              <el-tag size="small" :type="summaryTagType">{{ summaryLabel }}</el-tag>
+              <div class="crd-summary-head-actions">
+                <el-tag size="small" :type="summaryTagType">{{ summaryLabel }}</el-tag>
+                <!-- 手动生成入口（评审 F-1 必修）：skipped/none 行按新谓词**永不自动生成**，
+                     没有这个按钮，「配好 key 后可手动生成」的承诺就是假话 -->
+                <el-button
+                  v-if="canRegenerateSummary"
+                  size="small"
+                  type="primary"
+                  link
+                  :loading="summaryRetrying"
+                  :disabled="busy"
+                  @click="doRetrySummary"
+                >{{ row.summary_status === 'failed' ? '重试纪要' : '重新生成纪要' }}</el-button>
+              </div>
             </div>
             <div v-if="row.summary_status === 'done'" class="crd-summary-text">{{ row.summary_text }}</div>
-            <div v-else-if="row.summary_status === 'running'" class="crd-sub">正在生成纪要…</div>
+            <div v-else-if="(row.summary_status === 'queued' || row.summary_status === 'running') && summaryFeatureEnabled" class="crd-sub">
+              正在生成纪要（串行队列，完成后本区块自动更新）…
+            </div>
             <div v-else-if="row.summary_status === 'failed'" class="crd-summary-fail">
               {{ row.summary_error || '纪要生成失败' }}
-              <el-button size="small" type="primary" link @click="doRetrySummary">重试</el-button>
             </div>
-            <div v-else class="crd-sub">转写完成后将自动生成（不超过 200 字）</div>
+            <div v-else-if="row.summary_status === 'skipped'" class="crd-summary-skipped">
+              {{ row.summary_error || '未配置火山引擎 API Key，无法生成纪要（转写文本未上传）；配好后可点右上「重新生成纪要」' }}
+            </div>
+            <div v-else class="crd-sub">{{ summaryNoneHint }}</div>
           </div>
 
           <details class="crd-edit">
@@ -513,38 +532,81 @@ const hasDialogue = computed(() => {
   return !!r && !!parseDialogue(r.asr_dialogue_json);
 });
 
+/* ---------- 通话纪要（状态口径的权威在行字段；文案真源见各行内注释） ---------- */
+/** 纪要功能开关（设置页 summaryEnabled）。关掉后主侧队列泵直接 break——手动按钮点了也不会有
+ *  任何状态变化，所以此时**藏按钮**而不是给一个假入口，状态牌也如实改口「已中止」。 */
+const summaryFeatureEnabled = computed(() => store.state?.settings?.summaryEnabled !== false);
+/** 进行中的两个相位：生成中禁点导出/重试（串行队列，重复提交没有第二语义） */
+const summaryGenerating = computed(
+  () => row.value?.summary_status === 'queued' || row.value?.summary_status === 'running',
+);
+/**
+ * 手动生成/重试入口的可见性，与主侧 callAudioRetrySummary 的前置**同谓词**
+ * （asr_status 必须 done，否则拒绝「转写尚未完成」）：不给按下去必被拒的按钮。
+ * 覆盖 failed（重试）与 skipped/none（重新生成——这两态按 D-SUM 新谓词永不自动生成，
+ * 本按钮是兑现「配好 key 后可手动生成」承诺的唯一入口，评审 F-1）。
+ */
+const canRegenerateSummary = computed(() => {
+  const r = row.value;
+  if (!r || !summaryFeatureEnabled.value || summaryGenerating.value) return false;
+  return (
+    r.asr_status === 'done' &&
+    (r.summary_status === 'failed' || r.summary_status === 'skipped' || r.summary_status === 'none')
+  );
+});
 const summaryLabel = computed(() => {
-  switch (row.value?.summary_status) {
-    case 'done': return '已生成';
-    case 'running': return '生成中';
-    case 'failed': return '失败';
-    default: return '待生成';
-  }
+  const st = row.value?.summary_status;
+  if (st === 'done') return '已生成';
+  // queued/running 合并为用户视角的「进行中」（D-UI：queued 不得显示「待生成」类等待反话）；
+  // 功能已关时残留 queued = 不会再被泵处理，如实显示「已中止」而不是继续谎称在排队。
+  if (st === 'queued' || st === 'running') return summaryFeatureEnabled.value ? '生成中' : '已中止';
+  if (st === 'failed') return '失败';
+  // skipped ≠ 待生成：它按新谓词永不自动生成（D-SUM 裁决 4），文案必须能解释「为什么没有」
+  if (st === 'skipped') return '已跳过';
+  return '未生成';
+});
+const summaryTagType = computed(() => {
+  const st = row.value?.summary_status;
+  if (st === 'done') return 'success';
+  if (st === 'failed') return 'danger';
+  if (st === 'queued' || st === 'running') return summaryFeatureEnabled.value ? 'warning' : 'info';
+  return 'info';
+});
+/** none 行的诚实引导：没入队的原因不同，下一步动作也不同；唯一说谎的是「将自动生成」用于 done 之后 */
+const summaryNoneHint = computed(() => {
+  const r = row.value;
+  if (!summaryFeatureEnabled.value) return '通话纪要在「设置 → 云端转写」中是关闭状态。';
+  if (r && r.asr_status !== 'done') return '转写完成后将自动生成（不超过 200 字）。';
+  return '本条未入队纪要生成（早于该功能的存量、或入队时纪要开关是关闭的），不会自动上传；可点右上「重新生成纪要」手动生成。';
 });
 
-const summaryTagType = computed(() => {
-  switch (row.value?.summary_status) {
-    case 'done': return 'success';
-    case 'running': return 'warning';
-    case 'failed': return 'danger';
-    default: return 'info';
-  }
-});
+const exporting = ref(false);
+const summaryRetrying = ref(false);
 
 async function doExport(): Promise<void> {
   const r = row.value;
-  if (!r) return;
-  const res = await store.saveTranscript(r.id);
-  if (res.ok) ElMessage.success(`已导出：${res.path}`);
-  else ElMessage.error(res.error || '导出失败');
+  if (!r || exporting.value || busy.value || summaryGenerating.value) return;
+  exporting.value = true;
+  try {
+    const res = await store.saveTranscript(r.id);
+    if (res.ok) ElMessage.success(`已导出：${res.path}`);
+    else ElMessage.error(res.error || '导出失败');
+  } finally {
+    exporting.value = false;
+  }
 }
 
 async function doRetrySummary(): Promise<void> {
   const r = row.value;
-  if (!r) return;
-  const res = await store.retrySummary(r.id);
-  if (!res.ok) ElMessage.error(res.error || '重试失败');
-  else ElMessage.success('已重新提交纪要生成');
+  if (!r || summaryRetrying.value || busy.value || summaryGenerating.value) return;
+  summaryRetrying.value = true;
+  try {
+    const res = await store.retrySummary(r.id);
+    if (!res.ok) ElMessage.error(res.error || '重试失败');
+    else ElMessage.success('已重新提交纪要生成');
+  } finally {
+    summaryRetrying.value = false;
+  }
 }
 
 function onSeek(sec: number): void {
@@ -720,6 +782,44 @@ async function copy(s: string | null): Promise<void> {
 }
 .crd-empty {
   padding: 30px 0;
+}
+/* 通话纪要卡片（视觉语言对照三栏原型中栏纪要卡：标题行+状态徽标+正文，D7 时间轴卡沿用同一族类名） */
+.crd-summary {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-blank);
+}
+.crd-summary .crd-row-between h4 {
+  margin: 0;
+}
+.crd-summary-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.crd-summary-text {
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--el-text-color-primary);
+  /* 纪要可能含换行（模型输出），像原型那样按段呈现而不是挤成一行 */
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.crd-summary-fail {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-color-danger);
+  word-break: break-all;
+}
+.crd-summary-skipped {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
 }
 .crd-foot {
   display: flex;
