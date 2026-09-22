@@ -312,6 +312,9 @@ function makeFake(opts: Options = {}) {
       rawKeepDays: 7,
       asrEnabled: true,
       asrConsentAt: '2026-09-11',
+      // D-ASR 二选一契约：asrApiKey 是 **MiMo** 那把——harness 必须同时声明供应商，
+      // 否则默认 doubao + 只有 mimo key ⇒ 门禁按新契约拒放行（这正是二选一的语义）。
+      asrProvider: 'mimo',
       asrApiKey: 'sk-x',
       ...(opts.settings ?? {}),
     } as SettingsLike),

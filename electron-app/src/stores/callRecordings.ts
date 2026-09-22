@@ -514,15 +514,16 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
 
   /**
    * T11c：录音设置读写的唯一出口（组件不再直调 callAudio:* 设置 IPC）。
-   * getSettings 薄转发后端 envelope；masked 语义在后端（asrApiKeyMasked
-   * 只回 '••••'+后4位 / 常量掩码 + asrKeyConfigured 布尔），本层不改值。
+   * getSettings 薄转发后端 envelope；masked 语义在后端（两把 key 各自
+   * '••••'+后4位 / 常量掩码 + configured 布尔），本层不改值。
+   * D-ASR 二选一契约：asrApiKey=MiMo、asrApiKeyDoubao=豆包语音，明文只进（保存）、永不回（回显 masked）。
    */
   async function getSettings(): Promise<{ ok: boolean; view?: CallAudioSettingsView }> {
     return window.electronAPI.callAudioGetSettings();
   }
 
   async function updateSettings(
-    patch: Partial<CallAudioSettingsView> & { asrApiKey?: string },
+    patch: Partial<CallAudioSettingsView> & { asrApiKey?: string; asrApiKeyDoubao?: string },
   ): Promise<{ ok: boolean; error?: string; view?: CallAudioSettingsView }> {
     const res = await api().callAudioUpdateSettings(patch);
     if (res?.ok && state.value) state.value = { ...state.value, settings: res.view };

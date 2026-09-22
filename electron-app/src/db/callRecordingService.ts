@@ -20,6 +20,8 @@ import {
   CREATE_CALL_RECORDINGS_TABLE,
 } from './schema';
 import { DEFAULT_RATE_LIMITS } from '../callAudio/asrRateLimit';
+// D-ASR：供应商→key 解析与写入门禁的单一出处（该模块零值依赖，不构成循环）
+import { evaluateAsrSettingsGate, looksLikeDoubaoKey } from '../callAudio/asrProvider';
 import type {
   AsrStatus,
   CallAudioSettings,
@@ -699,14 +701,6 @@ export function requeueStaleSummary(maxAgeMs = 10 * 60_000, dbPath?: string): nu
   }, dbPath);
 }
 
-/** 读取语音服务 key：callAudio.asrApiKey 优先，为空则回退全局 ai_api_key */
-export function resolveAsrApiKey(
-  callAudioKey: string | null | undefined,
-  fallbackKey: string | null | undefined,
-): string {
-  return (callAudioKey || '').trim() || (fallbackKey || '').trim();
-}
-
 /** 是否存在“退避等待中”的转写任务（供队列自驱动重泵） */
 export function hasDeferredAsr(dbPath?: string): boolean {
   return withDb(
@@ -1047,6 +1041,7 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
     asrEnabled: s.asrEnabled ?? false,
     asrProvider: s.asrProvider === 'mimo' ? 'mimo' : 'doubao',
     asrApiKey: s.asrApiKey || '',
+    asrApiKeyDoubao: s.asrApiKeyDoubao || '',
     asrBase: s.asrBase || '',
     asrModel: s.asrModel || '',
     asrSpeakerInfo: s.asrSpeakerInfo ?? true,
@@ -1112,6 +1107,7 @@ const SETTINGS_STR_KEYS = [
   'dir',
   'scrcpyPath',
   'asrApiKey',
+  'asrApiKeyDoubao',
   'asrBase',
   'asrModel',
   'asrProvider',
@@ -1125,7 +1121,7 @@ function parseBoolSetting(v: string | null | undefined): boolean {
 }
 
 /** 读取全部 callAudio.* 设置（缺失的键不出现，交由 applySettingsDefaults 兜底） */
-export function readCallAudioSettings(): Partial<CallAudioSettings> {
+export function readCallAudioSettings(dbPath?: string): Partial<CallAudioSettings> {
   return withDb((db) => {
     const rows = db
       .prepare('SELECT key, value FROM settings WHERE key LIKE ?')
@@ -1140,11 +1136,11 @@ export function readCallAudioSettings(): Partial<CallAudioSettings> {
       // 未知键丢弃：宁可用默认值，也不让脏数据进类型化对象
     }
     return out as Partial<CallAudioSettings>;
-  });
+  }, dbPath);
 }
 
 /** 写入设置（只接受已知键；undefined 跳过，空字符串照写以便“清空”） */
-export function writeCallAudioSettings(patch: Partial<CallAudioSettings>): Partial<CallAudioSettings> {
+export function writeCallAudioSettings(patch: Partial<CallAudioSettings>, dbPath?: string): Partial<CallAudioSettings> {
   withDb((db) => {
     const upsert = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
     for (const [k, v] of Object.entries(patch)) {
@@ -1157,8 +1153,66 @@ export function writeCallAudioSettings(patch: Partial<CallAudioSettings>): Parti
       const stored = typeof v === 'boolean' ? (v ? '1' : '0') : String(v ?? '');
       upsert.run(`${SETTINGS_PREFIX}${k}`, stored);
     }
-  });
-  return readCallAudioSettings();
+  }, dbPath);
+  return readCallAudioSettings(dbPath);
+}
+
+/**
+ * 带守卫的设置写入（D-ASR 裁决 3，判定唯一出处 `asrProvider.evaluateAsrSettingsGate`）：
+ * 合并补丁得到**生效态**后先过门禁——云端转写开着而所选供应商 key 为空（或未勾合规确认）
+ * ⇒ 拒绝，**失败路径零触库**（连 dir 这类无关键也不写，保证一次保存要么全生效要么全无）。
+ * dir 清空回默认等展示层语义仍由调用方（bootstrap）处理后再进本函数。
+ */
+export function writeCallAudioSettingsGuarded(
+  patch: Partial<CallAudioSettings>,
+  dbPath?: string,
+): { ok: boolean; error: string | null } {
+  const before = readCallAudioSettings(dbPath);
+  const gate = evaluateAsrSettingsGate(applySettingsDefaults({ ...before, ...patch }));
+  if (!gate.ok) return { ok: false, error: gate.error };
+  writeCallAudioSettings(patch, dbPath);
+  return { ok: true, error: null };
+}
+
+/**
+ * 存量回填（D-ASR 裁决 4 + 修复轮 Tom D1 形状嗅探，幂等）：
+ * `callAudio.asrProvider` **无有效值**（行缺失或空串）时分三支——
+ *  1. 旧 `callAudio.asrApiKey` 命中豆包 key 形状（36 位小写 hex UUID）⇒ 归向 'doubao'，
+ *     且豆包字段为空时**把值迁移**过去、清空 `asrApiKey`（research 期文档旧口径
+ *     让用户把火山语音 Key 填进了 MiMo 字段，不迁移则该批用户升级后永久 401）；
+ *     豆包字段已有值则**不覆盖**（那是用户手动配好的，MiMo 字段留着由用户自清）。
+ *  2. 旧 key 非空但未命中形状 ⇒ 'mimo'（原行为；调用方需打 [ASR] 提示可手动切换）。
+ *  3. 无 key ⇒ 'doubao'（与现行默认一致）。
+ * 已有非空 provider 一律不动（人工选过的供应商是决策）。
+ * 首跑后 provider 键必然有值 ⇒ 重跑 no-op（迁移分支同理：provider 已是 doubao）。
+ * 返回值 = 本次写入的供应商，null = 未动。
+ */
+export function backfillAsrProvider(dbPath?: string): 'doubao' | 'mimo' | null {
+  return withDb((db) => {
+    const read = (k: string): string => {
+      const r = db.prepare('SELECT value FROM settings WHERE key = ?').get(k) as
+        | { value: string | null }
+        | undefined;
+      return (r?.value ?? '').trim();
+    };
+    if (read(`${SETTINGS_PREFIX}asrProvider`)) return null;
+    const oldKey = read(`${SETTINGS_PREFIX}asrApiKey`);
+    const up = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+    let target: 'doubao' | 'mimo';
+    if (looksLikeDoubaoKey(oldKey)) {
+      // 命中形状 ⇒ 归向 doubao（即便豆包字段已有值：用户已在新 UI 配过 doubao，
+      // 把 MiMo 字段判成"另一家备用 key"才是错的）；仅豆包字段为空时做值迁移。
+      if (!read(`${SETTINGS_PREFIX}asrApiKeyDoubao`)) {
+        up.run(`${SETTINGS_PREFIX}asrApiKeyDoubao`, oldKey);
+        up.run(`${SETTINGS_PREFIX}asrApiKey`, '');
+      }
+      target = 'doubao';
+    } else {
+      target = oldKey ? 'mimo' : 'doubao';
+    }
+    up.run(`${SETTINGS_PREFIX}asrProvider`, target);
+    return target;
+  }, dbPath);
 }
 
 /* ===================== 每设备录音开关 KV（⑩-0A，R1 单一出处） ===================== */
@@ -1298,8 +1352,12 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
     warnOnConflict: cfg.warnOnConflict,
     pauseMirrorHint: cfg.pauseMirrorHint,
     uplinkMode: cfg.uplinkMode,
+    // D-ASR 二选一：两把 key 各自掩码回显。旧两字段语义收窄为 MiMo 那把（名字不动，
+    // 既有消费者不破）；豆包那把走新增的 Doubao 后缀字段。UI 按当前供应商取对应组。
     asrApiKeyMasked: maskSecretValue(key),
     asrKeyConfigured: key.length > 0,
+    asrApiKeyDoubaoMasked: maskSecretValue(cfg.asrApiKeyDoubao || ''),
+    asrDoubaoKeyConfigured: (cfg.asrApiKeyDoubao || '').trim().length > 0,
   };
 }
 

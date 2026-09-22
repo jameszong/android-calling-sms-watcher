@@ -516,7 +516,8 @@ interface ElectronAPI {
   callAudioSetNumber: (id: number, number: string) => Promise<{ ok: boolean; error?: string; linked?: boolean; number?: string | null }>;
   callAudioStats: () => Promise<{ ok: boolean; error?: string; stats?: CallRecordingStats; storage?: CallStorageStats }>;
   callAudioGetSettings: () => Promise<{ ok: boolean; view: CallAudioSettingsView }>;
-  callAudioUpdateSettings: (patch: Partial<CallAudioSettingsView> & { asrApiKey?: string }) => Promise<{ ok: boolean; error: string | null; view: CallAudioSettingsView }>;
+  /** 两把独立 key（D-ASR 二选一契约）：asrApiKey=MiMo / asrApiKeyDoubao=豆包语音；空 key 保存会被后端守卫拒存 */
+  callAudioUpdateSettings: (patch: Partial<CallAudioSettingsView> & { asrApiKey?: string; asrApiKeyDoubao?: string }) => Promise<{ ok: boolean; error: string | null; view: CallAudioSettingsView }>;
   callAudioOpen: (id: number, mode: 'file' | 'folder') => Promise<{ ok: boolean; error: string | null }>;
   callAudioTestCapture: (args: { serial: string; seconds?: number; source?: string }) => Promise<{ ok: boolean; error?: string; result?: CallAudioTestResult }>;
   /** 投影模式：开（或换）镜像窗口。单实例——同设备幂等，异设备先收旧窗口 */

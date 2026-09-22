@@ -57,7 +57,8 @@ import {
   storageStats,
   toSettingsView,
   updateAsr,
-  writeCallAudioSettings,
+  backfillAsrProvider,
+  writeCallAudioSettingsGuarded,
   writeDeviceRecordingEnabled,
   type AsrPatch,
   type FinalizeInput,
@@ -172,15 +173,6 @@ export function getMirror(host: HostAdapters = {}): MirrorManager {
   return mirror;
 }
 
-/** 读取全局 AI key（语音 key 回退链）：复用 loadVisionApiConfig */
-function loadGlobalAiKey(): string {
-  try {
-    return loadVisionApiConfig().apiKey;
-  } catch {
-    return '';
-  }
-}
-
 function buildSummaryQueue0(): SummaryQueue {
   const deps = createDefaultSummaryDeps({
     loadEnabled: () => loadSettingsResolved().summaryEnabled,
@@ -210,7 +202,6 @@ function buildAsrQueue(): AsrQueue {
     updateAsr: (id: number, patch: AsrPatch) => updateAsr(id, patch),
     onEvent: (ev) => sendToAll('call-recording-event', ev),
     log: (msg) => console.log(`[CallASR] ${msg}`),
-    loadFallbackKey: () => loadGlobalAiKey(),
     enqueueSummary: (id) => summaryQueue?.enqueue(id),
   });
   const deps: AsrQueueDeps = {
@@ -409,16 +400,32 @@ export function getCallAudio(host: HostAdapters = {}): CallAudioService {
   return service;
 }
 
-/** 启动：boot 内部已做「遗留 ASR 恢复 + 未封存录音修头 + 过期原始件清理」 */
+/** 启动：先做 ASR 供应商存量回填，再「遗留 ASR 恢复 + 未封存录音修头 + 过期原始件清理」 */
 export async function bootCallAudio(host: HostAdapters = {}): Promise<StartResult> {
+  // D-ASR 裁决 4 + 修复轮形状嗅探（幂等）：无 asrProvider 时，旧 asrApiKey 命中豆包
+  // UUID 形状 ⇒ doubao 并迁移键值；非空未命中 ⇒ mimo；空 ⇒ doubao。
+  // 必须先于队列实例化：泵一旦被 start 就用生效设置做门禁判定。
+  const backfilled = backfillAsrProvider();
+  if (backfilled) {
+    console.log(`[CallAudio] 存量 ASR 供应商回填：asrProvider=${backfilled}`);
+    if (backfilled === 'mimo') {
+      // best-effort 嗅探的兜底提示：形状没命中不代表 key 来源没错（非常规形态的
+      // 火山 key 理论上存在），把纠偏路径显式告诉用户，而不是让他对着 401 猜。
+      console.log('[ASR] 回填按 MiMo Key 处理：若该 Key 实为火山语音（豆包）服务 Key，请在设置中把供应商切换为豆包并将 Key 填入豆包字段');
+    }
+  }
   getCallAudio(host);   // 确保两个队列已实例化
   summaryQueue?.start();
   const r = await service?.boot();
   return r as StartResult;
 }
 
-/** 退出：停轮询与队列 → 封存所有在录 → 收掉投影窗口 → 兜底杀掉仍活着的子进程 */
+/** 退出：先置位 ASR 停机信号 → 停轮询与队列并封存所有在录 → 收掉投影窗口 → 兜底杀子进程 */
 export async function shutdownCallAudio(): Promise<{ activeFinalized: number; killed: number }> {
+  // 停机信号必须先于逐设备封存循环置位（修复轮 Tom D3）：封存循环逐台 await，
+  // 若按旧序（service.shutdown 尾部才 asr.stop()），豆包轮询里正在长 sleep 的
+  // 任务要到全部封存完才看得见信号。queue.stop() 是幂等闩，service 内部再调一次无害。
+  queue?.stop();
   let activeFinalized = 0;
   if (service) {
     activeFinalized = service.getState().active.length;
@@ -669,30 +676,22 @@ export function callAudioReadSettings(): CallAudioSettingsView {
 }
 
 /**
- * 写设置。两条隐私门禁在此处硬挡（架构宪法第 1/4 条）：
- *  1. `asrEnabled=true` 必须已有合规确认时间 + 非空 key，否则拒绝且一次请求都不发；
+ * 写设置。隐私/密钥门禁（架构宪法第 1/4 条 + D-ASR 裁决 3）收口在数据层
+ * `writeCallAudioSettingsGuarded`（判定纯函数 `asrProvider.evaluateAsrSettingsGate`）：
+ *  1. **生效态**（合并补丁后）开着云端转写 ⇒ 必须有合规确认 + **所选供应商那一把 key**
+ *     （二选一、无回退链；只配了另一家的 key 同样拒存），否则拒绝且**失败路径零触库**；
+ *     旧实现只看 `patch.asrEnabled===true`，挡不住「开着切换供应商到无 key 一家」/「清空已启用 key」。
  *  2. 返回一律是 masked 视图，明文 key 不穿 IPC、不回显。
  */
 export function callAudioWriteSettings(
   patch: Partial<CallAudioSettings>,
 ): { ok: boolean; error: string | null; view: CallAudioSettingsView } {
   const before = loadSettingsResolved();
-  const merged = applySettingsDefaults({ ...before, ...patch });
-  if (patch.asrEnabled === true) {
-    if (!merged.asrConsentAt.trim()) {
-      return {
-        ok: false,
-        error: '开启云端转写前必须先勾选合规确认（通话录音属敏感个人信息，且本方式对方无提示音）',
-        view: toSettingsView(before),
-      };
-    }
-    if (!merged.asrApiKey.trim()) {
-      return { ok: false, error: '未填写 API Key，无法开启云端转写', view: toSettingsView(before) };
-    }
-  }
-  // 用户把目录清空 = 回到默认目录，不能让空串穿透到落盘层
-  if (patch.dir !== undefined && !patch.dir.trim()) writeCallAudioSettings({ dir: defaultRecordingRoot() });
-  writeCallAudioSettings(patch);
+  // 用户把目录清空 = 回到默认目录，不能让空串穿透到落盘层（默认值在本层落地，见 loadSettingsResolved 注）
+  const eff: Partial<CallAudioSettings> = { ...patch };
+  if (eff.dir !== undefined && !eff.dir.trim()) eff.dir = defaultRecordingRoot();
+  const gate = writeCallAudioSettingsGuarded(eff);
+  if (!gate.ok) return { ok: false, error: gate.error, view: toSettingsView(before) };
   const after = loadSettingsResolved();
   if (patch.enabled !== undefined) void getCallAudio().setEnabled(after.enabled);
   return { ok: true, error: null, view: toSettingsView(after) };

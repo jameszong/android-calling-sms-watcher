@@ -381,6 +381,11 @@ export interface CallRecordingRow {
   summary_requested_at: number | null;
   summary_completed_at: number | null;
   asr_next_retry_ms: number | null;
+  /**
+   * **本轮转写开始时刻**（running 预写时打点）——消费口径是 `requeueStaleAsr`
+   * 判「running 卡死超期」，**不是**「向服务端提交任务的时刻」（修复轮 Tom D7 钉语义，
+   * 勿按字面改名或挪作提交时刻用）。
+   */
   asr_requested_at: number | null;
   asr_completed_at: number | null;
   keep_decision: KeepDecision;
@@ -545,7 +550,14 @@ export interface CallAudioSettings {
   asrEnabled: boolean;
   /** ASR 供应商：豆包录音文件识别标准版（默认）/ MiMo（兼容） */
   asrProvider: 'doubao' | 'mimo';
+  /** MiMo 的 API Key（KV：callAudio.asrApiKey）。与 asrApiKeyDoubao 二选一，无回退链 */
   asrApiKey: string;
+  /**
+   * 豆包语音（openspeech）API Key（KV：callAudio.asrApiKeyDoubao），UUID 格式。
+   * 与 asrApiKey（MiMo）、全局 ai_api_key（方舟）**互不通用**（实测三种鉴权头全 401）
+   * ——取键判定唯一出处 `callAudio/asrProvider.resolveAsrKey`。
+   */
+  asrApiKeyDoubao?: string;
   asrBase: string;
   asrModel: string;
   /** 豆包：单声道说话人聚类分离 */
@@ -584,8 +596,20 @@ export interface CallAudioSettings {
   uplinkMode: 'off' | 'mic-fallback';
 }
 
-/** 可对外（渲染进程）回显的设置：密钥只留后 4 位 */
-export interface CallAudioSettingsView extends Omit<CallAudioSettings, 'asrApiKey'> {
+/**
+ * 可对外（渲染进程）回显的设置：密钥只留后 4 位。
+ * D-ASR（二选一契约）：两把 key 各自 masked/configured——UI 按**当前供应商**取对应字段，
+ * `asrApiKeyMasked`/`asrKeyConfigured` 语义收窄为 **MiMo 那把**（旧名不动，防破坏既有消费者）。
+ */
+export interface CallAudioSettingsView extends Omit<CallAudioSettings, 'asrApiKey' | 'asrApiKeyDoubao'> {
   asrApiKeyMasked: string;
   asrKeyConfigured: boolean;
+  /**
+   * 豆包（openspeech UUID）key 的后 4 位掩码。
+   * ⚠ 类型面标可选只为不炸渲染层既有手工兜底字面量（D-UI 卡改造前的过渡）；
+   * **事实面恒在**：凡经后端 `toSettingsView` 出来的视图两字段必然携带。
+   * D-UI 卡把设置页草稿基线补齐后可收窄为必填。
+   */
+  asrApiKeyDoubaoMasked?: string;
+  asrDoubaoKeyConfigured?: boolean;
 }

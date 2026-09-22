@@ -2,9 +2,11 @@
  * ASR 串行队列（MiMo-V2.5-ASR）。
  *
  * 设计边界：
- *  - **纯函数**（门禁判定、退避计算、分片规划、结果拼装）与**副作用**（读文件、发请求、写库）
- *    严格分开，副作用全部走注入端口，所以单测零网络零设备。
- *  - **三重门禁**：`asrEnabled` + `asrConsentAt` + `asrApiKey` 缺一不可，
+ *  - **纯函数**（门禁判定、退避计算、分片规划、结果拼装、可中断等待 `napInterruptible`）
+ *    与**副作用**（读文件、发请求、写库）严格分开，副作用全部走注入端口，所以单测零网络零设备。
+ *  - **三重门禁**：`asrEnabled` + `asrConsentAt` + **所选供应商的 key**（二选一：
+ *    mimo→`asrApiKey` / doubao→`asrApiKeyDoubao`，无回退链，解析唯一出处
+ *    `asrProvider.resolveAsrKey`）缺一不可，
  *    不满足时标 `skipped` 且**一次请求都不发**（架构宪法①：这是本项目唯一的外发内容通道）。
  *  - 失败时**不写半截文本**：宁可整条重来，也不让"看起来完整其实被截断"的逐字稿
  *    被当成证据（同实测记录 §6 的教训思路：绝不静默呈现不完整的东西）。
@@ -57,6 +59,7 @@ import {
   type FetchLike,
 } from './mimoAsr';
 import {
+  DOUBAO_CODE,
   buildDoubaoSubmit,
   buildDoubaoQuery,
   submitDoubaoTask,
@@ -65,6 +68,8 @@ import {
   newTaskId,
 } from './doubaoAsr';
 import { encodeMp3FromPcm } from './mp3Encode';
+import { resolveAsrKey } from './asrProvider';
+import type { DoubaoQueryOutcome, DoubaoSubmitResult, FetchLike as DoubaoFetchLike, HttpRequestSpec } from './doubaoAsr';
 import type { AsrStatus, CallAudioSettings } from '../db/types';
 import { applySettingsDefaults, type AsrPatch } from '../db/callRecordingService';
 
@@ -84,18 +89,15 @@ export interface AsrGating {
 }
 
 /**
- * 三重门禁（纯函数）。`fallbackKey` = 全局 settings.ai_api_key：
- * callAudio.asrApiKey 为空时回退（火山语音 key 与方舟 key 复用）。
+ * 三重门禁（纯函数）。key 判定 = **所选供应商那一把**（二选一，无任何回退链，
+ * 出处 `asrProvider.resolveAsrKey`）：只配了另一家供应商的 key 不放行——
+ * 实测三家凭证互不通用（全 401），拿别人的 key 放行只会撞一鼻子鉴权错并浪费额度。
  */
-export function resolveGating(
-  raw: Partial<CallAudioSettings> | null | undefined,
-  fallbackKey?: string,
-): AsrGating {
+export function resolveGating(raw: Partial<CallAudioSettings> | null | undefined): AsrGating {
   const cfg = applySettingsDefaults(raw ?? {});
   if (!cfg.asrEnabled) return { allowed: false, reason: 'asrDisabled' };
   if (!cfg.asrConsentAt.trim()) return { allowed: false, reason: 'noConsent' };
-  const key = (cfg.asrApiKey || '').trim() || (fallbackKey || '').trim();
-  if (!key) return { allowed: false, reason: 'noApiKey' };
+  if (!resolveAsrKey(cfg)) return { allowed: false, reason: 'noApiKey' };
   return { allowed: true, reason: '' };
 }
 
@@ -186,14 +188,24 @@ export type SleepFn = (ms: number) => Promise<void>;
 
 export interface AsrPorts {
   loadSettings(): Partial<CallAudioSettings>;
-  /** 全局 settings.ai_api_key（asrApiKey 为空时回退；语音 key 与方舟 key 复用） */
-  loadFallbackKey?(): string;
   /** ASR 完成后触发纪要队列 */
   enqueueSummary?(id: number): void;
   /** 等待（限流窗口与片段重试用）。未提供 = 不等待（单测里通常不需要限流） */
   sleep?(ms: number): Promise<void>;
   readMasterWav(path: string): Buffer;
   request(spec: ReturnType<typeof buildAsrRequest>): Promise<AsrParsed>;
+  /**
+   * 豆包 submit/query 网络端口（与 `request` 同纪律：单测注入假实现，零网络）。
+   * 未提供 = 走 doubaoAsr 的默认薄壳（仅生产装配允许）。
+   */
+  submitDoubao?(spec: HttpRequestSpec): Promise<DoubaoSubmitResult>;
+  queryDoubao?(spec: HttpRequestSpec): Promise<DoubaoQueryOutcome>;
+  /**
+   * 队列停机信号（每设备状态机既有机制 `AsrQueue.stop()` 的 shutdown 标志，
+   * 由队列注入，不新造全局标志）：豆包 30 分钟轮询循环**每轮**检查，置位即退出
+   * 且把录音留在可重试态（task_id 已落库 ⇒ 重启只续查不重提）。
+   */
+  shutdownRequested?(): boolean;
   updateAsr(id: number, patch: AsrPatch): void;
   now(): number;
   log(msg: string): void;
@@ -227,8 +239,10 @@ export async function transcribeOne(
   rate?: RateGate,
 ): Promise<TranscribeOutcome> {
   const cfg = applySettingsDefaults(ports.loadSettings());
+  /** 本次实际使用的 key = 所选供应商那一把（脱敏与发送共用同一个解析结果，防两处口径分叉） */
+  const asrKey = resolveAsrKey(cfg);
   /** 上游/文件系统错误文本入库前统一脱敏 */
-  const safe = (s: string | null | undefined) => scrubSecret(s, cfg.asrApiKey);
+  const safe = (s: string | null | undefined) => scrubSecret(s, asrKey);
   const base: Omit<TranscribeOutcome, 'ok' | 'text' | 'error' | 'chunks'> = {
     seconds: 0,
     tokens: 0,
@@ -263,7 +277,7 @@ export async function transcribeOne(
     return finish(false, '', noVoice, 0);
   }
 
-  const gating = resolveGating(cfg, ports.loadFallbackKey?.());
+  const gating = resolveGating(cfg);
   if (!gating.allowed) {
     ports.updateAsr(row.id, { asr_status: 'skipped', asr_error: `门禁未通过：${gating.reason}` });
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'gating-skipped', error: gating.reason });
@@ -298,7 +312,7 @@ export async function transcribeOne(
 
   // 供应商分发：豆包录音文件识别（默认）走独立的 submit→query 异步路径。
   if (cfg.asrProvider !== 'mimo') {
-    return await transcribeDoubao(row, ports, cfg, buf, duration);
+    return await transcribeDoubao(row, ports, cfg, buf, duration, asrKey);
   }
 
   /**
@@ -339,6 +353,7 @@ export async function transcribeOne(
         voicedTotalSec: row.voicedTotalSec ?? 0,
       },
       safe, base, finish, rate ?? makeRateGate(ports, { rpm: cfg.asrRpm, tpm: cfg.asrTpm }),
+      asrKey,
     );
   }
 
@@ -374,7 +389,8 @@ export async function transcribeOne(
       }
       const spec = buildAsrRequest({
         base: cfg.asrBase,
-        apiKey: cfg.asrApiKey,
+        // 用门禁放行的那把（resolveAsrKey 结果，修复轮 Tom D4）：不在此自行取键
+        apiKey: asrKey,
         model: cfg.asrModel,
         wavBase64: chunkBuf.toString('base64'),
         format: 'wav',
@@ -451,12 +467,38 @@ function monoMarker(d: {
   };
 }
 
+/** 轮询等待的可中断切片粒度（修复轮 Tom D3）：stop() 置位后 **≤1 tick 内退出** */
+export const ASR_POLL_TICK_MS = 500;
+
+/**
+ * 可中断等待（纯函数，表驱动可测）：把 `totalMs` 的长睡眠按 `tickMs` 分片，
+ * 每片 sleep 后查一次 `stopped()`。返回 true = 停机命中（调用方走 exitOnStop 路径），
+ * false = 睡满正常返回。旧写法一次 await 30s 裸 sleep，停机信号最长要等整轮才可见。
+ */
+export async function napInterruptible(
+  totalMs: number,
+  sleep: (ms: number) => Promise<void>,
+  stopped: () => boolean,
+  tickMs: number = ASR_POLL_TICK_MS,
+): Promise<boolean> {
+  const tick = Math.max(1, Math.floor(tickMs));
+  let waited = 0;
+  while (waited < totalMs) {
+    const slice = Math.min(tick, totalMs - waited);
+    await sleep(slice);
+    waited += slice;
+    if (stopped()) return true;
+  }
+  return false;
+}
+
 /* ==================== 豆包录音文件识别（submit→query） ==================== */
 
 /**
  * 豆包标准版转写。与 MiMo 路径的根本区别：**音频整段提交一次，
  * 句级/字级时间戳由大模型在完整音频上产出**，不依赖本地能量切片，
- * 因此不会把句中停顿误切成两段。任务 UUID 落 asr_task_id，重启只 query 不重提。
+ * 因此不会把句中停顿误切成两段。任务 UUID **submit 成功后才落** asr_task_id
+ * （幂等契约，见 submit 段注）；重启后凭它只 query 不重提。
  *
  * 默认提交 MP3（体积 ≈ PCM 5%，几乎所有通话「一通一任务」）；
  * MP3 编码失败则回退 WAV（base64 较大，超大文件后续走分片）。
@@ -467,8 +509,10 @@ async function transcribeDoubao(
   cfg: CallAudioSettings,
   buf: Buffer,
   duration: number,
+  /** 门禁已放行的豆包 key（resolveAsrKey 的结果；此处不再自行取键，杜绝第二出处） */
+  apiKey: string,
 ): Promise<TranscribeOutcome> {
-  const safe = (s: string | null | undefined) => scrubSecret(s, cfg.asrApiKey);
+  const safe = (s: string | null | undefined) => scrubSecret(s, apiKey);
   const base: Omit<TranscribeOutcome, 'ok' | 'text' | 'error' | 'chunks'> = {
     seconds: 0, tokens: 0,
     attemptsUsed: Math.max(0, row.asr_attempts ?? 0), nextRetryMs: null,
@@ -477,8 +521,8 @@ async function transcribeDoubao(
     extra: Partial<TranscribeOutcome> = {}): TranscribeOutcome =>
     ({ ok, text, error, chunks, ...base, ...extra });
 
-  const apiKey = (cfg.asrApiKey || '').trim() || (ports.loadFallbackKey?.() ?? '').trim();
   if (!apiKey) {
+    // 理论不可达（resolveGating 已挡）；保留为纵深防御：宁可 skipped 也不发无 key 请求
     ports.updateAsr(row.id, { asr_status: 'skipped', asr_error: '门禁未通过：noApiKey' });
     return finish(false, '', '门禁未通过：noApiKey', 0);
   }
@@ -503,7 +547,17 @@ async function transcribeDoubao(
     format = 'wav';
   }
 
-  /* ---- submit（已存在 task_id 则跳过，不重复计费） ---- */
+  /* ---- submit ----
+   * **幂等契约（D-ASR 裁决 5）：task_id 只在发送成功后落库。**
+   * 旧实现在 submit 前就写 asr_task_id ⇒ 一次瞬时网络错就让该行带着一个服务端
+   * 根本不存在的 UUID，此后所有重试都走「只 query 不重提」分支 → 永不可恢复。
+   * 失败侧口径与 MiMo 重试一致（同一 backoffMs/MAX_ASR_ATTEMPTS 出处）：
+   * attempts+1 + asr_next_retry_ms，并显式清 task_id（防御存量坏行）。 */
+  ports.updateAsr(row.id, {
+    asr_status: 'running', asr_error: null,
+    asr_provider: 'doubao', asr_model: 'volc.seedasr.auc',
+    asr_chunks: 1, asr_requested_at: ports.now(),
+  });
   let taskId = (row.asr_task_id ?? '').trim();
   if (!taskId) {
     taskId = newTaskId();
@@ -516,30 +570,56 @@ async function transcribeDoubao(
         punc: cfg.asrEnablePunc, itn: cfg.asrEnableItn, ddc: cfg.asrEnableDdc,
       },
     });
-    ports.updateAsr(row.id, {
-      asr_status: 'running', asr_error: null,
-      asr_provider: 'doubao', asr_model: 'volc.seedasr.auc',
-      asr_chunks: 1, asr_task_id: taskId,
-    });
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'start', chunkCount: 1 });
-    const sub = await submitDoubaoTask(spec);
-    if (sub.code !== '20000000') {
+    const sub = await (ports.submitDoubao?.(spec) ?? submitDoubaoTask(spec));
+    if (sub.code !== DOUBAO_CODE.ok) {
       const msg = safe(`提交失败（${sub.code}）：${sub.message}`);
-      const retry = sub.code !== '45000010' && /^550|^$/.test(sub.code);
-      ports.updateAsr(row.id, { asr_status: retry ? 'queued' : 'failed', asr_error: msg });
+      // 550*＝网关/瞬时；空 code＝网络异常/缺 fetch（submitDoubaoTask 已归一）。
+      // 其余（45000010 鉴权、45000151 格式等参数类）重试也不会好 → 终态。
+      // （旧写法在此前的 `!== '45000010'` 是与后半个正则互斥的死条件，已删。）
+      const retryable = /^550|^$/.test(sub.code);
+      const attemptsUsed = base.attemptsUsed + 1;
+      const retry = shouldRetry({ retryable }, attemptsUsed);
+      const nextRetryMs = retry ? ports.now() + backoffMs(attemptsUsed, { rateLimited: isRateLimited(sub.message) }) : null;
+      ports.updateAsr(row.id, {
+        asr_status: retry ? 'queued' : 'failed',
+        asr_error: msg,
+        asr_attempts: attemptsUsed,
+        asr_next_retry_ms: nextRetryMs,
+        asr_task_id: null,
+      });
       ports.onEvent({ type: 'asr-progress', id: row.id, phase: retry ? 'retry-scheduled' : 'failed', error: msg });
-      return finish(false, '', msg, 0);
+      return finish(false, '', msg, 0, { attemptsUsed, nextRetryMs });
     }
+    // 发送成功才落 UUID：此后任何中断都可靠它「只 query 不重提」续查
+    ports.updateAsr(row.id, { asr_task_id: taskId });
   }
 
-  /* ---- query：自适应轮询（2→3→5→8→10s；排队 15→30s；软期限10min降60s；硬30min） ---- */
+  /* ---- query：自适应轮询（2→3→5→8→10s；排队 15→30s；软期限10min降60s；硬30min） ----
+   * 停机响应（D-ASR 裁决 6 + 修复轮 Tom D3）：等待按 500ms tick 分片查停机信号——
+   * `AsrQueue.stop()` 置位后 **≤1 tick（≤500ms）内退出**（旧写法一次 await 30s 裸
+   * sleep，信号最长要等整轮才可见）；退出时录音回到 queued 可重试态且 **task_id 保留**
+   * （重启后只续查、不重提、不重复计费）。 */
   const querySpec = buildDoubaoQuery(apiKey, taskId);
+  const stopped = () => !!ports.shutdownRequested?.();
+  const nap = (ms: number): Promise<void> =>
+    ports.sleep ? ports.sleep(ms) : new Promise<void>((r) => setTimeout(r, ms));
+  const exitOnStop = (): TranscribeOutcome => {
+    const stopMsg = '应用退出：轮询已中断（任务仍在服务端；task_id 已保留，重启后只续查不重提）';
+    ports.updateAsr(row.id, { asr_status: 'queued', asr_error: stopMsg, asr_next_retry_ms: null });
+    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'retry-scheduled', error: stopMsg });
+    return finish(false, '', stopMsg, 0);
+  };
   const t0 = ports.now();
   let delay = 2000;
   while (ports.now() - t0 < 30 * 60_000) {
-    await (ports.sleep ? ports.sleep(delay) : new Promise<void>((r) => setTimeout(r, delay)));
-    const q = await queryDoubaoTask(querySpec);
+    if (stopped()) return exitOnStop();
+    if (await napInterruptible(delay, nap, stopped)) return exitOnStop();
+    const q = await (ports.queryDoubao?.(querySpec) ?? queryDoubaoTask(querySpec));
     if (q.phase === 'processing' || q.phase === 'queued') {
+      // 未终态才查停机（修复轮 Tom D6）：query 刚花钱拿到的**终态结果绝不丢弃**——
+      // done/silent/failed 一律先落库再原样返回；停机由「本轮返回 + 泵不再继续」生效。
+      if (stopped()) return exitOnStop();
       ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'chunk-start', chunkIndex: 0, chunkCount: 1 });
       delay = q.phase === 'queued'
         ? (delay >= 15_000 ? 30_000 : 15_000)
@@ -548,19 +628,35 @@ async function transcribeDoubao(
     }
     if (q.phase === 'silent') {
       const msg = '豆包判定为静音音频，没有检测到人声';
-      ports.updateAsr(row.id, { asr_status: 'skipped', asr_error: msg });
+      // 终态清 task_id（修复轮 Tom D2 裁决，三终态统一「query 终态=清」）：
+      // 「重新转写」必须重新提交音频——静音判定随参数/音频变化，追着旧任务
+      // 只会让按钮说谎；多花一次提交费是按钮契约统一的代价。
+      ports.updateAsr(row.id, { asr_status: 'skipped', asr_error: msg, asr_task_id: null });
       ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'gating-skipped', error: msg });
       return finish(false, '', msg, 0);
     }
     if (q.phase === 'failed') {
       const msg = safe(q.message);
       const retry = q.retryable;
-      ports.updateAsr(row.id, { asr_status: retry ? 'queued' : 'failed', asr_error: msg });
+      // 退避重试（queued）保留 task_id：任务还在服务端生命周期里，续查不重提；
+      // **终态失败清 task_id**：手动再转写应重新提交音频，而不是永远追着一个死任务
+      // （也顺带治愈旧 bug 留下的“从未提交成功的假 task_id”行——清一次即自愈）。
+      // 有意**不记 asr_attempts**（修复轮 Tom D5）：query 侧无重提、无计费风险
+      // （服务端任务已有定论，续查免费），与 MiMo 路径 MAX_ASR_ATTEMPTS 的
+      // 记账不对称是**有意设计**，不是漏账——勿"顺手补齐"。
+      ports.updateAsr(row.id, {
+        asr_status: retry ? 'queued' : 'failed',
+        asr_error: msg,
+        ...(retry ? {} : { asr_task_id: null }),
+      });
       ports.onEvent({ type: 'asr-progress', id: row.id, phase: retry ? 'retry-scheduled' : 'failed', error: msg });
       return finish(false, '', msg, 0);
     }
 
-    /* done：映射 → 落库 */
+    /* done：映射 → 落库。
+     * **数据面身份红线（D-ASR 裁决 7）**：cluster 模式下 `additions.speaker` 只是聚类号，
+     * ch 0/1 仅是展示槽位（首现序），**不得**被翻译成「我方/对方」——rawSpeaker 原样随
+     * 句落库，身份呈现（「说话人N（身份待确认）」）归 UI 层（D-UI 卡）。 */
     const isStereo = info.channels === 2;
     const segments = utterancesToSegments(q.utterances, isStereo ? 'channel' : 'cluster');
     const t: DialogueTranscript = {
@@ -571,15 +667,20 @@ async function transcribeDoubao(
     const asrText = isStereo
       ? dialogueToText(segments)
       : segments.map((s) => `说话人${s.rawSpeaker ?? '?'}：${s.text}`).join('\n');
+    // 落库同时清 task_id（修复轮 Tom D2 裁决，三终态统一）：done 后行上留一个
+    // 已完结任务号毫无意义，且「改参数重新转写」必须重新 submit 拿新结果，
+    // 否则续查旧任务 = 按钮说谎。
     ports.updateAsr(row.id, {
       asr_status: 'done', asr_text: asrText,
       asr_dialogue_json: JSON.stringify(t), asr_error: null,
-      asr_chunks: 1, asr_completed_at: ports.now(),
+      asr_chunks: 1, asr_completed_at: ports.now(), asr_task_id: null,
     });
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'done', chunkIndex: 0, chunkCount: 1 });
     ports.enqueueSummary?.(row.id);
     return finish(true, asrText, null, 1);
   }
+  // 超硬期限是 query 侧**唯一保留 task_id 的终态**（James 裁定保留）：服务端可能
+  // 仍在处理，重启后「只续查不重提」是设计路径——清号反而逼用户重付一次提交费。
   const msg = '超过 30 分钟硬期限（任务仍在服务端处理；task_id 已保留，可稍后重试）';
   ports.updateAsr(row.id, { asr_status: 'failed', asr_error: msg });
   return finish(false, '', msg, 0);
@@ -609,6 +710,9 @@ async function transcribeDialogue(
     extra?: Partial<TranscribeOutcome>,
   ) => TranscribeOutcome,
   rate: RateGate,
+  /** 门禁已放行的 MiMo key（resolveAsrKey 结果；与 transcribeDoubao 同法穿透，
+   *  不再自行取 cfg——取键唯一出处，修复轮 Tom D4） */
+  apiKey: string,
 ): Promise<TranscribeOutcome> {
   /**
    * 断点续传（用户 09-15 拍板 Q5=A）：已成功的片段先落库，重跑时**只补没成功的**，
@@ -693,7 +797,7 @@ async function transcribeDialogue(
       try {
         const spec = buildAsrRequest({
           base: cfg.asrBase,
-          apiKey: cfg.asrApiKey,
+          apiKey,
           model: cfg.asrModel,
           wavBase64: piece.toString('base64'),
           format: 'wav',
@@ -897,11 +1001,17 @@ export class AsrQueue {
   private scheduled = false;
   /** 只有 stop() 会置位；默认 false 以免“忘了 start”造成永不转写的静默失败 */
   private shutdown = false;
+  /**
+   * 交给 transcribeOne 的端口视图 = 外部 deps + 本队列的停机信号（裁决 6：
+   * 复用既有状态机的 shutdown 标志，不新造全局变量；长轮询循环每轮自查）。
+   */
+  private readonly jobPorts: AsrQueueDeps;
 
   constructor(deps: AsrQueueDeps, opts: AsrQueueOptions = {}) {
     this.deps = deps;
     this.limit = opts.limit ?? 20;
     this.staleRunningMs = opts.staleRunningMs ?? 10 * 60_000;
+    this.jobPorts = { ...deps, shutdownRequested: () => this.shutdown };
   }
 
   /** 进程启动时调用：恢复遗留 + 开始泵 */
@@ -988,7 +1098,7 @@ export class AsrQueue {
         if (!row) continue;
         this.currentId = id;
         try {
-          await transcribeOne(row, this.deps, this.rateOf());
+          await transcribeOne(row, this.jobPorts, this.rateOf());
         } finally {
           this.currentId = null;
         }
@@ -1011,17 +1121,21 @@ export interface DefaultPortsInput {
   log?: (msg: string) => void;
   fetchImpl?: FetchLike;
   now?: () => number;
-  loadFallbackKey?: () => string;
   enqueueSummary?: (id: number) => void;
 }
 
 export function createDefaultAsrPorts(input: DefaultPortsInput): AsrPorts {
+  // MiMo 与豆包两套 ResponseLike 各自贴合本家解析；注入同一实现时结构一致即可，
+  // 类型面在此收口（全仓唯一允许 cast 的一处，因为 fetch 是环境提供的鸭子类型）。
+  const doubaoFetch = input.fetchImpl as unknown as DoubaoFetchLike | undefined;
   return {
     loadSettings: input.loadSettings,
-    ...(input.loadFallbackKey ? { loadFallbackKey: input.loadFallbackKey } : {}),
     ...(input.enqueueSummary ? { enqueueSummary: input.enqueueSummary } : {}),
     readMasterWav: (p) => fs.readFileSync(p),
     request: (spec) => transcribeChunk(spec, input.fetchImpl),
+    // 豆包薄壳与 MiMo request 走同一 fetchImpl 注入口（单测零网络的端口纪律一致）
+    submitDoubao: (spec) => submitDoubaoTask(spec, doubaoFetch),
+    queryDoubao: (spec) => queryDoubaoTask(spec, doubaoFetch),
     updateAsr: input.updateAsr,
     now: input.now ?? (() => Date.now()),
     log: input.log ?? (() => undefined),
