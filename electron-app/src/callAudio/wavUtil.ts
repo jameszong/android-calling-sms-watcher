@@ -857,6 +857,35 @@ export function analyzeWavBuffer(buf: Buffer, targetRate = 16000): ChannelAnalys
   }
 }
 
+/* ============================ 话单缺口判定（阈值口径单一出处） ============================ */
+
+/** 实收比话单少多少秒**以内**仍属静音期正常差（唯一阈值出处，D7-1 评审 P1-1 收编三处拷贝） */
+export const BILL_GAP_TOLERANCE_SEC = 3;
+
+/**
+ * 「话单缺口需要人工留意」判定的唯一出口（口径/阈值类判定放本文件，同 describeCoverage 先例）。
+ * `mismatchSec` = 话单时长 − 实收时长（数值本身由 store.mismatchSec 单源提供）：
+ *  - null / undefined / 非有限数 = 无法比较 → false；
+ *  - 负差（实收比话单长）不是"缺口"（多为话单挂错/墙钟误差）→ false；
+ *  - 判定为**严格大于**阈值：恰等于容差值不告警。
+ */
+export function billGapWarns(mismatchSec: number | null | undefined): boolean {
+  return (
+    typeof mismatchSec === 'number' &&
+    Number.isFinite(mismatchSec) &&
+    mismatchSec > BILL_GAP_TOLERANCE_SEC
+  );
+}
+
+/**
+ * 面向用户的缺口句模板（**句子本体唯一出处**；各布局只允许加自己的前后缀语境，
+ * 不得重抄句子）。非缺口/无法比较 → 空串（与 billGapWarns 成对使用）。
+ */
+export function billGapSentence(mismatchSec: number | null | undefined): string {
+  if (mismatchSec == null || !billGapWarns(mismatchSec)) return '';
+  return `实收音频比话单少 ${Math.round(mismatchSec)} 秒`;
+}
+
 /* ============================ 分帧增益 + 限幅 ============================ */
 
 export interface AdaptiveGainOptions {

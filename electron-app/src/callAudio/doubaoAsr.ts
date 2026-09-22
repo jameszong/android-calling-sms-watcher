@@ -314,7 +314,7 @@ export function utterancesToSegments(
     };
   });
   // 设计裁决（2026-09-22 一票否决硬前置）：数据层**不截断**重叠话轮——重叠是话轮之间的
-  // 关系，由展示层（时间轴 timelineLayout.overlapsOf）现算；落库保持完整句 + words 逐字不变。
+  // 关系，由展示层（时间轴 timelineLayout.buildOverlaps）现算；落库保持完整句 + words 逐字不变。
   return out
     .filter((s) => s.text)
     .sort((a, b) => a.startSec - b.startSec || a.ch - b.ch);

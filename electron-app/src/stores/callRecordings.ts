@@ -14,6 +14,7 @@ import { defineStore } from 'pinia';
 import { ref, reactive, computed } from 'vue';
 import { useDevicesStore } from './devices';
 import { coverageDisplay, type CoverageDisplay, type CoverageTone } from '../callAudio/coverageDisplay';
+import { billGapWarns, billGapSentence } from '../callAudio/wavUtil';
 import type { MirrorState } from '../callAudio/mirrorService';
 
 /** 后端未就绪时的空态（与 mirrorService 的 MIRROR_OFF 同形状；type-only 导入不进运行时） */
@@ -279,7 +280,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     if (it?.lostSec && it.lostSec > 0.5) out.push(`头部声明比实际音频多 ${it.lostSec.toFixed(1)}s`);
     if (it?.conflictSuspect) out.push('采集时检测到其它 scrcpy 会话，音频可能被并发策略静音');
     const d = mismatchSec(row);
-    if (d != null && d > 3) out.push(`实收比话单少 ${Math.round(d)}s（静音期不出包属正常，差过大请试听确认）`);
+    if (billGapWarns(d)) out.push(`${billGapSentence(d)}（静音期不出包属正常，差过大请试听确认）`);
     return out;
   }
 

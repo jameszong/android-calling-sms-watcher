@@ -62,20 +62,20 @@
  *  5. **聚类轨身份红线（D-ASR 裁决 7）**：豆包单声道声纹聚类件的 ch 只是展示槽位，
  *     命名走「说话人N（身份待确认）」，严禁「我方/对方」——图例声道注记同步改为聚类口径。
  */
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 import { InfoFilled } from '@element-plus/icons-vue';
 import {
   bubbleSide,
   dialogueFallbackText,
+  monoDegradeInfo,
   parseDialogue,
   secToClock,
-  speakerOf,
   toBubbles,
   type DialogueBubble,
-  type LadderTry,
 } from '../callAudio/dialogue';
-// 说话人命名与导出面同一出处（transcriptExport，零依赖纯函数、表驱动单测钉）
-import { clusterLabelForCh, hasClusterSegments } from '../callAudio/transcriptExport';
+// 说话人命名与导出面同一出处（transcriptExport，零依赖纯函数、表驱动单测钉）；
+// D7-1 起图例/题头与时间轴共用 speakerViewLabels，本组件不再自算聚类判定。
+import { speakerViewLabels } from '../callAudio/transcriptExport';
 
 const props = withDefaults(
   defineProps<{
@@ -98,21 +98,19 @@ const bubbles = computed<DialogueBubble[]>(() => (parsed.value ? toBubbles(parse
 /** 左右只问这一个函数；物理声道与 UI 惯例的映射不在本文件里重复 */
 const sideOf = bubbleSide;
 /**
- * 说话人命名（D-ASR 裁决 7：数据面红线 → UI 呈现，单一出处 transcriptExport.clusterLabelForCh）。
- * 片段带 rawSpeaker ⇒ 豆包单声道声纹聚类，ch 0/1 只是首现序展示槽位，**身份未确认**，
- * 图例与气泡题头一律「说话人N（身份待确认）」，严禁呈现「我方/对方」。
- * 物理声道件（立体声 L/R 由 coverage=stereo-self-peer 实测背书）才保留 speakerOf 的我方/对方。
+ * 说话人命名（D-ASR 裁决 7：数据面红线 → UI 呈现）。判定与文案全部在
+ * transcriptExport.speakerViewLabels（聚类件=「说话人N（身份待确认）」严禁我方/对方；
+ * 物理声道件=speakerOf），本组件只转发——时间轴视图同用这一出处，两屏永不打架。
  */
-const isCluster = computed(() => hasClusterSegments(parsed.value?.segments ?? []));
+const viewLabels = computed(() => speakerViewLabels(parsed.value?.segments ?? []));
 function nameOf(ch: 0 | 1): string {
-  const segs = parsed.value?.segments ?? [];
-  return isCluster.value ? clusterLabelForCh(segs, ch) : speakerOf(ch);
+  return ch === 0 ? viewLabels.value.self : viewLabels.value.peer;
 }
-const selfName = computed(() => nameOf(0));
-const peerName = computed(() => nameOf(1));
+const selfName = computed(() => viewLabels.value.self);
+const peerName = computed(() => viewLabels.value.peer);
 /** 图例声道注记：只有物理声道件才谈得上「采自左/右声道」；聚类件是单声道，左右仅是展示惯例 */
-const peerNote = computed(() => (isCluster.value ? '单声道聚类·分不出谁是谁' : '采自右声道'));
-const selfNote = computed(() => (isCluster.value ? '单声道聚类·分不出谁是谁' : '采自左声道'));
+const peerNote = computed(() => viewLabels.value.peerNote);
+const selfNote = computed(() => viewLabels.value.selfNote);
 
 /** 成本与进度可见：段数 / 送出音频秒数 / 合并阈值 / 是否未完成 */
 const usageLine = computed(() => {
@@ -127,32 +125,15 @@ const usageLine = computed(() => {
   return bits.join(' · ');
 });
 
-/* 降级行的补充依据（阶梯试过哪些阈值、预算多少）——只有 mode=mono 时用 */
-const fallbackTried = ref<LadderTry[]>([]);
-const fallbackBudget = ref<number | undefined>(undefined);
+/* 降级行的补充依据（阶梯试过哪些阈值、预算多少）——只有 mode=mono 时用；
+   JSON 抠取逻辑上收 dialogue.monoDegradeInfo（D7-1 与时间轴共用，组件不再自算） */
+const degradeInfo = computed(() => monoDegradeInfo(props.dialogueJson));
 /** 有 asr_dialogue_json 但 mode=mono 时，reason 就是"为什么不是气泡"的官方答案 */
 const fallbackReason = computed(() => {
   if (parsed.value && parsed.value.mode === 'dialogue') return '';
   if (!props.text) return '';
-  let reason = '';
-  fallbackTried.value = [];
-  fallbackBudget.value = undefined;
-  try {
-    const v = props.dialogueJson ? JSON.parse(props.dialogueJson) : null;
-    if (v && v.mode === 'mono') {
-      reason = String(v.reason ?? '');
-      fallbackBudget.value = typeof v.budget === 'number' ? v.budget : undefined;
-      if (Array.isArray(v.tried)) {
-        fallbackTried.value = v.tried as LadderTry[];
-      } else if (typeof v.mergeLabel === 'string' && v.mergeLabel) {
-        // 旧数据只存了字符串标签，回推出来给用户看，不编造段数
-        fallbackTried.value = v.mergeLabel.split(' | ').map((x: string) => ({ label: x, segments: 0, budget: 0 }));
-      }
-    }
-  } catch {
-    reason = '';
-  }
-  return dialogueFallbackText(reason || null, { tried: fallbackTried.value, budget: fallbackBudget.value });
+  const d = degradeInfo.value;
+  return dialogueFallbackText(d ? d.reason || null : null, { tried: d?.tried ?? [], budget: d?.budget });
 });
 
 function seek(b: DialogueBubble): void {

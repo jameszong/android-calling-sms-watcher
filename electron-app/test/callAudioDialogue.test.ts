@@ -29,6 +29,7 @@ import {
   bubbleSide,
   speakerOf,
   segmentKey,
+  monoDegradeInfo,
   type VoicedRun,
 } from '../src/callAudio/dialogue';
 
@@ -291,5 +292,38 @@ describe('降级理由的文案（每种理由都要有人话答案）', () => {
     expect(secToClock(75)).toBe('01:15');
     expect(secToClock(3725)).toBe('1:02:05');
     expect(secToClock(-3)).toBe('00:00');
+  });
+});
+
+describe('monoDegradeInfo（D7-1 提取：mono 降级结构的抠取唯一出处，气泡与时间轴共用）', () => {
+  it.each([
+    { name: 'null/空串', raw: null, want: null },
+    { name: '半截 JSON 不抛', raw: '{"mode":"mo', want: null },
+    { name: 'dialogue 模式不是降级', raw: '{"mode":"dialogue","segments":[]}', want: null },
+  ])('$name → null', ({ raw, want }) => {
+    expect(monoDegradeInfo(raw)).toBe(want);
+  });
+
+  it('mono：reason/tried/budget 原样带出', () => {
+    const raw = JSON.stringify({
+      mode: 'mono',
+      reason: 'too-many-segments',
+      budget: 42,
+      tried: [{ label: 'gap≤1.2s', segments: 99, budget: 42 }],
+    });
+    expect(monoDegradeInfo(raw)).toEqual({
+      reason: 'too-many-segments',
+      tried: [{ label: 'gap≤1.2s', segments: 99, budget: 42 }],
+      budget: 42,
+    });
+  });
+
+  it('旧数据只有 mergeLabel 字符串：回推档位、段数记 0 不编造', () => {
+    const got = monoDegradeInfo(JSON.stringify({ mode: 'mono', reason: 'disabled', mergeLabel: 'gap≤1.2s | gap≤2.0s·弃<0.6s' }));
+    expect(got?.tried).toEqual([
+      { label: 'gap≤1.2s', segments: 0, budget: 0 },
+      { label: 'gap≤2.0s·弃<0.6s', segments: 0, budget: 0 },
+    ]);
+    expect(got?.budget).toBeUndefined();
   });
 });

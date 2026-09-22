@@ -105,6 +105,45 @@ export function clusterLabelForCh(segments: DialogueSegment[], ch: 0 | 1): strin
   return '说话人（身份待确认）';
 }
 
+/**
+ * 视图说话人标签（D7-1 提取为单一出处）：气泡图例（CallTranscriptDialogue）与
+ * 时间轴（CallTranscriptTimeline）共用同一口径，两屏不得各写一份判定：
+ *  - 聚类件：两个槽位 = 「说话人N（身份待确认）」/「多个说话人（身份待确认）」，
+ *    声道注记 = 聚类口径（单声道聚类件谈不上「采自左/右声道」）；
+ *  - 物理声道件：dialogue.speakerOf（我方/对方（对端）），注记写明采自哪条声道。
+ * `self`/`peer` 是**槽位键名**（ch 0/ch 1），不代表身份——身份由 isCluster 与注记说明。
+ */
+export interface SpeakerViewLabels {
+  isCluster: boolean;
+  /** ch=0 槽位显示名 */
+  self: string;
+  /** ch=1 槽位显示名 */
+  peer: string;
+  selfNote: string;
+  peerNote: string;
+}
+
+export const CLUSTER_LANE_NOTE = '单声道聚类·分不出谁是谁';
+
+export function speakerViewLabels(segments: DialogueSegment[]): SpeakerViewLabels {
+  if (hasClusterSegments(segments)) {
+    return {
+      isCluster: true,
+      self: clusterLabelForCh(segments, 0),
+      peer: clusterLabelForCh(segments, 1),
+      selfNote: CLUSTER_LANE_NOTE,
+      peerNote: CLUSTER_LANE_NOTE,
+    };
+  }
+  return {
+    isCluster: false,
+    self: speakerOf(0),
+    peer: speakerOf(1),
+    selfNote: '采自左声道',
+    peerNote: '采自右声道',
+  };
+}
+
 /** segments → 导出行（排序 + 空文本过滤；说话人命名见上） */
 export function toTranscriptLines(segments: DialogueSegment[]): TranscriptLine[] {
   return orderSegments(segments)

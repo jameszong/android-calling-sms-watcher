@@ -3,8 +3,10 @@
 
   职责：一条已封存的录音 → 试听 → 校订转写 → 决定保存/丢弃 → 归入案件。
   三条不可让渡的正确性约束（均来自 docs/通话录音实测记录-2026-09-11.md）：
-   1. 只有 store.currentPlayable 为真才渲染 <audio controls>。未 finalize 的 WAV
-      长度字段是占位值，播放器会"不报错也不发声"，绝不能让它出现在可播状态。
+   1. 只有 store.currentPlayable 为真才有播放器。未 finalize 的 WAV 长度字段是占位值，
+      播放器会"不报错也不发声"，绝不能让它出现在可播状态。
+      （D7-1 起：audio 属主 = 右栏 CallTranscriptTimeline 的播放条，本弹窗零 audio 元素，
+      可播门禁仍由本弹窗转发 store.currentPlayable，判定权威在主进程 isPlayable。）
    2. captured_sec ≤ 话单时长是"静音期不出包"的正常结果，但差值过大或 truncated
       时必须红条警示——律师拿半截录音当证据是事故。
    3. 丢弃是软删（keep_decision=0），文件按 rawKeepDays 到期才清理，弹窗内必须写明。
@@ -51,25 +53,9 @@
       </div>
 
       <div v-if="row" class="crd-body">
-        <!-- 左栏：音频 + 证据固定信息 -->
+        <!-- 左栏：证据固定信息（D7-1 起音频属主移交右栏 CallTranscriptTimeline，
+             弹窗内不得有第二个 audio 元素；可播门禁仍是 store.currentPlayable） -->
         <section class="crd-left">
-          <h4>试听</h4>
-          <audio
-            v-if="store.currentPlayable && audioUrl"
-            ref="audioEl"
-            :src="audioUrl"
-            controls
-            preload="none"
-            class="crd-audio"
-            @error="audioFailed = true"
-          />
-          <!-- appmedia 404/文件缺失的兜底：点了没反应至少要让人看见原因 -->
-          <div v-if="audioFailed" class="crd-noplay">播放失败（文件不可读或已移动）</div>
-          <div v-if="!store.currentPlayable || !audioUrl" class="crd-noplay">
-            尚未封存，不可播放（当前状态：<code>{{ row.status }}</code
-            >{{ row.status === 'capturing' ? '，采集进行中' : '' }}）。封存完成后此处才会出现播放器。
-          </div>
-
           <el-descriptions :column="1" size="small" border class="crd-desc">
             <el-descriptions-item label="话单时长">{{ secText(row.bill_duration_sec) }}</el-descriptions-item>
             <el-descriptions-item label="实收音频">{{ secText(row.captured_sec) }}</el-descriptions-item>
@@ -129,14 +115,13 @@
               </el-button>
             </div>
           </div>
-          <!-- 对话视图：分左右声道、按发言时序，点气泡跳到那句话（无对话结构时会说清原因） -->
-          <CallTranscriptDialogue
-            class="crd-dialogue"
-            :dialogue-json="row.asr_dialogue_json"
-            :text="row.asr_text"
-            :asr-status="row.asr_status"
-            empty-text="转写完成后，这里会出现按左右声道分开的对话文本"
-            @seek="onSeek"
+          <!-- 时间轴主视图（D7-1）：笔录/对轨两态 + 证据条 + 播放器属主（audio 在本 SFC 内，
+               弹窗不再自带第二个）。无分句结构时它会说清原因（降级理由与气泡视图同一出处）。 -->
+          <CallTranscriptTimeline
+            class="crd-timeline"
+            :row="row"
+            :playable="store.currentPlayable"
+            :case-number="timelineCaseNumber"
           />
 
           <!-- 通话纪要：转写完成后异步生成（两供应商都产，D-SUM 裁决 2；状态变化经 summary-event 分级刷新） -->
@@ -220,16 +205,15 @@
 
 <script setup lang="ts">
 import { parseDialogue } from '../callAudio/dialogue';
+import { billGapWarns } from '../callAudio/wavUtil';
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore } from '../stores/callRecordings';
-// appmedia 协议化（2026-09-22）：URL 形态唯一出处 rendererUtil/mediaUrl，只传 id
-import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
-import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
+import CallTranscriptTimeline from './CallTranscriptTimeline.vue';
 import CasePickerField from './CasePickerField.vue';
-import type { CaseOptionRow } from './caseOptionDisplay';
+import { caseNumberCellLabel, type CaseOptionRow } from './caseOptionDisplay';
 // T15c：skipped 兜底文案收编进 rendererUtil/format（与 CallRecordingsPage 曾是逐字同的两份）
 import { ASR_SKIPPED_HINT } from '../rendererUtil/format';
 import type { CallRecordingRow } from '../db/types';
@@ -248,7 +232,6 @@ const devicesStore = useDevicesStore();
 function deviceDisplay(r: CallRecordingRow): string {
   return devicesStore.labelFor(r.device_serial);
 }
-const audioEl = ref<HTMLAudioElement | null>(null);
 const text = ref('');
 const note = ref('');
 const caseId = ref<number | null>(null);
@@ -282,9 +265,8 @@ const draftFor = ref<number | null>(null);
 
 watch(openKey, async (key, prev) => {
   if (!key) {
-    audioEl.value?.pause?.();
     // 关闭即释放快照：否则 current 滞留上一条，重开同一行会拿到过期快照
-    // 覆盖刚完成的转写。
+    // 覆盖刚完成的转写。（audio 属主在时间轴组件，快照释放→组件卸载即停声，无需在此 pause）
     store.closeDetail();
     draftFor.value = null;
     return;
@@ -334,26 +316,27 @@ watch(
 );
 
 /* ---------- 左栏 ---------- */
-// appmedia 协议化：不再用 currentPath 拼 URL（store 只回可播性，媒体 URL 不再携带路径）
-const audioUrl = computed(() =>
-  store.currentPlayable && row.value ? recordingMediaUrl(row.value.id) : '',
-);
-/** 播放失败行内提示（audio error 事件）；src（含换行重开）变化即复位 */
-const audioFailed = ref(false);
-watch(audioUrl, () => {
-  audioFailed.value = false;
+// D7-1：媒体 URL 与播放失败提示随 audio 一并移交 CallTranscriptTimeline
+// （URL 形态唯一出处仍是 rendererUtil/mediaUrl 的 recordingMediaUrl，只传 id）。
+
+/** 时间轴顶栏案号：已归案且案件行在已加载读面内才给号，否则 null→组件显「—」（诚实降级，同 T-5 口径） */
+const timelineCaseNumber = computed<string | null>(() => {
+  const r = row.value;
+  if (!r || r.case_id == null) return null;
+  return pickerCurrentRow.value ? caseNumberCellLabel(pickerCurrentRow.value) : null;
 });
+
 const textDirty = computed(() => !!row.value && text.value !== (row.value.asr_text ?? ''));
 const mismatch = computed(() => (row.value ? store.mismatchSec(row.value) : null));
-/** 实收比话单少 3 秒以上视为需要人工留意的缺口 */
-const bigGap = computed(() => mismatch.value != null && mismatch.value > 3);
+/** 缺口判定/缺口句唯一出处 callAudio/wavUtil（D7-1 评审 P1-1，勿在此重抄阈值） */
+const bigGap = computed(() => billGapWarns(mismatch.value));
 const incomplete = computed(() => !!row.value && (row.value.truncated === 1 || bigGap.value));
 const incompleteDetail = computed(() => {
   const r = row.value;
   if (!r) return '';
   const hints = store.integrityHints(r);
   const parts: string[] = [];
-  if (bigGap.value) parts.push(`实收音频比话单少 ${(mismatch.value ?? 0).toFixed(0)} 秒`);
+  // 缺口句不再本地重推：integrityHints 已含同一句（billGapSentence 单源，重推=复读）
   parts.push(...hints);
   parts.push('（静音期不出包属正常，少量差值不代表丢内容）');
   return parts.join('；');
@@ -363,7 +346,7 @@ const completenessText = computed(() => {
   if (!r) return '—';
   const m = mismatch.value;
   if (m == null) return '话单时长或实收时长未知，无法比对';
-  return `差 ${m.toFixed(1)} 秒${m > 3 ? '（偏大）' : '（正常范围）'}`;
+  return `差 ${m.toFixed(1)} 秒${billGapWarns(m) ? '（偏大）' : '（正常范围）'}`;
 });
 const mismatchClass = computed(() => (bigGap.value || row.value?.truncated ? 'crd-warn' : ''));
 const hashFields = computed(() => {
@@ -609,22 +592,8 @@ async function doRetrySummary(): Promise<void> {
   }
 }
 
-function onSeek(sec: number): void {
-  const el = audioEl.value as HTMLAudioElement | null;
-  if (!el) {
-    ElMessage.info("本条没有可播的主档（未封存或已丢弃），无法定位试听");
-    return;
-  }
-  try {
-    el.currentTime = Math.max(0, sec);
-    void el.play?.();
-  } catch {
-    /* 播放器还没就绪：忽略，用户再点一次即可 */
-  }
-}
-
 function onVisibleChange(v: boolean): void {
-  if (!v) audioEl.value?.pause?.();
+  // 关闭时 audio 随时间轴组件卸载自然停声（destroy-on-close），无需再手动 pause
   emit('update:modelValue', v);
 }
 
@@ -703,19 +672,6 @@ async function copy(s: string | null): Promise<void> {
 .crd-h4 {
   border-left: 3px solid var(--el-color-primary);
   padding-left: 6px;
-}
-.crd-audio {
-  width: 100%;
-  height: 36px;
-}
-.crd-noplay {
-  padding: 12px;
-  border: 1px dashed var(--el-border-color);
-  border-radius: 4px;
-  background: var(--el-fill-color-lighter);
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--el-text-color-regular);
 }
 .crd-desc {
   margin-top: 12px;
@@ -827,14 +783,11 @@ async function copy(s: string | null): Promise<void> {
   align-items: center;
   gap: 16px;
 }
-.crd-dialogue {
+/* 时间轴主视图槽位（D7-1）：内部自管滚动与播放条，宿主只给高度 */
+.crd-timeline {
+  height: 62vh;
+  min-height: 420px;
   margin-bottom: 10px;
-  max-height: 46vh;
-  overflow-y: auto;
-  padding: 10px;
-  background: #fcfcfd;
-  border: 1px solid #ebeef5;
-  border-radius: 6px;
 }
 .crd-edit {
   margin-bottom: 8px;

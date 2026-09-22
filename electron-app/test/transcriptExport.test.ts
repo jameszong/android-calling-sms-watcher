@@ -8,6 +8,7 @@ import {
   hasClusterSegments,
   speakerLabelOfSegment,
   clusterLabelForCh,
+  speakerViewLabels,
   CLUSTER_HEADER_NOTE,
 } from '../src/callAudio/transcriptExport';
 import type { DialogueSegment } from '../src/callAudio/dialogue';
@@ -174,5 +175,40 @@ describe('聚类件的导出面红线', () => {
     const srt = buildSrt(clusterSegs);
     expect(srt).toContain('说话人0：喂你好。');
     expect(srt).not.toContain('我方');
+  });
+});
+
+describe('speakerViewLabels（D7-1：气泡图例与时间轴共用的标签单一出处）', () => {
+  const stereo: DialogueSegment[] = [
+    { ch: 0, startSec: 0, endSec: 1, text: 'a' },
+    { ch: 1, startSec: 1, endSec: 2, text: 'b' },
+  ];
+  const cluster: DialogueSegment[] = [
+    { ch: 0, startSec: 0, endSec: 1, text: 'a', rawSpeaker: '3' },
+    { ch: 1, startSec: 1, endSec: 2, text: 'b', rawSpeaker: '7' },
+  ];
+  const clusterSameId: DialogueSegment[] = [
+    { ch: 0, startSec: 0, endSec: 1, text: 'a', rawSpeaker: '1' },
+    { ch: 1, startSec: 1, endSec: 2, text: 'b', rawSpeaker: '2' },
+  ];
+  const clusterMixedSlot: DialogueSegment[] = [
+    { ch: 0, startSec: 0, endSec: 1, text: 'a', rawSpeaker: '1' },
+    { ch: 0, startSec: 2, endSec: 3, text: 'b', rawSpeaker: '2' },
+    { ch: 1, startSec: 4, endSec: 5, text: 'c', rawSpeaker: '3' },
+  ];
+
+  it.each([
+    { name: '物理声道件', segs: stereo, isCluster: false, self: '我方', peer: '对方（对端）', selfNote: '采自左声道', peerNote: '采自右声道' },
+    { name: '聚类件（异号异槽）', segs: cluster, isCluster: true, self: '说话人3（身份待确认）', peer: '说话人7（身份待确认）', selfNote: '单声道聚类·分不出谁是谁', peerNote: '单声道聚类·分不出谁是谁' },
+    { name: '聚类件（同号同槽位各自单值）', segs: clusterSameId, isCluster: true, self: '说话人1（身份待确认）', peer: '说话人2（身份待确认）', selfNote: '单声道聚类·分不出谁是谁', peerNote: '单声道聚类·分不出谁是谁' },
+    { name: '一个槽位混多簇 → 多个说话人，不挑一个谎报', segs: clusterMixedSlot, isCluster: true, self: '多个说话人（身份待确认）', peer: '说话人3（身份待确认）', selfNote: '单声道聚类·分不出谁是谁', peerNote: '单声道聚类·分不出谁是谁' },
+  ])('$name', ({ segs, isCluster, self, peer, selfNote, peerNote }) => {
+    expect(speakerViewLabels(segs)).toEqual({ isCluster, self, peer, selfNote, peerNote });
+  });
+
+  it('聚类件两态标签绝不出现「我方/对方」（时间轴与气泡同红的出处级保证）', () => {
+    const l = speakerViewLabels(cluster);
+    expect(`${l.self}${l.peer}`).not.toContain('我方');
+    expect(`${l.self}${l.peer}`).not.toContain('对方');
   });
 });

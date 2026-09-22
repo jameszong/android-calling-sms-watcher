@@ -182,9 +182,11 @@ describe('④b 通信组前端源守卫', () => {
   });
 
   it('四个媒体消费者钉死走 mediaUrl 实际调用（三音频 + 彩信附件图）', () => {
+    // D7-1（2026-09-23）：复核弹窗的 audio 属主移交 CallTranscriptTimeline，
+    // 录音页/案件工作区/彩信页三处不变；列表按属主现状更新（不是放宽——下一屏丢调用照样红）。
     for (const rel of [
       path.join('components', 'CallRecordingsPage.vue'),
-      path.join('components', 'CallRecordingReviewDialog.vue'),
+      path.join('components', 'CallTranscriptTimeline.vue'),
       path.join('components', 'CaseWorkspace.vue'),
     ]) {
       expect(stripComments(readSrc(rel)), rel).toMatch(/recordingMediaUrl\(/);
@@ -193,5 +195,17 @@ describe('④b 通信组前端源守卫', () => {
     expect(mms).toMatch(/attachmentMediaUrl\(/);
     // 反向钉：渲染层不得再按路径拼媒体 URL（master_path/filepath 进 :src 复活即返工）
     expect(mms).not.toMatch(/:src="[^"]*filepath/);
+  });
+
+  it('复核弹窗零 audio 元素，弹窗内唯一属主 = CallTranscriptTimeline（D7-1 单一出处移交钉）', () => {
+    // HTML 模板注释也剥（弹窗头注释里讲过 audio 契约，不算元素）
+    const strip = (s: string): string => stripComments(s).replace(/<!--[\s\S]*?-->/g, ' ');
+    const dialog = strip(readSrc(path.join('components', 'CallRecordingReviewDialog.vue')));
+    expect(dialog).not.toMatch(/<audio\b/);
+    const timeline = strip(readSrc(path.join('components', 'CallTranscriptTimeline.vue')));
+    expect(timeline.match(/<audio\b/g) ?? []).toHaveLength(1);
+    // 纪要卡原位保留的反向证据：弹窗仍渲染时间轴且纪要块没被顺手搬走
+    expect(dialog).toMatch(/<CallTranscriptTimeline\b/);
+    expect(dialog).toMatch(/通话纪要/);
   });
 });

@@ -226,6 +226,43 @@ export function parseDialogue(raw: string | null | undefined): DialogueTranscrip
   }
 }
 
+/**
+ * mono 降级结构信息（D7-1 提取）：`asr_dialogue_json` 是 mode=mono 时，
+ * 给出「为什么不是分句结构」的官方 reason + 阶梯尝试 + 预算；其余一律 null。
+ * 气泡视图与时间轴视图共用本出处，两屏不得各写一份 JSON 抠取逻辑。
+ */
+export interface MonoDegradeInfo {
+  reason: string;
+  tried: LadderTry[];
+  budget?: number;
+}
+
+export function monoDegradeInfo(raw: string | null | undefined): MonoDegradeInfo | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as {
+      mode?: unknown;
+      reason?: unknown;
+      budget?: unknown;
+      mergeLabel?: unknown;
+      tried?: unknown;
+    };
+    if (!v || v.mode !== 'mono') return null;
+    const reason = String(v.reason ?? '');
+    const budget = typeof v.budget === 'number' ? v.budget : undefined;
+    let tried: LadderTry[] = [];
+    if (Array.isArray(v.tried)) {
+      tried = v.tried as LadderTry[];
+    } else if (typeof v.mergeLabel === 'string' && v.mergeLabel) {
+      // 旧数据只存了字符串标签，回推出来给用户看，不编造段数
+      tried = v.mergeLabel.split(' | ').map((x) => ({ label: x, segments: 0, budget: 0 }));
+    }
+    return { reason, tried, budget };
+  } catch {
+    return null;
+  }
+}
+
 /** 一个气泡：同一侧、间隔足够近的相邻片段合并成一格（微信也不会每 0.4 秒发一条） */
 export interface DialogueBubble {
   ch: 0 | 1;
