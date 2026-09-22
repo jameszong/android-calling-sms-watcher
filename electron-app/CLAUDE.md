@@ -74,6 +74,10 @@
 - `pusher.js` — 企业微信群机器人 webhook / 企业微信应用消息（按设备+号码规则转发）/ Telegram（消息+PDF）/ 本地通知 / 企微智能表格（webhook URL 必须来自 settings，**禁止硬编码**）。
   ❗ **已知待决冲突**：`sendWecomApi()` 仍把企微凭证与**短信正文** POST 到硬编码第三方代理 `lcm.npaicu.cn`（存量代码，违反架构宪法第 1 条），已记入 `docs/评审与修复记录-文书卷宗.md` 第三节，**待用户决策**；新功能不得再接该代理。
 
+### 本地媒体（appmedia 协议）
+- `mediaProtocol.ts`（2026-09-22）— `appmedia://` 主进程媒体协议：音频/MMS 附件播放的**唯一出口**（dev http origin 下 `file://` 媒体被 Chromium 静默拦截，生产 file:// origin 无事——协议化后两态同路，支持 Range 拖动）。路由仅两条：`appmedia://recording/<id>`（call_recordings，可播门禁）/ `appmedia://attachment/<id>`（mms_attachments）。**URL 只收整数 id、任何路径串不接受**（防渲染层任意文件读；路径唯一来源=库登记行）。`parseByteRange`/`parseMediaUrl` 零依赖纯函数（表驱动测试）；206/416 + `Accept-Ranges` + CORS `*`。main.js 模块顶层 `registerAppMediaScheme()`（ready 前）+ whenReady 内 `setupAppMediaProtocol()`。
+  渲染层形态单一出处 = `rendererUtil/mediaUrl.ts`（`recordingMediaUrl`/`attachmentMediaUrl`）；三处 `<audio>`（CallRecordingsPage/ReviewDialog/CaseWorkspace 通信 tab）+ MmsPage `<img>` 全走协议，`@error` 行内显「播放失败（文件不可读或已移动）」（src 变化复位）。**禁止再手拼 `file://` 媒体**（守卫测试钉，`rendererUtil/fileUrl.ts` 已删）。
+
 ### 渲染层
 - `renderer.js` — Vue 启动；`App.vue` — 主框架（侧边栏 + 页面，新页面以 `src/components/**.vue` 独立组件挂载，禁止继续内联扩张）
 - `components/` — 独立页面/对话框组件（案件页、归档对话框等，2026-09 起）

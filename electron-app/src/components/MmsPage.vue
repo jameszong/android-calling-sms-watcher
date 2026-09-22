@@ -3,7 +3,8 @@
  * 彩信记录页（切片④b · 自 App.vue 通信段搬家）
  *
  * 单表 + 「查看附件」dialog（mms:attachments 新契约，'error' in res 判别在 store 内）。
- * 附件图片渲染唯一走 rendererUtil/fileUrl（旧 filePathToUrl 不编码，中文路径必坏，已废弃）。
+ * 附件图片渲染唯一走 rendererUtil/mediaUrl（appmedia://attachment/<id>；file:// 在 dev 模式
+ * 被 Chromium 跨源静默拦截——图空白无报错，2026-09-22 协议化，见 src/mediaProtocol.ts）。
  * 组件零直调 IPC：取数走 stores/mms；设备显示名走 devices store。
  * T15a：attach/detach 在本页；App「彩信到达」事件流 UI 经 eventHooks 承接。本页无 watch。
  * MmsAttachmentRow 为全局形状别名（types.d.ts declare global，第五红线：零 ../db/* import）。
@@ -13,7 +14,7 @@ import { ElMessage } from 'element-plus';
 import { useMmsStore, type MmsEventOptions } from '../stores/mms';
 import { useDevicesStore } from '../stores/devices';
 import { formatLocaleDateTime, formatFileSizeKb } from '../rendererUtil/format';
-import { toFileUrl } from '../rendererUtil/fileUrl';
+import { attachmentMediaUrl } from '../rendererUtil/mediaUrl';
 import { smsDirectionTag } from './commDisplay';
 import NumberBindDialog from './NumberBindDialog.vue';
 
@@ -104,7 +105,7 @@ onBeforeUnmount(() => {
       <div v-else style="display:flex;flex-wrap:wrap;gap:12px;">
         <div v-for="att in attachments" :key="att.id" class="attachment-card">
           <div v-if="att.content_type && att.content_type.startsWith('image/') && att.filepath">
-            <img :src="toFileUrl(att.filepath)" style="max-width:200px;max-height:200px;border-radius:4px;" />
+            <img :src="attachmentMediaUrl(att.id)" style="max-width:200px;max-height:200px;border-radius:4px;" />
           </div>
           <div v-else class="attachment-icon">
             📄

@@ -61,8 +61,11 @@
             controls
             preload="none"
             class="crd-audio"
+            @error="audioFailed = true"
           />
-          <div v-else class="crd-noplay">
+          <!-- appmedia 404/文件缺失的兜底：点了没反应至少要让人看见原因 -->
+          <div v-if="audioFailed" class="crd-noplay">播放失败（文件不可读或已移动）</div>
+          <div v-if="!store.currentPlayable || !audioUrl" class="crd-noplay">
             尚未封存，不可播放（当前状态：<code>{{ row.status }}</code
             >{{ row.status === 'capturing' ? '，采集进行中' : '' }}）。封存完成后此处才会出现播放器。
           </div>
@@ -179,7 +182,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import { useCallRecordingsStore } from '../stores/callRecordings';
+// appmedia 协议化（2026-09-22）：URL 形态唯一出处 rendererUtil/mediaUrl，只传 id
+import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
 import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
@@ -289,7 +294,15 @@ watch(
 );
 
 /* ---------- 左栏 ---------- */
-const audioUrl = computed(() => (store.currentPlayable ? toAudioUrl(store.currentPath ?? row.value?.master_path) : ''));
+// appmedia 协议化：不再用 currentPath 拼 URL（store 只回可播性，媒体 URL 不再携带路径）
+const audioUrl = computed(() =>
+  store.currentPlayable && row.value ? recordingMediaUrl(row.value.id) : '',
+);
+/** 播放失败行内提示（audio error 事件）；src（含换行重开）变化即复位 */
+const audioFailed = ref(false);
+watch(audioUrl, () => {
+  audioFailed.value = false;
+});
 const textDirty = computed(() => !!row.value && text.value !== (row.value.asr_text ?? ''));
 const mismatch = computed(() => (row.value ? store.mismatchSec(row.value) : null));
 /** 实收比话单少 3 秒以上视为需要人工留意的缺口 */

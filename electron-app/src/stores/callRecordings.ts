@@ -38,9 +38,8 @@ import type {
   StorageStats,
 } from '../db/types';
 
-// T15c：file:// URL 单一出处已收编到 rendererUtil/fileUrl（旧 App.vue filePathToUrl 一并废弃）。
-// 此处 re-export 保持既有三条 import 路径（Page/ReviewDialog/CaseWorkspace）不变。
-export { toFileUrl as toAudioUrl } from '../rendererUtil/fileUrl';
+// appmedia 协议化（2026-09-22）：旧 file:// 拼接（rendererUtil/fileUrl 的 toAudioUrl re-export）
+// 已零消费者删净——媒体 URL 唯一出处 = rendererUtil/mediaUrl（只传整数 id，URL 不携带路径）。
 
 /**
  * 渲染层视图类型。权威声明在 src/types.d.ts 的 ElectronAPI 里，
@@ -167,7 +166,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   // ---- 详情弹窗 ----
   const current = ref<CallRecordingRow | null>(null);
   const currentPlayable = ref(false);
-  const currentPath = ref<string | null>(null);
+  // appmedia 协议化：详情不再单独回路径字段（currentPath 已删净）；路径证据仍随 row 既有字段展示，可播性=currentPlayable
   const detailLoading = ref(false);
   const dialogVisible = ref(false);
   const busyIds = ref<number[]>([]);
@@ -390,12 +389,11 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
         notice.value = { level: 'error', text: `读取录音 #${id} 失败：${res.error ?? '未知原因'}` };
         current.value = null;
         currentPlayable.value = false;
-        currentPath.value = null;
         return { ok: false, error: String(res.error ?? '未知原因') };
       }
+      // res.path（主进程绝对路径）不再落到 store：播放器改走 appmedia://<id>，媒体 URL 不再携带路径
       current.value = res?.row ?? null;
       currentPlayable.value = res?.playable === true;
-      currentPath.value = res?.path ?? null;
       if (!res?.row) return { ok: false, error: '库里找不到这条记录（可能已被清理）' };
       return { ok: true };
     } catch (e) {
@@ -412,7 +410,6 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     dialogVisible.value = false;
     current.value = null;
     currentPlayable.value = false;
-    currentPath.value = null;
   }
 
   function setBusy(id: number, on: boolean): void {
@@ -699,7 +696,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     // state
     rows, loading, filters, page, pageSize, hasMore, selectedIds, recent,
     stats, storage, state, notice,
-    current, currentPlayable, currentPath, detailLoading, dialogVisible, busyIds,
+    current, currentPlayable, detailLoading, dialogVisible, busyIds,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
     deviceEnabledMap,

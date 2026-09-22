@@ -2780,11 +2780,13 @@ export function getCaseComms(
     const recordings: Record<string, unknown>[] = [];
     // ⑩c-1 零变更：recordings 窗仍绑号专用（法院窗三表共用不含录音表，任务书 §4；
     // pickParty 判不出的行照旧不出——即便号码也在法院窗，本块 IN 只含绑号变体）。
+    // ⑩cB 传导裁决不变——WHERE/行集零变更，keep_decision 入投影仅供渲染侧可播谓词
+    // （appmedia 协议门禁 = isPlayable 单一出处含 keep_decision!==0；SELECT 加列不改行集）。
     if (numWindow.length) {
       const rows = db
         .prepare(
           `SELECT id, device_serial, number, call_id, direction, call_start_ms, bill_duration_sec,
-                  master_path, status, asr_status, asr_text
+                  master_path, status, keep_decision, asr_status, asr_text
              FROM call_recordings WHERE number IN (${boundPh}) ORDER BY call_start_ms DESC LIMIT ?`,
         )
         .all(...numWindow, limit) as Array<Record<string, unknown>>;

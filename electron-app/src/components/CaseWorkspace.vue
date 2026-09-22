@@ -352,8 +352,11 @@
                         controls
                         preload="none"
                         class="rec-audio"
+                        @error="commsAudioFailed[num(r, 'id')] = true"
                       ></audio>
-                      <span v-else class="mini muted">未封存，不可播</span>
+                      <span v-if="!playable(r)" class="mini muted">未封存，不可播</span>
+                      <!-- appmedia 404/文件缺失的兜底：点了没反应至少要让人看见原因 -->
+                      <span v-else-if="commsAudioFailed[num(r, 'id')]" class="mini muted">播放失败（文件不可读或已移动）</span>
                       <el-button
                         v-if="str(r, 'asr_status') === 'done'"
                         size="small"
@@ -597,7 +600,9 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCasesStore } from '../stores/cases';
-import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import { useCallRecordingsStore } from '../stores/callRecordings';
+// appmedia 协议化（2026-09-22）：URL 形态唯一出处 rendererUtil/mediaUrl，只传 id
+import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 // 第五红线：组件不得 import ../db/*（M2 形状由 src/types.d.ts declare global 别名提供，唯一出处 caseDomain/caseNumber）
 import type { ChecklistItem } from '../classifier/checklist';
 import type { Side } from './caseDisplay';
@@ -1138,7 +1143,16 @@ const commsTotal = computed(() => {
 const str = (r: Record<string, unknown>, k: string): string => String(r[k] ?? '');
 const num = (r: Record<string, unknown>, k: string): number => Number(r[k] ?? 0);
 const playable = (r: Record<string, unknown>): boolean => recordingPlayable(r);
-const audioSrc = (r: Record<string, unknown>): string => toAudioUrl(str(r, 'master_path'));
+const audioSrc = (r: Record<string, unknown>): string => recordingMediaUrl(num(r, 'id'));
+
+/** 行内播放失败标记（audio error 事件）；comms 重载（src 随之变化）即整体复位 */
+const commsAudioFailed = reactive<Record<number, boolean>>({});
+watch(
+  () => store.comms,
+  () => {
+    for (const k of Object.keys(commsAudioFailed)) delete commsAudioFailed[Number(k)];
+  },
+);
 
 const openedAsr = ref<number[]>([]);
 const transcribing = ref(0);

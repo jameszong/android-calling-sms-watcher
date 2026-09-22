@@ -215,12 +215,13 @@ export function epochMsToText(ms: unknown): string {
 }
 
 /**
- * 录音可播口径（callAudio 域不变量：未 finalize 不可播，见 CLAUDE.md callAudio 段）；
- * 本函数只做投影判定，口径事实仍是 status/master_path 两列。
+ * 录音可播口径（与主进程 callAudioService.isPlayable 逐条件等价：status∈finalized/ready
+ * && keep_decision !== 0 && master_path 非空；渲染层无法 import 主进程模块=结构性手抄，
+ * appmedia 协议 404 门禁以 isPlayable 为单一出处）。
  */
 export function recordingPlayable(r: Record<string, unknown>): boolean {
   const st = String(r.status ?? '');
-  return !!r.master_path && (st === 'finalized' || st === 'ready');
+  return !!r.master_path && (st === 'finalized' || st === 'ready') && r.keep_decision !== 0;
 }
 
 /* ==================== ⑩cB：通信 tab「通话」行归属徽标（via_recording 呈现派生） ==================== */

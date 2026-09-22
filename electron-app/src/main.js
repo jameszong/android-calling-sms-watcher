@@ -51,6 +51,10 @@ import { initSettingsService, resolveCourtDownloadDir, loadVisionApiConfig, read
 // 开庭提醒 08:30 轮询（触发时刻/幂等账口径唯一出处）。实现全在 .ts，本文件只做接线+注册。
 import { initRuleService, listRules, addRuleSafe, updateRuleSafe, deleteRuleSafe } from './ruleService';
 import { initHearingReminder, startHearingReminder, stopHearingReminder } from './hearingReminder';
+// 本地媒体协议化（2026-09-22）：录音/彩信附件不走 file://（dev 模式被 Chromium 跨源静默拦截），
+// 统一 appmedia://<kind>/<id>。实现在 mediaProtocol.ts，本文件只做两处接线（ready 前注册
+// 特权 scheme、ready 后挂 handler），零逻辑。
+import { registerAppMediaScheme, setupAppMediaProtocol } from './mediaProtocol';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
@@ -93,6 +97,9 @@ initHearingReminder({
   pushHearing: (hearing) => pushHearingToWecom(hearing),
   log: (msg) => console.log(msg),
 });
+
+// 媒体协议：registerSchemesAsPrivileged 硬性要求在 app ready 之前（模块顶层即满足）。
+registerAppMediaScheme();
 
 // CRITICAL: Set App User Model ID for Windows notifications
 // Without this, Windows won't know which app the notification belongs to
@@ -259,6 +266,8 @@ async function getNtpTime() {
 }
 
 app.whenReady().then(() => {
+  // protocol.handle 只能在 ready 后注册（与 ready 前的 registerAppMediaScheme 配对）
+  setupAppMediaProtocol();
   initDb();
   // ⑤a（J 裁决）：开庭提醒 08:30 轮询——initDb 之后启动（触发期才读 settings/开庭表）；
   // 开关默认 'false'，未配置即纯空转。before-quit 对称停止（见下方 stopHearingReminder）。

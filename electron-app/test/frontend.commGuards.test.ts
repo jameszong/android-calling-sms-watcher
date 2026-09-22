@@ -5,7 +5,8 @@
  *  2. App.vue 通信段删净：无通信 state/装载器/对话框残留、无 `.sms-*`/`.attachment-*` CSS、
  *     无 filePathToUrl/directionTagType/formatSmsTime 复活、不再直调任何通信读面通道；
  *  3. NumberBindDialog 被三屏逐一显式 import，且全仓消费者恰为这三屏；
- *  4. file:// 拼接唯一出处在 rendererUtil/fileUrl（第二实现即返工）。
+ *  4. 本地媒体 URL 唯一出处在 rendererUtil/mediaUrl（appmedia:// 协议化，2026-09-22；
+ *     src 内零手拼 file://、除 mediaUrl 外零手拼 appmedia://，第二实现即返工）。
  */
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
@@ -152,8 +153,9 @@ describe('④b 通信组前端源守卫', () => {
     expect(code).toMatch(/identityBadgeTag\(/);
   });
 
-  it('file:// 拼接唯一出处=rendererUtil/fileUrl（src 其余文件零第二实现）', () => {
-    const offenders: string[] = [];
+  it('src 零手拼 file:// 与 appmedia://（媒体 URL 唯一出处=rendererUtil/mediaUrl，协议化 2026-09-22）', () => {
+    const fileOffenders: string[] = [];
+    const schemeOffenders: string[] = [];
     const walk = (dir: string): string[] => {
       const out: string[] = [];
       for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -165,11 +167,31 @@ describe('④b 通信组前端源守卫', () => {
     };
     for (const file of walk(SRC_ROOT)) {
       const rel = path.relative(SRC_ROOT, file);
-      if (rel === path.join('rendererUtil', 'fileUrl.ts')) continue;
-      // T-4（④b 收口）：旧正则要求闭合引号紧跟 `file:`，漏掉拼接形态 `'file:///' + fp`
-      //（即被废除的 filePathToUrl 原样）。放宽为「引号 + file:斜杠」起手即算第二实现。
-      if (/['"`]file:\//.test(stripComments(fs.readFileSync(file, 'utf8')))) offenders.push(rel);
+      // T-4（④b 收口）口径不变：引号 + file:斜杠 起手即算第二实现（旧 filePathToUrl 拼接形态）。
+      // fileUrl.ts 已删净（appmedia 协议化），故不再有任何豁免文件。
+      const code = stripComments(fs.readFileSync(file, 'utf8'));
+      if (/['"`]file:\//.test(code)) fileOffenders.push(rel);
+      // appmedia:// 形态只允许出现在 mediaUrl.ts（URL 形态单一出处）；
+      // 协议名常量 'appmedia'（mediaProtocol.ts，无斜杠）不算拼接。
+      if (rel !== path.join('rendererUtil', 'mediaUrl.ts') && /['"`]appmedia:\//.test(code)) {
+        schemeOffenders.push(rel);
+      }
     }
-    expect(offenders).toEqual([]);
+    expect(fileOffenders).toEqual([]);
+    expect(schemeOffenders).toEqual([]);
+  });
+
+  it('四个媒体消费者钉死走 mediaUrl 实际调用（三音频 + 彩信附件图）', () => {
+    for (const rel of [
+      path.join('components', 'CallRecordingsPage.vue'),
+      path.join('components', 'CallRecordingReviewDialog.vue'),
+      path.join('components', 'CaseWorkspace.vue'),
+    ]) {
+      expect(stripComments(readSrc(rel)), rel).toMatch(/recordingMediaUrl\(/);
+    }
+    const mms = stripComments(readSrc(path.join('components', 'MmsPage.vue')));
+    expect(mms).toMatch(/attachmentMediaUrl\(/);
+    // 反向钉：渲染层不得再按路径拼媒体 URL（master_path/filepath 进 :src 复活即返工）
+    expect(mms).not.toMatch(/:src="[^"]*filepath/);
   });
 });

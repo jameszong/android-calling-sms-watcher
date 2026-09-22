@@ -113,10 +113,19 @@
               <div class="cr-label">音频</div>
               <!-- 只有 playable（已 finalize 且头已回填）才可渲染播放器：
                    未回填长度的 WAV 会被播放器当 0 长度而静默失败，见实测记录 §6 -->
-              <audio v-if="canPlay(row)" :src="audioSrc(row)" controls preload="none" class="cr-audio" />
-              <div v-else class="cr-dim">
+              <audio
+                v-if="canPlay(row)"
+                :src="audioSrc(row)"
+                controls
+                preload="none"
+                class="cr-audio"
+                @error="audioFailed[row.id] = true"
+              />
+              <!-- appmedia 404/文件缺失的兜底：点了没反应至少要让人看见原因 -->
+              <div v-if="!canPlay(row)" class="cr-dim">
                 {{ row.status === 'capturing' ? '录制中，尚未封存，不可播放' : `当前状态（${statusLabel(row.status)}）不可播放` }}
               </div>
+              <div v-else-if="audioFailed[row.id]" class="cr-dim">播放失败（文件不可读或已移动）</div>
               <div class="cr-meta">
                 采样 {{ row.sample_rate || '—' }}Hz / {{ row.channels || '—' }}ch ·
                 源 {{ row.audio_source || '—' }} ·
@@ -271,9 +280,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { useCallRecordingsStore, toAudioUrl } from '../stores/callRecordings';
+import { useCallRecordingsStore } from '../stores/callRecordings';
+// appmedia 协议化（2026-09-22）：URL 形态唯一出处 rendererUtil/mediaUrl，只传 id
+import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
 import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
@@ -531,9 +542,18 @@ function canPlay(row: CallRecordingRow) {
 }
 
 function audioSrc(row: CallRecordingRow) {
-  // 单一来源：见 rendererUtil/fileUrl.ts toFileUrl（盘符不能整体编码；store 里是 re-export）
-  return toAudioUrl(row.master_path);
+  // 单一来源：appmedia://recording/<id>（mediaProtocol.ts 查库拿路径 + 可播门禁；dev/prod 同路）
+  return recordingMediaUrl(row.id);
 }
+
+/** 行内播放失败标记（audio error 事件）；行集变化（src 随之变化）即整体复位 */
+const audioFailed = reactive<Record<number, boolean>>({});
+watch(
+  () => store.rows,
+  () => {
+    for (const k of Object.keys(audioFailed)) delete audioFailed[Number(k)];
+  },
+);
 
 function labelOf(serial: string) {
   // T9b：显示名单一出处 = devices store labelFor，纯转发（历史行 device_name 快照级已删；
