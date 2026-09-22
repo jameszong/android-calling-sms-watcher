@@ -374,8 +374,9 @@ export interface CallRecordingRow {
   /** 列是 INTEGER DEFAULT 0，但历史行/外部写入可为 NULL；asrQueue 已按 `?? 0` 防御，
    *  类型上如实标可空，避免渲染层拿它做算术时被类型系统骗过。 */
   asr_attempts: number | null;
-  /** 异步纪要 */
-  summary_status: 'none' | 'queued' | 'running' | 'done' | 'failed';
+  /** 异步纪要（D-SUM：`skipped`＝未配 AI key 静默跳过，转写文本未上传；
+   *  列是无 CHECK 的 TEXT DEFAULT 'none'，纯枚举扩展、零迁移） */
+  summary_status: 'none' | 'queued' | 'running' | 'done' | 'failed' | 'skipped';
   summary_text: string | null;
   summary_error: string | null;
   summary_requested_at: number | null;

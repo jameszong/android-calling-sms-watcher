@@ -188,7 +188,10 @@ export type SleepFn = (ms: number) => Promise<void>;
 
 export interface AsrPorts {
   loadSettings(): Partial<CallAudioSettings>;
-  /** ASR 完成后触发纪要队列 */
+  /**
+   * ASR 完成后触发纪要队列。**唯一调用点在队列泵**（`pump` 里 `out.ok` 之后，
+   * D-SUM 裁决 2：两 provider 分发一处，禁止在 transcribeOne 各 done 分支再各写一遍）。
+   */
   enqueueSummary?(id: number): void;
   /** 等待（限流窗口与片段重试用）。未提供 = 不等待（单测里通常不需要限流） */
   sleep?(ms: number): Promise<void>;
@@ -675,8 +678,8 @@ async function transcribeDoubao(
       asr_dialogue_json: JSON.stringify(t), asr_error: null,
       asr_chunks: 1, asr_completed_at: ports.now(), asr_task_id: null,
     });
+    // 纪要触发不在这里：done→纪要的唯一出口在队列泵（D-SUM 裁决 2）
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'done', chunkIndex: 0, chunkCount: 1 });
-    ports.enqueueSummary?.(row.id);
     return finish(true, asrText, null, 1);
   }
   // 超硬期限是 query 侧**唯一保留 task_id 的终态**（James 裁定保留）：服务端可能
@@ -1098,7 +1101,11 @@ export class AsrQueue {
         if (!row) continue;
         this.currentId = id;
         try {
-          await transcribeOne(row, this.jobPorts, this.rateOf());
+          const out = await transcribeOne(row, this.jobPorts, this.rateOf());
+          // done→纪要的**单一出口**（D-SUM 裁决 2）：凡转写成功一律入纪要队列——
+          // MiMo 整片/对话与豆包 submit→query 三条 done 路径在此统一分发，
+          // 不再在各 done 分支各写一遍（旧现状：只有豆包挂纪要，MiMo 永不产纪要）。
+          if (out.ok) this.deps.enqueueSummary?.(id);
         } finally {
           this.currentId = null;
         }

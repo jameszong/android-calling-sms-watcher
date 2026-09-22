@@ -3,19 +3,37 @@
  * OpenAI 兼容 chat/completions、同一份 ai_api_key），异步产出**不超过 200 字**的浓缩纪要。
  *
  * 请求构造与响应解析为纯函数（表驱动测试）；队列与重试在 summaryQueue。
- * 出站仅发往用户自配 key 的服务（架构宪法①），未配 key 直接失败不调用网络。
+ * 出站仅发往用户自配 key 的服务（架构宪法①）；**未配 key 一律不触网**——
+ * 队列侧落 `skipped` 态（D-SUM 裁决 4），本文件的 key 检查只是纵深防御。
  */
 
 export const SUMMARY_MAX_CHARS = 200;
-/** 请求侧 max_tokens：200 汉字上限并留余量 */
-export const SUMMARY_MAX_TOKENS = 320;
+/** 请求侧 max_tokens：200 汉字上限留余量；320 实测会掐断长句尾（D-SUM 上调） */
+export const SUMMARY_MAX_TOKENS = 512;
 
-/** 纪要 prompt（纯函数） */
+/**
+ * 「未配 AI key」用户文案的**单一出处**（D-SUM 裁决 4：静默跳过≠谎报失败——
+ * 状态要能解释"为什么没有纪要"，同时明示**什么都没上传**，隐私口径一次说清）。
+ */
+export const SUMMARY_NO_KEY_NOTE =
+  '未配置 AI API Key，已跳过纪要生成（转写文本未上传）；在「设置 → AI」配置后可对该录音手动生成纪要';
+
+/**
+ * 纪要 prompt（纯函数，D-SUM 用户指令「提示词看下怎么优化」的落点）：
+ *  - 角色锚＝律师的助理（产出面向执业场景，而不是泛泛摘要）；
+ *  - 明示输入是**含噪声的原始 ASR 文本**（同音错字/断句错/说话人混排是常态）；
+ *  - 疑似错字**不照抄也不猜改**——无法确信时标「不详」，宁可留白不造事实；
+ *  - 法院指示与关键法律信息优先保留（对本产品这是纪要的核心价值）；
+ *  - 正文 ≤200 字，单自然段，不编造。
+ */
 export function buildSummaryPrompt(transcript: string): string {
   return [
-    '请把以下通话转写浓缩为一段通顺的中文纪要。',
-    `要求：不超过 ${SUMMARY_MAX_CHARS} 个汉字；保留通话主题、双方身份与诉求、关键金额/日期/案号、`,
-    '结论或待办事项；输出为一个自然段落，不要分点、不要标题、不要复述原话、不得编造转写中没有的信息。',
+    '你是律师的助理，为律师撰写一通电话的通话纪要。',
+    '输入是含噪声的原始语音转写文本：可能存在同音错字、断句错误或说话人混排。',
+    '规则：',
+    `1. 正文不超过 ${SUMMARY_MAX_CHARS} 字，一个自然段；不分点、不加标题、不复述原话、不得编造转写中没有的信息。`,
+    '2. 优先保留：法院/程序的指示与安排、案号、当事人身份与关系、金额、日期、关键法律信息、结论与待办事项。',
+    '3. 遇到疑似转写错误的词：能依据上下文确信纠正的才纠正；不能确信的**不要照抄、也不要猜改**，在该处标「不详」。',
     '',
     '通话转写：',
     transcript.trim(),
@@ -43,7 +61,8 @@ export function buildSummaryRequest(
 ): SummaryRequestSpec {
   const apiKey = (config.apiKey || '').trim();
   if (!apiKey) {
-    const e = new Error('未配置 AI API Key，无法生成纪要');
+    // 纵深防御：队列已在触网前拦截并落 skipped，这里的文案与它同出处（不另写一遍）
+    const e = new Error(SUMMARY_NO_KEY_NOTE);
     e.name = 'SummaryConfigError';
     throw e;
   }

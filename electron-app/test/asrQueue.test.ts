@@ -946,3 +946,53 @@ describe('napInterruptible（纯函数，表驱动）', () => {
     expect(got).toEqual(wantSlices);
   });
 });
+
+/* ==================== D-SUM 裁决 2：done→纪要触发唯一出口在队列泵 ==================== */
+
+describe('done→纪要单一出口（AsrQueue.pump，两 provider 一处分发）', () => {
+  function pumpDeps(ports: AsrPorts, enq: number[]) {
+    return {
+      ...ports,
+      enqueueSummary: (id: number) => enq.push(id),
+      pendingIds: () => [],
+      loadJob: (id: number) => row({ id }),
+      requeueStale: () => 0,
+      hasDeferred: () => false,
+      setTimer: (_ms: number, _run: () => void) => () => undefined,
+    };
+  }
+
+  it('MiMo 成功 ⇒ pump 恰一次 enqueueSummary(id)', async () => {
+    const enq: number[] = [];
+    const mp = makePorts({ results: [okParsed('转写文本')] });
+    const q = new AsrQueue(pumpDeps(mp.ports, enq));
+    q.enqueue(7);
+    await q.pump();
+    expect(enq).toEqual([7]);
+  });
+
+  it('豆包成功 ⇒ 同一出口恰一次（不再各写一遍：done 分支的直接调用已删）', async () => {
+    const enq: number[] = [];
+    const h = makeDoubaoPorts();
+    const q = new AsrQueue(pumpDeps(h.ports, enq));
+    q.enqueue(7);
+    await q.pump();
+    expect(enq).toEqual([7]);
+  });
+
+  it('转写未成功（门禁 skipped）⇒ 一次都不挂', async () => {
+    const enq: number[] = [];
+    const mp = makePorts({ settings: { asrEnabled: false } });
+    const q = new AsrQueue(pumpDeps(mp.ports, enq));
+    q.enqueue(7);
+    await q.pump();
+    expect(enq).toEqual([]);
+  });
+
+  it('transcribeOne 内不再直接触碰 ports.enqueueSummary（防第二出处复活）', async () => {
+    let direct = 0;
+    const h = makeDoubaoPorts();
+    await transcribeOne(row(), { ...h.ports, enqueueSummary: () => { direct += 1; } });
+    expect(direct).toBe(0);
+  });
+});

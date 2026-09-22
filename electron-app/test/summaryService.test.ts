@@ -5,14 +5,34 @@ import {
   parseSummaryResponse,
   normalizeSummary,
   SUMMARY_MAX_CHARS,
+  SUMMARY_MAX_TOKENS,
+  SUMMARY_NO_KEY_NOTE,
 } from '../src/callAudio/summaryService';
 
-describe('buildSummaryPrompt', () => {
-  it('含 200 字约束与转写正文', () => {
-    const p = buildSummaryPrompt('你好');
-    expect(p).toContain('不超过 200 个汉字');
-    expect(p).toContain('你好');
-    expect(p).toContain('不要分点');
+describe('buildSummaryPrompt（D-SUM 优化：律师助理锚 + ASR 噪声口径 + 不详）', () => {
+  const p = buildSummaryPrompt('张三：喂，下周去法院拿材两料。');
+  it.each([
+    ['角色锚＝律师的助理', '律师的助理'],
+    ['声明输入是含噪声的原始 ASR/转写文本', '含噪声的原始语音转写文本'],
+    ['疑似错字不照抄不猜改，标「不详」', '不要照抄、也不要猜改'],
+    ['「不详」指令在文', '标「不详」'],
+    ['法院/程序指示优先保留', '法院/程序的指示'],
+    ['关键法律信息保留', '关键法律信息'],
+    ['正文 ≤200 字约束', '不超过 200 字'],
+    ['转写正文原样在尾部', '下周去法院'],
+  ] as Array<[string, string]>)('%s', (_n, needle) => {
+    expect(p).toContain(needle);
+  });
+  it('空转写不抛，仍出完整指令体', () => {
+    expect(buildSummaryPrompt('   ')).toContain('通话转写：');
+  });
+});
+
+describe('SUMMARY_NO_KEY_NOTE（未配 key 文案单一出处，D-SUM 裁决 4）', () => {
+  it('明示跳过 + 未上传 + 配好后可手动生成', () => {
+    expect(SUMMARY_NO_KEY_NOTE).toContain('未配置 AI API Key');
+    expect(SUMMARY_NO_KEY_NOTE).toContain('未上传');
+    expect(SUMMARY_NO_KEY_NOTE).toContain('手动生成');
   });
 });
 
@@ -29,7 +49,8 @@ describe('buildSummaryRequest', () => {
     expect(spec.headers.Authorization).toBe('Bearer ark-key');
     const body = JSON.parse(spec.body);
     expect(body.model).toBe('doubao-pro');
-    expect(body.max_tokens).toBe(320);
+    expect(body.max_tokens).toBe(512); // D-SUM：320 实测掐断长句尾
+    expect(SUMMARY_MAX_TOKENS).toBe(512);
     expect(body.temperature).toBe(0.3);
     expect(body.messages[0].content).toContain('转写正文');
   });

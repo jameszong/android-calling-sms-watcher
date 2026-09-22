@@ -633,7 +633,7 @@ export function requeueStaleAsr(maxAgeMs = 10 * 60_000, dbPath?: string): number
 /* ============================ 纪要 ============================ */
 
 export interface SummaryPatch {
-  summary_status?: 'none' | 'queued' | 'running' | 'done' | 'failed';
+  summary_status?: 'none' | 'queued' | 'running' | 'done' | 'failed' | 'skipped';
   summary_text?: string | null;
   summary_error?: string | null;
   summary_requested_at?: number | null;
@@ -664,8 +664,16 @@ export function updateSummary(id: number, patch: SummaryPatch, dbPath?: string):
 }
 
 /**
- * 待纪要任务：ASR 完成（done）、有文本、未丢弃、纪要未成功（none/failed）。
- * 历史“已转写无纪要”行由此自动补挂。
+ * 待纪要任务：ASR 完成（done）、有文本、未丢弃、纪要状态为 **queued/failed**。
+ *
+ * **不区分 asr_provider**：两供应商的 done 行同权（D-SUM 卡要求 3——旧口径"MiMo
+ * 行不可见"实为 done 钩子没挂（已由 AsrQueue.pump 单一出口修复），本查询从来不带
+ * provider 过滤）。
+ *
+ * **`none` 不在射程（D-SUM 收口，评审 P1）**：历史「已转写无纪要」行**不再**被
+ * boot 全量扫上传云端——自动补挂等于升级首启把所有存量转写文本静默 POST 给方舟。
+ * `none` 行入队只经两径：新转写 done 钩子、用户手动 `callAudioRetrySummary`。
+ * `skipped`（未配 key）与 `done` 同样不捡：不重试、不轰炸。
  */
 export function pendingSummaryIds(limit = 20, dbPath?: string): number[] {
   return withDb((db) => {
@@ -675,8 +683,8 @@ export function pendingSummaryIds(limit = 20, dbPath?: string): number[] {
           WHERE status IN ('finalized','ready')
             AND keep_decision IS NOT 0
             AND asr_status = 'done'
-            AND IFNULL(asr_text,'') <> ''
-            AND IFNULL(summary_status,'none') IN ('none','failed')
+            AND TRIM(IFNULL(asr_text,'')) <> ''
+            AND summary_status IN ('queued','failed')
           ORDER BY asr_completed_at ASC, id ASC
           LIMIT ?`,
       )
