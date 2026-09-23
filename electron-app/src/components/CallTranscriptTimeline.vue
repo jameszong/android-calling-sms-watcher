@@ -7,7 +7,9 @@
   D7-3B 落逐句内联校对：**双击笔录行**编辑，草稿（键=dialogue.segmentKey，基线=存量校订）随宿主
   「确认保存」经 corrections-payload 事件提交（**零新按钮**，载荷构造唯一出处 correctionsPayloadOf）；
   「已校订」徽标＝键存在性派生，与 ⚠ 数据质量警示面完全分离。
-  归案仍在宿主弹窗（CasePickerField）；SRT 导出/纪要复制（D7-4）未渲染——没有功能的按钮一个都不出现。
+  归案仍在宿主弹窗（CasePickerField）；D7-4 落地的 SRT 导出与纪要复制同样在宿主弹窗
+  （ReviewDialog 导出区双格式按钮 / 纪要区复制按钮）——本时间轴组件自身不承载这些动作，
+  没有功能的按钮一个都不出现。
 
   四条不可让渡的实现原则：
    1. **展示零判定**：话轮/重叠/对轨/跳重叠全部出自 callAudio/timelineLayout.ts（零 IO 纯函数、

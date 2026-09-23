@@ -508,9 +508,14 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     return { ok: res?.ok === true, error: res?.error ?? undefined };
   }
 
-  /** 导出带行号+时间区间的转写文本（确定性落盘） */
-  async function saveTranscript(id: number): Promise<{ ok: boolean; error?: string; path?: string }> {
-    const res = await api().callAudioSaveTranscript(id);
+  /** 导出转写（确定性落盘）。format：'txt'（缺省，带行号+时间区间）/ 'srt'（字幕，D7-4A 契约）。
+   *  两格式同为**已落库 corrections 投影**出件（有效读单点），本层只透传不改值；
+   *  缺省单参调用与旧行为逐字节一致（主进程白名单归一：非 'srt' 一律落 'txt'）。 */
+  async function saveTranscript(
+    id: number,
+    format?: 'txt' | 'srt',
+  ): Promise<{ ok: boolean; error?: string; path?: string }> {
+    const res = await api().callAudioSaveTranscript(id, format);
     return { ok: res?.ok === true, error: res?.error ?? undefined, path: res?.path };
   }
 

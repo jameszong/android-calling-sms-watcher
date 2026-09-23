@@ -92,14 +92,25 @@
             <!-- 导出是次要动作：降 default 型；纪要生成中/任一写操作进行中禁点（busy guard）。
                  F-3（修复轮 2，Tom P2-2）：导出主进程按**已落库** corrections 投影出件，草稿未保存
                  ⇒ 屏幕与出件两口径；有未保存载荷（≠null）即禁点+title 诚实指路。保存成功⇒等价抑制
-                 ⇒ payload 回 null⇒自动恢复（零新状态）。打印不 gate（WYSIWYG：屏幕即草稿）。 -->
+                 ⇒ payload 回 null⇒自动恢复（零新状态）。打印不 gate（WYSIWYG：屏幕即草稿）。
+                 D7-4B：txt/srt 双按钮（按钮文案＝出件文件名，零隐藏状态）；主进程有效读单点
+                 对两格式同样成立 ⇒ 同一组 gate（exportDisabled/exportDirtyTitle 两个 computed
+                 单源共用，措辞不得在按钮上各写一遍）。loading 按格式分挂：只有正在出件的
+                 那一颗转圈，另一颗不冒充进度。 -->
             <el-button
               size="small"
-              :loading="exporting"
-              :disabled="!hasDialogue || busy || summaryGenerating || correctionsPayload !== null"
-              :title="correctionsPayload !== null ? '当前有未保存的逐句校订：导出按已落库状态出件，请先「确认保存」再导出' : null"
-              @click="doExport"
+              :loading="exportingFormat === 'txt'"
+              :disabled="exportDisabled"
+              :title="exportDirtyTitle"
+              @click="doExport('txt')"
             >导出转写 .txt</el-button>
+            <el-button
+              size="small"
+              :loading="exportingFormat === 'srt'"
+              :disabled="exportDisabled"
+              :title="exportDirtyTitle"
+              @click="doExport('srt')"
+            >导出转写 .srt</el-button>
           </div>
           <div v-if="rawExpiresText" class="crd-sub">{{ rawExpiresText }}</div>
         </section>
@@ -149,6 +160,16 @@
                   :disabled="busy"
                   @click="doRetrySummary"
                 >{{ row.summary_status === 'failed' ? '重试纪要' : '重新生成纪要' }}</el-button>
+                <!-- D7-4B 复制纪要：复用 SHA 复制的 copy() 剪贴板先例（唯一剪贴板逻辑出处，不新造第二份）；
+                     只读操作不绑写路径 busy gate。诚实态＝与正文同一 v-if 模式（done 且文本非空才渲染），
+                     没有纪要时此按钮不存在——状态牌/正文已各自解释「为什么没有」，不给永远复制空串的假按钮。 -->
+                <el-button
+                  v-if="row.summary_status === 'done' && row.summary_text"
+                  size="small"
+                  type="primary"
+                  link
+                  @click="copy(row.summary_text)"
+                >复制纪要</el-button>
               </div>
             </div>
             <div v-if="row.summary_status === 'done'" class="crd-summary-text">{{ row.summary_text }}</div>
@@ -615,19 +636,36 @@ const summaryNoneHint = computed(() => {
   return '本条未入队纪要生成（早于该功能的存量、或入队时纪要开关是关闭的），不会自动上传；可点右上「重新生成纪要」手动生成。';
 });
 
-const exporting = ref(false);
+/** 正在出件的格式（null=空闲）。两按钮共享互斥：一颗在途时另一颗的点击同样被 doExport 前置挡掉
+ *  （后端串行落盘，重复提交没有第二语义），但 loading 只挂在在途那颗上——不冒充进度。 */
+const exportingFormat = ref<'txt' | 'srt' | null>(null);
 const summaryRetrying = ref(false);
 
-async function doExport(): Promise<void> {
+/**
+ * 导出 gate 单一出处（txt/srt 两钮共用，F-3′ 同挂两格式的依据：主进程**有效读单点**
+ * 按已落库 corrections 投影出件，对两格式同样成立，见 callAudio/bootstrap JSDoc）：
+ * 无分段结构不可导 / 任一写操作在途 / 纪要生成中（串行队列）/ 有未保存逐句校订。
+ */
+const exportDisabled = computed(
+  () => !hasDialogue.value || busy.value || summaryGenerating.value || correctionsPayload.value !== null,
+);
+/** 被未保存校订挡住时的指路文案（format 中立措辞，两钮共用一个字符串出处） */
+const exportDirtyTitle = computed(() =>
+  correctionsPayload.value !== null
+    ? '当前有未保存的逐句校订：导出按已落库状态出件，请先「确认保存」再导出'
+    : null,
+);
+
+async function doExport(format: 'txt' | 'srt'): Promise<void> {
   const r = row.value;
-  if (!r || exporting.value || busy.value || summaryGenerating.value) return;
-  exporting.value = true;
+  if (!r || exportingFormat.value !== null || busy.value || summaryGenerating.value) return;
+  exportingFormat.value = format;
   try {
-    const res = await store.saveTranscript(r.id);
+    const res = await store.saveTranscript(r.id, format);
     if (res.ok) ElMessage.success(`已导出：${res.path}`);
     else ElMessage.error(res.error || '导出失败');
   } finally {
-    exporting.value = false;
+    exportingFormat.value = null;
   }
 }
 
