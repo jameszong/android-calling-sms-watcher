@@ -46,6 +46,8 @@ import {
   writeCallAudioSettings,
   writeDeviceRecordingEnabled,
 } from '../src/db/callRecordingService.js';
+// D7-5：会话日志命名推导的单一出处（断言与清理共用同名函数=同口径守卫，不另写字面量）
+import { sessionLogFileName } from '../src/callAudio/sessionLog.js';
 
 let tmpDir: string;
 let dbFile: string;
@@ -411,7 +413,7 @@ describe('启动恢复与原始件清理', () => {
     expect(JSON.parse(row.integrity_json!).repaired).toBe(true);
   });
 
-  it('只删到期原始件，保留 sha256 与主档；未到期不动', () => {
+  it('只删到期原始件，保留 sha256 与主档；未到期不动（D7-5：会话日志同批清理）', () => {
     const expiring = seedFinalized();
     const staying = seedFinalized();
     updateAsr(expiring, {}, dbFile);
@@ -419,10 +421,14 @@ describe('启动恢复与原始件清理', () => {
     finalizeRecording(staying, { raw_expires_ms: Date.now() + 864e5 }, dbFile);
     const deleted: string[] = [];
     const res = purgeExpiredRaw({ removeFile: (p) => deleted.push(p) }, dbFile);
-    expect(res.deletedFiles).toBe(1);
+    expect(res.deletedFiles).toBe(1); // 计数语义不变：只算 raw
     expect(res.clearedPaths).toBe(1);
     expect(res.errors).toEqual([]);
-    expect(deleted).toHaveLength(1);
+    // D7-5：raw 与同目录会话日志**同批**删除（生命周期随录音）
+    expect(deleted).toEqual([
+      path.join(tmpDir, `${expiring}.raw.wav`),
+      path.join(tmpDir, sessionLogFileName(expiring)),
+    ]);
     const gone = getCallRecording(expiring, dbFile)!;
     expect(gone.raw_path).toBeNull();
     expect(gone.raw_size).toBeNull();
@@ -448,11 +454,39 @@ describe('启动恢复与原始件清理', () => {
     expect(purgeExpiredRaw({ removeFile: () => undefined }, dbFile).deletedFiles).toBe(1);
   });
 
-  it('deleteCallRecording 同时删两个文件并移除记录', () => {
+  it('D7-5：会话日志删不掉时本轮不清 raw_path（日志永不成为无主孤儿），下轮幂等重试', () => {
+    const id = seedFinalized();
+    finalizeRecording(id, { raw_expires_ms: 1 }, dbFile);
+    const deleted: string[] = [];
+    const res = purgeExpiredRaw(
+      {
+        removeFile: (p) => {
+          if (p.endsWith('.jsonl')) throw new Error('ELocked');
+          deleted.push(p);
+        },
+      },
+      dbFile,
+    );
+    expect(res.deletedFiles).toBe(1); // raw 删成功照记
+    expect(res.clearedPaths).toBe(0); // 但日志没落地 ⇒ 路径不清，保留重试线索
+    expect(res.errors[0]).toContain('会话日志');
+    expect(res.errors[0]).toContain('ELocked');
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeTruthy();
+    // 第二轮（日志也删得掉）：raw 路径虽已空文件，removeFile 幂等，路径此时才清
+    const res2 = purgeExpiredRaw({ removeFile: () => undefined }, dbFile);
+    expect(res2.clearedPaths).toBe(1);
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeNull();
+  });
+
+  it('deleteCallRecording 同时删 raw/主档/会话日志三个文件并移除记录', () => {
     const id = seedFinalized();
     const removed: string[] = [];
     const r = deleteCallRecording(id, (p) => removed.push(p), dbFile);
-    expect(removed).toHaveLength(2);
+    expect(removed).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, `${id}.wav`),
+      path.join(tmpDir, sessionLogFileName(id)),
+    ]);
     expect(r.masterPath).toBeTruthy();
     expect(getCallRecording(id, dbFile)).toBeNull();
   });

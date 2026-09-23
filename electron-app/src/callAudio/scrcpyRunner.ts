@@ -640,9 +640,40 @@ function waitExit(pid: number, ms: number): Promise<boolean> {
   });
 }
 
+/**
+ * 子进程**退出码/信号**旁路记账（D7-5）：采集会话日志要记「scrcpy 退出原因与退出码」，
+ * 但 child 句柄在 close 后即从 liveChildren 摘除，stopCapture 拿不到已消失进程的 exit。
+ * 因此在登记时就挂一次 `exit` 监听把 {code, signal, atMs} 存起来，供事后取用。
+ * **只记不判**：不参与任何回收/优雅性决策（那些仍按 liveChildren 与 scid 纪律走）。
+ * 有界：最多存 64 条（插入序淘汰最旧）——镜像路等没人 take 的会话不会泄漏。
+ */
+export interface ChildExitRecord {
+  code: number | null;
+  signal: string | null;
+  atMs: number;
+}
+const exitRecords = new Map<number, ChildExitRecord>();
+const EXIT_RECORDS_MAX = 64;
+
+function recordChildExit(pid: number, code: number | null, signal: string | null): void {
+  if (exitRecords.size >= EXIT_RECORDS_MAX) {
+    const oldest = exitRecords.keys().next().value;
+    if (oldest !== undefined) exitRecords.delete(oldest);
+  }
+  exitRecords.set(pid, { code, signal, atMs: Date.now() });
+}
+
+/** 取走（并清除）某 PID 的退出记录；没退出/没登记过返回 null。仅供日志旁路。 */
+export function takeChildExit(pid: number): ChildExitRecord | null {
+  const r = exitRecords.get(pid);
+  if (r) exitRecords.delete(pid);
+  return r ?? null;
+}
+
 /** 把 child 登记进本模块登记表（startCapture 用；导出以便单测替换） */
 export function registerChild(pid: number, child: import('node:child_process').ChildProcess): void {
   liveChildren.set(pid, child);
+  child.once('exit', (code, signal) => recordChildExit(pid, code, signal));
   child.once('close', () => liveChildren.delete(pid));
 }
 
@@ -668,6 +699,7 @@ export function killAllLiveChildren(): number {
     }
     liveChildren.delete(pid);
     ownInstances.delete(pid);
+    exitRecords.delete(pid);
   }
   return n;
 }

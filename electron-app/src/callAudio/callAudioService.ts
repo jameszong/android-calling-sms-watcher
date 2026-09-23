@@ -14,10 +14,18 @@
  *    判据只有：产物是否存在 + RIFF 块链能否解析 + data 是否有字节。
  */
 import {
+  takeChildExit,
   type CaptureSession,
   type ProcRunner,
   type StopResult,
 } from './scrcpyRunner';
+import {
+  openSessionLog,
+  sanitizeRunnerLine,
+  sessionLogPathNear,
+  type SessionLeg,
+  type SessionLogWriter,
+} from './sessionLog';
 import { repairWav, toMasterWav, wavDurationSec, parseWav, describeCoverage, type MasterResult } from './wavUtil';
 import path from 'node:path';
 import { buildRecordingPaths, baseFileName, type RecordingPaths, type ScrcpyResolution } from './paths';
@@ -315,6 +323,8 @@ export interface CallAudioDeps {
     mkdir(p: string): void;
     /** 号码回填后改名用 */
     rename(from: string, to: string): void;
+    /** D7-5 采集会话日志逐事件追加（生产=appendFileSync；抛错由日志写入器吞，不拖垮采集） */
+    append(p: string, text: string): void;
   };
   sha256(buf: Buffer): string;
   db: CallAudioDbPort;
@@ -347,6 +357,8 @@ interface ActiveState {
   startedAt: number;
   integrity: CallRecordingIntegrity;
   dir: string;
+  /** D7-5 采集会话日志写入器（旁路记账；写失败自吞，永不影响采集） */
+  sessionLog: SessionLogWriter;
   numberHint: string | null;
   /** 主路首包到达墙钟（重建时间轴用；旧版拿它去补包序号轴是错的，已删） */
   firstPacketAtMs?: number;
@@ -676,12 +688,18 @@ export class CallAudioService {
       case 'promote':
         if (a) {
           a.preArmed = false;
+          a.sessionLog.line({ type: 'promote' });
           this.deps.log(`预启动采集转正：${serial} 已接通`);
         }
         break;
       case 'multiCall':
         if (a) {
           a.integrity.multiCall = true;
+          a.sessionLog.line({
+            type: 'multi-call',
+            offhook: a.integrity.callCounts?.offhook ?? null,
+            ringing: a.integrity.callCounts?.ringing ?? null,
+          });
           this.deps.db.finalizeRecording(a.recordingId, { integrity: { multiCall: true }, truncated: true });
           this.deps.log(`检测到第二路通话，已标记 multiCall：${serial}`);
         }
@@ -723,8 +741,19 @@ export class CallAudioService {
     serial: string,
     outPath: string,
     source: string,
-    opts: { retries: number; waitMs: number },
+    opts: { retries: number; waitMs: number; onLog?: (m: string) => void },
   ): Promise<{ session: CaptureSession | null; retries: number; error?: string; firstPacketAtMs?: number }> {
+    // D7-5：scrcpyRunner 的 log 回调 = stderr 逐行 + 自检诊断（scid 学习失败/冲突告警/
+    // taskkill 降级…）。事故盲区根修：这些行过去只进 console，现一路旁录到会话日志。
+    // 写入是逐条 append 的廉价旁路（writer 吞错），不改变采集时序语义。
+    const relay = (m: string): void => {
+      this.deps.log(m);
+      try {
+        opts.onLog?.(m);
+      } catch {
+        /* 日志旁路绝不让采集 throw */
+      }
+    };
     let lastErr: string | undefined;
     for (let attempt = 0; attempt <= opts.retries; attempt++) {
       if (this.disposed) return { session: null, retries: attempt, error: '服务已退出' };
@@ -735,7 +764,7 @@ export class CallAudioService {
           outPath,
           source,
           maxSeconds: CAPTURE_WATCHDOG_SEC,
-          log: (m) => this.deps.log(m),
+          log: relay,
         });
         const produced = this.deps.waitProducing
           ? await this.deps.waitProducing(s, outPath, opts.waitMs)
@@ -743,7 +772,7 @@ export class CallAudioService {
         if (produced) return { session: s, retries: attempt, firstPacketAtMs: this.deps.now() };
         lastErr = `${source} 路启动后 ${opts.waitMs}ms 内未产出音频（静默失败）`;
         // 只回收自己刚起的这一路，重试前先把它停干净，否则两根采集线程并存
-        await this.stopOne(s, serial);
+        await this.stopOne(s, serial, relay);
       } catch (e) {
         lastErr = e instanceof Error ? e.message : String(e);
       }
@@ -752,9 +781,13 @@ export class CallAudioService {
   }
 
   /** 停一路，异常不抛（用于重试与降级路径） */
-  private async stopOne(s: CaptureSession, serial: string): Promise<void> {
+  private async stopOne(
+    s: CaptureSession,
+    serial: string,
+    relay?: (m: string) => void,
+  ): Promise<void> {
     try {
-      await this.deps.stopCapture(s, { log: (m) => this.deps.log(m) });
+      await this.deps.stopCapture(s, { log: (m) => (relay ? relay(m) : this.deps.log(m)) });
     } catch (e) {
       this.deps.log(`停止采集异常 ${serial}：${e instanceof Error ? e.message : String(e)}`);
     }
@@ -809,13 +842,38 @@ export class CallAudioService {
       tmp_path: paths.tmpPath,
       integrity: { conflictSuspect: false, ...(dialing ? { dialingPreArm: true } : {}) },
     });
+    // D7-5 会话日志：路径挂**录音行 id**（文件名零号码 ⇒ 后续号码回填改名不动它，
+    // 清理侧由 raw_path 目录+id 唯一重导出，见 sessionLog.sessionLogPathNear）
+    const slog = openSessionLog({
+      filePath: sessionLogPathNear(paths.rawPath, id),
+      append: (p, t) => this.deps.fs.append(p, t),
+      now: () => this.deps.now(),
+    });
+    slog.line({ type: 'session-start', id, serial, preArm, dialing: !!dialing, exeSource: res.source });
+    const sink = (leg: SessionLeg): ((m: string) => void) => (m) => {
+      slog.line({ type: 'runner-line', leg, line: sanitizeRunnerLine(m) });
+    };
+    const evLegStart = (leg: SessionLeg, s: CaptureSession, attempt: number): void => {
+      slog.line({
+        type: 'leg-start',
+        leg,
+        attempt,
+        pid: s.pid,
+        scid: s.scid,
+        deviceScid: s.deviceScid,
+        source: s.source,
+        conflictSuspect: !!s.conflictSuspect,
+      });
+    };
     // 下行路（对方）：失败重试一次；上行路（我方 MIC）：错开启动、尽力而为。
     const far = await this.startLeg(res.exe, serial, paths.tmpPath, cfg.source, {
       retries: 1,
       waitMs: LEG_PRODUCE_WAIT_MS,
+      onLog: sink('far'),
     });
     if (!far.session) {
       const msg = far.error ?? '起录失败';
+      slog.line({ type: 'leg-failed', leg: 'far', attempts: far.retries + 1, error: sanitizeRunnerLine(msg) });
       this.deps.db.finalizeRecording(id, {
         status: 'failed',
         integrity: { conflictSuspect: false, error: msg, startRetries: far.retries },
@@ -824,6 +882,7 @@ export class CallAudioService {
       this.deps.log(`起录失败 ${serial}：${msg}`);
       return;
     }
+    evLegStart('far', far.session, far.retries);
     let mic: CaptureSession | null = null;
     let micFirstPacketMs: number | undefined;
     let micErr: string | undefined;
@@ -835,10 +894,16 @@ export class CallAudioService {
     } else if (cfg.source === 'mic') {
       micErr = '主路已选 MIC，不另开上行路';
     } else {
-      const r = await this.startLeg(res.exe, serial, micTmpPath, 'mic', { retries: 0, waitMs: LEG_PRODUCE_WAIT_MS });
+      const r = await this.startLeg(res.exe, serial, micTmpPath, 'mic', {
+        retries: 0,
+        waitMs: LEG_PRODUCE_WAIT_MS,
+        onLog: sink('mic'),
+      });
       mic = r.session;
       micFirstPacketMs = r.firstPacketAtMs;
       micErr = r.error;
+      if (mic) evLegStart('mic', mic, r.retries);
+      else slog.line({ type: 'leg-failed', leg: 'mic', attempts: r.retries + 1, error: sanitizeRunnerLine(micErr ?? '未知原因') });
       if (!mic) this.deps.log(`⚠ 上行路（MIC）未起，本通只会录到对方：${serial} — ${micErr ?? '未知原因'}`);
     }
     this.active.set(serial, {
@@ -853,6 +918,7 @@ export class CallAudioService {
         conflictSuspect: !!far.session.conflictSuspect || !!mic?.conflictSuspect,
       },
       dir: paths.dir,
+      sessionLog: slog,
       firstPacketAtMs: far.firstPacketAtMs,
       micFirstPacketAtMs: micFirstPacketMs,
       numberHint: null,
@@ -877,9 +943,16 @@ export class CallAudioService {
     const a = this.active.get(serial);
     if (!a) return null;
     this.active.delete(serial);
+    const slog = a.sessionLog;
+    slog.line({ type: 'finalize', reason });
     let stop: StopResult | null = null;
     try {
-      stop = await this.deps.stopCapture(a.session, { log: (m) => this.deps.log(m) });
+      stop = await this.deps.stopCapture(a.session, {
+        log: (m) => {
+          this.deps.log(m);
+          slog.line({ type: 'runner-line', leg: 'far', line: sanitizeRunnerLine(m) });
+        },
+      });
     } catch (e) {
       this.deps.log(`停止采集异常 ${serial}：${e instanceof Error ? e.message : String(e)}`);
     }
@@ -887,11 +960,31 @@ export class CallAudioService {
     let stopMic: StopResult | null = null;
     if (a.sessionMic) {
       try {
-        stopMic = await this.deps.stopCapture(a.sessionMic, { log: (m) => this.deps.log(m) });
+        stopMic = await this.deps.stopCapture(a.sessionMic, {
+          log: (m) => {
+            this.deps.log(m);
+            slog.line({ type: 'runner-line', leg: 'mic', line: sanitizeRunnerLine(m) });
+          },
+        });
       } catch (e) {
         this.deps.log(`停止上行路异常 ${serial}：${e instanceof Error ? e.message : String(e)}`);
       }
     }
+    // D7-5：退出原因（graceful/exitedEarly＝采集器半路自死）+ 子进程退出码/信号（旁路记账）
+    const evStop = (leg: SessionLeg, s: CaptureSession, r: StopResult | null): void => {
+      const ex = takeChildExit(s.pid);
+      slog.line({
+        type: 'leg-stop',
+        leg,
+        graceful: !!r?.graceful,
+        exitedEarly: !!r?.exitedEarly,
+        exitCode: ex?.code ?? null,
+        exitSignal: ex?.signal ?? null,
+        error: r?.error ? sanitizeRunnerLine(r.error) : undefined,
+      });
+    };
+    evStop('far', a.session, stop);
+    if (a.sessionMic) evStop('mic', a.sessionMic, stopMic);
     const endMs = this.deps.now();
     const cfg = this.settings();
 
@@ -901,6 +994,7 @@ export class CallAudioService {
     const size = present ? this.deps.fs.size(a.paths.tmpPath) : 0;
     if (!present || size < MIN_RECORDING_BYTES) {
       const msg = size === 0 ? '采集产物为空' : `采集产物过小（${size}B），未录到有效音频`;
+      slog.line({ type: 'error', where: 'artifact-check', message: msg });
       this.deps.db.finalizeRecording(a.recordingId, {
         status: 'failed',
         call_end_ms: endMs,
@@ -1056,6 +1150,21 @@ export class CallAudioService {
         // 挂断时才拿到的号码补写在此；文件名里的号码需给 fs 端口加 rename，本轮未做
         number: a.numberHint ?? null,
       });
+      // D7-5 包统计小结：**直接引用上面 integrity 的同一份数字**（零双记账纪律），
+      // 日志行与 integrity_json 永远同源，事故取证可交叉核对而无需第三处誊写
+      slog.line({
+        type: 'summary',
+        reason,
+        wallSec: integrity.wallSec ?? 0,
+        packetSec: integrity.packetSec ?? 0,
+        voicedSec: integrity.voicedSec ?? 0,
+        truncated,
+        ungracefulStop: !!integrity.ungracefulStop,
+        collectorDiedEarly: !!integrity.collectorDiedEarly,
+        repaired: !!integrity.repaired,
+        coverage: String(integrity.coverage ?? 'unknown'),
+        verdict: String(integrity.verdict ?? 'unknown'),
+      });
       this.lastFinalized.set(serial, a.recordingId);
       // 未接通的行不排队（省额度），但记录与音频照旧保留
       if (auto.status === 'queued') this.deps.asr.enqueue(a.recordingId);
@@ -1076,6 +1185,7 @@ export class CallAudioService {
       return this.deps.db.getCallRecording(a.recordingId);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      slog.line({ type: 'error', where: 'seal', message: sanitizeRunnerLine(msg) });
       this.deps.db.finalizeRecording(a.recordingId, {
         status: 'failed',
         call_end_ms: endMs,
@@ -1100,6 +1210,7 @@ export class CallAudioService {
       if (!isMultiCall(c)) return;
       a.integrity.multiCall = true;
       a.integrity.callCounts = c;
+      a.sessionLog.line({ type: 'multi-call', offhook: c.offhook, ringing: c.ringing });
       this.deps.db.finalizeRecording(a.recordingId, { integrity: { multiCall: true, callCounts: c }, truncated: true });
       this.deps.log(`检测到第二路通话（offhook=${c.offhook} ringing=${c.ringing}），已标记 multiCall：${serial}`);
     } catch { /* 计数查不到不影响主链路 */ }
@@ -1313,6 +1424,12 @@ export class CallAudioService {
         },
         asr_status: resolveGating(this.settings()).allowed ? 'queued' : 'skipped',
       });
+      // D7-5：崩溃前那份会话日志已在盘上（逐事件 append），这里向同一文件续记恢复事件
+      openSessionLog({
+        filePath: sessionLogPathNear(rawPath, id),
+        append: (p, t) => this.deps.fs.append(p, t),
+        now: () => this.deps.now(),
+      }).line({ type: 'boot-repair' });
       this.deps.log(`启动恢复：#${id}（${serial} @${startMs}）已修头升级为可播`);
       this.deps.asr.enqueue(id);
       return true;

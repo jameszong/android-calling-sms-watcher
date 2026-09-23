@@ -30,6 +30,7 @@ import type { CallState } from '../src/callAudio/callAudioService.js';
 import type { CaptureSession } from '../src/callAudio/scrcpyRunner.js';
 import type { CallAudioSettings, CallRecordingRow } from '../src/db/types.js';
 import crypto from 'node:crypto';
+import path from 'node:path';
 
 /**
  * 48k 立体声、两声道为两个不同音高的“说话人”（复刻真机 HAL 的实测形态：
@@ -361,6 +362,10 @@ function makeFake(opts: Options = {}) {
         if (!b) throw new Error(`ENOENT ${from}`);
         files.delete(from);
         files.set(to, b);
+      },
+      // D7-5 会话日志：与生产 appendFileSync 同语义的内存假件（逐行累积）
+      append: (p, text) => {
+        files.set(p, Buffer.concat([files.get(p) ?? Buffer.alloc(0), Buffer.from(text, 'utf8')]));
       },
     },
     sha256: (b) => crypto.createHash('sha256').update(b).digest('hex'),
@@ -1359,5 +1364,129 @@ describe('CallAudioService 每设备开关（⑩-0A：off 只封一路 / 全关�
     await svc.onCallState('A', CALL_STATE.OFFHOOK);
     await svc.onCallState('C', CALL_STATE.OFFHOOK);
     expect(f.sessions.map((s) => s.serial)).toEqual(['B', 'C']);
+  });
+});
+
+/* ============================ D7-5 采集会话日志落盘（集成） ============================ */
+
+/** 从假 fs 里取会话日志行（路径挂录音行 id，目录由 buildRecordingPaths 决定，不在此重复推导） */
+function readSessionLog(
+  files: Map<string, Buffer>,
+  id = 100,
+): Array<Record<string, unknown>> {
+  const entry = [...files.entries()].find(([p]) => p.endsWith(`采集日志-${id}.jsonl`));
+  if (!entry) throw new Error('会话日志文件不存在（旁路记账丢失）');
+  return entry[1].toString('utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+describe('D7-5 会话日志：正常通话全周期', () => {
+  it('session-start→leg-start→promote→finalize→leg-stop→summary 依序落盘，summary 与 integrity 同一份数字', async () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.RINGING);
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    f.advanceClock(9000);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+
+    const evs = readSessionLog(f.files);
+    expect(evs.map((e) => e.type)).toEqual([
+      'session-start', 'leg-start', 'promote', 'finalize', 'leg-stop', 'summary',
+    ]);
+    const start = evs[0];
+    expect(start).toMatchObject({ serial: 'A', preArm: true, dialing: false, exeSource: 'repo' });
+    expect(typeof start.ts).toBe('number');
+    expect(evs[1]).toMatchObject({
+      leg: 'far', attempt: 0, pid: 4242, scid: 'abcd1234', deviceScid: 'abcd1234',
+      source: 'voice-call', conflictSuspect: false,
+    });
+    const stop = evs[4];
+    expect(stop).toMatchObject({ leg: 'far', graceful: true, exitedEarly: false, exitCode: null, exitSignal: null });
+    // 零双记账钉：summary 引用的是 finalize 写库的同一份 integrity 数字
+    const fin = f.patches.find((p) => p.patch.status === 'finalized')!;
+    const ig = fin.patch.integrity as Record<string, unknown>;
+    expect(evs[5]).toMatchObject({
+      reason: 'idle',
+      wallSec: ig.wallSec,
+      packetSec: ig.packetSec,
+      voicedSec: ig.voicedSec,
+      truncated: fin.patch.truncated,
+    });
+  });
+
+  it('mic 兜底双路：两条 leg-start / 两条 leg-stop 各归其 leg', async () => {
+    const f = makeFake({ settings: { uplinkMode: 'mic-fallback' } });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    expect(f.micSessions).toHaveLength(1);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const evs = readSessionLog(f.files);
+    expect(evs.filter((e) => e.type === 'leg-start').map((e) => e.leg)).toEqual(['far', 'mic']);
+    expect(evs.filter((e) => e.type === 'leg-stop').map((e) => e.leg)).toEqual(['far', 'mic']);
+  });
+
+  it('零 PII：日志内容与文件名都不含本机号码', async () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    f.advanceClock(5000);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const key = [...f.files.keys()].find((p) => p.includes('采集日志-'))!;
+    expect(path.basename(key)).toBe('采集日志-100.jsonl'); // 文件名只挂行 id
+    const text = f.files.get(key)!.toString('utf8');
+    expect(text).not.toContain('13800000000'); // deviceInfo.ownNumber 不得入日志
+    expect(text).not.toContain('手机A'); // 目录名不写进事件内容
+  });
+
+  it('scrcpyRunner log 回调行经 sanitize 进会话日志（stderr 盲区根修接线）', async () => {
+    const f = makeFake();
+    const orig = f.deps.startCapture;
+    f.deps.startCapture = async (input) => {
+      input.log?.('remove D:/录音/手机A/2026-01-01/x.capturing.wav failed');
+      input.log?.('WARN: cleaning up handlers');
+      return orig(input);
+    };
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const lines = readSessionLog(f.files).filter((e) => e.type === 'runner-line');
+    expect(lines.map((e) => e.line)).toEqual(['remove [path] failed', 'WARN: cleaning up handlers']);
+    expect(lines.every((e) => e.leg === 'far')).toBe(true);
+  });
+
+  it('空产物失败分支：leg-stop + error 照记（collector 半路死的取证面）', async () => {
+    const f = makeFake({ raw: 'missing' });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const evs = readSessionLog(f.files);
+    expect(evs.map((e) => e.type)).toEqual([
+      'session-start', 'leg-start', 'finalize', 'leg-stop', 'error',
+    ]);
+    expect(evs[4]).toMatchObject({ where: 'artifact-check', message: '采集产物为空' });
+  });
+
+  it('写日志故障绝不拖垮采集（append 抛错→封存照常完成）', async () => {
+    const f = makeFake();
+    f.deps.fs.append = () => {
+      throw new Error('EROFS read-only file system');
+    };
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    f.advanceClock(4000);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const fin = f.patches.find((p) => p.patch.status === 'finalized');
+    expect(fin).toBeTruthy(); // 日志全灭，封存管线毫发无损
   });
 });

@@ -24,6 +24,9 @@ import { DEFAULT_RATE_LIMITS } from '../callAudio/asrRateLimit';
 import { applyCorrections, parseDialogue, segmentsToAsrText } from '../callAudio/dialogue';
 // D-ASR：供应商→key 解析与写入门禁的单一出处（该模块零值依赖，不构成循环）
 import { evaluateAsrSettingsGate, looksLikeDoubaoKey } from '../callAudio/asrProvider';
+// D7-5：采集会话日志路径推导的单一出处（sessionLog.ts 零 IO 纯函数，不构成循环）——
+// 日志与到期原始件**同批清理**，命名/位置判定不在本层另写第二遍字面量。
+import { sessionLogPathNear } from '../callAudio/sessionLog';
 import type {
   AsrStatus,
   CallAudioSettings,
@@ -614,6 +617,15 @@ export function purgeExpiredRaw(
         errors.push(`#${r.id}: ${e instanceof Error ? e.message : String(e)}`);
         continue; // 删不掉就不清路径，下次再试
       }
+      // D7-5：会话日志与到期原始件**同批清理**（生命周期随录音，契约见 sessionLog.ts 头注）。
+      // 日志删失败 ⇒ 本轮不清 raw_path（raw 已没了，下轮对不存在的路径幂等重删），
+      // 保证日志不会成为无人认领的孤儿文件；deletedFiles/freedBytes 语义不变（只算 raw）。
+      try {
+        removeFile(sessionLogPathNear(r.raw_path as string, r.id));
+      } catch (e) {
+        errors.push(`#${r.id} 会话日志: ${e instanceof Error ? e.message : String(e)}`);
+        continue;
+      }
       db.prepare(
         `UPDATE call_recordings SET raw_path = NULL, raw_size = NULL, updated_at = ? WHERE id = ?`,
       ).run(NOW(), r.id);
@@ -796,7 +808,11 @@ export function deleteCallRecording(
       .get(id) as { raw_path: string | null; master_path: string | null } | undefined;
     if (!row) return { rawPath: null, masterPath: null };
     const rm = removeFile ?? removeFileQuiet;
-    for (const p of [row.raw_path, row.master_path]) {
+    // D7-5：会话日志随记录一起删（路径推导挂行 id，见 sessionLog.ts；存量无日志=空删）
+    const logPath = row.master_path || row.raw_path
+      ? sessionLogPathNear((row.master_path || row.raw_path) as string, id)
+      : null;
+    for (const p of [row.raw_path, row.master_path, logPath]) {
       if (p) {
         try {
           rm(p);

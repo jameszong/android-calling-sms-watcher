@@ -356,6 +356,9 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
       },
       mkdir: (p) => fs.mkdirSync(p, { recursive: true }),
       rename: (from, to) => fs.renameSync(from, to),
+      // D7-5 采集会话日志：逐事件同步 append（返回即已交 OS——collector 早死也留得下）。
+      // 抛错由 sessionLog 写入器吞并计数，采集主链路不感知（旁路记账纪律）。
+      append: (p, text) => fs.appendFileSync(p, text, 'utf8'),
     },
     sha256: (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('hex'),
     db: {

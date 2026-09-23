@@ -1,0 +1,170 @@
+/**
+ * 采集会话日志（D7-5，2026-09-23 生产事故 id=21 衍生机）。
+ *
+ * 事故复盘：228s 通话只录到 0.77s，定位完全依赖设备侧 logcat（滚动即丢）；
+ * scrcpy 的 stderr 在生产链路里只进 `console.log`（用户看不见、进程死了即蒸发），
+ * 采集侧自身时间线全盲。本模块把一次采集会话的关键事件**逐条落盘**到录音目录，
+ * 供事后取证（以及 D7-6 的失败原因兜底）。
+ *
+ * 三条设计纪律：
+ *  1. **旁路记账，绝不影响采集**：写入走注入的 `append`（生产=appendFileSync，逐事件
+ *     落 OS，崩溃存活优先——事故场景恰恰是 collector 早死）；任何写失败一律吞掉并
+ *     记内存计数，**永不 throw** 进采集热路径（24.2s 扫描事故先例：热路径上的一切
+ *     开销都要过堂）。事件量级：每会话十几条生命周期事件 + scrcpy stderr 稀疏行，
+ *     无逐包写入。
+ *  2. **零 PII**：事件只含设备 serial、时间戳、整数/布尔/枚举数值；scrcpy stderr 逐行
+ *     入日志前一律过 `sanitizeRunnerLine` 剥离文件系统路径（录音路径含用户目录与
+ *     设备名，属可剥的旁证，剥掉不影响「cleaning up handlers」类退出前兆的可见性）。
+ *     文件名只含**录音行 id**（数字），永不含号码——录音改名（applyNumberRename）
+ *     不影响日志路径，清理侧可由 raw_path 目录 + id 唯一重导出。
+ *  3. **零双记账**：包统计小结（wallSec/packetSec/voicedSec）直接引用 finalize 已构建的
+ *     `integrity` 同一份数字，不另立第二套账。
+ *
+ * 生命周期：日志随录音目录共存亡——`purgeExpiredRaw` 清理到期原始件时**同批删除**
+ * 本文件（路径推导唯一出处 = `sessionLogPathNear`），`deleteCallRecording` 同理。
+ */
+import path from 'node:path';
+import type { ScrcpySource } from './paths';
+
+/** 与录音命名族同目录：`采集日志-<录音id>.jsonl`（JSONL＝结构化事件流，一行一事件） */
+export function sessionLogFileName(id: number): string {
+  return `采集日志-${id}.jsonl`;
+}
+
+/**
+ * 由录音主档/原始件路径重导出日志路径（纯函数，**清理判定的单一出处**）：
+ * 日志与它们同目录、名字只挂行 id——号码回填改名移动 wav 也不影响推导。
+ */
+export function sessionLogPathNear(录音件路径: string, id: number): string {
+  return path.join(path.dirname(录音件路径), sessionLogFileName(id));
+}
+
+/* ============================ 事件形状（序列化器零 IO 可单测） ============================ */
+
+/** 采集路别：far＝下行主路（对方），mic＝上行兜底路（我方，仅 uplinkMode=mic-fallback） */
+export type SessionLeg = 'far' | 'mic';
+
+type EvBase = { ts: number };
+
+export type SessionLogEvent =
+  /** 会话建档：起录行已插入，采集参数快照（scrcpy 解析级别=paths.ts 四级） */
+  | (EvBase & { type: 'session-start'; id: number; serial: string; preArm: boolean; dialing: boolean; exeSource: ScrcpySource })
+  /** 一路采集进程已起并确认产字节 */
+  | (EvBase & { type: 'leg-start'; leg: SessionLeg; attempt: number; pid: number; scid: string; deviceScid: string | null; source: string; conflictSuspect: boolean })
+  /** 一路采集起不来（重试用尽）；error 为既有降级文案（不含路径/号码） */
+  | (EvBase & { type: 'leg-failed'; leg: SessionLeg; attempts: number; error: string })
+  /** 预启动转正（RINGING→OFFHOOK，真接通） */
+  | (EvBase & { type: 'promote' })
+  /** 第二路来电/呼叫等待计数（数值，来自 dumpsys 统计；状态机跃迁分支无数值时记 null） */
+  | (EvBase & { type: 'multi-call'; offhook: number | null; ringing: number | null })
+  /** scrcpyRunner 回调行（stderr 与自检诊断），已过 sanitizeRunnerLine */
+  | (EvBase & { type: 'runner-line'; leg: SessionLeg; line: string })
+  /** 一路采集的停止结果：退出原因（graceful/exitedEarly）+ 子进程退出码/信号（可得时） */
+  | (EvBase & { type: 'leg-stop'; leg: SessionLeg; graceful: boolean; exitedEarly: boolean; exitCode: number | null; exitSignal: string | null; error?: string })
+  /** 封存开始（reason=idle|shutdown|disabled|device-gone） */
+  | (EvBase & { type: 'finalize'; reason: string })
+  /**
+   * 包统计小结：**引用 integrity_json 同一份数字**（零双记账）。
+   * 只有走完测量管线才有；失败/空产物分支以 leg-stop + error 记账。
+   */
+  | (EvBase & { type: 'summary'; reason: string; wallSec: number; packetSec: number; voicedSec: number; truncated: boolean; ungracefulStop: boolean; collectorDiedEarly: boolean; repaired: boolean; coverage: string; verdict: string })
+  /** 上次崩溃遗留行的启动修复（boot repairRow 成功升级可播） */
+  | (EvBase & { type: 'boot-repair' })
+  /** 其它错误旁录（封存管线抛错等）；message 来自 Error.message，可能含路径→过 sanitize */
+  | (EvBase & { type: 'error'; where: string; message: string })
+  /** 事件数触顶后写入且只写一次，之后全部丢弃（防病态 stderr 循环刷爆磁盘） */
+  | (EvBase & { type: 'log-truncated'; cap: number });
+
+/** 写日志时不必手填 ts（由 writer 注入时钟补齐）；对 union 逐成员分发去 ts */
+type WithoutTs<T> = T extends { ts: number } ? Omit<T, 'ts'> : never;
+export type SessionLogEventInput = WithoutTs<SessionLogEvent>;
+
+/** 序列化：一行 JSONL（键序=字面量序，表驱动测试钉形状）。纯函数，零 IO。 */
+export function serializeSessionEvent(ev: SessionLogEvent): string {
+  return JSON.stringify(ev) + '\n';
+}
+
+/* ============================ stderr 行消毒（零 PII 防线） ============================ */
+
+/** Windows 绝对路径（含盘符）与 POSIX 绝对路径整体替换为占位符 */
+const WIN_PATH_RE = /[A-Za-z]:[\\/][^\s"'<>|]*/g;
+const POSIX_PATH_RE = /(?:^|(?<=\s))\/(?:[^\s"'<>|]+\/)+[^\s"'<>|]*/g;
+/** UNC 路径 \\host\share\... */
+const UNC_PATH_RE = /\\\\[^\s"'<>|]+(?:\\[^\s"'<>|]*)*/g;
+
+/**
+ * scrcpy stderr / 诊断行入日志前的净化：剥离文件系统路径（录音全路径含用户目录、
+ * 设备名与当时的文件基名），截断超长行。这是**纵深防御**——上游 tmpPath 基名本就
+ * 是「未知号码」不含真号，但路径本身也不该进取证日志。
+ * 注意：adb 设备 serial（scrcpy 会原样回显 `serial`）按派单契约**允许保留**。
+ */
+export function sanitizeRunnerLine(line: string, maxLen = 400): string {
+  const s = String(line ?? '')
+    .replace(UNC_PATH_RE, '[path]')
+    .replace(WIN_PATH_RE, '[path]')
+    .replace(POSIX_PATH_RE, (m) => (m.startsWith('/') ? '[path]' : m));
+  return s.length > maxLen ? `${s.slice(0, maxLen)}…` : s;
+}
+
+/* ============================ 写入器（append 注入，测试零真实 fs） ============================ */
+
+/** 每会话事件上限：生命周期事件十几种 + stderr 稀疏行，2000 足够且病态可兜 */
+export const SESSION_LOG_MAX_EVENTS = 2000;
+
+export interface SessionLogWriter {
+  /** 记一条事件。**任何情况下不抛**（写失败=内存计数，采集照常）。 */
+  line(ev: SessionLogEventInput): void;
+  /** 已写行数（含 log-truncated 那一行） */
+  readonly written: number;
+  /** 写失败次数（内存标记，供 getState/诊断面将来取用） */
+  readonly failed: number;
+  /** 是否已触顶（触顶后 line 变 no-op） */
+  readonly capped: boolean;
+}
+
+export interface OpenSessionLogInput {
+  filePath: string;
+  /** 注入落盘口（生产=fs.appendFileSync utf8；测试=内存 Map） */
+  append: (p: string, text: string) => void;
+  now: () => number;
+  maxEvents?: number;
+}
+
+/**
+ * 打开（实为“附着”）一份会话日志：JSONL 逐事件 append，进程中途被杀也已落 OS——
+ * 这正是事故场景（collector 早死）要的崩溃存活形态。无句柄常开，故**无需 close**。
+ */
+export function openSessionLog(input: OpenSessionLogInput): SessionLogWriter {
+  const cap = input.maxEvents ?? SESSION_LOG_MAX_EVENTS;
+  let written = 0;
+  let failed = 0;
+  let capped = false;
+  const write = (ev: SessionLogEvent): void => {
+    try {
+      input.append(input.filePath, serializeSessionEvent(ev));
+      written += 1;
+    } catch {
+      failed += 1; // 吞错：日志故障绝不拖垮采集（宪法：旁路记账）
+    }
+  };
+  return {
+    line(raw: SessionLogEventInput): void {
+      if (capped) return;
+      if (written >= cap) {
+        capped = true;
+        write({ ts: input.now(), type: 'log-truncated', cap });
+        return;
+      }
+      write({ ...(raw as object), ts: input.now() } as SessionLogEvent);
+    },
+    get written() {
+      return written;
+    },
+    get failed() {
+      return failed;
+    },
+    get capped() {
+      return capped;
+    },
+  };
+}
