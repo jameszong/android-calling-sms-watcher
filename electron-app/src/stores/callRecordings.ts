@@ -15,6 +15,12 @@ import { ref, reactive, computed } from 'vue';
 import { useDevicesStore } from './devices';
 import { coverageDisplay, type CoverageDisplay, type CoverageTone } from '../callAudio/coverageDisplay';
 import { billGapWarns, billGapSentence } from '../callAudio/wavUtil';
+// D7-6 在采侧（盲区/续录/重启结局）的规则与文案唯一出处（零依赖纯函数，本层只转发）
+import {
+  captureLiveDisplay,
+  captureRestartText,
+  type CaptureLiveDisplay,
+} from '../callAudio/spliceDisplay';
 import type { MirrorState } from '../callAudio/mirrorService';
 
 /** 后端未就绪时的空态（与 mirrorService 的 MIRROR_OFF 同形状；type-only 导入不进运行时） */
@@ -55,6 +61,12 @@ export interface CallAudioActiveInfo {
   source: string;
   outPath: string;
   conflictSuspect: boolean;
+  /** D7-6：本通话已定格的采集段数（0＝从未断连的正常单路） */
+  sealedSegments: number;
+  /** D7-6：本通话已发起的自动重启次数 */
+  restartAttempts: number;
+  /** D7-6：当前是否处于变盲区（设备失联/采集器死，等重连决定重启） */
+  blind: boolean;
 }
 
 export interface CallAudioState {
@@ -90,9 +102,15 @@ export type CallRecordingEvent =
   | { type: 'boot'; enabled: boolean; unavailable: string | null; requeuedAsr: number; repairedOnBoot: number; purgedRawFiles: number }
   | { type: 'error'; error: string }
   | { type: 'capturing'; id: number; serial: string; startedAt: number; source: string; conflictSuspect: boolean }
-  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
+  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean;
+      /** D7-6：拼接件时随事件直达（仅 ≥2 段的拼接件携带；单段录音三键缺省＝既有形状） */
+      splice?: boolean; segmentCount?: number; gapSec?: number }
   | { type: 'capture-failed'; id: number | null; serial: string; error: string }
   | { type: 'unavailable'; serial: string; error: string }
+  /** D7-6：采集变盲首观测（服务侧只标记，等重连再决定重启/封存） */
+  | { type: 'capture-blind'; id: number; serial: string; reason: 'device-lost' | 'collector-dead' }
+  /** D7-6：一次自动重启的结局（segment=新一段段号；attemptsLeft=本通话剩余额度） */
+  | { type: 'capture-restart'; id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number }
   /** 投影模式状态变更（开/收/失败） */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
   /** phase 全集对齐主侧 summaryQueue.SummaryEvent（'skipped'＝未配 AI key 静默跳过，D-SUM 裁决 4） */
@@ -176,6 +194,19 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   /** 投影模式开/收请求进行中（防连点：连点会“搬家”两次，窗口闪来闪去） */
   const mirrorBusy = ref(false);
 
+  /**
+   * D7-6 在采侧实时态（**事件侧真源**，与 `state.active[]` 的持久真值分开）：
+   *  - `liveBlind`：最近一次 capture-blind（只多给一个**成因**：state.active[].blind 是布尔，
+   *    事件里才有 device-lost/collector-dead）。**仅在对应行 blind===true 时**才被消费，
+   *    所以不会出现「事件说盲、状态说好」两口径打架；
+   *  - `liveRestart`：最近一次 capture-restart 的结局（段号/成败/剩余额度），供在采横幅
+   *    与告警条共用一个文案出处（spliceDisplay.captureRestartText）。
+   * 两者都按 recordingId 门控显示（见 activeLiveHint / restartLine）：**不靠清理，靠判据**，
+   * 上一通的残留事件不会冒充这一通的状态；capturing/finalized 命中同 id 时顺手清干净。
+   */
+  const liveBlind = ref<{ id: number; serial: string; reason: 'device-lost' | 'collector-dead' } | null>(null);
+  const liveRestart = ref<{ id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number } | null>(null);
+
   let unsubscribe: (() => void) | null = null;
 
   // ===================== getters =====================
@@ -193,6 +224,35 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   /** ⑩-0B：每设备开关回显视图（state 未取到给恒定空对象，UI 不用到处判空） */
   const deviceEnabledMap = computed<Record<string, boolean>>(() => state.value?.deviceEnabled ?? {});
   const unavailable = computed(() => state.value?.unavailable ?? null);
+
+  /**
+   * D7-6 在采一路的实时徽标（盲区 / 已续录）。**规则与文案全在 callAudio/spliceDisplay**
+   * （零依赖纯函数、表驱动单测），本层只把「事件里的变盲成因」与「state 里的三字段」拼起来转发；
+   * 正常单路返回 null（不出「一切正常」这种假徽标）。`blind` 以 **state 为权威**，
+   * 事件只补成因 ⇒ 两口径不会打架。
+   */
+  function activeLiveHint(a: CallAudioActiveInfo): CaptureLiveDisplay | null {
+    return captureLiveDisplay({
+      blind: a.blind === true,
+      sealedSegments: a.sealedSegments ?? 0,
+      restartAttempts: a.restartAttempts ?? 0,
+      blindReason: liveBlind.value && liveBlind.value.id === a.recordingId ? liveBlind.value.reason : null,
+    });
+  }
+
+  /**
+   * 最近一次自动重启结局行（文案单源=captureRestartText）。
+   * 门控＝**该 recordingId 仍在在采列表中**：上一通的残留事件不会冒充这一通（不靠清理靠判据）。
+   * F-4：多设备可各启一路，行首带设备前缀（走 captureRestartText 的 serial 出口）——
+   * 本行与告警条调**同一个函数、同一份入参对象**，所以两处逐字同串，不是各拼一份前缀。
+   */
+  const restartLine = computed<string | null>(() => {
+    const r = liveRestart.value;
+    if (!r) return null;
+    return activeList.value.some((a) => a.recordingId === r.id) ? captureRestartText(r) : null;
+  });
+  /** 重启失败（横幅据此上警示色；同 restartLine 门控，无残留） */
+  const restartFailed = computed(() => liveRestart.value?.ok === false && restartLine.value !== null);
 
   /** 设备下拉：运行态里的受控设备 ∪ 历史里出现过的设备（含已拔线的）。
    *  T11-C：label 统一走 devices store 的 labelFor（别名映射单一出处，未命中原样 serial）；
@@ -660,8 +720,23 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   function onEvent(ev: CallRecordingEvent): void {
     switch (ev.type) {
       case 'capturing':
+        // 新一通开始（本 id 刚建档）：上一条留在事件侧的在采残留（盲区成因/重启结局）一并作废
+        liveBlind.value = null;
+        liveRestart.value = null;
         loadState();
         load();
+        break;
+      case 'capture-blind':
+        // 只标记、不冷启（后端 planCollectorWatch 语义）：成因存事件侧，盲区本身以 getState 回读为准
+        liveBlind.value = { id: ev.id, serial: ev.serial, reason: ev.reason };
+        loadState();
+        break;
+      case 'capture-restart':
+        liveRestart.value = { id: ev.id, serial: ev.serial, segment: ev.segment, ok: ev.ok, attemptsLeft: ev.attemptsLeft };
+        // 失败＝这一段音频大概率丢了，值得一条能留住眼的警示；成功只进在采横幅（不打扰）。
+        // 文案与横幅同串：同一函数、同一事件对象（F-4 前缀也在这一个出口里，别在这里再拼一次）。
+        if (!ev.ok) notice.value = { level: 'warn', text: captureRestartText(ev) };
+        loadState();
         break;
       case 'mirror':
         // 投影窗口开/关不成都会影响顶部状态牌；失败时还要说人话
@@ -673,6 +748,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
       case 'unavailable':
         if (ev.type === 'capture-failed') notice.value = { level: 'error', text: `${ev.serial}：${ev.error}` };
         if (ev.type === 'unavailable') notice.value = { level: 'error', text: `${ev.serial}：${ev.error}` };
+        // 该行已封存：在采残留（盲区成因/重启结局）随之作废（restartLine 的门控本就挡住，这里顺手清）
+        if (liveBlind.value?.id === (ev as { id?: number }).id) liveBlind.value = null;
+        if (liveRestart.value?.id === (ev as { id?: number }).id) liveRestart.value = null;
         refresh();
         break;
       case 'summary-event': {
@@ -742,7 +820,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     current, currentPlayable, detailLoading, dialogVisible, busyIds,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
-    deviceEnabledMap,
+    deviceEnabledMap, liveBlind, liveRestart, activeLiveHint, restartLine, restartFailed,
     deviceOptions, mismatchSec, integrityHints, parseIntegrity, coverageLabel, coverageNote, asrStateText,
     mirror, mirrorBusy,
     // actions

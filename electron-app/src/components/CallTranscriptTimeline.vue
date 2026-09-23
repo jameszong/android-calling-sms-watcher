@@ -10,6 +10,10 @@
   归案仍在宿主弹窗（CasePickerField）；D7-4 落地的 SRT 导出与纪要复制同样在宿主弹窗
   （ReviewDialog 导出区双格式按钮 / 纪要区复制按钮）——本时间轴组件自身不承载这些动作，
   没有功能的按钮一个都不出现。
+  D7-6B 落**采集缺口面**（USB 断连自动重启续录的后果）：迷你图上的虚线竖线（位置=后段 offsetSec）、
+  笔录正文化的「采集缺口」分隔行（只在筛选「全部」下出现，点击=seekTo 跳到缺口之后）、
+  证据条缺口格、打印头的缺口行 + 出件不藏洞的缺口分隔行。位置/秒数/文案全部出自
+  callAudio/spliceDisplay（本组件零判定、零文案）；无缺口 ⇒ 这一套面一个都不出现。
 
   四条不可让渡的实现原则：
    1. **展示零判定**：话轮/重叠/对轨/跳重叠全部出自 callAudio/timelineLayout.ts（零 IO 纯函数、
@@ -44,6 +48,10 @@
       </div>
       <div class="ttl-cell" :class="{ warn: billGapWarn }">
         <span class="k">话单时长</span><b>{{ billText }}</b>
+      </div>
+      <!-- D7-6②：采集缺口格（有中断才出现）。缺口秒=墙钟缺失；与话单差值是两件事（那是静音期不出包） -->
+      <div v-if="gapEvidence" class="ttl-cell warn">
+        <span class="k">采集中断（缺口）</span><b>{{ gapEvidence }}</b>
       </div>
       <div class="ttl-cell">
         <span class="k">时间戳精度来源</span><b>{{ precisionText }}</b>
@@ -124,6 +132,9 @@
         <span>真等比缩略 · 点击/拖拽定位（仅全局跳转，非逐行对齐）</span>
         <span class="ttl-legend">
           <i class="ttl-dot ttl-dot--peer" />{{ labels.peer }}<i class="ttl-dot ttl-dot--self" />{{ labels.self }}<i class="ttl-dot ttl-dot--ov" />重叠</span>
+        <!-- D7-6②：缺口图例（虚线竖线＝采集中断边界；仅在真有缺口时出现，不给永恒图例） -->
+        <span v-if="gapMarks.length" class="ttl-legend">
+          <i class="ttl-dot ttl-dot--gap" />采集中断 {{ gapMarks.length }} 处</span>
       </div>
       <canvas
         ref="miniEl"
@@ -144,6 +155,12 @@
         <div>文件时长：{{ fileDurText }}&emsp;话单：{{ billText }}&emsp;SHA-256（前12位）：{{ shaText }}</div>
         <div>时间戳精度：{{ precisionText }}&emsp;话轮 {{ turns.length }} 行&emsp;实质重叠 {{ overlaps.list.length }} 处</div>
         <div>{{ timeSemantic }}&emsp;生成时间：{{ printAt }}</div>
+        <!-- D7-6②：出件不藏洞——采集中断与缺口秒数必须上纸（正文里另有「采集缺口」分隔行）。
+             F-1：「不补静音」与「时间跳变不是静音」两句都不在这里重写，引 spliceDisplay 的常量
+             （同一句话一个出处：此前这句是第三份手写措辞，已漂移）。 -->
+        <div v-if="gapEvidence" class="ttl-print-note">
+          采集中断：{{ gapEvidence }}（{{ SPLICE_NO_SILENCE_NOTE }}；正文中的「采集缺口」分隔行即此处，{{ SPLICE_TIME_JUMP_NOTE }}）
+        </div>
         <div class="ttl-print-note">机器线索不作为定性结论，仅供人工核验。</div>
       </div>
     </section>
@@ -227,7 +244,7 @@
                无重叠 chip、永不显示 ASR 原文（清空动机常为出件去名；原文只在编辑态 hint）；
                双击=复用 startEdit 恢复入口（输入与原文一致＝删键恢复），点击=seekTo 同款定位。 -->
           <div
-            v-else
+            v-else-if="row.kind === 'tomb'"
             class="ttl-turn ttl-tomb"
             :class="[row.tomb.ch === 0 ? 'is-self' : 'is-peer', { seekable: canPlay }]"
             :title="`本句已被校订删空：不出现在导出、打印与整片文本；双击可重新输入（输入与 ASR 原文一致＝恢复原句）。${canPlay ? `点击跳至 ${formatTurnClock(row.tomb.startSec)} 试听` : '本条不可播放，无法定位试听'}`"
@@ -253,6 +270,21 @@
               </div>
               <p v-else class="ttl-tombtext" @dblclick="startEdit(row.tomb)">已删空</p>
             </div>
+          </div>
+          <!-- 采集缺口分隔行（D7-6②）：位置=后一段在主档音频轴上的起点（缺口本身无音频、不补静音）。
+               点击=跳至缺口之后音频恢复处（seekTo 单点；不可播时不产生假动作，title 说明原因，
+               形态与话轮行同纪律）。形态（虚线上下的窄条 + 无行号无说话人列）与「已删空」占位行、
+               话轮行都不同类，不会被读成一句话；缺口成因/秒数说明走 gapMarkerNote（唯一出处）。 -->
+          <div
+            v-else
+            class="ttl-gap"
+            :class="{ seekable: canPlay }"
+            :title="gapTitle(row.gap)"
+            @click="onGapClick(row.gap)"
+          >
+            <span class="ttl-gap-mark">采集缺口</span>
+            <span class="ttl-gap-text">{{ gapMarkerText(row.gap) }}</span>
+            <span class="ttl-gap-why">（第 {{ row.gap.nextIndex }} 段音频自 {{ formatTurnClock(row.gap.atSec) }} 起）</span>
           </div>
         </template>
         <div v-if="filterMode !== 'all' && !shownTurns.length" class="ttl-fallback">当前筛选没有匹配的话轮（行号保持原号，不重排）。</div>
@@ -407,6 +439,21 @@ import {
 import { speakerViewLabels } from '../callAudio/transcriptExport';
 // 缺口阈值判定唯一出处（D7-1 评审 P1-1：口径/阈值类判定归 wavUtil，组件只转发）
 import { billGapWarns } from '../callAudio/wavUtil';
+// D7-6②：采集缺口（中断区间）的**位置与文案唯一出处**（零依赖纯函数，表驱动单测钉）。
+// 位置=后一段的 offsetSec（音频轴上的边界）；缺口秒=墙钟缺失、不进入音频（禁伪造静音），
+// 所以缺口标记表达的是**时间跳变**：播放头到边界处即跨过一段无音频区间。
+import {
+  SPLICE_NO_SILENCE_NOTE,
+  SPLICE_TIME_JUMP_NOTE,
+  gapEvidenceText,
+  gapInsertBefore,
+  gapMarkerNote,
+  gapMarkerText,
+  parseSpliceLedger,
+  spliceGapMarkers,
+  type SpliceGapMarker,
+  type SpliceLedger,
+} from '../callAudio/spliceDisplay';
 import {
   buildTurns,
   buildTombstones,
@@ -477,6 +524,21 @@ const overlaps = computed(() => buildOverlaps(turns.value));
 const packed = computed(() => packRows(turns.value));
 const labels = computed(() => speakerViewLabels(segments.value));
 const hasTurns = computed(() => turns.value.length > 0);
+/* D7-6②：采集缺口标记（位置=后段 offsetSec；缺口秒=墙钟缺失）。数据源=行字段 integrity_json，
+   判据/合并/文案全在 callAudio/spliceDisplay：非拼接件 ⇒ 空账 ⇒ 零标记（不出空标记面）。
+   注意与上面的 `segments` 区分：那是 **ASR 对话分句**，这里的 segments 是**采集段**（USB 断连分段）。 */
+const emptySpliceLedger: SpliceLedger = {
+  segments: [],
+  ledgerReadable: false,
+  segmentCount: null,
+  withAudioCount: null,
+  gapSec: null,
+  gapLowerBound: false,
+};
+const spliceLedger = computed(() => parseSpliceLedger(props.row?.integrity_json ?? null) ?? emptySpliceLedger);
+const gapMarks = computed<SpliceGapMarker[]>(() => spliceGapMarkers(spliceLedger.value));
+/** 证据条单元格文案（null＝无缺口、不出该格；部分时段未记录时明说是下界） */
+const gapEvidence = computed(() => gapEvidenceText(gapMarks.value));
 /* 修复轮 2 F-1：删空占位行（互补另一半=纯函数 buildTombstones；打印/对轨/搜索不消费它）。
    hasRows=正文空态谓词：全删空的录音**不是**「无分句结构」——emptyHint 只在无 turn 且无
    tombstone 时落位，末分支谎言（指路不存在的整片校对面）随结构收窄自动消失（文案零改动）。 */
@@ -821,8 +883,25 @@ watch(correctionsPayload, (v) => emit('corrections-payload', v), { immediate: tr
    :key=segmentKey（几何身份：lineNo 是事实层序数，占位行无号可占，混排列表两态共用一键域）。 */
 type TranscriptRow =
   | { kind: 'turn'; key: string; turn: TimelineTurn }
-  | { kind: 'tomb'; key: string; tomb: TimelineTombstone };
+  | { kind: 'tomb'; key: string; tomb: TimelineTombstone }
+  /** D7-6②：采集缺口分隔行（非话轮：位置=后段 offsetSec，键带 gap: 前缀不与 segmentKey 撞） */
+  | { kind: 'gap'; key: string; gap: SpliceGapMarker };
 const shownTurnKeys = computed(() => new Set(shownTurns.value.map((t) => turnKey(t))));
+/** 行（话轮/占位）在主档音频轴上的起点秒——缺口行按它插位（三态都在此收口，模板外无第二处） */
+function rowStartSec(r: TranscriptRow): number {
+  if (r.kind === 'turn') return r.turn.startSec;
+  if (r.kind === 'tomb') return r.tomb.startSec;
+  return r.gap.atSec;
+}
+/**
+ * 缺口分隔行的插入位（**排序规则不在本组件**：单点在 spliceDisplay.gapInsertBefore）。
+ * 同「已删空」占位行的纪律：缺口不是话轮，**只在筛选「全部」下出现**
+ * （筛选按钮是话轮筛选，缺口行不进任何筛选口径）。
+ */
+function gapRow(m: SpliceGapMarker): TranscriptRow {
+  return { kind: 'gap', key: `gap:${m.atSec}`, gap: m };
+}
+
 const renderRows = computed<TranscriptRow[]>(() => {
   const byKey = new Map(turns.value.map((t) => [turnKey(t), t]));
   const all = filterMode.value === 'all';
@@ -837,10 +916,27 @@ const renderRows = computed<TranscriptRow[]>(() => {
       if (b) rows.push({ kind: 'tomb', key: k, tomb: b });
     }
   }
-  return rows;
+  if (!all || !gapMarks.value.length || !rows.length) return rows;
+  // 缺口按音频位置插到「缺口之后第一行」之前（末尾遗留的追加到正文尾部）
+  const split = gapInsertBefore(rows.map(rowStartSec), gapMarks.value);
+  const out: TranscriptRow[] = [];
+  rows.forEach((r, i) => {
+    for (const m of split.before[i]) out.push(gapRow(m));
+    out.push(r);
+  });
+  for (const m of split.tail) out.push(gapRow(m));
+  return out;
 });
 function onTombClick(b: TimelineTombstone): void {
   seekTo(b.startSec); // 与话轮同款 seekTo 单点关跟随；无行号⇒不参与 active/跟随滚动（按 data-ln 查找天然跳过）
+}
+/** D7-6②：缺口行点击=跳到缺口之后音频恢复处（seekTo 单点；不可播时 seekTo 自身早退，不产生假动作） */
+function onGapClick(m: SpliceGapMarker): void {
+  seekTo(m.atSec);
+}
+/** 缺口行 title：成因/秒数说明唯一出处 gapMarkerNote + 点击语义（与话轮行同一套「不可播即说明原因」） */
+function gapTitle(m: SpliceGapMarker): string {
+  return `${gapMarkerNote(m)}${canPlay.value ? ` 点击跳至缺口之后（${formatTurnClock(m.atSec)}）试听` : ' 本条不可播放，无法定位试听'}`;
 }
 
 /* ==================== D7-2 ③ 跟随滚动（D7-1 挂账，评审 Tom P2-1） ====================
@@ -920,6 +1016,8 @@ const MINI_COLORS = {
   viewport: 'rgba(24,28,34,0.10)',
   viewportStroke: '#94a3b8',
   playhead: '#c0392b',
+  /** D7-6②：采集中断边界（虚线竖线）。与播放头（实线红）异形异色，避免误读成「当前进度」 */
+  gapMark: '#7f1d1d',
 } as const;
 
 /** 重绘签名（原始值字符串——watch 源红线：getter 不返回新对象）；只含影响几何的因素 */
@@ -931,10 +1029,12 @@ const MINI_COLORS = {
  *    依赖它重算，不入签名则视口带失真。
  * 修复轮 2 F-1 第七因子 `tombs.length`：删空占位行进入笔录正文滚动流（改变 scrollHeight），
  * 与 shownTurns.length 同理——不入签名则全删空/恢复瞬间视口带失真（六因子→七因子）。
+ * D7-6B 第八因子 `gapMarks.length`：缺口标记是画布上的独立几何（虚线竖线），行数/重叠数
+ * 全等时数据仍可能变（同 id 不可能，但换行后行数恰等可致旧签名不变）——入签名才是「几何变了必重绘」。
  */
 const miniDrawKey = computed(
   () =>
-    `${props.row?.id ?? 0}|${totalSec.value}|${miniBars.value.length}|${miniBands.value.length}|${shownTurns.value.length}|${dualMode.value ? 1 : 0}|${tombs.value.length}`,
+    `${props.row?.id ?? 0}|${totalSec.value}|${miniBars.value.length}|${miniBands.value.length}|${shownTurns.value.length}|${dualMode.value ? 1 : 0}|${tombs.value.length}|${gapMarks.value.length}`,
 );
 
 function drawMini(): void {
@@ -982,6 +1082,23 @@ function drawMini(): void {
     ctx.strokeStyle = MINI_COLORS.viewportStroke;
     ctx.lineWidth = dpr;
     ctx.strokeRect(bx, 0.5 * dpr, bw, h - dpr);
+  }
+  // D7-6②：采集中断边界（虚线竖线，贯穿三泳道）——缺口期间没有音频（不补静音），
+  // 所以画布上这段区间本来就没有色条；虚线的作用是标明**时间跳变发生在这里**。
+  // 画在播放头之前 ⇒ 播放头（实线）恒在最上层，不被盖住。
+  if (gapMarks.value.length) {
+    ctx.save();
+    ctx.setLineDash([4 * dpr, 3 * dpr]);
+    ctx.strokeStyle = MINI_COLORS.gapMark;
+    ctx.lineWidth = 2 * dpr;
+    for (const m of gapMarks.value) {
+      const gx = x(m.atSec);
+      ctx.beginPath();
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, h);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
   const head = miniDragging.value ? miniPreviewSec.value : curSec.value;
   ctx.strokeStyle = MINI_COLORS.playhead;
@@ -1286,6 +1403,12 @@ onBeforeUnmount(() => {
 .ttl-dot--ov {
   background: #b7791f;
 }
+/* D7-6②：缺口图例（短虚线块；画布上的缺口竖线是同色虚线，异形于播放头实线） */
+.ttl-dot--gap {
+  width: 3px;
+  border-radius: 0;
+  background: #7f1d1d;
+}
 .ttl-count {
   margin-left: auto;
   font-size: 11px;
@@ -1402,6 +1525,37 @@ onBeforeUnmount(() => {
   font-style: italic;
   cursor: text;
   user-select: none;
+}
+/* 采集缺口分隔行（D7-6②，屏显形态）：虚线上下的窄条，横跨整行（无行号/说话人列），
+   与话轮行、已删空占位行都不同类——不会被误读成一句话。点击=跳至缺口之后（seekTo 单点）。
+   出件形态（打印规则）归本文件非 scoped 打印块（同一类名，同门不同树）。 */
+.ttl-gap {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  margin: 6px 0;
+  padding: 3px 8px;
+  border-top: 1px dashed #c0392b;
+  border-bottom: 1px dashed #c0392b;
+  background: #fdf5f5;
+  font-size: 11.5px;
+  color: #7f1d1d;
+}
+.ttl-gap.seekable {
+  cursor: pointer;
+}
+.ttl-gap.seekable:hover {
+  background: #fbe9e9;
+}
+.ttl-gap-mark {
+  font-weight: 700;
+}
+.ttl-gap-text {
+  color: #181c22;
+}
+.ttl-gap-why {
+  color: #8b94a3;
 }
 .ttl-tag {
   margin-top: 5px;
@@ -1853,6 +2007,24 @@ onBeforeUnmount(() => {
     padding: 0 6px 0 0;
     font-size: 9.5pt;
     color: #333;
+  }
+  /* D7-6②：缺口分隔行照上纸——**出件不藏洞**（打印件里看不到采集中断＝把不完整冒充完整）。
+     与屏显同为一族形态（虚线上下的窄条），不跨页断行；缺口秒数/成因文字一体出件。 */
+  body.print-timeline .ttl-gap {
+    display: block;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    margin: 4px 0;
+    padding: 2px 0;
+    border-top: 1px dashed #666;
+    border-bottom: 1px dashed #666;
+    background: none;
+    font-family: SimSun, 'Songti SC', serif;
+    font-size: 10.5pt;
+    color: #333;
+  }
+  body.print-timeline .ttl-gap-mark {
+    font-weight: 700;
   }
   /* 附卷头（正文前）+ 重叠清单页（另起一页，ovpage 语义） */
   body.print-timeline .ttl-print {

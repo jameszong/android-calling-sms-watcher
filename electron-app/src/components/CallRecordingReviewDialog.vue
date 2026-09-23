@@ -49,6 +49,13 @@
         <span v-if="row.sim_slot != null" class="crd-sub">卡{{ row.sim_slot + 1 }}</span>
         <span>{{ fmtTime(row.call_start_ms) }}</span>
         <el-tag size="small" :type="statusTag">{{ statusLabel }}</el-tag>
+        <!-- D7-6① 多段拼接徽标：与列表行同源同文案（唯一出处 callAudio/spliceDisplay）。
+             与本弹窗顶部那条「不完整」红条**正交**：红条讲尾部完整性（截断/缺口偏大），
+             本徽标讲中段缺口（中断期间无音频、不补静音）——两者可并存，故各成一面不混串。
+             判据在纯函数：非拼接件、全空 failed 行（无主档无音频）一律 null ⇒ 不出徽标。 -->
+        <el-tooltip v-if="spliceInfo" :content="spliceInfo.note" placement="top">
+          <el-tag size="small" :type="spliceInfo.type">{{ spliceInfo.text }}</el-tag>
+        </el-tooltip>
       </div>
 
       <div v-if="!row && !store.detailLoading" class="crd-empty">
@@ -113,6 +120,53 @@
             >导出转写 .srt</el-button>
           </div>
           <div v-if="rawExpiresText" class="crd-sub">{{ rawExpiresText }}</div>
+
+          <!-- D7-6③ 采集分段诊断（折叠区，就落在完整度/证据固定旁边——同属「这份音频到底怎么来的」）：
+               逐段 index/段件/音频秒/墙钟秒/有声秒/段后缺口/结束原因（中文七值单源）+ 拼接取证提示。
+               **判据与逐格文案全在 callAudio/spliceDisplay**（本块零判定）：非拼接件与全空 failed 行
+               spliceLedger 为 null ⇒ 整块不渲染（不给一个永远空着的诊断区）；splice 旗标为真但段账
+               缺失/损坏 ⇒ 显式空态（说清哪几项不可核验 + 取证改走哪里），不给空表。
+               提示：本块在 .crd-left 内，打印出件面（body.print-timeline）整列不出件；出件件里
+               缺口事实由时间轴的「采集缺口」分隔行与打印头的缺口行承担（见 CallTranscriptTimeline）。 -->
+          <details v-if="spliceLedger" class="crd-splice">
+            <summary>
+              采集分段诊断
+              <span v-if="spliceInfo" class="crd-sub">{{ spliceInfo.text }}</span>
+            </summary>
+            <!-- F-1：空态整句引 spliceDisplay 常量（此前是手写第二份：首句抄自模块、后半句已漂移） -->
+            <div v-if="!spliceLedger.ledgerReadable" class="crd-splice-empty">
+              {{ SPLICE_LEDGER_UNREADABLE_NOTE }}
+            </div>
+            <table v-else class="crd-splice-table">
+              <thead>
+                <tr>
+                  <th>段</th>
+                  <th>段件</th>
+                  <th>音频</th>
+                  <th>墙钟</th>
+                  <th>有声</th>
+                  <th>段后缺口</th>
+                  <th>结束原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                <!-- F-8：key 用**位置键**，不用 s.index——脏账（重复段号）会撞 key，
+                     而 parseSpliceLedger 只补缺失段号、不去重（不在这里改数据，只保证渲染稳定） -->
+                <tr v-for="(s, si) in spliceLedger.segments" :key="segKey(si)">
+                  <td>{{ s.index }}</td>
+                  <td class="crd-splice-file" :title="s.rawPath || '该段没有产出文件（rawPath 未记账）'">
+                    {{ s.rawName || '未产出' }}
+                  </td>
+                  <td>{{ segmentAudioCellText(s) }}</td>
+                  <td>{{ segmentWallCellText(s) }}</td>
+                  <td>{{ segmentVoicedCellText(s) }}</td>
+                  <td>{{ segmentGapCellText(s, si === spliceLedger.segments.length - 1) }}</td>
+                  <td>{{ s.endReason }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="crd-splice-note">{{ SPLICE_FORENSIC_NOTE }}</div>
+          </details>
         </section>
 
         <!-- 右栏：转写 + 归案 + 决策 -->
@@ -239,6 +293,19 @@
 <script setup lang="ts">
 import { parseDialogue } from '../callAudio/dialogue';
 import { billGapWarns } from '../callAudio/wavUtil';
+// D7-6：采集分段（拼接徽标 / 逐段诊断 / 取证提示）的判据与文案唯一出处（零依赖纯函数）
+import {
+  SPLICE_FORENSIC_NOTE,
+  SPLICE_LEDGER_UNREADABLE_NOTE,
+  parseSpliceLedger,
+  segmentAudioCellText,
+  segmentGapCellText,
+  segmentVoicedCellText,
+  segmentWallCellText,
+  spliceDisplay,
+  type SpliceDisplay,
+  type SpliceLedger,
+} from '../callAudio/spliceDisplay';
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCallRecordingsStore } from '../stores/callRecordings';
@@ -279,6 +346,24 @@ const busy = ref(false);
 const correctionsPayload = ref<string | null>(null);
 
 const row = computed<CallRecordingRow | null>(() => store.current);
+
+/**
+ * D7-6：拼接账与其徽标。**一次解析两处消费**（头部徽标 + 折叠诊断区），
+ * 判据（splice===true ∧ 账目确有音频）与文案全在 callAudio/spliceDisplay：
+ * 非拼接件、全空 failed 行、在途半成品账 ⇒ null ⇒ 徽标与诊断区都不出现。
+ */
+const spliceLedger = computed<SpliceLedger | null>(() =>
+  row.value ? parseSpliceLedger(row.value.integrity_json) : null,
+);
+const spliceInfo = computed<SpliceDisplay | null>(() =>
+  spliceLedger.value ? spliceDisplay(spliceLedger.value) : null,
+);
+
+/** F-8：诊断表行 key＝**位置键**。段号是脏数据可控字段（重复段号 ⇒ key 撞车），
+ *  而位置在账内唯一且稳定；本组件不改数据（只保证渲染不因脏账错位）。 */
+function segKey(i: number): string {
+  return `seg-${i}`;
+}
 
 /* T-5（⑩cB 附项，廉价路径）：已绑案件行取自 cases store 的全量选案读（宿主录音页
    onMounted 已加载过该列表——本组件零新取数、零新 IPC），让远程搜索窗口外的
@@ -887,6 +972,58 @@ async function copy(s: string | null): Promise<void> {
   font-size: 12px;
   color: #909399;
   margin-bottom: 6px;
+}
+
+/* ---------- 采集分段诊断（D7-6③，折叠区） ---------- */
+.crd-splice {
+  margin-top: 10px;
+  font-size: 12px;
+}
+.crd-splice > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  margin-bottom: 6px;
+}
+.crd-splice-empty {
+  padding: 6px 8px;
+  border: 1px dashed var(--el-border-color);
+  border-radius: 4px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--el-text-color-secondary);
+}
+.crd-splice-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  table-layout: fixed;
+}
+.crd-splice-table th,
+.crd-splice-table td {
+  border: 1px solid var(--el-border-color-lighter);
+  padding: 2px 4px;
+  text-align: left;
+  vertical-align: top;
+  word-break: break-word;
+}
+.crd-splice-table th {
+  background: var(--el-fill-color-light);
+  font-weight: 600;
+  color: var(--el-text-color-regular);
+}
+/* 段件文件名可长：本格省略、全路径在 title（诊断区是「哪一段」的索引，不是路径枚举） */
+.crd-splice-file {
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.crd-splice-note {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--el-text-color-secondary);
 }
 </style>
 

@@ -51,7 +51,17 @@
       <b>正在录制 {{ store.activeList.length }} 路：</b>
       <span v-for="a in store.activeList" :key="a.serial" class="cr-rec-item">
         {{ labelOf(a.serial) }} {{ a.preArmed ? '(振铃预启动)' : '' }} ({{ elapsed(a.startedAt) }})
+        <!-- D7-6④ 在采实时态（盲区 / 已续录）：文案与判据唯一出处＝callAudio/spliceDisplay.captureLiveDisplay
+             （盲区以 state.active[].blind 为权威、事件只补成因；正常单路返回 null ⇒ 不出现「一切正常」假徽标） -->
+        <el-tooltip v-if="liveHint(a)" :content="liveHint(a)!.note" placement="top">
+          <el-tag size="small" :type="liveHint(a)!.type" class="cr-live-tag">{{ liveHint(a)!.text }}</el-tag>
+        </el-tooltip>
       </span>
+      <!-- D7-6④ 自动重启结局（成功/失败同一文案出处 captureRestartText，本组件零文案）；
+           门控在 store：该 recordingId 已不在在采列表即不显示（上一通的残留不冒充这一通） -->
+      <div v-if="store.restartLine" class="cr-restart-line">
+        <el-tag size="small" :type="store.restartFailed ? 'danger' : 'info'" class="cr-live-tag">{{ store.restartLine }}</el-tag>
+      </div>
     </el-card>
 
     <el-alert v-if="store.conflictSuspect" type="warning" show-icon :closable="false" class="cr-alert"
@@ -205,6 +215,15 @@
             <span class="cr-warn-time">⚠ {{ sec(row.bill_duration_sec) }} / {{ sec1(row.captured_sec) }}s</span>
           </el-tooltip>
           <span v-else>{{ sec(row.bill_duration_sec) }} / {{ sec1(row.captured_sec) }}s</span>
+          <!-- D7-6① 多段拼接徽标：自成一面，**不并进上面那串 ⚠**——截断（尾部不完整）与
+               拼接（中段缺口）是两个独立事实、可并存，混进同一串会把语义读混。
+               判据/文案/缺失说明的唯一出处＝callAudio/spliceDisplay（本行零判定；
+               单段录音、全空 failed 行、无拼接旗标的行一律返回 null ⇒ 不出徽标）。 -->
+          <div v-if="spliceOf(row)" class="cr-splice-cell">
+            <el-tooltip :content="spliceOf(row)!.note" placement="top">
+              <el-tag size="small" :type="spliceOf(row)!.type" class="cr-splice-tag">{{ spliceOf(row)!.text }}</el-tag>
+            </el-tooltip>
+          </div>
         </template>
       </el-table-column>
 
@@ -282,7 +301,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useCallRecordingsStore, type CallAudioActiveInfo } from '../stores/callRecordings';
 // appmedia 协议化（2026-09-22）：URL 形态唯一出处 rendererUtil/mediaUrl，只传 id
 import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 import { useCasesStore } from '../stores/cases';
@@ -297,6 +316,9 @@ import {
 } from './caseOptionDisplay';
 // T15c：#15 点名手抄口径收编进 rendererUtil/format（本组件只转发）
 import { formatDateTime, formatElapsedMmSs, formatDateDay, formatMb, ASR_SKIPPED_HINT } from '../rendererUtil/format';
+// D7-6：分段拼接/缺口/在采实时态的**判据与文案唯一出处**（零依赖纯函数，表驱动单测钉；
+// 与后端 callAudioService 的拼接记账同源形状——见 spliceDisplay.ts 头注三条口径纪律）
+import { spliceDisplayOf } from '../callAudio/spliceDisplay';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -572,6 +594,16 @@ function parseIntegrity(row: CallRecordingRow) {
   return store.parseIntegrity(row);
 }
 
+/** D7-6①：多段拼接徽标（null＝不出徽标——单段/无 splice 旗标/全空 failed 行；判据全在纯函数） */
+function spliceOf(row: CallRecordingRow) {
+  return spliceDisplayOf(row.integrity_json);
+}
+
+/** D7-6④：在采一路的实时徽标（盲区/已续录；正常单路 null。文案与判据在 spliceDisplay） */
+function liveHint(a: CallAudioActiveInfo) {
+  return store.activeLiveHint(a);
+}
+
 const now = ref(Date.now());
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 // T15c 收编：fmtMs→formatDateTime、elapsed→formatElapsedMmSs、mb→formatMb（单一出处在 rendererUtil/format）
@@ -630,6 +662,18 @@ const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: '
 .cr-rec-item {
   margin-right: 14px;
   color: #c45656;
+}
+/* D7-6：横幅里的实时徽标与重启结局行。徽标文案可能是整句（「采集盲区（设备失联）：等待设备重连」），
+   与 .cr-sub 同族必须能换行，否则会撑破横幅。 */
+.cr-live-tag {
+  white-space: normal;
+  height: auto;
+  line-height: 1.4;
+  padding: 1px 6px;
+  margin-left: 4px;
+}
+.cr-restart-line {
+  margin-top: 4px;
 }
 .cr-alert {
   margin-bottom: 10px;
@@ -717,6 +761,17 @@ const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: '
 .cr-warn-time {
   color: #e6a23c;
   font-weight: 600;
+}
+/* 拼接徽标（D7-6①）：时长列下的独立一行；文案形如「已拼接（2 段·缺 12.3s）」，140px 列内必须可换行 */
+.cr-splice-cell {
+  margin-top: 2px;
+}
+.cr-splice-tag {
+  white-space: normal;
+  height: auto;
+  line-height: 1.4;
+  padding: 1px 6px;
+  max-width: 100%;
 }
 .cr-dim {
   color: #a8abb2;
