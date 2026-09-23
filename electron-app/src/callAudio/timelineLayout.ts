@@ -17,8 +17,10 @@
  *  ⑤ 导航层  buildMiniBars / buildMiniOverlapBands（迷你图色段数据，颜色由渲染侧给）、
  *     jumpOverlapIndex（上一处/下一处重叠跳转索引，越界返回 -1 供按钮真禁用）。
  *
+ * D7-2（2026-09-23）追加：⑥ 搜索/筛选/警示/校验（searchTurns/nextHitIndex/matchesFilter/
+ * turnWarnReasons/buildWarnIndex/auditTimeline，全部零 IO 表驱动可单测）。
  * 本文件不做的事（后卡射程）：字级卡拉OK高亮、words 并集高亮区（union）、
- * 数据校验统计（checkInvariants）、reconstructTurns（旧库碎片还原）。
+ * reconstructTurns（旧库碎片还原——生产上游已停用 split，库里就是完整句，还原无对象）。
  */
 import { orderSegments, type DialogueSegment, type DialogueWord } from './dialogue';
 
@@ -277,4 +279,221 @@ export function timestampPrecisionLabel(turns: TimelineTurn[]): string {
   const valid = turns.filter((t) => t.wordsValid).length;
   if (valid === turns.length) return '字级（ASR 逐字时间戳）';
   return `字级部分可用（${valid}/${turns.length} 句逐字一致，其余整句降级）`;
+}
+
+/* ============================ ⑥ D7-2：搜索 / 筛选 / 警示 / 校验（零 IO 纯函数） ============================
+   裁决版对应物：#q input（:1075 搜索 outline）、applyFilter（:1055 五态）、dataset.warn（:809 行级警示）、
+   checkInvariants（:669 审计）。生产移植差异（报告列明）：
+    - 搜索只认**正文**（原型 textContent 连行号/时间/chip 一起命中，属演示脏口径）；
+    - 行级警示 = 可落到**单行**的纯判定（字级降级 ∪ 句尾超界）；话单缺口/截断等**整录级**警示
+      不并入行级（否则「含警示」筛选=全匹配=假筛选），改由 auditTimeline 第 7 项承载并显在抽屉里。
+*/
+
+/** 搜索命中行号列表（升序）；空白 query → 空数组（诚实 0/0，不做「全匹配」） */
+export function searchTurns(turns: TimelineTurn[], query: string): number[] {
+  const q = query.trim();
+  if (!q) return [];
+  return turns.filter((t) => t.text.includes(q)).map((t) => t.lineNo);
+}
+
+/**
+ * 上/下一处命中的下标推进（不做环绕：到头就是 -1，渲染侧真禁用按钮）；
+ * currentIdx < 0（还没定位过）→ 从首/末进入。
+ */
+export function nextHitIndex(hits: number[], currentIdx: number, dir: 1 | -1): number {
+  if (!hits.length) return -1;
+  if (currentIdx < 0) return dir > 0 ? 0 : hits.length - 1;
+  const n = currentIdx + dir;
+  return n >= 0 && n < hits.length ? n : -1;
+}
+
+export type TimelineFilterMode = 'all' | 'ov' | 'self' | 'peer' | 'warn';
+
+export interface FilterContext {
+  /** 参与实质重叠的行号（chipsByLine 键集） */
+  overlapLines: Set<number>;
+  /** 有行级警示的行号（buildWarnIndex 键集） */
+  warnLines: Set<number>;
+}
+
+/** 筛选谓词唯一出处：**只决定可见性，绝不重排/改写行号**（隐藏行跳号可见 = 事实层不变） */
+export function matchesFilter(t: TimelineTurn, mode: TimelineFilterMode, ctx: FilterContext): boolean {
+  switch (mode) {
+    case 'all':
+      return true;
+    case 'ov':
+      return ctx.overlapLines.has(t.lineNo);
+    case 'self':
+      return t.ch === 0;
+    case 'peer':
+      return t.ch === 1;
+    case 'warn':
+      return ctx.warnLines.has(t.lineNo);
+  }
+}
+
+/** 句尾超界容差（秒）：ASR 尾字时间与 WAV 尾部取整之间本就 <0.5s 的毛刺 */
+export const WARN_OVERRUN_TOL_SEC = 0.5;
+
+/**
+ * 单行警示理由（行级、纯判定，与 auditTimeline/checks 同一口径）：
+ *  - 有字级数据但 `join(words)!==text` → 「字级不一致·已降级」（裁决版 chip.warn 同义，正文仍原文）；
+ *  - `endSec > capturedSec + 容差` → 句尾超文件时长（转写覆盖与文件不符，须人工核对）。
+ */
+export function turnWarnReasons(t: TimelineTurn, opts: { capturedSec?: number | null } = {}): string[] {
+  const out: string[] = [];
+  if (t.hasWords && !t.wordsValid) out.push('字级不一致·已降级');
+  const cap = opts.capturedSec;
+  if (cap != null && Number.isFinite(cap) && cap > 0 && t.endSec > cap + WARN_OVERRUN_TOL_SEC) {
+    out.push(`句尾超文件时长 ${(t.endSec - cap).toFixed(1)}s`);
+  }
+  return out;
+}
+
+/** 警示索引（「含警示」筛选与行内 ⚠ chip 的单一数据源） */
+export function buildWarnIndex(turns: TimelineTurn[], opts: { capturedSec?: number | null } = {}): Map<number, string[]> {
+  const m = new Map<number, string[]>();
+  for (const t of turns) {
+    const r = turnWarnReasons(t, opts);
+    if (r.length) m.set(t.lineNo, r);
+  }
+  return m;
+}
+
+export interface AuditCheck {
+  name: string;
+  /**
+   * 三态（Y-1，评审终裁）：true=通过 / false=不通过 / **null=未检查（前提数据未知）**。
+   * null 不是通过——渲染侧必须三分支（✓ 绿 / ✗ 红 / — 中性），不得把未知染绿。
+   */
+  pass: boolean | null;
+  detail: string;
+}
+
+export interface AuditResult {
+  checks: AuditCheck[];
+  stats: {
+    turnCount: number;
+    overlapCount: number;
+    warnLineCount: number;
+    wordsMismatchCount: number;
+  };
+}
+
+/**
+ * 数据校验（裁决版 checkInvariants 的生产移植）：证据一致性检查，纯函数、零 IO。
+ * 原型的「还原彻底/上游破坏实测」三项依赖 split→reconstruct 演示管线（生产已一票否决停用
+ * split，库里就是完整句），不照搬；改钉生产数据真正可满足的七项。
+ * `recordingHints` = 整录级完整性警示（store.integrityHints 输出注入，本函数不读 store）。
+ */
+export function auditTimeline(
+  turns: TimelineTurn[],
+  model: OverlapModel,
+  rows: TimelinePackRow[],
+  input: { capturedSec?: number | null; minOverlapSec?: number; recordingHints?: string[] } = {},
+): AuditResult {
+  const checks: AuditCheck[] = [];
+  const minDur = input.minOverlapSec ?? DEFAULT_MIN_OVERLAP_SEC;
+
+  let lnOk = true;
+  turns.forEach((t, i) => {
+    if (t.lineNo !== i + 1) lnOk = false;
+  });
+  checks.push({
+    name: '行号严格单调且从 1 连续（事实层永不复用/跳号）',
+    pass: lnOk,
+    detail: lnOk ? `${turns.length} 行逐一对齐` : '存在跳号或重复',
+  });
+
+  const badTime = turns.filter((t) => !(t.startSec >= 0 && t.endSec >= t.startSec));
+  checks.push({
+    name: '时间合法（0 ≤ start ≤ end）',
+    pass: badTime.length === 0,
+    detail: badTime.length ? `违规行 ${badTime.map((t) => formatLineNo(t.lineNo)).join('、')}` : '全部合法',
+  });
+
+  let ovOk = true;
+  for (const o of model.list) {
+    if (!(o.a < o.b && o.from < o.to && Math.abs(o.dur - (o.to - o.from)) <= 1e-9 && o.dur >= minDur - 1e-9)) {
+      ovOk = false;
+    }
+  }
+  let chipTotal = 0;
+  for (const arr of model.chipsByLine.values()) chipTotal += arr.length;
+  if (chipTotal !== model.list.length * 2) ovOk = false;
+  let startsOk = true;
+  for (let i = 1; i < model.starts.length; i++) {
+    if (model.starts[i] < model.starts[i - 1]) startsOk = false;
+  }
+  checks.push({
+    name: `重叠结构自洽（a<b、from<to、dur≥${minDur}s、每处恰两枚 chip 互指、starts 升序）`,
+    pass: ovOk && startsOk,
+    detail: `${model.list.length} 处重叠 · ${chipTotal} 枚 chip`,
+  });
+
+  const assigned = rows.flatMap((r) => [...r.lanes[0], ...r.lanes[1]]);
+  let laneOk = true;
+  for (const r of rows) {
+    for (const lane of r.lanes) {
+      const s = [...lane].sort((x, y) => x.startSec - y.startSec);
+      for (let i = 1; i < s.length; i++) {
+        if (s[i].startSec < s[i - 1].endSec - 1e-6) laneOk = false;
+      }
+    }
+  }
+  checks.push({
+    name: '对轨投影一致（全部话轮被分配 + 同道同行不相交）',
+    pass: assigned.length === turns.length && laneOk,
+    detail: `${rows.length} 行承载 ${assigned.length}/${turns.length} 话轮`,
+  });
+
+  const mism = turns.filter((t) => t.hasWords && !t.wordsValid);
+  checks.push({
+    name: "字级一致性 words.join('')===text（不一致必须降级、正文永不改字）",
+    pass: mism.length === 0,
+    detail: mism.length ? `${mism.length} 句不一致 → 已降级为整句显示` : '全部一致',
+  });
+
+  const cap = input.capturedSec;
+  if (cap != null && Number.isFinite(cap) && cap > 0) {
+    const over = turns.filter((t) => t.endSec > cap + WARN_OVERRUN_TOL_SEC);
+    checks.push({
+      name: `句尾不超文件时长（容差 ${WARN_OVERRUN_TOL_SEC}s）`,
+      pass: over.length === 0,
+      detail: over.length ? `超出 ${over.length} 句：转写覆盖与文件不符，须人工核对` : `全部落在 ${cap.toFixed(1)}s 内`,
+    });
+  } else {
+    checks.push({
+      name: `句尾不超文件时长（容差 ${WARN_OVERRUN_TOL_SEC}s）`,
+      pass: null, // 未知态（Y-1）：不判通过也不判失败
+      detail: '文件时长未知，未检查（不为未知编造通过依据）',
+    });
+  }
+
+  const hints = input.recordingHints ?? [];
+  checks.push({
+    name: '整录完整性警示为空（截断/非优雅停止/话单缺口等，口径=integrityHints 注入）',
+    pass: hints.length === 0,
+    detail: hints.length ? hints.join('；') : '无',
+  });
+
+  return {
+    checks,
+    stats: {
+      turnCount: turns.length,
+      overlapCount: model.list.length,
+      warnLineCount: buildWarnIndex(turns, { capturedSec: cap }).size,
+      wordsMismatchCount: mism.length,
+    },
+  };
+}
+
+/**
+ * 重叠清单页文本列（Y-4，裁决版 ovpage 语义）：**两侧各自独立截断 `limit` 字**——
+ * 旧实现先拼「A / B」再整体裁剪，A 超长时 B 永不出现（清单页只剩单方证词）。
+ * 单侧 ≤ limit 字不补省略号；分隔符用全角「／」避免与正文斜杠混淆。
+ */
+export function overlapPrintSnippet(textA: string, textB: string, limit = 26): string {
+  const clip = (s: string): string => (s.length > limit ? `${s.slice(0, limit)}…` : s);
+  return `${clip(textA)} ／ ${clip(textB)}`;
 }

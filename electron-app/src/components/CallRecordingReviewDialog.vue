@@ -799,3 +799,41 @@ async function copy(s: string | null): Promise<void> {
   margin-bottom: 6px;
 }
 </style>
+
+<!--
+  打印出件 · 宿主层（D7-2 评审 T2-1）。**非 scoped**，门控沿用 `body.print-timeline` 类——
+  该类由 CallTranscriptTimeline 的 doPrint 施加、printDone 摘除（打印会话唯一标记，施加/摘除
+  单点在 Timeline）；本组件只负责**自己子树**的打印几何，Timeline 不得隔空点名 crd-* 类
+  （出处纪律：crd-* 归本文件所有，覆写也归本文件）。
+
+  病根：屏显布局 `.crd-wrap > .crd-body(flex 行) > [.crd-left(42%) | .crd-right] >
+  .crd-timeline(62vh 定高)`，visibility 技巧保留几何 ⇒ 出件被压进右栏 ~58% 宽、左列整页纯白、
+  定高盒截断无限长正文、时间轴后续兄弟（纪要/校对/归案/备注）保留高度造成整页级空白。
+-->
+<style>
+@media print {
+  /* 双栏改单列全宽：flex 行布局解除 */
+  body.print-timeline .crd-body {
+    display: block !important;
+  }
+  /* 非时间轴兄弟全部不出件（对照模板 v-if 分支逐一枚举；:not(.crd-timeline) 兜底新增块） */
+  body.print-timeline .crd-alert,
+  body.print-timeline .crd-meta,
+  body.print-timeline .crd-empty,
+  body.print-timeline .crd-left,
+  body.print-timeline .crd-foot,
+  body.print-timeline .crd-right > :not(.crd-timeline),
+  body.print-timeline .crd-wrap .el-loading-mask {
+    display: none !important;
+  }
+  /* 定高视口盒释放：正文多长页面就多长，交给 Timeline 层的话轮分页规则 */
+  body.print-timeline .crd-timeline {
+    height: auto !important;
+    min-height: 0 !important;
+    margin-bottom: 0 !important;
+  }
+  body.print-timeline .crd-wrap {
+    min-height: 0 !important;
+  }
+}
+</style>

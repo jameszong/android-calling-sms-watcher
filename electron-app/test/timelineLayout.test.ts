@@ -10,6 +10,13 @@
  *     maxSpan 防「一行吞全通」、maxPerCol 防单道无限堆叠；空输入给空输出；
  *  4. jumpOverlapIndex：前/后最近目标、越界 -1（渲染侧据此真禁用按钮）；
  *  5. formatTurnClock / formatLineNo / timestampPrecisionLabel：边界值表驱动。
+ *
+ * D7-2 追加钉（工具栏纯函数层）：
+ *  6. searchTurns / nextHitIndex：只认正文、空白 query 诚实空集、跳转不环绕（到头 -1 ⇒ 真禁用）；
+ *  7. matchesFilter：五态只决定可见性；「含警示」= 行级警示集合（整录级警示不在其中）；
+ *  8. turnWarnReasons / buildWarnIndex：字级降级 ∪ 句尾超界（容差 0.5s；cap 未知不查不编造）；
+ *  9. auditTimeline：七项恒在、失败项必须点名、未知=第三态 pass:null（Y-1：未知≠通过）；
+ *  10. overlapPrintSnippet：重叠清单页文本列两侧**各自**截断（Y-4：A 超长不得吞 B）。
  */
 import { describe, it, expect } from 'vitest';
 import {
@@ -22,7 +29,17 @@ import {
   timestampPrecisionLabel,
   buildMiniBars,
   buildMiniOverlapBands,
+  searchTurns,
+  nextHitIndex,
+  matchesFilter,
+  buildWarnIndex,
+  turnWarnReasons,
+  auditTimeline,
+  overlapPrintSnippet,
+  WARN_OVERRUN_TOL_SEC,
   DEFAULT_MIN_OVERLAP_SEC,
+  type FilterContext,
+  type OverlapModel,
   type TimelineTurn,
 } from '../src/callAudio/timelineLayout';
 import type { DialogueSegment, DialogueWord } from '../src/callAudio/dialogue';
@@ -370,5 +387,193 @@ describe('timestampPrecisionLabel：按话轮实测派生，不按供应商标�
     { name: '有 words 但全部不一致', turns: [t(true, false)], want: '字级部分可用（0/1 句逐字一致，其余整句降级）' },
   ])('$name', ({ turns, want }) => {
     expect(timestampPrecisionLabel(turns)).toBe(want);
+  });
+});
+
+/* ============================ D7-2 ⑥ 造数据工具 ============================ */
+
+/** 直接造 TimelineTurn（绕过 buildTurns，便于注入跳号/坏时间等病态数据） */
+function mkTurn(lineNo: number, ch: 0 | 1, startSec: number, endSec: number, over: Partial<TimelineTurn> = {}): TimelineTurn {
+  return { lineNo, ch, startSec, endSec, text: over.text ?? `句${lineNo}`, hasWords: false, wordsValid: false, ...over };
+}
+const EMPTY_MODEL: OverlapModel = { list: [], chipsByLine: new Map(), starts: [] };
+
+/* ============================ D7-2 ⑥：搜索 ============================ */
+
+describe('searchTurns：只认正文（行号/时间/chip 不参与命中——原型脏口径不移植）', () => {
+  const ts = [
+    mkTurn(1, 0, 0, 1, { text: '喂，你好' }),
+    mkTurn(2, 1, 1, 2, { text: '你好律师' }),
+    mkTurn(3, 0, 2, 3, { text: '开庭 时间 确认' }),
+  ];
+  it.each([
+    { name: '空白 query → 诚实空集（不做全匹配假命中）', q: '   ', want: [] as number[] },
+    { name: '无命中 → 空集（渲染 0/0）', q: '不存在', want: [] as number[] },
+    { name: '单命中', q: '律师', want: [2] },
+    { name: '多命中按行号升序', q: '你好', want: [1, 2] },
+    { name: '含内部空格的查询原样匹配正文', q: '开庭 时间', want: [3] },
+  ])('$name', ({ q, want }) => {
+    expect(searchTurns(ts, q)).toEqual(want);
+  });
+});
+
+describe('nextHitIndex：推进不环绕（到头 -1 ⇒ 按钮真禁用，无假跳转）', () => {
+  it.each([
+    { name: '空命中集任何方向都是 -1', hits: [] as number[], idx: -1, dir: 1 as const, want: -1 },
+    { name: '未定位（idx=-1）向后进入第一处', hits: [2, 5], idx: -1, dir: 1 as const, want: 0 },
+    { name: '未定位向前进入最后一处', hits: [2, 5], idx: -1, dir: -1 as const, want: 1 },
+    { name: '中段推进', hits: [2, 5, 9], idx: 1, dir: 1 as const, want: 2 },
+    { name: '末位再向前 → -1（不环绕）', hits: [2, 5, 9], idx: 2, dir: 1 as const, want: -1 },
+    { name: '首位再向后 → -1（不环绕）', hits: [2, 5, 9], idx: 0, dir: -1 as const, want: -1 },
+  ])('$name', ({ hits, idx, dir, want }) => {
+    expect(nextHitIndex(hits, idx, dir)).toBe(want);
+  });
+});
+
+/* ============================ D7-2 ⑥：警示索引（行级） ============================ */
+
+describe('turnWarnReasons / buildWarnIndex：字级降级 ∪ 句尾超界', () => {
+  it.each([
+    { name: '无字级数据 → 不算警示（切片估计是形态不是异常）', t: mkTurn(1, 0, 0, 1), cap: 10, want: [] as string[] },
+    { name: '字级一致 → 无警示', t: mkTurn(1, 0, 0, 1, { hasWords: true, wordsValid: true }), cap: 10, want: [] as string[] },
+    { name: '字级不一致 → 降级警示', t: mkTurn(1, 0, 0, 1, { hasWords: true, wordsValid: false }), cap: 10, want: ['字级不一致·已降级'] },
+    { name: '句尾超界报出差值', t: mkTurn(1, 0, 0, 11.2), cap: 10, want: ['句尾超文件时长 1.2s'] },
+    { name: '容差内毛刺不报（尾字取整本就 <0.5s）', t: mkTurn(1, 0, 0, 10 + WARN_OVERRUN_TOL_SEC), cap: 10, want: [] as string[] },
+    { name: 'cap 未知 → 不检查不编造', t: mkTurn(1, 0, 0, 999), cap: null, want: [] as string[] },
+    {
+      name: '双理由并存按固定序（降级在前）',
+      t: mkTurn(1, 0, 0, 12, { hasWords: true, wordsValid: false }),
+      cap: 10,
+      want: ['字级不一致·已降级', '句尾超文件时长 2.0s'],
+    },
+  ])('$name', ({ t, cap, want }) => {
+    expect(turnWarnReasons(t, { capturedSec: cap })).toEqual(want);
+  });
+
+  it('buildWarnIndex 只收录有理由的行，键=行号', () => {
+    const idx = buildWarnIndex(
+      [mkTurn(1, 0, 0, 1), mkTurn(2, 1, 1, 12), mkTurn(3, 0, 12, 13, { hasWords: true, wordsValid: false })],
+      { capturedSec: 10 },
+    );
+    expect([...idx.keys()]).toEqual([2, 3]);
+    expect(idx.get(2)).toEqual(['句尾超文件时长 2.0s']);
+  });
+});
+
+/* ============================ D7-2 ⑥：筛选五态 ============================ */
+
+describe('matchesFilter：只决定可见性，绝不重排行号', () => {
+  const ts = [mkTurn(1, 0, 0, 1), mkTurn(2, 1, 1, 2), mkTurn(3, 1, 2, 3)];
+  const ctx: FilterContext = { overlapLines: new Set([2]), warnLines: new Set([3]) };
+  it.each([
+    { name: '全部：全可见', mode: 'all' as const, want: [1, 2, 3] },
+    { name: '仅重叠：只认参与实质重叠的行', mode: 'ov' as const, want: [2] },
+    { name: '仅我方（ch=0）', mode: 'self' as const, want: [1] },
+    { name: '仅对方（ch=1）', mode: 'peer' as const, want: [2, 3] },
+    { name: '含警示：行级警示集合（整录级不在内——否则全匹配=假筛选）', mode: 'warn' as const, want: [3] },
+  ])('$mode：$name', ({ mode, want }) => {
+    expect(ts.filter((t) => matchesFilter(t, mode, ctx)).map((t) => t.lineNo)).toEqual(want);
+  });
+  it('隐藏后行号保持原号（可见序列允许跳号）', () => {
+    const shown = ts.filter((t) => matchesFilter(t, 'ov', ctx));
+    expect(shown.map((t) => t.lineNo)).toEqual([2]); // 不是 [1]
+  });
+});
+
+/* ============================ D7-2 ⑥：数据校验（七项） ============================ */
+
+describe('auditTimeline：证据一致性七项（未知≠通过）', () => {
+  const clean = [mkTurn(1, 0, 0, 1), mkTurn(2, 1, 1, 2)];
+
+  it('健康小集：七项恒在且全过；stats 计数正确', () => {
+    const r = auditTimeline(clean, EMPTY_MODEL, packRows(clean), { capturedSec: 5 });
+    expect(r.checks).toHaveLength(7);
+    expect(r.checks.every((c) => c.pass)).toBe(true);
+    expect(r.stats).toEqual({ turnCount: 2, overlapCount: 0, warnLineCount: 0, wordsMismatchCount: 0 });
+  });
+
+  it('行号跳号 → 第 1 项失败点名', () => {
+    const r = auditTimeline([mkTurn(1, 0, 0, 1), mkTurn(3, 1, 1, 2)], EMPTY_MODEL, [], {});
+    expect(r.checks[0].pass).toBe(false);
+    expect(r.checks[0].detail).toBe('存在跳号或重复');
+  });
+
+  it('时间非法（start<0 或 end<start）→ 第 2 项失败并列出违规行号', () => {
+    const bad = [mkTurn(1, 0, -1, 2), mkTurn(2, 1, 3, 2)];
+    const r = auditTimeline(bad, EMPTY_MODEL, [], {});
+    expect(r.checks[1].pass).toBe(false);
+    expect(r.checks[1].detail).toContain('0001');
+    expect(r.checks[1].detail).toContain('0002');
+  });
+
+  it('重叠阈值/双 chip 对称破坏 → 第 3 项失败', () => {
+    const turns = [mkTurn(1, 0, 0, 6), mkTurn(2, 1, 4, 10)];
+    const model = buildOverlaps(turns); // 真模型：4–6 重叠 2s
+    expect(auditTimeline(turns, model, packRows(turns), {}).checks[2].pass).toBe(true);
+    // 手工破坏：dur 与区间不符
+    const broken: OverlapModel = { ...model, list: [{ ...model.list[0], dur: 0.01 }] };
+    expect(auditTimeline(turns, broken, packRows(turns), {}).checks[2].pass).toBe(false);
+  });
+
+  it('字级不一致 → 第 5 项失败并声明已降级（正文不改写的口径）', () => {
+    const r = auditTimeline(
+      [mkTurn(1, 0, 0, 1, { hasWords: true, wordsValid: false })],
+      EMPTY_MODEL,
+      [],
+      {},
+    );
+    expect(r.checks[4].pass).toBe(false);
+    expect(r.checks[4].detail).toBe('1 句不一致 → 已降级为整句显示');
+    expect(r.stats.wordsMismatchCount).toBe(1);
+    expect(r.stats.warnLineCount).toBe(1);
+  });
+
+  it('句尾超界：cap 已知→第 6 项判；cap 未知→pass:null 第三态（明示未检查，不染绿也不判红）', () => {
+    const over = [mkTurn(1, 0, 0, 20)];
+    const known = auditTimeline(over, EMPTY_MODEL, [], { capturedSec: 10 });
+    expect(known.checks[5].pass).toBe(false);
+    const unknown = auditTimeline(over, EMPTY_MODEL, [], {});
+    // Y-1：未知态必须是 null——布尔 true 会被抽屉渲染成绿色「✓通过」，与测试名自相矛盾
+    expect(unknown.checks[5].pass).toBeNull();
+    expect(unknown.checks[5].detail).toContain('未检查');
+  });
+
+  it('整录级警示走第 7 项（注入 integrityHints 口径），不进行级筛选', () => {
+    const r = auditTimeline(clean, EMPTY_MODEL, packRows(clean), {
+      recordingHints: ['录音被截断（进程异常退出或未优雅停止）'],
+    });
+    expect(r.checks[6].pass).toBe(false);
+    expect(r.checks[6].detail).toContain('截断');
+    // 第 7 项失败不影响任何行的行级警示索引（筛选「含警示」不因此全匹配）
+    expect(r.stats.warnLineCount).toBe(0);
+  });
+
+  it('对轨投影：话轮漏分配 → 第 4 项失败', () => {
+    const rows = packRows([clean[0]]); // 只装了第 1 行
+    const r = auditTimeline(clean, EMPTY_MODEL, rows, {});
+    expect(r.checks[3].pass).toBe(false);
+    expect(r.checks[3].detail).toBe('1 行承载 1/2 话轮');
+  });
+});
+
+/* ============================ D7-2 修复轮 Y-4：重叠清单页文本列 ============================ */
+
+describe('overlapPrintSnippet：两侧各自截断（A 超长不得吞 B）', () => {
+  const A30 = '甲'.repeat(30);
+  const B10 = '乙方陈述共十个字不够';
+  const short = '短句';
+  it('A 超长 30 字 + B 10 字 → B 必须完整出现（旧拼接后裁剪会把 B 裁没）', () => {
+    const out = overlapPrintSnippet(A30, B10);
+    expect(out).toContain(B10); // B 短于 limit 不补点，原样在尾段
+    expect(out).toContain('甲'.repeat(26) + '…'); // A 只留前 26 字 + 省略号
+    expect(out).toMatch(/^甲{26}… ／ 乙方陈述共十个字不够$/);
+  });
+  it.each([
+    { name: '两侧都短 → 原样并列无省略号', a: short, b: B10, want: `${short} ／ ${B10}` },
+    { name: 'B 超长对称截断', a: short, b: '乙'.repeat(30), want: `${short} ／ ${'乙'.repeat(26)}…` },
+    { name: '空 A 仍保留分隔与 B（信息不丢）', a: '', b: short, want: ` ／ ${short}` },
+    { name: '恰 limit 字不补点（> 才截）', a: '丙'.repeat(26), b: short, want: `${'丙'.repeat(26)} ／ ${short}` },
+  ])('$name', ({ a, b, want }) => {
+    expect(overlapPrintSnippet(a, b)).toBe(want);
   });
 });
