@@ -37,6 +37,9 @@ import {
   type DialogueSegment,
   type VoicedRun,
 } from '../src/callAudio/dialogue';
+// F-4（修复轮 2）漂移钉：故意从 timelineLayout 的 re-export 路径引徽标文案——
+// 与 correctionsAuditNote（dialogue 本家）跨模块字节相等，两处各写一遍必红。
+import { correctedBadgeLabel } from '../src/callAudio/timelineLayout';
 
 const RATE = 16000;
 
@@ -448,22 +451,35 @@ describe('correctionsAuditNote · 导出表头审计行文案单源', () => {
       b: { t: '乙', at: '2026-09-25T00:00:00.000Z' },
     }))).toBe('已校订 2 句（最近一次 2026-09-25T00:00:00.000Z）');
   });
+
+  it('F-4（修复轮 2）：审计行前缀=徽标文案单源拼接（跨 timelineLayout re-export 路径字节等价，两处各写一遍即漂移红）', () => {
+    expect(correctionsAuditNote('{"a":{"t":"甲"}}')).toBe(correctedBadgeLabel(1));
+    const latest = '2026-09-24T09:30:00.000Z';
+    expect(correctionsAuditNote(JSON.stringify({
+      a: { t: '甲', at: '2026-09-23T08:00:00.000Z' },
+      b: { t: '乙', at: latest },
+    }))).toBe(`${correctedBadgeLabel(2)}（最近一次 ${latest}）`);
+  });
 });
 
 /* ================= D7-3A 修复轮 Y-F：segmentsToAsrText（asr_text 投影单点，channel 感知） ================= */
 
 describe('segmentsToAsrText · cluster 件永不译成我方/对方（D-ASR 裁决 7 红线）', () => {
   // 收编等价钉：旧 asrQueue done 分支手写形态（本卡已删），期望串按旧码逐字手抄，
-  // 不从实现借——text **不 trim**、缺 rawSpeaker 走 `?? '?'` 兜底、空行不滤。
-  const clusterOldHandwritten = '说话人1： 甲 \n说话人2：乙\n说话人?：';
+  // 不从实现借——text **不 trim**、缺 rawSpeaker 走 `?? '?'` 兜底。
+  // 「空行不滤」条款已被 D7-3B 修复轮 2 F-2 作废（CorrectionEntry 契约：整片投影剔除删空句，
+  // 不留悬空「说话人N：」行——旧钉冻结的是违规形态）：三态样本第 3 段改非空以保 `?` 兜底可达，
+  // 追加第 4 段删空句钉过滤。
+  const clusterOldHandwritten = '说话人1： 甲 \n说话人2：乙\n说话人?：丙';
 
   it.each([
     {
-      name: 'cluster 三态（正常/带空格 text/缺 rawSpeaker 兜底 ?）≡ 旧手写串逐字',
+      name: 'cluster 三态（正常/带空格 text/缺 rawSpeaker 兜底 ?）≡ 旧手写串逐字；删空句不出行（F-2）',
       segs: [
         { ch: 0, startSec: 0, endSec: 1, text: ' 甲 ', rawSpeaker: '1' },
         { ch: 1, startSec: 1, endSec: 2, text: '乙', rawSpeaker: '2' },
-        { ch: 0, startSec: 2, endSec: 3, text: '' },
+        { ch: 0, startSec: 2, endSec: 3, text: '丙' },
+        { ch: 1, startSec: 3, endSec: 4, text: '' },
       ] as DialogueSegment[],
       expectText: clusterOldHandwritten,
     },
@@ -512,5 +528,16 @@ describe('segmentsToAsrText · cluster 件永不译成我方/对方（D-ASR 裁�
       { ch: 0, startSec: 2, endSec: 3, text: '甲方' },
     ];
     expect(segmentsToAsrText(chan)).toBe(dialogueToText(chan));
+  });
+
+  it('F-2（修复轮 2）：cluster 含校订删空段（空串/纯空白）⇒ 投影无悬空「说话人N：」行', () => {
+    const out = segmentsToAsrText([
+      { ch: 0, startSec: 0, endSec: 1, text: '甲', rawSpeaker: '1' },
+      { ch: 1, startSec: 1, endSec: 2, text: '', rawSpeaker: '1' },
+      { ch: 0, startSec: 2, endSec: 3, text: '  ', rawSpeaker: '2' },
+      { ch: 1, startSec: 3, endSec: 4, text: '乙', rawSpeaker: '2' },
+    ]);
+    expect(out).toBe('说话人1：甲\n说话人2：乙');
+    expect(out).not.toContain('说话人1：\n');
   });
 });

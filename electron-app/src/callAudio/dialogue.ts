@@ -312,7 +312,10 @@ export function dialogueToText(segments: DialogueSegment[]): string {
  * 「我方/对方」；channel 模式 ch 有物理声道实测（coverage=stereo-self-peer）背书，
  * 才走 dialogueToText 的我方/对方口径。分支依据**段自身标记**：`rawSpeaker`
  * cluster 恒有、channel 恒无（取证 = doubaoAsr.utterancesToSegments）。
- *  - cluster ⇒ 逐句 `说话人${rawSpeaker ?? '?'}：${text}` join('\n')，
+ *  - cluster ⇒ 先剔空句（`text.trim()===''`，修复轮 2 F-2：校订删空的占位句不得在
+ *    asr_text 投影里留悬空「说话人N：」行——CorrectionEntry 契约「导出与整片投影会剔除空句」，
+ *    与 buildTurns/toTranscriptLines 同一 trim 口径；channel 分支 dialogueToText 早有等价过滤），
+ *    再逐句 `说话人${rawSpeaker ?? '?'}：${text}` join('\n')，
  *    **逐字保留**旧 asrQueue done 分支的手写形态（text 不 trim、`?? '?'` 兜底）；
  *  - 纯 channel（含空数组）⇒ dialogueToText，零行为变更。
  * 消费方：asrQueue done 分支（旧手写第二副本已收编于此）+ confirmCallRecording
@@ -328,7 +331,10 @@ export function dialogueToText(segments: DialogueSegment[]): string {
 export function segmentsToAsrText(segments: DialogueSegment[]): string {
   const isCluster = segments.some((s) => (s.rawSpeaker ?? '').trim() !== '');
   if (!isCluster) return dialogueToText(segments);
-  return segments.map((s) => `说话人${s.rawSpeaker ?? '?'}：${s.text}`).join('\n');
+  return segments
+    .filter((s) => s.text.trim() !== '')
+    .map((s) => `说话人${s.rawSpeaker ?? '?'}：${s.text}`)
+    .join('\n');
 }
 
 /* ============================ 校对持久化（D7-3A，2026-09-23） ============================ */
@@ -403,10 +409,21 @@ export function applyCorrections(
   return touched ? out : segments;
 }
 
+/** 「已校订」徽标文案（行级 chip、件级计数与下方导出审计行**共用同一词根**；
+ *  与 ⚠ 数据质量警示面完全分离。F-4 修复轮 2：自 timelineLayout §⑦ 迁入文案家） */
+export const CORRECTED_BADGE_LABEL = '已校订';
+
+/** 件级徽标文本：`已校订 N 句`（N=草稿键数=当前生效的逐句校订意图数） */
+export function correctedBadgeLabel(count: number): string {
+  return `${CORRECTED_BADGE_LABEL} ${count} 句`;
+}
+
 /**
  * 导出表头的「已校订」审计行（文案唯一出处；无校订返回 null，调用方不加行）。
  * N = 落库校订键数；「最近一次」取最大 `at`（ISO 串字典序即时间序）。
  * 失配键在写侧清空保证下不存在（见 corrections_json 列注释），计数无需扣失配。
+ * F-4（修复轮 2）：前缀由 correctedBadgeLabel 派生（与时间轴徽标同一文案出处，
+ * 两面各写一遍必漂移；无 latest 形态与旧字节等价，有 latest=「label（最近一次 at）」）。
  */
 export function correctionsAuditNote(json: string | null | undefined): string | null {
   const corr = parseCorrections(json);
@@ -415,7 +432,7 @@ export function correctionsAuditNote(json: string | null | undefined): string | 
   for (const e of corr.values()) {
     if (e.at && e.at > latest) latest = e.at;
   }
-  return latest ? `已校订 ${corr.size} 句（最近一次 ${latest}）` : `已校订 ${corr.size} 句`;
+  return latest ? `${correctedBadgeLabel(corr.size)}（最近一次 ${latest}）` : correctedBadgeLabel(corr.size);
 }
 
 /** mm:ss（气泡上的时间角标；超过 1 小时补时） */

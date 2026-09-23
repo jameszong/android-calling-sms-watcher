@@ -15,12 +15,19 @@
  *  6. searchTurns / nextHitIndex：只认正文、空白 query 诚实空集、跳转不环绕（到头 -1 ⇒ 真禁用）；
  *  7. matchesFilter：五态只决定可见性；「含警示」= 行级警示集合（整录级警示不在其中）；
  *  8. turnWarnReasons / buildWarnIndex：字级降级 ∪ 句尾超界（容差 0.5s；cap 未知不查不编造）；
- *  9. auditTimeline：七项恒在、失败项必须点名、未知=第三态 pass:null（Y-1：未知≠通过）；
- *  10. overlapPrintSnippet：重叠清单页文本列两侧**各自**截断（Y-4：A 超长不得吞 B）。
+ *  9. auditTimeline：八项恒在（D7-3B 增第 8 项「重叠覆盖完备性」=T2-6）、失败项必须点名、
+ *     未知=第三态 pass:null（Y-1：未知≠通过）；
+ *  10. overlapPrintSnippet：重叠清单页文本列两侧**各自**截断（Y-4：A 超长不得吞 B）；
+ *  11. correctionsPayloadOf：Y-A 三规则全分支（空草稿+无存量⇒null／清空⇒''／永不'{}'）、
+ *      全量替换非合并、落库值形 {t,at} 逆序列化、键升序稳定、等价抑制（裸保存零写不误标校订）；
+ *  12. buildTombstones（D7-3B 修复轮 2 F-1）：与 buildTurns 剔除口径**严格互补**
+ *      （turn keys ∪ tomb keys = 全集定序、两两不相交），trim 同口径、序=orderSegments、
+ *      键=segmentKey 单源、text 永不 trim（事实层不改写同款纪律）。
  */
 import { describe, it, expect } from 'vitest';
 import {
   buildTurns,
+  buildTombstones,
   buildOverlaps,
   packRows,
   jumpOverlapIndex,
@@ -36,13 +43,17 @@ import {
   turnWarnReasons,
   auditTimeline,
   overlapPrintSnippet,
+  correctionsPayloadOf,
+  correctedBadgeLabel,
+  CORRECTED_BADGE_LABEL,
   WARN_OVERRUN_TOL_SEC,
   DEFAULT_MIN_OVERLAP_SEC,
   type FilterContext,
   type OverlapModel,
   type TimelineTurn,
 } from '../src/callAudio/timelineLayout';
-import type { DialogueSegment, DialogueWord } from '../src/callAudio/dialogue';
+import { orderSegments, segmentKey } from '../src/callAudio/dialogue';
+import type { CorrectionEntry, DialogueSegment, DialogueWord } from '../src/callAudio/dialogue';
 
 /* ---------- 造数据工具 ---------- */
 
@@ -480,14 +491,14 @@ describe('matchesFilter：只决定可见性，绝不重排行号', () => {
   });
 });
 
-/* ============================ D7-2 ⑥：数据校验（七项） ============================ */
+/* ============================ D7-2 ⑥：数据校验（D7-3B 起恒八项） ============================ */
 
-describe('auditTimeline：证据一致性七项（未知≠通过）', () => {
+describe('auditTimeline：证据一致性八项（未知≠通过）', () => {
   const clean = [mkTurn(1, 0, 0, 1), mkTurn(2, 1, 1, 2)];
 
-  it('健康小集：七项恒在且全过；stats 计数正确', () => {
+  it('健康小集：八项恒在且全过；stats 计数正确', () => {
     const r = auditTimeline(clean, EMPTY_MODEL, packRows(clean), { capturedSec: 5 });
-    expect(r.checks).toHaveLength(7);
+    expect(r.checks).toHaveLength(8);
     expect(r.checks.every((c) => c.pass)).toBe(true);
     expect(r.stats).toEqual({ turnCount: 2, overlapCount: 0, warnLineCount: 0, wordsMismatchCount: 0 });
   });
@@ -575,5 +586,189 @@ describe('overlapPrintSnippet：两侧各自截断（A 超长不得吞 B）', ()
     { name: '恰 limit 字不补点（> 才截）', a: '丙'.repeat(26), b: short, want: `${'丙'.repeat(26)} ／ ${short}` },
   ])('$name', ({ a, b, want }) => {
     expect(overlapPrintSnippet(a, b)).toBe(want);
+  });
+});
+
+/* ==================== D7-3B E：audit 第 8 项「重叠覆盖完备性」（T2-6 吸收） ====================
+   第 3 项只验「列出的重叠自洽」，第 8 项验「该记的一个没漏」——两面独立，
+   漏算必须红在覆盖项上，而不是靠结构自洽蒙混过关。 */
+
+describe('auditTimeline 第 8 项：重叠覆盖完备（全部跨 ch 实质交集 ∈ 重叠并集）', () => {
+  const EMPTY: OverlapModel = EMPTY_MODEL;
+
+  it('自洽全绿的空模型 ≠ 没漏：真实交集未记录 ⇒ 第 3 项过、第 8 项红并点名行对', () => {
+    const ts = [mkTurn(1, 0, 0, 6), mkTurn(2, 1, 4, 10)]; // 交集 [4,6] dur 2s 实质
+    const r = auditTimeline(ts, EMPTY, packRows(ts), {});
+    expect(r.checks[2].pass).toBe(true); // 没记的无从自洽——正因如此才需要第 8 项
+    expect(r.checks[7].pass).toBe(false);
+    expect(r.checks[7].detail).toContain('0001↔0002');
+  });
+
+  it('真模型（buildOverlaps 全量记录）⇒ 全覆盖通过', () => {
+    const ts = [mkTurn(1, 0, 0, 6), mkTurn(2, 1, 4, 10)];
+    const r = auditTimeline(ts, buildOverlaps(ts), packRows(ts), {});
+    expect(r.checks[7].pass).toBe(true);
+    expect(r.checks[7].detail).toContain('全覆盖');
+  });
+
+  it('非实质交集（dur < minDur）不进射程：未记录也不算漏（与第 3 项同一 minDur 口径）', () => {
+    const ts = [mkTurn(1, 0, 0, 1), mkTurn(2, 1, 0.95, 2)]; // 交集 0.05s
+    const r = auditTimeline(ts, EMPTY, packRows(ts), {});
+    expect(r.checks[7].pass).toBe(true);
+  });
+
+  // F-3（修复轮 P2）边界钉：第 8 项射程门槛由 `< minDur - 1e-9` 收紧为 `< minDur`，
+  // 与 buildOverlaps 的 `dur < minDur` **严格同集**——旧口径在 [minDur−1e-9, minDur)
+  // 窗内指控一个第 3 项根本不要求记录的交集＝理论假红窗。
+  it('F-3 边界：交集恰等于 minDur ⇒ 进射程（两口径一致，未记录必红）', () => {
+    const ts = [mkTurn(1, 0, 0, 10), mkTurn(2, 1, 9, 20)]; // 交集 [9,10]，dur=1 恰等门槛
+    const r = auditTimeline(ts, EMPTY, packRows(ts), { minOverlapSec: 1 });
+    expect(r.checks[7].pass).toBe(false);
+    expect(r.checks[7].detail).toContain('0001↔0002');
+  });
+
+  it('F-3 边界：交集 dur ∈ (minDur−1e-9, minDur)（旧假红窗）⇒ 不进射程，第 8 项不假红', () => {
+    // 9.00000000005 > 9 严格成立（ulp≈1.8e-15 ≪ 5e-11），10−该值 ⇒ dur≈1−5e-11 ∈ 旧窗
+    const ts = [mkTurn(1, 0, 0, 10), mkTurn(2, 1, 9.00000000005, 20)];
+    const r = auditTimeline(ts, EMPTY, packRows(ts), { minOverlapSec: 1 });
+    expect(r.checks[7].pass).toBe(true);
+  });
+
+  it('并集按 merge 后区间覆盖：相邻两段并集盖住的交集不误报', () => {
+    const ts = [mkTurn(1, 0, 2, 9), mkTurn(2, 1, 2, 5), mkTurn(3, 1, 4, 9)];
+    const full: OverlapModel = {
+      list: [
+        { a: 1, b: 2, from: 2, to: 5, dur: 3, interrupter: 2 },
+        { a: 1, b: 3, from: 4, to: 9, dur: 5, interrupter: 3 },
+      ],
+      chipsByLine: new Map(),
+      starts: [2, 4],
+    };
+    expect(auditTimeline(ts, full, packRows(ts), {}).checks[7].pass).toBe(true);
+  });
+
+  it('部分记录：漏掉 [4,9] 交集 ⇒ 点名 0001↔0003，[2,5] 不误伤', () => {
+    const ts = [mkTurn(1, 0, 2, 9), mkTurn(2, 1, 2, 5), mkTurn(3, 1, 4, 9)];
+    const partial: OverlapModel = {
+      list: [{ a: 1, b: 2, from: 2, to: 5, dur: 3, interrupter: 2 }],
+      chipsByLine: new Map(),
+      starts: [2],
+    };
+    const r = auditTimeline(ts, partial, packRows(ts), {});
+    expect(r.checks[7].pass).toBe(false);
+    expect(r.checks[7].detail).toContain('0001↔0003');
+    expect(r.checks[7].detail).not.toContain('0001↔0002');
+  });
+});
+
+/* ==================== D7-3B Y-A：校订草稿载荷序列化（三规则全分支） ==================== */
+
+describe('correctionsPayloadOf：Y-A 三规则（James 裁决，违反即打回）', () => {
+  const K1 = '0@1.00-2.00';
+  const K2 = '1@3.00-4.50';
+  const PERSIST = `{"${K1}":{"t":"存量改文","at":"2026-09-23T12:00:00.000Z"}}`;
+  const m = (...e: [string, CorrectionEntry][]) => new Map<string, CorrectionEntry>(e);
+
+  it.each([
+    { name: '①草稿空 + 存量 NULL ⇒ null（COALESCE 保留，零写）', draft: m(), persisted: null as string | null | undefined, want: null },
+    { name: '①草稿空 + 存量 undefined ⇒ null', draft: m(), persisted: undefined as string | null | undefined, want: null },
+    // F-4（修复轮裁断同步）：`''` 解析后按空 ⇒ 归 ① 等价抑制传 null；若照发 `''`
+    // 会把存量洗成空列并把 note 误标「人工校订转写」＝伪造证据信号，故传 null 是正解。
+    { name: '①草稿空 + 存量 "" ⇒ null（解析后空 ⇒ 等价抑制；照发 "" 会洗坏串+伪造 note 信号）', draft: m(), persisted: '', want: null },
+    { name: '②草稿空 + 存量非空 ⇒ ""（全句改回原文＝真清空）', draft: m(), persisted: PERSIST, want: '' },
+    { name: '脏存量（坏 JSON）解析按空：空草稿 ⇒ null（不为脏串编造清空写）', draft: m(), persisted: '[', want: null },
+  ])('$name', ({ draft, persisted, want }) => {
+    expect(correctionsPayloadOf(draft, persisted)).toBe(want);
+  });
+
+  it('非空草稿 ⇒ 全量替换形态（不与存量合并：K1 不在载荷即整列替换后消失）', () => {
+    const persistBoth = `{"${K1}":{"t":"甲"},"${K2}":{"t":"乙"}}`;
+    const out = correctionsPayloadOf(m([K2, { text: '乙改' }]), persistBoth);
+    expect(typeof out).toBe('string');
+    const parsed = JSON.parse(out as string) as Record<string, { t: string }>;
+    expect(Object.keys(parsed)).toEqual([K2]);
+    expect(parsed[K2].t).toBe('乙改');
+  });
+
+  it('落库形状 {t,at} 逆序列化：at 有值必带，缺省/空串省略 at 键', () => {
+    expect(correctionsPayloadOf(m([K1, { text: 'x', at: 'iso' }]), null)).toBe(`{"${K1}":{"t":"x","at":"iso"}}`);
+    expect(correctionsPayloadOf(m([K1, { text: 'x' }]), null)).toBe(`{"${K1}":{"t":"x"}}`);
+    expect(correctionsPayloadOf(m([K1, { text: 'x', at: '' }]), null)).toBe(`{"${K1}":{"t":"x"}}`);
+  });
+
+  it('改空=合法校订：t 为空串的键照样进载荷（不得静默丢弃）', () => {
+    expect(correctionsPayloadOf(m([K1, { text: '' }]), null)).toBe(`{"${K1}":{"t":""}}`);
+  });
+
+  it('③永不发 "{}"：任何非空草稿的序列化键数恒 ≥1', () => {
+    const out = correctionsPayloadOf(m([K1, { text: '与存量无关的新键' }]), `{"${K2}":{"t":"乙"}}`);
+    expect(out).not.toBeNull();
+    expect(Object.keys(JSON.parse(out as string))).toHaveLength(1);
+  });
+
+  it('键升序稳定序列化：同一草稿任意插入序字节相同', () => {
+    const d1 = m([K2, { text: 'b' }], [K1, { text: 'a' }]);
+    const d2 = m([K1, { text: 'a' }], [K2, { text: 'b' }]);
+    expect(correctionsPayloadOf(d1, null)).toBe(correctionsPayloadOf(d2, null));
+    expect(Object.keys(JSON.parse(correctionsPayloadOf(d1, null) as string))).toEqual([K1, K2]);
+  });
+
+  it('等价抑制：草稿与存量解析后语义相同（键序无关）⇒ null——裸保存零写，不触发后端字符串不等的误标', () => {
+    const persistOrdered = `{"${K2}":{"t":"乙","at":"A"},"${K1}":{"t":"甲","at":"B"}}`;
+    const sameDraft = m([K1, { text: '甲', at: 'B' }], [K2, { text: '乙', at: 'A' }]);
+    expect(correctionsPayloadOf(sameDraft, persistOrdered)).toBeNull();
+  });
+
+  it('等价按 text/at 语义：at 漂移=有变化 ⇒ 发全量（校订时刻不被静默覆盖）', () => {
+    const out = correctionsPayloadOf(m([K1, { text: '甲', at: 'B2' }]), `{"${K1}":{"t":"甲","at":"B"}}`);
+    expect(out).toBe(`{"${K1}":{"t":"甲","at":"B2"}}`);
+  });
+});
+
+describe('「已校订」徽标文案单源（行级 chip 与件级计数共用词根；F-4 后仍走本模块 re-export 路径）', () => {
+  it('CORRECTED_BADGE_LABEL 词根 + correctedBadgeLabel 计数格式', () => {
+    expect(CORRECTED_BADGE_LABEL).toBe('已校订');
+    expect(correctedBadgeLabel(3)).toBe('已校订 3 句');
+    expect(correctedBadgeLabel(3)).toContain(CORRECTED_BADGE_LABEL);
+  });
+});
+
+/* ==================== D7-3B 修复轮 2 F-1：buildTombstones 删空占位行 ====================
+   互补是生死线：占位行=buildTurns 剔掉的另一半——两侧各漂一点，笔录面就闹鬼（多占位）
+   或丢行（删空句既不在 turns 也无占位 ⇒ 恢复入口消失，回到 P1 缺陷本身）。 */
+
+describe('buildTombstones：与 buildTurns 严格互补（删空恢复占位）', () => {
+  it('全删空 ⇒ buildTurns 空、占位行全覆盖且按 orderSegments 定序', () => {
+    const segs = [seg(1, 5, 6, ''), seg(0, 0, 1, '  ')]; // 两态（空串/纯空白）都算删空
+    expect(buildTurns(segs)).toEqual([]);
+    const tombs = buildTombstones(segs);
+    expect(tombs.map((b) => b.key)).toEqual(['0@0.00-1.00', '1@5.00-6.00']); // start 升序、同 start ch 小在前
+    expect(tombs.every((b) => b.text.trim() === '')).toBe(true);
+  });
+
+  it('部分删空交错：占位与话轮各归一半，时间序不乱', () => {
+    const segs = [seg(1, 4, 5, '乙'), seg(0, 0, 2, ''), seg(1, 7, 8, '  '), seg(0, 10, 11, '丙')];
+    expect(buildTurns(segs).map((t) => t.text)).toEqual(['乙', '丙']);
+    expect(buildTombstones(segs).map((b) => b.key)).toEqual(['0@0.00-2.00', '1@7.00-8.00']);
+  });
+
+  it('无删空 ⇒ 空数组（占位行不得凭空出现）', () => {
+    expect(buildTombstones([seg(0, 0, 1, '甲'), seg(1, 2, 3, '乙')])).toEqual([]);
+  });
+
+  it('纯空白串按 trim 同口径算删空，但 text 原样透传不 trim（事实层不改写）', () => {
+    const tombs = buildTombstones([seg(0, 0, 1, '   ')]);
+    expect(tombs).toHaveLength(1);
+    expect(tombs[0].text).toBe('   ');
+  });
+
+  it('互补钉：同一输入 turn keys ∪ tomb keys = 全集定序且两两不相交', () => {
+    const segs = [seg(0, 0, 1, '甲'), seg(1, 2, 3, ''), seg(0, 4, 5, '  '), seg(1, 6, 7, '丁'), seg(0, 8, 9, '')];
+    const turnKeys = buildTurns(segs).map((t) => segmentKey(t.ch, t.startSec, t.endSec));
+    const tombKeys = buildTombstones(segs).map((b) => b.key);
+    const allKeys = orderSegments(segs).map((s) => segmentKey(s.ch, s.startSec, s.endSec));
+    expect([...turnKeys, ...tombKeys].sort()).toEqual([...allKeys].sort());
+    expect(turnKeys.filter((k) => tombKeys.includes(k))).toEqual([]);
+    expect(turnKeys.length + tombKeys.length).toBe(segs.length); // 零遗漏的计数面（每段恰归一半）
   });
 });

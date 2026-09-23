@@ -4,7 +4,10 @@
   布局基准：docs/最终方案-录音转写HTML时间轴视图-裁决版-2026-09-22.html（顶栏 meta /
   证据可信度条 / 工具栏 / Canvas 迷你图导航 / 正文（笔录 ∨ 对轨）/ 播放条 / 校验抽屉 / 打印出件）。
   D7-1 建骨架与播放条；D7-2 补齐工具栏（搜索/筛选五态/数据校验/打印）、迷你图导航、跟随滚动。
-  归案/校对（D7-3）与 SRT 导出/纪要复制（D7-4）仍未渲染——没有功能的按钮一个都不出现。
+  D7-3B 落逐句内联校对：**双击笔录行**编辑，草稿（键=dialogue.segmentKey，基线=存量校订）随宿主
+  「确认保存」经 corrections-payload 事件提交（**零新按钮**，载荷构造唯一出处 correctionsPayloadOf）；
+  「已校订」徽标＝键存在性派生，与 ⚠ 数据质量警示面完全分离。
+  归案仍在宿主弹窗（CasePickerField）；SRT 导出/纪要复制（D7-4）未渲染——没有功能的按钮一个都不出现。
 
   四条不可让渡的实现原则：
    1. **展示零判定**：话轮/重叠/对轨/跳重叠全部出自 callAudio/timelineLayout.ts（零 IO 纯函数、
@@ -90,7 +93,7 @@
         >{{ f.label }}</button>
       </span>
       <button type="button" class="ttl-btn" :class="{ on: dualMode }" @click="toggleDualMode">{{ dualMode ? '返回笔录' : '对轨模式' }}</button>
-      <button type="button" class="ttl-btn" :class="{ on: auditOpen }" title="证据一致性检查（裁决版 #audit 生产移植，7 项）" @click="auditOpen = !auditOpen">数据校验</button>
+      <button type="button" class="ttl-btn" :class="{ on: auditOpen }" title="证据一致性检查（裁决版 #audit 生产移植，8 项）" @click="auditOpen = !auditOpen">数据校验</button>
       <button
         type="button"
         class="ttl-btn"
@@ -104,6 +107,12 @@
         <i class="ttl-dot ttl-dot--ov" />重叠 {{ overlaps.list.length }} 处
       </span>
       <span v-if="hasTurns" class="ttl-count">话轮 {{ turns.length }} 行 · {{ totalLabel }}</span>
+      <!-- 件级「已校订」徽标（B 块：键存在性派生，非 ⚠ 警示面；含未保存草稿，保存后才落库） -->
+      <span
+        v-if="correctedCount"
+        class="ttl-fixedtag"
+        :title="correctedBadgeLabel(correctedCount) + '（按校订草稿键数，含未保存改动，随「确认保存」落库）· 与 ⚠ 数据质量警示分离，人工干预不等于数据有问题'"
+      >{{ correctedBadgeLabel(correctedCount) }}</span>
     </div>
 
     <!-- ============ 迷你图导航（D7-2：真等比缩略 + 点击/拖拽定位 + 播放头随 timeupdate） ============ -->
@@ -139,7 +148,7 @@
 
     <!-- ============ 正文 ============ -->
     <div class="ttl-body">
-      <div v-if="!hasTurns" class="ttl-fallback">{{ emptyHint }}</div>
+      <div v-if="!hasRows" class="ttl-fallback">{{ emptyHint }}</div>
 
       <!-- 笔录（默认）：单栏线性 行号/时间/说话人/整句/重叠 chip（D7-2 起受搜索高亮与筛选可见性影响） -->
       <main
@@ -150,51 +159,110 @@
         @wheel="follow = false"
         @scroll="onBodyScroll"
       >
-        <article
-          v-for="t in shownTurns"
-          :key="t.lineNo"
-          class="ttl-turn"
-          :data-ln="t.lineNo"
-          :class="[
-            t.ch === 0 ? 'is-self' : 'is-peer',
-            {
-              active: t.lineNo === activeLineNo,
-              seekable: canPlay,
-              hit: hitSet.has(t.lineNo),
-              'hit-cur': t.lineNo === curHitLine,
-            },
-          ]"
-          :title="canPlay ? `点击跳至 ${formatTurnClock(t.startSec)}` : '本条不可播放，无法定位试听'"
-          @click="onTurnClick(t)"
-        >
-          <div class="ttl-ln">{{ formatLineNo(t.lineNo) }}</div>
-          <div class="ttl-time">{{ formatTurnClock(t.startSec) }}–{{ formatTurnClock(t.endSec) }}</div>
-          <div class="ttl-who">{{ labelOf(t.ch) }}</div>
-          <div class="ttl-main">
-            <p class="ttl-text">{{ t.text }}</p>
-            <div v-if="chipsOf(t.lineNo).length || warnOf(t.lineNo).length" class="ttl-tag">
-              <span
-                v-for="(c, ci) in chipsOf(t.lineNo)"
-                :key="ci"
-                class="ttl-chip ttl-chip--ov"
-                :class="{ seekable: canPlay }"
-                :title="canPlay ? '点击跳至重叠起点' : '本条不可播放，无法定位试听'"
-                @click.stop="onChipClick(c)"
-              >重叠 {{ c.dur.toFixed(2) }}s · 与第 {{ formatLineNo(c.otherLineNo) }} 行 · {{ c.role === 'interrupter' ? '插话' : '被插话' }} · 起 {{ formatTurnClock(c.fromSec) }}</span>
-              <span
-                v-for="(w, wi) in warnOf(t.lineNo)"
-                :key="'w' + wi"
-                class="ttl-chip ttl-chip--warn"
-                :title="'行级警示（字级降级 ∪ 句尾超界，timelineLayout.turnWarnReasons 口径）'"
-              >⚠ {{ w }}</span>
+        <!-- 修复轮 2 F-1：话轮与删空占位按时间交错为单一渲染列表（互补两半同源 segments 主轴） -->
+        <template v-for="row in renderRows" :key="row.key">
+          <article
+            v-if="row.kind === 'turn'"
+            class="ttl-turn"
+            :data-ln="row.turn.lineNo"
+            :class="[
+              row.turn.ch === 0 ? 'is-self' : 'is-peer',
+              {
+                active: row.turn.lineNo === activeLineNo,
+                seekable: canPlay,
+                hit: hitSet.has(row.turn.lineNo),
+                'hit-cur': row.turn.lineNo === curHitLine,
+              },
+            ]"
+            :title="canPlay ? `点击跳至 ${formatTurnClock(row.turn.startSec)}` : '本条不可播放，无法定位试听'"
+            @click="onTurnClick(row.turn)"
+          >
+            <div class="ttl-ln">{{ formatLineNo(row.turn.lineNo) }}</div>
+            <div class="ttl-time">{{ formatTurnClock(row.turn.startSec) }}–{{ formatTurnClock(row.turn.endSec) }}</div>
+            <div class="ttl-who">{{ labelOf(row.turn.ch) }}</div>
+            <div class="ttl-main">
+              <!-- D7-3B A 块：双击行进入内联编辑（零新按钮，提交随宿主「确认保存」）。
+                   缓冲只在 blur 时进草稿；Esc 弃缓冲。行点击 seek 先行触发（双击=至多两次 seek，无害）。 -->
+              <div v-if="editingKey === row.key" class="ttl-editbox" @click.stop>
+                <textarea
+                  :ref="setEditEl"
+                  v-model="editText"
+                  class="ttl-editarea"
+                  rows="2"
+                  aria-label="校订本句"
+                  @keydown.escape.prevent="cancelEdit"
+                  @blur="commitEdit(row.turn)"
+                />
+                <div class="ttl-edithint" :title="'ASR 原文：' + originalOf(row.turn)">
+                  原文：{{ hintOneLine(originalOf(row.turn)) }}（改回与原文一致＝取消本句校订；清空＝本句从时间轴与各出件面剔除）
+                </div>
+              </div>
+              <p v-else class="ttl-text" title="双击校对本句（改后随「确认保存」提交，无单独保存钮）" @dblclick="startEdit(row.turn)">{{ row.turn.text }}</p>
+              <div v-if="chipsOf(row.turn.lineNo).length || warnOf(row.turn.lineNo).length || isCorrected(row.turn)" class="ttl-tag">
+                <span
+                  v-for="(c, ci) in chipsOf(row.turn.lineNo)"
+                  :key="ci"
+                  class="ttl-chip ttl-chip--ov"
+                  :class="{ seekable: canPlay }"
+                  :title="canPlay ? '点击跳至重叠起点' : '本条不可播放，无法定位试听'"
+                  @click.stop="onChipClick(c)"
+                >重叠 {{ c.dur.toFixed(2) }}s · 与第 {{ formatLineNo(c.otherLineNo) }} 行 · {{ c.role === 'interrupter' ? '插话' : '被插话' }} · 起 {{ formatTurnClock(c.fromSec) }}</span>
+                <span
+                  v-for="(w, wi) in warnOf(row.turn.lineNo)"
+                  :key="'w' + wi"
+                  class="ttl-chip ttl-chip--warn"
+                  :title="'行级警示（字级降级 ∪ 句尾超界，timelineLayout.turnWarnReasons 口径）'"
+                >⚠ {{ w }}</span>
+                <span
+                  v-if="isCorrected(row.turn)"
+                  class="ttl-chip ttl-chip--fixed"
+                  :title="'人工校订（ASR 原文：' + originalOf(row.turn) + '）· 与 ⚠ 数据质量警示两面分离'"
+                >{{ CORRECTED_BADGE_LABEL }}</span>
+              </div>
+            </div>
+          </article>
+          <!-- 删空占位行（修复轮 2 F-1）：灰置+虚线、**无行号**（事实层序数不可占，占号 chip 全漂移）、
+               无重叠 chip、永不显示 ASR 原文（清空动机常为出件去名；原文只在编辑态 hint）；
+               双击=复用 startEdit 恢复入口（输入与原文一致＝删键恢复），点击=seekTo 同款定位。 -->
+          <div
+            v-else
+            class="ttl-turn ttl-tomb"
+            :class="[row.tomb.ch === 0 ? 'is-self' : 'is-peer', { seekable: canPlay }]"
+            :title="`本句已被校订删空：不出现在导出、打印与整片文本；双击可重新输入（输入与 ASR 原文一致＝恢复原句）。${canPlay ? `点击跳至 ${formatTurnClock(row.tomb.startSec)} 试听` : '本条不可播放，无法定位试听'}`"
+            @click="onTombClick(row.tomb)"
+          >
+            <div class="ttl-ln" aria-hidden="true"></div>
+            <div class="ttl-time">{{ formatTurnClock(row.tomb.startSec) }}–{{ formatTurnClock(row.tomb.endSec) }}</div>
+            <div class="ttl-who">{{ labelOf(row.tomb.ch) }}</div>
+            <div class="ttl-main">
+              <div v-if="editingKey === row.key" class="ttl-editbox" @click.stop>
+                <textarea
+                  :ref="setEditEl"
+                  v-model="editText"
+                  class="ttl-editarea"
+                  rows="2"
+                  aria-label="重新输入已删空的句子"
+                  @keydown.escape.prevent="cancelEdit"
+                  @blur="commitEdit(row.tomb)"
+                />
+                <div class="ttl-edithint" :title="'ASR 原文：' + originalOf(row.tomb)">
+                  原文：{{ hintOneLine(originalOf(row.tomb)) }}（输入与原文一致＝恢复原句；再次留空＝维持删空）
+                </div>
+              </div>
+              <p v-else class="ttl-tombtext" @dblclick="startEdit(row.tomb)">已删空</p>
             </div>
           </div>
-        </article>
-        <div v-if="!shownTurns.length" class="ttl-fallback">当前筛选没有匹配的话轮（行号保持原号，不重排）。</div>
+        </template>
+        <div v-if="filterMode !== 'all' && !shownTurns.length" class="ttl-fallback">当前筛选没有匹配的话轮（行号保持原号，不重排）。</div>
       </main>
 
       <!-- 对轨模式：packRows 双道渲染（本卡唯一视图切换，两态都真渲染） -->
       <section v-else ref="rowsEl" class="ttl-rows" aria-label="对轨视图" @wheel="follow = false" @scroll="onBodyScroll">
+        <!-- 修复轮 2 F-1 ⑤：对轨=读重叠，删空句不参与（不在 turns，packRows 无从分配）——接受；
+             但 packed 空而有占位行时给一行诚实空态（指回笔录恢复入口），不许白屏。 -->
+        <div v-if="!packed.length && tombs.length" class="ttl-fallback">
+          对轨视图只呈现话轮与重叠；本条有 {{ tombs.length }} 句已被校订删空，不在此列——回「笔录」视图双击灰色占位行可重新输入恢复。
+        </div>
         <div v-for="r in packed" :key="r.rowNo" class="ttl-row">
           <div class="ttl-row-time">
             <b>{{ formatTurnClock(r.startSec) }}</b>跨度 {{ (r.endSec - r.startSec).toFixed(1) }}s ·
@@ -256,7 +324,7 @@
       <div v-else class="ttl-noplay">{{ noPlayText }}</div>
     </footer>
 
-    <!-- ============ 数据校验抽屉（D7-2：auditTimeline 七项，只报事实不定性） ============ -->
+    <!-- ============ 数据校验抽屉（D7-2：auditTimeline，只报事实不定性；D7-3B 起恒 8 项） ============ -->
     <aside v-if="auditOpen" class="ttl-drawer" aria-label="数据校验">
       <div class="ttl-drawerhead">
         <b>数据校验（证据一致性）</b>
@@ -323,12 +391,23 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, onScopeDispose, ref, watch } from 'vue';
-import { parseDialogue, dialogueFallbackText, monoDegradeInfo } from '../callAudio/dialogue';
+import {
+  parseDialogue,
+  dialogueFallbackText,
+  monoDegradeInfo,
+  segmentKey,
+  orderSegments,
+  parseCorrections,
+  applyCorrections,
+  type CorrectionEntry,
+  type DialogueSegment,
+} from '../callAudio/dialogue';
 import { speakerViewLabels } from '../callAudio/transcriptExport';
 // 缺口阈值判定唯一出处（D7-1 评审 P1-1：口径/阈值类判定归 wavUtil，组件只转发）
 import { billGapWarns } from '../callAudio/wavUtil';
 import {
   buildTurns,
+  buildTombstones,
   buildOverlaps,
   packRows,
   jumpOverlapIndex,
@@ -340,12 +419,16 @@ import {
   buildWarnIndex,
   auditTimeline,
   overlapPrintSnippet,
+  correctionsPayloadOf,
+  CORRECTED_BADGE_LABEL,
+  correctedBadgeLabel,
   formatTurnClock,
   formatLineNo,
   timestampPrecisionLabel,
   TIMELINE_TIME_SEMANTIC_NOTE,
   type OverlapChip,
   type TimelineFilterMode,
+  type TimelineTombstone,
   type TimelineTurn,
 } from '../callAudio/timelineLayout';
 // appmedia 契约：媒体 URL 唯一出处（只传整数 id，禁手拼 file://）
@@ -368,14 +451,36 @@ const props = withDefaults(
 
 const store = useCallRecordingsStore();
 
+/** D7-3B：校订载荷变化上报宿主（ReviewDialog 随既有「确认保存/标记丢弃」经 store.confirm 提交） */
+const emit = defineEmits<{ (e: 'corrections-payload', v: string | null): void }>();
+
 /* ---------- 展示数据管线（全部纯函数派生，零判定内联） ---------- */
 const parsed = computed(() => parseDialogue(props.row?.asr_dialogue_json ?? null));
-const segments = computed(() => parsed.value?.segments ?? []);
+/** ASR 原段（几何与原文；校订只替换 text，不动 start/end/ch ⇒ segmentKey 恒可回推） */
+const rawSegments = computed(() => parsed.value?.segments ?? []);
+/** 存量校订原文（corrections_json；写侧契约见 callRecordingService.confirmCallRecording JSDoc） */
+const persistedRaw = computed(() => props.row?.corrections_json ?? null);
+/**
+ * 内联校对草稿（A 块）：键=segmentKey、值=CorrectionEntry。基线=存量（parseCorrections），
+ * 编辑一句=写键（at=当前时刻）、改回 ASR 原文=删键、清空=合法校订（t:''）。
+ */
+const draft = ref<Map<string, CorrectionEntry>>(new Map());
+/** confirm 的 correctionsJson 载荷：Y-A 三规则唯一构造点（timelineLayout §⑦），组件不序列化 */
+const correctionsPayload = computed(() => correctionsPayloadOf(draft.value, persistedRaw.value));
+/* F 块：turns 源改经 applyCorrections 有效读——时间轴/搜索/筛选/对轨/打印全呈现校订后文本。
+   载荷为 null（未动/等价）时回退存量原文，两路对有效读等价。 */
+const segments = computed(() => applyCorrections(rawSegments.value, correctionsPayload.value ?? persistedRaw.value));
 const turns = computed<TimelineTurn[]>(() => buildTurns(segments.value));
 const overlaps = computed(() => buildOverlaps(turns.value));
 const packed = computed(() => packRows(turns.value));
 const labels = computed(() => speakerViewLabels(segments.value));
 const hasTurns = computed(() => turns.value.length > 0);
+/* 修复轮 2 F-1：删空占位行（互补另一半=纯函数 buildTombstones；打印/对轨/搜索不消费它）。
+   hasRows=正文空态谓词：全删空的录音**不是**「无分句结构」——emptyHint 只在无 turn 且无
+   tombstone 时落位，末分支谎言（指路不存在的整片校对面）随结构收窄自动消失（文案零改动）。 */
+const tombs = computed(() => buildTombstones(segments.value));
+const tombByKey = computed(() => new Map(tombs.value.map((b) => [b.key, b])));
+const hasRows = computed(() => turns.value.length > 0 || tombs.value.length > 0);
 
 function labelOf(ch: 0 | 1): string {
   return ch === 0 ? labels.value.self : labels.value.peer;
@@ -450,6 +555,8 @@ watch(audioSrc, () => {
   miniDragging.value = false;
   miniPreviewSec.value = 0;
   follow.value = true;
+  // D7-3B：换源即收起编辑器（缓冲未提交即弃；草稿由行身份 watch 负责重装）
+  editingKey.value = null;
 });
 
 /* 作用域销毁（关窗/换行卸载）时停声保险带：audio 元素随组件消失前 onPause 未必触发（P2-5） */
@@ -620,6 +727,120 @@ function warnOf(lineNo: number): string[] {
   return warnIndex.value.get(lineNo) ?? [];
 }
 
+/* ==================== D7-3B ⑧ 内联校对（逐句编辑，提交随宿主「确认保存」，零新按钮） ====================
+   草稿 Map（键=dialogue.segmentKey 单一出处，值=CorrectionEntry）：基线=存量校订；
+   编辑=写键（at=当前时刻 ISO）；改回 ASR 原文=删键；清空=合法校订（t:''，各出件面剔除该句）。
+   载荷构造唯一出处 correctionsPayloadOf（Y-A 三规则），组件只转发、不手写序列化。 */
+const editingKey = ref<string | null>(null);
+const editText = ref('');
+/**
+ * F-1（修复轮 P1）：textarea 位于 `v-for="t in shownTurns"` 内，**字符串模板 ref 会被编译器
+ * 收成数组**（ref_for:true ⇒ editEl.value 恒为 [HTMLTextAreaElement]，startEdit 里
+ * `.focus()` 每次双击必抛未捕获 TypeError——可选链只挡 null/undefined，不挡「数组上无此方法」）。
+ * 改函数 ref（Jerry 倾向方案）：v-if 保证至多一个实例渲染，卸载时 Vue 传 null ⇒ 单值语义天然成立。
+ * 具名方法 + instanceof 守卫与内联 `as` 等义，且不依赖模板编译器的 TS 语法射程。
+ */
+const editEl = ref<HTMLTextAreaElement | null>(null);
+function setEditEl(el: unknown): void {
+  editEl.value = el instanceof HTMLTextAreaElement ? el : null;
+}
+const rawBySegmentKey = computed(
+  () => new Map(rawSegments.value.map((s) => [segmentKey(s.ch, s.startSec, s.endSec), s.text])),
+);
+/** 件级徽标计数（B 块：键存在性派生；含未保存草稿——保存后才与存量合一） */
+const correctedCount = computed(() => draft.value.size);
+/**
+ * 内联编辑的结构子集（修复轮 2 F-1）：话轮行与删空占位行**共用同一编辑器与提交守卫**——
+ * TimelineTurn / TimelineTombstone 均结构满足；commitEdit 三重守卫（迟到 blur／未改字不虚盖 at／
+ * 改回原文删键）对恢复三分支零新逻辑全覆盖（占位行键必在草稿里 ⇒ 空 blur＝维持删空，
+ * 输入 ASR 原文＝删键恢复，输入新文本＝写键恢复）。
+ */
+type EditableSeg = Pick<DialogueSegment, 'ch' | 'startSec' | 'endSec' | 'text'>;
+function turnKey(t: EditableSeg): string {
+  return segmentKey(t.ch, t.startSec, t.endSec);
+}
+function originalOf(t: EditableSeg): string {
+  return rawBySegmentKey.value.get(turnKey(t)) ?? t.text;
+}
+function isCorrected(t: EditableSeg): boolean {
+  return draft.value.has(turnKey(t));
+}
+/** 编辑器提示行的原文回显（纯显示截断：不进载荷、不进打印面） */
+function hintOneLine(s: string): string {
+  const one = s.replace(/\s*\n\s*/g, '⏎');
+  return one.length > 40 ? `${one.slice(0, 40)}…` : one;
+}
+function startEdit(t: EditableSeg): void {
+  const k = turnKey(t);
+  editingKey.value = k;
+  editText.value = draft.value.get(k)?.text ?? originalOf(t);
+  void nextTick(() => {
+    editEl.value?.focus();
+    editEl.value?.select();
+  });
+}
+function commitEdit(t: EditableSeg): void {
+  const k = turnKey(t);
+  if (editingKey.value !== k) return; // 取消/卸载后的迟到 blur 不回写
+  editingKey.value = null;
+  const cur = draft.value.get(k);
+  if (cur && cur.text === editText.value) return; // 字没改就 blur：保留原校订时刻，at 不虚盖
+  const d = new Map(draft.value);
+  if (editText.value === originalOf(t)) d.delete(k); // 改回 ASR 原文＝删键
+  else d.set(k, { text: editText.value, at: new Date().toISOString() });
+  draft.value = d;
+}
+function cancelEdit(): void {
+  editingKey.value = null; // Esc 弃缓冲（草稿不动）
+}
+
+/* 换行 / 存量校订被外部改写 / **识别身份变化** ⇒ 草稿重装修、编辑器收起。
+   F-2（修复轮 P1）：源必须含 asr_dialogue_json——重新转写时存量常本就是 NULL（NULL→NULL 不变），
+   只认 id+存量则草稿持旧失配键不放：件级徽标与行级零 chip 自相矛盾，保存还会把**失配死数据
+   写回 corrections_json**（破 D7-3A「失配键在写侧清空保证下不存在」不变量）。
+   识别身份=分段结构本身，重新转写即复位；全串比较=精确身份（字符串仍是合法原始值源，无死循环红线）。
+   immediate 保证首挂即从存量装基线。 */
+watch(
+  () => `${props.row?.id ?? 0}|${persistedRaw.value ?? ''}|${props.row?.asr_dialogue_json ?? ''}`,
+  () => {
+    draft.value = parseCorrections(persistedRaw.value);
+    editingKey.value = null;
+    editText.value = '';
+  },
+  { immediate: true },
+);
+/* 载荷变化实时上报宿主；immediate=新挂载必报基线（null），灭宿主残留上一行草稿 */
+watch(correctionsPayload, (v) => emit('corrections-payload', v), { immediate: true });
+
+/* ==================== 修复轮 2 F-1：笔录面交错渲染（话轮 ∪ 删空占位） ====================
+   主轴=有效读 segments（防御性再过 orderSegments——排序唯一出处）；逐段查 key→turn：
+   命中=原话轮行（markup/类名零改动），未命中=占位行（互补钉保证「未命中⇒必为删空段」）。
+   tombstone 只在筛选 'all' 下出现（筛选按钮是**话轮**筛选，占位行非话轮——不进任何筛选口径）；
+   :key=segmentKey（几何身份：lineNo 是事实层序数，占位行无号可占，混排列表两态共用一键域）。 */
+type TranscriptRow =
+  | { kind: 'turn'; key: string; turn: TimelineTurn }
+  | { kind: 'tomb'; key: string; tomb: TimelineTombstone };
+const shownTurnKeys = computed(() => new Set(shownTurns.value.map((t) => turnKey(t))));
+const renderRows = computed<TranscriptRow[]>(() => {
+  const byKey = new Map(turns.value.map((t) => [turnKey(t), t]));
+  const all = filterMode.value === 'all';
+  const rows: TranscriptRow[] = [];
+  for (const s of orderSegments(segments.value)) {
+    const k = segmentKey(s.ch, s.startSec, s.endSec);
+    const t = byKey.get(k);
+    if (t) {
+      if (all || shownTurnKeys.value.has(k)) rows.push({ kind: 'turn', key: k, turn: t });
+    } else if (all) {
+      const b = tombByKey.value.get(k);
+      if (b) rows.push({ kind: 'tomb', key: k, tomb: b });
+    }
+  }
+  return rows;
+});
+function onTombClick(b: TimelineTombstone): void {
+  seekTo(b.startSec); // 与话轮同款 seekTo 单点关跟随；无行号⇒不参与 active/跟随滚动（按 data-ln 查找天然跳过）
+}
+
 /* ==================== D7-2 ③ 跟随滚动（D7-1 挂账，评审 Tom P2-1） ====================
    规则（裁决版 :943/:999-1008）：按播放重开跟随（togglePlay）；一切手动定位关跟随（seekTo 单点）；
    wheel 关跟随；active 行变化 → scrollIntoView，120ms 节流，暂停时 smooth、播放中 auto（避免动画拖尾）。
@@ -706,10 +927,12 @@ const MINI_COLORS = {
  *    画布残留上一通行的色条几何（形状相同≠内容相同）——身份必须入签名；
  *  - `shownTurns.length`：切筛选改变可见行与容器 scrollHeight，暂停且不滚动的窗口内视口带
  *    依赖它重算，不入签名则视口带失真。
+ * 修复轮 2 F-1 第七因子 `tombs.length`：删空占位行进入笔录正文滚动流（改变 scrollHeight），
+ * 与 shownTurns.length 同理——不入签名则全删空/恢复瞬间视口带失真（六因子→七因子）。
  */
 const miniDrawKey = computed(
   () =>
-    `${props.row?.id ?? 0}|${totalSec.value}|${miniBars.value.length}|${miniBands.value.length}|${shownTurns.value.length}|${dualMode.value ? 1 : 0}`,
+    `${props.row?.id ?? 0}|${totalSec.value}|${miniBars.value.length}|${miniBands.value.length}|${shownTurns.value.length}|${dualMode.value ? 1 : 0}|${tombs.value.length}`,
 );
 
 function drawMini(): void {
@@ -825,8 +1048,10 @@ watch(miniEl, (el) => {
 });
 
 /* ==================== D7-2 ⑤ 数据校验抽屉 ====================
-   七项全部出自 auditTimeline（纯函数）；第 7 项「整录完整性」注入 store.integrityHints 口径，
-   组件零判定。行级警示（筛选「含警示」同源）在正文行内以 ⚠ chip 呈现。 */
+   检查项全部出自 auditTimeline（纯函数，D7-3B 起**恒 8 项**）；第 7 项「整录完整性」注入
+   store.integrityHints 口径，第 8 项「重叠覆盖完备性」（T2-6 吸收）纯几何重算防漏算，
+   组件零判定。行级警示（筛选「含警示」同源）在正文行内以 ⚠ chip 呈现；
+   ⚠（数据质量）与「已校订」（人工干预）是两面，判定与文案各自单源、互不掺混。 */
 const auditOpen = ref(false);
 const audit = computed(() =>
   auditTimeline(turns.value, overlaps.value, packed.value, {
@@ -886,6 +1111,7 @@ async function doPrint(): Promise<void> {
   filterMode.value = 'all';
   dualMode.value = false;
   auditOpen.value = false;
+  editingKey.value = null; // 编辑框不参与出件（缓冲弃置；已提交草稿随有效读进正文＝F 块语义）
   printAt.value = formatDateTime(Date.now());
   if (printFallbackTimer) {
     clearTimeout(printFallbackTimer); // 上一次打印的兜底计时器不得误清这一次（T2-2）
@@ -1157,6 +1383,24 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   word-break: break-word;
 }
+/* 修复轮 2 F-1 删空占位行：继承 .ttl-turn 网格（同列对位），灰字+虚线框弱化存在感。
+   选择器与 .ttl-turn.is-* .ttl-main 同特异度、后置覆盖（is-self/is-peer 底色边框让位于占位形态）。
+   出件排除（display:none）归宿主 ReviewDialog 非scoped打印块同类名（T2-1 同门不同树出处纪律），
+   本文件只管屏显形态。 */
+.ttl-turn.ttl-tomb .ttl-main {
+  background: #fafbfc;
+  border-color: #cbd2dc;
+  border-style: dashed;
+}
+.ttl-tombtext {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.9;
+  color: #98a2b0;
+  font-style: italic;
+  cursor: text;
+  user-select: none;
+}
 .ttl-tag {
   margin-top: 5px;
   display: flex;
@@ -1355,6 +1599,50 @@ onBeforeUnmount(() => {
   border-color: #e3b7b6;
   background: #fdf0f0;
   color: #a13d3b;
+}
+
+/* ---------- 内联校对（D7-3B）：徽标与编辑器。已校订=蓝灰（人工干预），与 ⚠ 红（数据质量）异色 ---------- */
+.ttl-chip--fixed {
+  border-color: #b7cdf0;
+  background: #eef3fa;
+  color: #123a72;
+}
+.ttl-fixedtag {
+  font-size: 11px;
+  padding: 2px 9px;
+  border-radius: 10px;
+  border: 1px solid #b7cdf0;
+  background: #eef3fa;
+  color: #123a72;
+  white-space: nowrap;
+}
+.ttl-editbox {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ttl-editarea {
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.9;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 4px 8px;
+  border: 1px solid #a8c3ea;
+  border-radius: 6px;
+  color: #181c22;
+  background: #fff;
+}
+.ttl-editarea:focus {
+  outline: 2px solid #a8c3ea;
+}
+.ttl-edithint {
+  font-size: 10.5px;
+  color: #8b94a3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------- 校验抽屉（D7-2） ---------- */

@@ -2,6 +2,9 @@
   通话录音 · 人工复核弹窗（契约 §5.3）
 
   职责：一条已封存的录音 → 试听 → 校订转写 → 决定保存/丢弃 → 归入案件。
+  D7-3B 校对面分工（用户拍板①）：**有分段**＝逐句内联校对（时间轴双击行，草稿经
+  corrections-payload 事件上报，随本弹窗「确认保存/标记丢弃」提交），整片 textarea 隐藏；
+  **无分段**老录音＝textarea 唯一校对面，行为零变更。每行恒一个有效写路径。
   三条不可让渡的正确性约束（均来自 docs/通话录音实测记录-2026-09-11.md）：
    1. 只有 store.currentPlayable 为真才有播放器。未 finalize 的 WAV 长度字段是占位值，
       播放器会"不报错也不发声"，绝不能让它出现在可播状态。
@@ -86,11 +89,15 @@
           <div class="crd-actions">
             <el-button size="small" @click="store.openFile(row.id, 'file')">打开文件</el-button>
             <el-button size="small" @click="store.openFile(row.id, 'folder')">打开所在目录</el-button>
-            <!-- 导出是次要动作：降 default 型；纪要生成中/任一写操作进行中禁点（busy guard） -->
+            <!-- 导出是次要动作：降 default 型；纪要生成中/任一写操作进行中禁点（busy guard）。
+                 F-3（修复轮 2，Tom P2-2）：导出主进程按**已落库** corrections 投影出件，草稿未保存
+                 ⇒ 屏幕与出件两口径；有未保存载荷（≠null）即禁点+title 诚实指路。保存成功⇒等价抑制
+                 ⇒ payload 回 null⇒自动恢复（零新状态）。打印不 gate（WYSIWYG：屏幕即草稿）。 -->
             <el-button
               size="small"
               :loading="exporting"
-              :disabled="!hasDialogue || busy || summaryGenerating"
+              :disabled="!hasDialogue || busy || summaryGenerating || correctionsPayload !== null"
+              :title="correctionsPayload !== null ? '当前有未保存的逐句校订：导出按已落库状态出件，请先「确认保存」再导出' : null"
               @click="doExport"
             >导出转写 .txt</el-button>
           </div>
@@ -122,6 +129,7 @@
             :row="row"
             :playable="store.currentPlayable"
             :case-number="timelineCaseNumber"
+            @corrections-payload="correctionsPayload = $event"
           />
 
           <!-- 通话纪要：转写完成后异步生成（两供应商都产，D-SUM 裁决 2；状态变化经 summary-event 分级刷新） -->
@@ -156,7 +164,10 @@
             <div v-else class="crd-sub">{{ summaryNoneHint }}</div>
           </div>
 
-          <details class="crd-edit">
+          <!-- D7-3B 用户拍板①：分段行隐藏整片 textarea（内联校对＝唯一校订写路径，灭双写覆盖+
+               「改整片、出件却没改」分叉陷阱）；无分段老录音保留 textarea 为唯一校对面。
+               每行恒一个有效写路径。 -->
+          <details v-if="!hasDialogue" class="crd-edit">
             <summary>校对 / 编辑整片文本</summary>
             <el-input
               v-model="text"
@@ -168,6 +179,7 @@
           </details>
           <div class="crd-sub crd-asrmeta">
             <span v-if="textDirty" class="crd-dirty">已编辑 · 保存后记为「人工校订转写」</span>
+            <span v-if="correctionsPayload !== null" class="crd-dirty">有未保存的逐句校订 · 随「确认保存」落库</span>
             <span v-if="row.asr_chunks">分片 {{ row.asr_chunks }}</span>
             <span v-if="row.asr_seconds">计费 {{ row.asr_seconds }}s</span>
             <span v-if="row.asr_model">{{ row.asr_model }}</span>
@@ -237,6 +249,13 @@ const note = ref('');
 const caseId = ref<number | null>(null);
 const originalText = ref('');
 const busy = ref(false);
+/**
+ * D7-3B：时间轴内联校对的 confirm 载荷（null=未提供/未动过，COALESCE 保留存量；
+ * ''=真清空；非空=全量替换 JSON）。构造唯一出处 = CallTranscriptTimeline 的
+ * corrections-payload 事件（底层 timelineLayout.correctionsPayloadOf，Y-A 三规则），
+ * 本组件只存储与转发，绝不自行序列化。
+ */
+const correctionsPayload = ref<string | null>(null);
 
 const row = computed<CallRecordingRow | null>(() => store.current);
 
@@ -269,6 +288,7 @@ watch(openKey, async (key, prev) => {
     // 覆盖刚完成的转写。（audio 属主在时间轴组件，快照释放→组件卸载即停声，无需在此 pause）
     store.closeDetail();
     draftFor.value = null;
+    correctionsPayload.value = null; // D7-3B：卸载的时间轴不会再报基线，防残留载荷污染下一次保存
     return;
   }
   // 同一行重开（先关后开）也要重取：key 经空串过渡过，prev 不相等就会走这里
@@ -290,6 +310,8 @@ async function loadDetail(id: number): Promise<void> {
     originalText.value = r.asr_text ?? '';
     note.value = r.note ?? '';
     caseId.value = r.case_id ?? null;
+    // D7-3B：换行即清载荷，保存前时间轴会以基线（通常 null）重报；残留会把上一行的校订写进这一行
+    correctionsPayload.value = null;
   }
 }
 
@@ -312,6 +334,24 @@ watch(
       text.value = asr;
       originalText.value = asr;
     }
+  },
+);
+
+/* D7-3B 修复轮 F-2（链 b，与 Timeline 复位源扩识别身份同根）：整片缓冲随「识别身份」复位。
+   旧断链＝无分段行整片改过（textDirty 真）→ 重新转写 → 该行有分段 → textarea 被 v-if 隐藏，
+   但 text 仍持旧整片草稿、textDirty 恒真 → 保存走 asrText 路径（载荷 null 不触发后端条款 1 重生成）
+   ⇒ **陈旧整片文本覆盖刚生成的转写**（静默写坏证据）。
+   源=原始值字符串（watch 死循环红线合规）；触发面=分段结构本身（asr_dialogue_json）：
+   重新转写完成或换行 ⇒ 缓冲装回新 asr_text。textDirty 是派生值不是状态——缓冲与行值同值后自动归假。
+   correctionsPayload 一并清零防残留（时间轴会经自身身份 watch 重报基线，双保险互不矛盾）。
+   与 loadDetail/上方回推 watch 的双写无害（幂等同值）。 */
+watch(
+  () => row.value?.asr_dialogue_json ?? '',
+  () => {
+    const asr = row.value?.asr_text ?? '';
+    text.value = asr;
+    originalText.value = asr;
+    correctionsPayload.value = null;
   },
 );
 
@@ -421,8 +461,9 @@ function finalNote(): string | undefined {
   const user = note.value.trim();
   // 后端逻辑：note 缺省时若检测到文本变化会自动写「人工校订转写」。
   // 用户自己写了备注时，把校订标记并进去，避免这个证据信号被静默覆盖。
+  // D7-3B：逐句内联校对（correctionsPayload 非 null=有实际变更，等价抑制在构造点）同属校订信号。
   if (!user) return undefined;
-  return textDirty.value ? `${user}｜人工校订转写` : user;
+  return textDirty.value || correctionsPayload.value !== null ? `${user}｜人工校订转写` : user;
 }
 
 async function save(): Promise<void> {
@@ -433,8 +474,11 @@ async function save(): Promise<void> {
     const res = await store.confirm(r.id, {
       keep: true,
       caseId: caseId.value,
-      // 未动手改过就不上传（null=未提供）：避免用过期快照静默销毁刚跑完的转写
+      // 未动手改过就不上传（null=未提供）：避免用过期快照静默销毁刚跑完的转写。
+      // D7-3A 契约条款 1：correctionsJson 提供且本行有分段时 asrText 让位（后端从有效读重生成）。
       asrText: textDirty.value ? text.value : null,
+      // D7-3B：内联校对草稿载荷（Y-A 三规则在构造点已定形；null=未动过，COALESCE 保留存量）
+      correctionsJson: correctionsPayload.value,
       note: finalNote(),
     });
     if (res.ok) {
@@ -464,6 +508,8 @@ async function discard(): Promise<void> {
       keep: false,
       caseId: caseId.value,
       asrText: textDirty.value ? text.value : null,
+      // 与保存同构：软删不改内容语义，改过的校订照样落库（行仍可改回「保存」）
+      correctionsJson: correctionsPayload.value,
       note: finalNote(),
     });
     if (res.ok) {
@@ -509,10 +555,16 @@ function close(): void {
   emit('update:modelValue', false);
 }
 /** 点气泡跳到那句话：主档与气泡用同一个时间基准（切片位置） */
-/** 是否有可导出的分句结构（parseDialogue 在渲染层调用） */
+/**
+ * 是否有分段结构（非空 segments）＝内联校对与导出共同的谓词（单一出处 parseDialogue）：
+ *  - 真 → 时间轴逐句可编辑，**整片 textarea 隐藏**（用户拍板①：每行恒一个有效写路径）；
+ *  - 假 → textarea 保留为唯一校对面（无分段老录音）；导出按钮禁用（无分句可导）。
+ *  D7-3B 起判据从「DialogueTranscript 非空」收紧为「segments 非空」：
+ *  合法 JSON 但零段的行没有可编辑的笔录行，textarea 不能跟着消失。
+ */
 const hasDialogue = computed(() => {
   const r = row.value;
-  return !!r && !!parseDialogue(r.asr_dialogue_json);
+  return (parseDialogue(r?.asr_dialogue_json ?? null)?.segments.length ?? 0) > 0;
 });
 
 /* ---------- 通话纪要（状态口径的权威在行字段；文案真源见各行内注释） ---------- */
@@ -834,6 +886,11 @@ async function copy(s: string | null): Promise<void> {
   }
   body.print-timeline .crd-wrap {
     min-height: 0 !important;
+  }
+  /* 修复轮 2 F-1 ⑥：删空占位行不上纸（ttl-* 类名归 Timeline 子树，但打印出件面的 CSS
+     统一归本宿主非 scoped 块——T2-1 出处纪律：出件整面的显隐规则单点；屏显形态归 scoped）。 */
+  body.print-timeline .ttl-tomb {
+    display: none !important;
   }
 }
 </style>

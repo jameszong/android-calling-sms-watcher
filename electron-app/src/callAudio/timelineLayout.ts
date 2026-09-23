@@ -19,10 +19,22 @@
  *
  * D7-2（2026-09-23）追加：⑥ 搜索/筛选/警示/校验（searchTurns/nextHitIndex/matchesFilter/
  * turnWarnReasons/buildWarnIndex/auditTimeline，全部零 IO 表驱动可单测）。
+ * D7-3B（2026-09-23）追加：auditTimeline 第 8 项「重叠覆盖完备性」（T2-6 吸收）；
+ * ⑦ 校订草稿载荷序列化 correctionsPayloadOf（Y-A 三规则，confirm 的 correctionsJson 唯一构造点）
+ * 与「已校订」徽标文案单源（行级/件级两处消费；修复轮 2 F-4 起该文案搬家 dialogue.ts，本文件 re-export）。
+ * D7-3B 修复轮 2（2026-09-23）追加：buildTombstones 删空占位行（tombstone）——与 buildTurns
+ * 的剔除口径严格互补的另一半，只在笔录视图作恢复入口；事实层契约不动（清空句不是话轮）。
  * 本文件不做的事（后卡射程）：字级卡拉OK高亮、words 并集高亮区（union）、
  * reconstructTurns（旧库碎片还原——生产上游已停用 split，库里就是完整句，还原无对象）。
  */
-import { orderSegments, type DialogueSegment, type DialogueWord } from './dialogue';
+import {
+  orderSegments,
+  parseCorrections,
+  segmentKey,
+  type CorrectionEntry,
+  type DialogueSegment,
+  type DialogueWord,
+} from './dialogue';
 
 /* ============================ ① 事实层 ============================ */
 
@@ -61,6 +73,37 @@ export function buildTurns(segments: DialogueSegment[]): TimelineTurn[] {
       wordsValid: hasWords && (s.words as DialogueWord[]).map((w) => w.text).join('') === s.text,
     };
   });
+}
+
+/**
+ * 删空占位行（tombstone，D7-3B 修复轮 2 F-1）：有效读后 `text.trim()===''` 的段——
+ * 与 buildTurns 的剔除口径（`!== ''`）**严格互补**：它留下的恰是 buildTurns 剔掉的，
+ * 零重叠零遗漏（表驱动钉）。存在理由：清空句保存后 turns 无此行 ⇒ 双击编辑入口消失，
+ * 唯一「恢复」手段只剩重新转写（updateAsr 同一 UPDATE 清**全部**校订，毁其余句人工成果）——
+ * 证据工具不可接受。占位行只在笔录视图作恢复入口，复用既有双击编辑机制，零新状态机。
+ * 事实层契约不动：turns/overlaps/packRows/mini/search/audit 全部维持「清空句不是话轮」。
+ */
+export interface TimelineTombstone {
+  ch: 0 | 1;
+  startSec: number;
+  endSec: number;
+  /** 有效文本（恒 trim 后为空；**永不含 ASR 原文**——原文只在编辑态 hint 出现，清空动机常为出件去名） */
+  text: string;
+  /** 键=dialogue.segmentKey 单源（勿另造格式）：该键必在草稿/存量里（t:'' 校订命中记录） */
+  key: string;
+}
+
+/** segments（applyCorrections 有效读之后）→ 删空占位行列表，序=orderSegments 唯一出处。 */
+export function buildTombstones(segments: DialogueSegment[]): TimelineTombstone[] {
+  return orderSegments(segments)
+    .filter((s) => s.text.trim() === '')
+    .map((s) => ({
+      ch: s.ch,
+      startSec: s.startSec,
+      endSec: s.endSec,
+      text: s.text,
+      key: segmentKey(s.ch, s.startSec, s.endSec),
+    }));
 }
 
 /* ============================ ② 关系层：重叠 ============================
@@ -383,7 +426,9 @@ export interface AuditResult {
 /**
  * 数据校验（裁决版 checkInvariants 的生产移植）：证据一致性检查，纯函数、零 IO。
  * 原型的「还原彻底/上游破坏实测」三项依赖 split→reconstruct 演示管线（生产已一票否决停用
- * split，库里就是完整句），不照搬；改钉生产数据真正可满足的七项。
+ * split，库里就是完整句），不照搬；改钉生产数据真正可满足的检查项——**恒 8 项**（D7-2 建卡时
+ * 恒 7；D7-3B 吸收 T2-6 追加第 8 项「重叠覆盖完备性」）。校验抽屉是律师核验面：
+ * 漏算重叠＝证据结构缺角，必须 ✗ 点名而不是静默通过。
  * `recordingHints` = 整录级完整性警示（store.integrityHints 输出注入，本函数不读 store）。
  */
 export function auditTimeline(
@@ -477,6 +522,39 @@ export function auditTimeline(
     detail: hints.length ? hints.join('；') : '无',
   });
 
+  // 第 8 项（D7-3B 吸收 T2-6）：重叠**覆盖完备性**——全部跨 ch 实质交集必须落在重叠并集内。
+  // 第 3 项只验「列出的重叠自洽」（记了的对不对），本项验「该记的没漏」（漏算即 ✗）：
+  // 完整 O(n²) 重算交集（**不做** buildOverlaps 的 start 提前 break，互为独立性检查），
+  // dur < minDur 的边缘接触按定义不算实质重叠、不进射程（与第 3 项同一 minDur 口径）。
+  const merged: Array<[number, number]> = [];
+  for (const iv of [...model.list].map((o) => [o.from, o.to] as [number, number]).sort((x, y) => x[0] - y[0])) {
+    const last = merged[merged.length - 1];
+    if (last && iv[0] <= last[1] + 1e-9) last[1] = Math.max(last[1], iv[1]);
+    else merged.push([iv[0], iv[1]]);
+  }
+  const covered = (from: number, to: number): boolean =>
+    merged.some(([mf, mt]) => mf <= from + 1e-9 && to <= mt + 1e-9);
+  const missedPairs: string[] = [];
+  for (let i = 0; i < turns.length; i++) {
+    for (let j = i + 1; j < turns.length; j++) {
+      const a = turns[i];
+      const b = turns[j];
+      if (a.ch === b.ch) continue;
+      const from = Math.max(a.startSec, b.startSec);
+      const to = Math.min(a.endSec, b.endSec);
+      // F-3（修复轮 P2）：与第 3 项 buildOverlaps 的 `dur < minDur` **严格同集**——
+      // 曾写 `< minDur - 1e-9`，在 [minDur−1e-9, minDur) 窗内把第 3 项视为「非实质重叠」的
+      // 交集多判为「应覆盖」＝理论假红窗；改严后漏算指控只可能来自真漏算。
+      if (to - from < minDur) continue;
+      if (!covered(from, to) && missedPairs.length < 8) missedPairs.push(`${formatLineNo(a.lineNo)}↔${formatLineNo(b.lineNo)}`);
+    }
+  }
+  checks.push({
+    name: `重叠覆盖完备（全部跨通道 ≥${minDur}s 交集都在重叠并集内，漏算即 ✗）`,
+    pass: missedPairs.length === 0,
+    detail: missedPairs.length ? `漏算交集：${missedPairs.join('、')}${missedPairs.length >= 8 ? '…' : ''}` : `并集 ${merged.length} 段全覆盖`,
+  });
+
   return {
     checks,
     stats: {
@@ -496,4 +574,60 @@ export function auditTimeline(
 export function overlapPrintSnippet(textA: string, textB: string, limit = 26): string {
   const clip = (s: string): string => (s.length > limit ? `${s.slice(0, limit)}…` : s);
   return `${clip(textA)} ／ ${clip(textB)}`;
+}
+
+/* ============================ ⑦ D7-3B：校订草稿载荷（confirm 的 correctionsJson 唯一构造点） ============================
+   草稿 Map（键=dialogue.segmentKey，值=dialogue.CorrectionEntry）→ 落库 JSON 串/null 的序列化
+   **只有本函数这一个出口**，组件只转发（「一件事只允许一个出处」）。
+*/
+
+/** F-4（修复轮 2）：「已校订」文案搬家 dialogue.ts（文案家，与 correctionsAuditNote 同居——
+ *  审计行=label+后缀，不再两处各写一遍；语义注释随符号同迁）。re-export 保组件与测试既有
+ *  import 路径零改（caseNumber.ts 转发先例）；本模块仍是时间轴消费方的唯一 import 面。 */
+export { CORRECTED_BADGE_LABEL, correctedBadgeLabel } from './dialogue';
+
+/** 草稿与存量按「解析后语义」等价（键集相同且每条 text/at 相同）——
+ *  键序、空白差异不算差异：未动过校对面的裸保存必须零写。 */
+function sameCorrections(
+  draft: ReadonlyMap<string, CorrectionEntry>,
+  persisted: ReadonlyMap<string, CorrectionEntry>,
+): boolean {
+  if (draft.size !== persisted.size) return false;
+  for (const [k, v] of draft) {
+    const p = persisted.get(k);
+    if (!p || p.text !== v.text || (p.at ?? '') !== (v.at ?? '')) return false;
+  }
+  return true;
+}
+
+/**
+ * **Y-A 三规则（James 裁决，违反即打回）**——confirm 入参 `correctionsJson` 的唯一构造：
+ *  ① 草稿空 且 存量 NULL/undefined ⇒ 传 `null`（COALESCE 保留，零写）；
+ *  ② 草稿空 且 存量**解析后**非空 ⇒ 传 `''`（真清空：用户把每句都改回了 ASR 原文）；
+ *     `''`/坏 JSON 解析按空 ⇒ 走 ① 等价抑制传 `null`——若照发 `''` 会把存量的坏串洗成
+ *     空列并把 note 误标「人工校订转写」，那是伪造证据信号，不是清理。
+ *  ③ **永不发 `'{}'`**（谎言标识符：空对象会让「有校订记录」与「无校订」在存量上不可分辨）。
+ * 草稿非空 ⇒ `JSON.stringify` **全量替换**形态（键升序稳定序列化；COALESCE 是整列替换，
+ * 载荷=存量+新增−已清，**非增量合并**——增量语义在后端没有对应物）；落库值形 `{t, at}`
+ * （dialogue.parseCorrections JSDoc 是形状权威，本函数是其逆操作，at 缺省/空串则省略键）。
+ *
+ * 等价抑制（对 ① 的收窄，行为可证等价）：草稿与存量解析后语义相同（含两者都空）⇒ 传 `null`。
+ * 必要性：后端 `correctionsChanged` 按**字符串不等**判定（callRecordingService.confirm 条款 4），
+ * 存量键序/空白与本地序列化不同但语义相同时，若照发全量会把裸保存误标「人工校订转写」——
+ * 证据信号被伪造，比多一次写严重。规则 ②③ 的射程（有实际变更的状态）不受影响。
+ * 边界指向：存量串为 `''`/坏 JSON 时解析后为空 Map，与空草稿语义相同 ⇒ 由等价抑制（①）
+ * 吸收，② 的实际条件是「存量解析后非空」——坏串不得被静默洗白。
+ */
+export function correctionsPayloadOf(
+  draft: ReadonlyMap<string, CorrectionEntry>,
+  persistedJson: string | null | undefined,
+): string | null {
+  if (sameCorrections(draft, parseCorrections(persistedJson))) return null; // ①（含等价抑制）
+  if (draft.size === 0) return ''; // ②（走到这里存量必非空）
+  const obj: Record<string, { t: string; at?: string }> = {};
+  for (const k of [...draft.keys()].sort()) {
+    const e = draft.get(k) as CorrectionEntry;
+    obj[k] = e.at ? { t: e.text, at: e.at } : { t: e.text };
+  }
+  return JSON.stringify(obj); // ③：draft 非空 ⇒ 输出必含 ≥1 键
 }
