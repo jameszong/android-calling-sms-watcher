@@ -291,7 +291,11 @@ export function utterancesToSegments(
     if (mode === 'channel') {
       ch = u.additions.channel_id === '2' ? 1 : 0;
     } else {
-      const sp = u.additions.speaker ?? '1';
+      // 归一不变量（D-ASR 裁决 7 红线的安全前提，修复轮 F-1）：空/纯空白 speaker
+      // 一律归 '1' 占位——segmentsToAsrText 的「任一 rawSpeaker trim 非空 ⇒ cluster」
+      // 谓词依赖本行保证 cluster 件恒带非空标记；**勿回退为 `?? '1'`**（那只挡
+      // null/undefined，豆包全空串时会整件误走 channel 口径 ⇒ 我方/对方谎报身份）。
+      const sp = (u.additions.speaker ?? '').trim() || '1';
       rawSpeaker = sp;
       if (!clusterOrder.includes(sp)) clusterOrder.push(sp);
       ch = clusterOrder.indexOf(sp) === 0 ? 0 : 1;

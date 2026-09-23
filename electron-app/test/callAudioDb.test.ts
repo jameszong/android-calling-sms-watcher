@@ -996,3 +996,158 @@ describe('⑩-0A 每设备开关 KV：R1 读法 = 每设备键 ?? 旧全局键 ?
     expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(true);
   });
 });
+
+/* ============================ D7-3A 校对持久化：confirm 写通道 + 重新识别清空 ============================ */
+
+describe('D7-3A confirmCallRecording 校对补丁（correctionsJson 与 asr_text 重生成）', () => {
+  /** 两条分轨片段（0@0-1=甲、1@1-2=乙），dialogueToText 的期望投影手算不借实现 */
+  const dialogueJson = JSON.stringify({
+    mode: 'dialogue',
+    segments: [
+      { ch: 0, startSec: 0, endSec: 1, text: '甲' },
+      { ch: 1, startSec: 1, endSec: 2, text: '乙' },
+    ],
+  });
+  const ORIG_TEXT = '我方：甲\n对方（对端）：乙';
+  const corrJson = (t: string) => JSON.stringify({ '0@0.00-1.00': { t, at: '2026-09-23T12:00:00.000Z' } });
+
+  function seededWithDialogue(asrText = ORIG_TEXT) {
+    const id = seedFinalized();
+    updateAsr(id, { asr_status: 'done', asr_text: asrText, asr_dialogue_json: dialogueJson }, dbFile);
+    return id;
+  }
+
+  it('行投影：list/get 都带 corrections_json 列（初值 null）', () => {
+    const id = seededWithDialogue();
+    expect(getCallRecording(id, dbFile)!.corrections_json).toBeNull();
+    expect(listCallRecordings({}, dbFile).rows[0]).toHaveProperty('corrections_json');
+  });
+
+  it('corrections 独供 + 有 dialogue ⇒ asr_text 恒从校订重生成，note 标「人工校订转写」', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('我方：甲改\n对方（对端）：乙');
+    expect(JSON.parse(row.corrections_json!)['0@0.00-1.00'].t).toBe('甲改');
+    expect(row.note).toContain('人工校订');
+  });
+
+  it('双提供 ⇒ 重生成让位规则：asrText 参数被忽略（分段是唯一权威）', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, asrText: '整片手改（应让位）', correctionsJson: corrJson('甲改') }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('我方：甲改\n对方（对端）：乙');
+  });
+
+  it('corrections 独供 + 无 dialogue ⇒ asr_text 原样保留（corrections 落库但读侧无段可命中）', () => {
+    const id = seedFinalized();
+    updateAsr(id, { asr_status: 'done', asr_text: '整片原文' }, dbFile);
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('整片原文');
+    expect(row.corrections_json).not.toBeNull();
+    expect(row.note).toContain('人工校订'); // correctionsChanged 也标
+  });
+
+  it('asrText 独供（无 corrections）⇒ 原参数路径不变；有 dialogue 也不触发重生成', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, asrText: '只改整片' }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('只改整片');
+    expect(row.corrections_json).toBeNull();
+  });
+
+  it('双缺省（null/undefined）⇒ COALESCE 保留存量文本与存量校订；两态皆未变 ⇒ 不写 note', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    confirmCallRecording(id, { keep: 1, asrText: null, correctionsJson: null }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('我方：甲改\n对方（对端）：乙');
+    expect(row.corrections_json).toContain('甲改');
+    // 第三次：不提供任何校对，只翻 keep —— note 已有则保留（COALESCE），不得清成 NULL
+    confirmCallRecording(id, { keep: 1, note: '当事人确认无误' }, dbFile);
+    expect(getCallRecording(id, dbFile)!.note).toBe('当事人确认无误');
+  });
+
+  it('corrections 传 ""（真实清空）⇒ 存量校订被清，asr_text 回到未校订重生成态', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    confirmCallRecording(id, { keep: 1, correctionsJson: '' }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.corrections_json).toBe('');
+    expect(row.asr_text).toBe(ORIG_TEXT);
+  });
+
+  it('note 三态：文本变→标；文本不变但 corrections 变→标；两者都不变→不标', () => {
+    const a = seededWithDialogue();
+    confirmCallRecording(a, { keep: 1, asrText: ORIG_TEXT }, dbFile);
+    expect(getCallRecording(a, dbFile)!.note).toBeNull(); // 文本没变
+    const b = seededWithDialogue();
+    confirmCallRecording(b, { keep: 1, correctionsJson: '{}' }, dbFile);
+    // '{}' 与存量 NULL 不同 ⇒ correctionsChanged ⇒ 标（存的是「用户显式清了校对」这一事实）
+    expect(getCallRecording(b, dbFile)!.note).toContain('人工校订');
+  });
+
+  // Y-F 红线钉（修复轮）：cluster 件校订保存后，asr_text 重生成体必须是「说话人N：」，
+  // 一个字的「我方/对方」都不许出现（曾误用无条件 dialogueToText ⇒ 数据面谎报身份，
+  // 纪要/AI 下游读的就是这列）。期望串手算不借实现。
+  it('Y-F cluster 件 + corrections ⇒ asr_text 含「说话人1：」且不含我方/对方', () => {
+    // mode 恒为 'dialogue'（parseDialogue 只认 dialogue/mono）：cluster/channel 之分
+    // 在**段级 rawSpeaker 标记**，不在 mode——这正是 segmentsToAsrText 按段判定的理由
+    const clusterJson = JSON.stringify({
+      mode: 'dialogue',
+      segments: [
+        { ch: 0, startSec: 0, endSec: 1, text: '甲', rawSpeaker: '1' },
+        { ch: 1, startSec: 1, endSec: 2, text: '乙', rawSpeaker: '2' },
+      ],
+    });
+    const id = seedFinalized();
+    updateAsr(id, { asr_status: 'done', asr_text: '说话人1：甲\n说话人2：乙', asr_dialogue_json: clusterJson }, dbFile);
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('说话人1：甲改\n说话人2：乙');
+    expect(row.asr_text).not.toContain('我方');
+    expect(row.asr_text).not.toContain('对方');
+    expect(row.note).toContain('人工校订');
+  });
+
+  // Y-F channel 字节钉：重生成体逐字节等于旧 dialogueToText 口径（上方常量即旧口径手抄，
+  // 本用例锁「收编到 segmentsToAsrText 后 channel 分支零变更」）
+  it('Y-F channel 件 + corrections ⇒ 逐字节等于旧 dialogueToText 常量口径', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    expect(getCallRecording(id, dbFile)!.asr_text).toBe('我方：甲改\n对方（对端）：乙');
+  });
+});
+
+describe('D7-3A 重新识别清空单点：updateAsr 写 asr_dialogue_json ⇒ 同一 UPDATE 清 corrections_json', () => {
+  const dialogueJson = JSON.stringify({ mode: 'dialogue', segments: [{ ch: 0, startSec: 0, endSec: 1, text: '甲' }] });
+
+  function withCorrections() {
+    const id = seedFinalized();
+    updateAsr(id, { asr_status: 'done', asr_text: '我方：甲', asr_dialogue_json: dialogueJson }, dbFile);
+    confirmCallRecording(id, { keep: 1, correctionsJson: JSON.stringify({ '0@0.00-1.00': { t: '甲改' } }) }, dbFile);
+    return id;
+  }
+
+  it('重写 asr_dialogue_json（重新识别）⇒ corrections_json 变 NULL', () => {
+    const id = withCorrections();
+    expect(getCallRecording(id, dbFile)!.corrections_json).not.toBeNull();
+    updateAsr(id, { asr_status: 'running', asr_dialogue_json: JSON.stringify({ mode: 'mono', reason: '', segments: [] }) }, dbFile);
+    expect(getCallRecording(id, dbFile)!.corrections_json).toBeNull();
+  });
+
+  it('显式清空（asr_dialogue_json: null）同样清 corrections——写入语义含“置空”', () => {
+    const id = withCorrections();
+    updateAsr(id, { asr_dialogue_json: null }, dbFile);
+    expect(getCallRecording(id, dbFile)!.corrections_json).toBeNull();
+  });
+
+  it('未提供 asr_dialogue_json 的局部更新（如只写 asr_status/asr_text）⇒ 校订原样保留', () => {
+    const id = withCorrections();
+    updateAsr(id, { asr_status: 'done', asr_text: '我方：甲改', integrity: { dialogueSegments: 1 } }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.corrections_json).toContain('甲改');
+    expect(row.integrity_json).toContain('dialogueSegments');
+  });
+});

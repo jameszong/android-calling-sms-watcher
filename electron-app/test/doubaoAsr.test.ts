@@ -8,6 +8,7 @@ import {
   DOUBAO_CODE,
   type MappableUtterance,
 } from '../src/callAudio/doubaoAsr';
+import { segmentsToAsrText } from '../src/callAudio/dialogue';
 
 describe('buildDoubaoSubmit', () => {
   const base = {
@@ -171,6 +172,23 @@ describe('utterancesToSegments', () => {
       [1, '1'],
       [0, '2'],
     ]);
+  });
+
+  // F-1 红线前提钉（修复轮 2）：豆包对全部 utterances 返回空/纯空白 speaker 时，
+  // 归一不变量保证 rawSpeaker 恒非空 ⇒ segmentsToAsrText 谓词必判 cluster ⇒
+  // asr_text 出「说话人」体，绝不以「我方/对方」谎报声道身份（D-ASR 裁决 7）。
+  it('cluster 全空/空白 speaker ⇒ rawSpeaker 归 "1"，投影仍是说话人体（无我方/对方）', () => {
+    const blanks: MappableUtterance[] = [
+      { text: '甲', startMs: 0, endMs: 1000, additions: { speaker: '' }, words: [] },
+      { text: '乙', startMs: 1000, endMs: 2000, additions: { speaker: '   ' }, words: [] },
+      { text: '丙', startMs: 2000, endMs: 3000, additions: {}, words: [] },
+    ];
+    const s = utterancesToSegments(blanks, 'cluster');
+    expect(s.map((x) => x.rawSpeaker)).toEqual(['1', '1', '1']);
+    const out = segmentsToAsrText(s);
+    expect(out).toBe('说话人1：甲\n说话人1：乙\n说话人1：丙');
+    expect(out).not.toContain('我方');
+    expect(out).not.toContain('对方');
   });
 
   it('空文本段过滤，字级 words 转换', () => {

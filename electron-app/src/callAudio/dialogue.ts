@@ -306,6 +306,118 @@ export function dialogueToText(segments: DialogueSegment[]): string {
     .join('\n');
 }
 
+/**
+ * **asr_text 投影单一出处（channel 感知，D7-3A 修复轮 Y-F）**：
+ * D-ASR 裁决 7 红线——cluster 模式 ch 0/1 只是首现序展示槽位，**永不**译成
+ * 「我方/对方」；channel 模式 ch 有物理声道实测（coverage=stereo-self-peer）背书，
+ * 才走 dialogueToText 的我方/对方口径。分支依据**段自身标记**：`rawSpeaker`
+ * cluster 恒有、channel 恒无（取证 = doubaoAsr.utterancesToSegments）。
+ *  - cluster ⇒ 逐句 `说话人${rawSpeaker ?? '?'}：${text}` join('\n')，
+ *    **逐字保留**旧 asrQueue done 分支的手写形态（text 不 trim、`?? '?'` 兜底）；
+ *  - 纯 channel（含空数组）⇒ dialogueToText，零行为变更。
+ * 消费方：asrQueue done 分支（旧手写第二副本已收编于此）+ confirmCallRecording
+ * 校订重生成（cluster 件重生成体=「说话人N：」，撞红线路径已灭）。
+ * 刻意豁免（修复轮 F-4）：asrQueue MiMo 对话式路径数处直调 dialogueToText **不收编**——
+ * 那条路是纯 channel 的唯一权威生产者（物理分轨切片，结构上不可能带 rawSpeaker，
+ * 谓词恒 false），收编只是空转，改它反而扩大回归面。
+ * 谓词前提的生产侧强制（F-1）：doubaoAsr.utterancesToSegments cluster 分支
+ * `(speaker ?? '').trim() || '1'` 归一保证 cluster 件恒带非空 rawSpeaker，勿回退。
+ * 判定谓词与 transcriptExport.hasClusterSegments 同形但**刻意各存一份一行谓词**：
+ * 用途不同（整片投影 vs 导出标签），且 dialogue 是后者的依赖底层，反向 import 成环。
+ */
+export function segmentsToAsrText(segments: DialogueSegment[]): string {
+  const isCluster = segments.some((s) => (s.rawSpeaker ?? '').trim() !== '');
+  if (!isCluster) return dialogueToText(segments);
+  return segments.map((s) => `说话人${s.rawSpeaker ?? '?'}：${s.text}`).join('\n');
+}
+
+/* ============================ 校对持久化（D7-3A，2026-09-23） ============================ */
+
+/** corrections_json 解析后的单条校订（键=segmentKey 原文，值展开形态） */
+export interface CorrectionEntry {
+  /** 校订后文本。允许空串 = 用户把这句删空（导出与整片投影会剔除空句） */
+  text: string;
+  /** 校订时刻（ISO 串，卷宗审计用；旧数据或客户端未写时可缺） */
+  at?: string;
+}
+
+/**
+ * 解 `call_recordings.corrections_json`（**落库形状唯一权威在此**）：
+ * ```json
+ * { "0@1.00-4.00": { "t": "校订后文本", "at": "2026-09-23T12:00:00.000Z" } }
+ * ```
+ * 键 = `segmentKey(ch,startSec,endSec)`（断点续传先例，零新造格式）；值字段刻意用
+ * 紧凑的 `t`/`at`（旁路数据随行走，省体积），解析后展开为 `text`/`at`——
+ * 序列化回库时须反向写 `{t,at}`，本 Map 不是可直接回写的形态。
+ * 防御性口径（**永不抛**，与 parseDialogue 同族）：null/undefined/空串/损坏 JSON/
+ * 顶层非对象（数组/标量）一律按空 Map；单条值非对象或 `t` 非字符串只丢该键，
+ * 不连带毒化其余键——一行脏数据不能毁掉整份校订。
+ */
+export function parseCorrections(json: string | null | undefined): Map<string, CorrectionEntry> {
+  const out = new Map<string, CorrectionEntry>();
+  if (!json) return out;
+  let v: unknown;
+  try {
+    v = JSON.parse(json);
+  } catch {
+    return out;
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+  for (const [k, raw] of Object.entries(v as Record<string, unknown>)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const e = raw as { t?: unknown; at?: unknown };
+    if (typeof e.t !== 'string') continue;
+    out.set(
+      k,
+      typeof e.at === 'string' && e.at ? { text: e.t, at: e.at } : { text: e.t },
+    );
+  }
+  return out;
+}
+
+/**
+ * **有效读唯一出处**（全仓不得第二处手写替换逻辑）：segments + corrections_json
+ * → 应用校订后的 segments，导出/打印/整片重生成都只能经过本函数拿"用户看到的文本"。
+ *  - 命中（键 = `segmentKey(seg.ch, seg.startSec, seg.endSec)`）⇒
+ *    `{...seg, text: 校订文本, words: undefined}`。**被校订段 words 必清**：
+ *    词级对齐是针对 ASR 原文本产出的，人工改字后逐字对齐即失定义，
+ *    留着旧 words 是拿假对齐喂时间轴；words 缺失走 D7-1 既有 hasWords=false
+ *    非警示路径，⚠ 面零新分支。
+ *  - 失配键静默忽略：重新识别清空由写侧保证（updateAsr 写 asr_dialogue_json 的
+ *    同一 UPDATE 清 corrections_json），读侧不报错也不清其余命中键。
+ *  - 零命中（空 Map 或全失配）⇒ 原样返回**原数组引用**（调用方可按引用判"无变化"）。
+ */
+export function applyCorrections(
+  segments: DialogueSegment[],
+  correctionsJson: string | null | undefined,
+): DialogueSegment[] {
+  const corr = parseCorrections(correctionsJson);
+  if (!corr.size) return segments;
+  let touched = false;
+  const out = segments.map((s) => {
+    const hit = corr.get(segmentKey(s.ch, s.startSec, s.endSec));
+    if (!hit) return s;
+    touched = true;
+    return { ...s, text: hit.text, words: undefined };
+  });
+  return touched ? out : segments;
+}
+
+/**
+ * 导出表头的「已校订」审计行（文案唯一出处；无校订返回 null，调用方不加行）。
+ * N = 落库校订键数；「最近一次」取最大 `at`（ISO 串字典序即时间序）。
+ * 失配键在写侧清空保证下不存在（见 corrections_json 列注释），计数无需扣失配。
+ */
+export function correctionsAuditNote(json: string | null | undefined): string | null {
+  const corr = parseCorrections(json);
+  if (!corr.size) return null;
+  let latest = '';
+  for (const e of corr.values()) {
+    if (e.at && e.at > latest) latest = e.at;
+  }
+  return latest ? `已校订 ${corr.size} 句（最近一次 ${latest}）` : `已校订 ${corr.size} 句`;
+}
+
 /** mm:ss（气泡上的时间角标；超过 1 小时补时） */
 export function secToClock(sec: number): string {
   const s = Math.max(0, Math.round(sec));

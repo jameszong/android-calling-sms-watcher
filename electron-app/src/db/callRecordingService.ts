@@ -20,6 +20,8 @@ import {
   CREATE_CALL_RECORDINGS_TABLE,
 } from './schema';
 import { DEFAULT_RATE_LIMITS } from '../callAudio/asrRateLimit';
+// D7-3A：校对有效读 + asr_text 投影单点的唯一出处（dialogue.ts 零依赖，不构成循环）
+import { applyCorrections, parseDialogue, segmentsToAsrText } from '../callAudio/dialogue';
 // D-ASR：供应商→key 解析与写入门禁的单一出处（该模块零值依赖，不构成循环）
 import { evaluateAsrSettingsGate, looksLikeDoubaoKey } from '../callAudio/asrProvider';
 import type {
@@ -316,29 +318,74 @@ export function listCallRecordings(
   }, dbPath);
 }
 
-/** 人工确认：保存/丢弃 + 可同时写回归案与校订后的转写文本 */
+/**
+ * 人工确认：保存/丢弃 + 可同时写回归案与校订后的转写文本。
+ *
+ * **校对持久化优先级契约（D7-3A，唯一出处；修复「改整片 asr_text、导出/打印却没改」的静默分叉）**：
+ *  1. `correctionsJson` 提供（非 null/undefined）**且**本行 `asr_dialogue_json` 能
+ *     `parseDialogue` 出非空 segments ⇒ `asr_text` **恒**从校订重生成，重生成体走
+ *     **channel 感知投影单点** `segmentsToAsrText(applyCorrections(segments, correctionsJson))`：
+ *     channel 件=「我方/对方：」体，cluster 件=「说话人N：」体且**永不**含我方/对方
+ *     （D-ASR 裁决 7 红线，修复轮 Y-F；曾误用无条件 dialogueToText 会毁 cluster 件）。
+ *     即使同时传了 `asrText` 参数也**让位**——对话分段是权威，整片列只是投影视图
+ *     （列表摘要 / LIKE 检索 / AI 纪要读的都会是校订后文本，纪要管线零改动）。
+ *  2. 无 dialogue 结构（老录音/整片路径）⇒ `asrText` 参数路径不变（那是它唯一的校对面）；
+ *     `correctionsJson` 照写，但读侧没有段可命中，不产生效果。
+ *     **本条款同样覆盖「dialogue 存在 + asrText 独供（无 corrections）」**（F-3 显式声明）：
+ *     此时仍可写任意整片文本——该列与 dialogue 投影**分叉是钉住的契约行为**（测试
+ *     「asrText 独供⇒原参数路径不变」所钉），导出面从 segments 重建、不反映此手改。
+ *     D7-3B「textarea 条件隐藏」将关闭分段件的这一 UI 写入口，届时勿把现存的这条
+ *     旁路误判为漏网 bug 而「顺手修复」。
+ *  3. `null`/`undefined` 一律 = 未提供 ⇒ COALESCE 保留存量（corrections 与 asr_text 同语义；
+ *     真要清空请传 ''，空串是真实写入）。
+ *  4. note 自动标记条件 = `textChanged || correctionsChanged`（任一校对面有实际变化
+ *     即标「人工校订转写」，沿用既有拼合逻辑，不另起第二处 note 判定）。
+ */
 export function confirmCallRecording(
   id: number,
-  patch: { keep: 0 | 1; caseId?: number | null; asrText?: string | null; note?: string | null },
+  patch: {
+    keep: 0 | 1;
+    caseId?: number | null;
+    asrText?: string | null;
+    note?: string | null;
+    /** 逐句校订旁路 JSON（落库形状权威 = dialogue.ts parseCorrections JSDoc） */
+    correctionsJson?: string | null;
+  },
   dbPath?: string,
 ): void {
   withDb((db) => {
-    const cur = db.prepare('SELECT asr_text FROM call_recordings WHERE id = ?').get(id) as
-      | { asr_text: string | null }
+    const cur = db
+      .prepare(
+        'SELECT asr_text, asr_dialogue_json, corrections_json FROM call_recordings WHERE id = ?',
+      )
+      .get(id) as
+      | { asr_text: string | null; asr_dialogue_json: string | null; corrections_json: string | null }
       | undefined;
     if (!cur) return;
-    // `null` 与 `undefined` 一律视为“未提供新文本”，不得覆盖已有转写；
-    // 人工真要清空文本请传 ''（空串是真实写入，COALESCE 不会过滤它）。
+    // `null` 与 `undefined` 一律视为“未提供”，不得覆盖存量（asr_text 与 corrections 同语义）。
     // 这层防护针对的事故：弹窗拿的是打开时的快照，后台转写完成后不会同步，
     // 无条件上传空文本会把刚跑完的转写静默销毁并误标「人工校订」。
+    const correctionsProvided = patch.correctionsJson !== undefined && patch.correctionsJson !== null;
     const provided = patch.asrText !== undefined && patch.asrText !== null;
-    const textChanged = provided && patch.asrText !== (cur.asr_text ?? '');
-    const note = patch.note ?? (textChanged ? '人工校订转写' : null);
+    const dialogue = parseDialogue(cur.asr_dialogue_json);
+    // 优先级 1：corrections 提供 + 有分段 ⇒ asr_text 恒重生成，asrText 参数让位。
+    // 投影用 segmentsToAsrText（channel 感知）而非 dialogueToText——cluster 件
+    // 的 ch 无声道语义，直译「我方/对方」即违反 D-ASR 裁决 7（修复轮 Y-F）。
+    const regenerated =
+      correctionsProvided && dialogue
+        ? segmentsToAsrText(applyCorrections(dialogue.segments, patch.correctionsJson))
+        : null;
+    const asrTextNext = regenerated !== null ? regenerated : provided ? (patch.asrText as string) : null;
+    const textChanged = asrTextNext !== null && asrTextNext !== (cur.asr_text ?? '');
+    const correctionsChanged =
+      correctionsProvided && (patch.correctionsJson as string) !== (cur.corrections_json ?? '');
+    const note = patch.note ?? (textChanged || correctionsChanged ? '人工校订转写' : null);
     db.prepare(
       `UPDATE call_recordings SET
          keep_decision = ?,
          case_id = COALESCE(?, case_id),
          asr_text = COALESCE(?, asr_text),
+         corrections_json = COALESCE(?, corrections_json),
          -- note 也不能无条件覆盖：不改文本也不写备注地保存一次，
          -- 就会把已有备注清成 NULL（证据备注静默销毁）。要清空请传 ''。
          note = COALESCE(?, note),
@@ -348,7 +395,8 @@ export function confirmCallRecording(
     ).run(
       patch.keep,
       patch.caseId ?? null,
-      patch.asrText ?? null,
+      asrTextNext,
+      patch.correctionsJson ?? null,
       note,
       patch.keep,
       NOW(),
@@ -395,7 +443,11 @@ export interface AsrPatch {
   asr_next_retry_ms?: number | null;
   asr_requested_at?: number | null;
   asr_completed_at?: number | null;
-  /** 对话式转写结果（JSON 串）；null = 清空（重新转写时先清，避免旧的对话结构挂着新文本） */
+  /**
+   * 对话式转写结果（JSON 串）；null = 清空（重新转写时先清，避免旧的对话结构挂着新文本）。
+   * ⚠ 本列**每被写入一次**，updateAsr 就在同一 UPDATE 里清 corrections_json（见其注释）——
+   * 这是「重新识别 ⇒ 校订清空」的全仓唯一执行点，勿在别处补第二刀。
+   */
   asr_dialogue_json?: string | null;
   /** 豆包任务 UUID */
   asr_task_id?: string | null;
@@ -437,6 +489,14 @@ export function updateAsr(id: number, patch: AsrPatch, dbPath?: string): void {
         | undefined;
       sets.push('integrity_json = ?');
       params.push(mergeIntegrity(cur?.integrity_json ?? null, patch.integrity));
+    }
+    // 重新识别清空单点（用户 2026-09-23 拍板②）：本函数每写一次 asr_dialogue_json =
+    // 段身份重产，旧校订（键=segmentKey 绑「该次识别」的段）随之全是失配死数据
+    // ⇒ 同一 UPDATE 清 corrections_json。asrQueue 全部写点（done/persist/失败快照/
+    // mono 标记/no-voice-skip）都经 ports.updateAsr 进本函数，零散落第二处清空；
+    // 逐段 persist（断点续传中途落库）同样算「本次识别在重产」，一并清是刻意口径。
+    if (patch.asr_dialogue_json !== undefined) {
+      sets.push('corrections_json = NULL');
     }
     if (!sets.length) return;
     sets.push('updated_at = ?');

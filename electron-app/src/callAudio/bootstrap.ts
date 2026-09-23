@@ -25,7 +25,7 @@ import { resolveScrcpy, type ScrcpyResolution } from './paths';
 import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren } from './scrcpyRunner';
 import type { AsrParsed } from './mimoAsr';
 import { loadVisionApiConfig } from '../settingsService';
-import { parseDialogue } from './dialogue';
+import { applyCorrections, correctionsAuditNote, parseDialogue } from './dialogue';
 import { buildLinedTranscript, type TranscriptHeaderInfo } from './transcriptExport';
 import {
   applySettingsDefaults,
@@ -553,7 +553,14 @@ export function callAudioGet(id: number) {
 
 export function callAudioConfirm(
   id: number,
-  input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null },
+  input: {
+    keep: boolean;
+    caseId?: number | null;
+    asrText?: string | null;
+    note?: string | null;
+    /** 校对旁路 JSON（形状权威 = dialogue.ts parseCorrections；null/未提供=不动存量） */
+    correctionsJson?: string | null;
+  },
 ): { ok: boolean; error: string | null } {
   try {
     confirmCallRecording(id, {
@@ -561,6 +568,7 @@ export function callAudioConfirm(
       caseId: input.caseId === undefined ? undefined : input.caseId,
       asrText: input.asrText,
       note: input.note,
+      correctionsJson: input.correctionsJson,
     });
     return { ok: true, error: null };
   } catch (e) {
@@ -631,8 +639,11 @@ export function callAudioSaveTranscript(id: number): { ok: boolean; error: strin
     fileName: path.basename(row.master_path),
     fileDurationText: undefined,
     deviceName: row.device_name ?? undefined,
+    // 卷宗审计面：有校订才出现这一行（文案出处=dialogue.correctionsAuditNote，零自造）
+    correctionsNote: correctionsAuditNote(row.corrections_json) ?? undefined,
   };
-  const { text } = buildLinedTranscript(parsed.segments, { header });
+  // 有效读单点：导出必须经 applyCorrections，修复「改了校对、导出却是原文」的静默分叉
+  const { text } = buildLinedTranscript(applyCorrections(parsed.segments, row.corrections_json), { header });
   const baseName = path.basename(row.master_path, path.extname(row.master_path));
   const outPath = uniquePathLike(path.join(path.dirname(row.master_path), `${baseName}.转写.txt`));
   fs.writeFileSync(outPath, `\uFEFF${text}`, 'utf8');

@@ -422,10 +422,16 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     busyIds.value = [...s];
   }
 
-  /** 人工确认：保存/丢弃 + 归案 + 可校订的转写文本 */
+  /** 人工确认：保存/丢弃 + 归案 + 可校订的转写文本（D7-3A 起可带 correctionsJson 逐句校订） */
   async function confirm(
     id: number,
-    input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null },
+    input: {
+      keep: boolean;
+      caseId?: number | null;
+      asrText?: string | null;
+      note?: string | null;
+      correctionsJson?: string | null;
+    },
   ): Promise<{ ok: boolean; error?: string }> {
     setBusy(id, true);
     try {

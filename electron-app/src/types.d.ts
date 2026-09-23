@@ -506,7 +506,7 @@ interface ElectronAPI {
   callAudioGetState: () => Promise<{ ok: boolean; error?: string } & Partial<CallAudioState>>;
   callAudioList: (opts?: CallAudioListOpts) => Promise<{ ok: boolean; error?: string; rows: CallRecordingRow[]; total: number }>;
   callAudioGet: (id: number) => Promise<{ ok: boolean; error?: string; row: CallRecordingRow | null; playable: boolean; path: string | null }>;
-  callAudioConfirm: (id: number, input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null }) => Promise<{ ok: boolean; error: string | null }>;
+  callAudioConfirm: (id: number, input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null; correctionsJson?: string | null }) => Promise<{ ok: boolean; error: string | null }>;
   callAudioAssignCase: (id: number, caseId: number | null) => Promise<{ ok: boolean; error: string | null }>;
   callAudioTranscribe: (id: number, opts?: { now?: boolean }) => Promise<{ ok: boolean; error?: string }>;
   callAudioDelete: (id: number) => Promise<{ ok: boolean; error?: string; rawPath?: string | null; masterPath?: string | null }>;

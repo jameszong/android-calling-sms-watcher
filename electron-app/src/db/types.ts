@@ -362,6 +362,12 @@ export interface CallRecordingRow {
    * null = 没走过分轨路径；ASR 接口不返时间戳，所以气泡结构只能单独存。
    */
   asr_dialogue_json: string | null;
+  /**
+   * 逐句校订旁路 JSON（D7-3A）：键 = dialogue.segmentKey，值 = {t,at?}
+   * （落库形状权威 = dialogue.ts parseCorrections JSDoc）。null/'' = 无校订。
+   * **有效读必须经 applyCorrections**（导出/打印/整片投影共用），不得直接信 asr_text。
+   */
+  corrections_json: string | null;
   /** 豆包任务 UUID（重启续查）；MiMo 路径为空 */
   asr_task_id: string | null;
   asr_error: string | null;

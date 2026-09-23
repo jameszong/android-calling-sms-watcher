@@ -32,6 +32,7 @@ import {
   planDialogueLadder,
   segmentBudget,
   segmentKey,
+  segmentsToAsrText,
   sumSec,
   type DialogueSegment,
   type DialogueFallbackReason,
@@ -667,9 +668,10 @@ async function transcribeDoubao(
       speakers: { self: DIALOGUE_SPEAKERS.self, peer: DIALOGUE_SPEAKERS.peer },
       segments, requests: 1, partial: false, audioSec: duration,
     };
-    const asrText = isStereo
-      ? dialogueToText(segments)
-      : segments.map((s) => `说话人${s.rawSpeaker ?? '?'}：${s.text}`).join('\n');
+    // asr_text 投影单点（D7-3A 修复轮 Y-F 收编）：channel→我方/对方、cluster→说话人N
+    // 的分支判定唯一在 dialogue.segmentsToAsrText（按段自身 rawSpeaker，非 isStereo），
+    // 本行输出与旧三元逐字等价（cluster 恒有 rawSpeaker、channel 恒无，取证见其 JSDoc）。
+    const asrText = segmentsToAsrText(segments);
     // 落库同时清 task_id（修复轮 Tom D2 裁决，三终态统一）：done 后行上留一个
     // 已完结任务号毫无意义，且「改参数重新转写」必须重新 submit 拿新结果，
     // 否则续查旧任务 = 按钮说谎。

@@ -44,6 +44,11 @@ export interface TranscriptHeaderInfo {
   /** 录音文件时长（可呈现文本） */
   fileDurationText?: string;
   deviceName?: string;
+  /**
+   * 「已校订 N 句（最近一次 …）」审计行（D7-3A）。文本由
+   * dialogue.correctionsAuditNote 单点产出，渲染层/主进程只透传不自造；缺省不加行。
+   */
+  correctionsNote?: string;
 }
 
 export interface LinedTranscriptOptions {
@@ -68,6 +73,9 @@ export interface TranscriptLine {
  * （asrQueue → utterancesToSegments('cluster')）。该模式下 ch 0/1 只是**首现序展示槽位**，
  * 聚类号不是身份结论——呈现/导出面严禁译成「我方/对方」（导出是出卷宗的外发材料，
  * 把聚类号写成「我方」就是把未经确认的身份暗示进证据材料）。
+ * 同形谓词说明（修复轮 F-4，反向点名）：dialogue.segmentsToAsrText 内有一行**同形**
+ * 谓词（用途=asr_text 整片投影，本函数=导出标签/表头注记）；刻意各存一份不合并——
+ * dialogue 是本文件 import 的依赖底层，反向 import 成环。改判定口径须两处同改。
  */
 export function hasClusterSegments(segments: Array<Pick<DialogueSegment, 'rawSpeaker'>>): boolean {
   return segments.some((s) => (s.rawSpeaker ?? '').trim() !== '');
@@ -166,6 +174,9 @@ function renderHeader(h: TranscriptHeaderInfo): string[] {
     h.callStartText ? `通话开始：${h.callStartText}${h.callDurationText ? `（时长 ${h.callDurationText}）` : ''}` : '',
     h.fileName ? `录音文件：${h.fileName}${h.fileDurationText ? `（文件时长 ${h.fileDurationText}）` : ''}` : '',
     h.deviceName ? `设备：${h.deviceName}` : '',
+    // 校订审计行进表头（文案由 dialogue.correctionsAuditNote 产出，本层零自造）；
+    // 位置在「时间语义说明」之前，让说明恒为表头末行
+    h.correctionsNote || '',
     '说明：下列时间为「录音位置」（相对录音文件；静音期不产帧，故与通话墙钟可能不一致）。',
   ];
   return rows.filter((r) => r.length > 0);

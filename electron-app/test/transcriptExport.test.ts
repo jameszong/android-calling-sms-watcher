@@ -212,3 +212,26 @@ describe('speakerViewLabels（D7-1：气泡图例与时间轴共用的标签单�
     expect(`${l.self}${l.peer}`).not.toContain('对方');
   });
 });
+
+describe('correctionsNote 表头审计行（D7-3A：导出卷宗面自带校订记录）', () => {
+  const segs: DialogueSegment[] = [{ ch: 0, startSec: 0, endSec: 1, text: '甲' }];
+
+  it('提供 ⇒ 出现在表头（时间语义说明之前）；正文行号不受影响', () => {
+    const { text, lines } = buildLinedTranscript(segs, {
+      header: { correctionsNote: '已校订 2 句（最近一次 2026-09-24T09:30:00.000Z）' },
+    });
+    expect(text).toContain('已校订 2 句（最近一次 2026-09-24T09:30:00.000Z）');
+    expect(text.indexOf('已校订')).toBeLessThan(text.indexOf('说明：下列时间为'));
+    expect(lines).toHaveLength(1);
+  });
+
+  // Y-10（修复轮）：用例名承诺「逐字节一致」，断言必须给到严格字符串相等；
+  // not.toContain 只挡关键字、挡不住多塞空行/空白差异（Y-7 报告纪律同源教训）。
+  it('缺省/空串 ⇒ 零痕迹：与不传 header 字段版严格逐字节相等', () => {
+    const without = buildLinedTranscript(segs, { header: {} });
+    const withEmpty = buildLinedTranscript(segs, { header: { correctionsNote: '' } });
+    expect(withEmpty.text).toBe(without.text);
+    expect(withEmpty.text).not.toContain('已校订');
+    expect(withEmpty.lines).toEqual(without.lines);
+  });
+});

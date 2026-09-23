@@ -167,6 +167,12 @@ export const CALL_RECORDINGS_ADD_COLUMNS: string[] = [
   'summary_error TEXT',
   'summary_requested_at INTEGER',
   'summary_completed_at INTEGER',
+  // D7-3A 校对持久化（2026-09-23）：对话分段的逐句校订旁路 JSON。
+  // 键 = dialogue.segmentKey(ch,startSec,endSec)，值 = {t,at?}（形状权威见
+  // dialogue.ts parseCorrections JSDoc）。唯一写入口 = confirmCallRecording；
+  // 任何写 asr_dialogue_json 的 UPDATE（updateAsr 单点）同句清 NULL——
+  // 校订绑定「该次识别」的段身份，段换了旧校订就是失配死数据（用户拍板②）。
+  'corrections_json TEXT',
 ];
 
 /* ==========================================================================
