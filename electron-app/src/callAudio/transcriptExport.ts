@@ -206,6 +206,13 @@ export function buildLinedTranscript(
 }
 
 /**
+ * 转写出件格式（D7-4A 契约，单一出处=派单+计划文档 D7-4 节）：
+ *  - 'txt'＝既有行式卷宗件（表头+行号+录音位置，缺省）；
+ *  - 'srt'＝字幕件（无表头概念，正文即校订后文本）。
+ */
+export type TranscriptFormat = 'txt' | 'srt';
+
+/**
  * 生成 SRT 字幕。一个片段一条字幕（无说话人列：字幕里可含说话人前缀）。
  * partial 数据由调用方决定是否允许（只含成功片段）。
  */
@@ -218,4 +225,15 @@ export function buildSrt(segments: DialogueSegment[]): string {
       return `${l.no}\n${msToSrtTime(startMs)} --> ${msToSrtTime(endMs)}\n${l.speaker}：${l.text}`;
     })
     .join('\n\n') + '\n';
+}
+
+/**
+ * SRT 落盘产物（D7-4A）：buildSrt + 空产物守卫收口为零 IO 纯函数。
+ * 零条带时间戳分段（toTranscriptLines 已滤空文本，空行集 join 只剩换行残留）
+ * ⇒ 返回 null，调用方据此拒写空文件并回既有诚实错误文案；非空 ⇒ 返回值与
+ * buildSrt 逐字节相等（守卫只做判空，不改内容）。BOM 由落盘方统一加（txt 先例同）。
+ */
+export function buildSrtArtifact(segments: DialogueSegment[]): string | null {
+  const srt = buildSrt(segments);
+  return srt.trim() === '' ? null : srt;
 }

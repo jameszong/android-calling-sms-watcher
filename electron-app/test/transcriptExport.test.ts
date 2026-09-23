@@ -5,6 +5,7 @@ import {
   toTranscriptLines,
   buildLinedTranscript,
   buildSrt,
+  buildSrtArtifact,
   hasClusterSegments,
   speakerLabelOfSegment,
   clusterLabelForCh,
@@ -95,6 +96,46 @@ describe('buildSrt', () => {
   it('零时长字幕补 200ms', () => {
     const srt = buildSrt([{ ch: 0, startSec: 1, endSec: 1, text: '啊' }]);
     expect(srt).toContain('00:00:01,000 --> 00:00:01,200');
+  });
+});
+
+describe('buildSrtArtifact（D7-4A：SRT 落盘产物 + 空产物守卫单一收口，零 IO）', () => {
+  it.each([
+    ['零分段', []],
+    ['全空文本（校订删空句的产物形态：toTranscriptLines 不建行 ⇒ 只剩 join 换行残留）', [
+      { ch: 0, startSec: 0, endSec: 1, text: '  ' },
+      { ch: 1, startSec: 1, endSec: 2, text: '' },
+    ]],
+  ])('%s ⇒ null（调用方据此拒写空文件、回既有诚实错误文案）', (_name, segments) => {
+    expect(buildSrtArtifact(segments as DialogueSegment[])).toBeNull();
+  });
+
+  it('非空 ⇒ 与 buildSrt 逐字节相等（守卫只判空、不改内容；BOM 归落盘方不加）', () => {
+    expect(buildSrtArtifact(segs)).toBe(buildSrt(segs));
+    expect(buildSrtArtifact(clusterSegs)).toBe(buildSrt(clusterSegs));
+  });
+
+  it('产物形状：trim 非空、以换行结尾、块数=行数、块首为连续序号', () => {
+    const srt = buildSrtArtifact(segs);
+    expect(srt).not.toBeNull();
+    expect((srt as string).trim().length).toBeGreaterThan(0);
+    expect((srt as string).endsWith('\n')).toBe(true);
+    const blocks = (srt as string).trim().split('\n\n');
+    expect(blocks).toHaveLength(2);
+    expect(blocks.map((b) => b.split('\n')[0])).toEqual(['1', '2']);
+  });
+
+  it('混合空/非空 ⇒ 只含有效行且序号连续（继承 toTranscriptLines 空句过滤，不留空块）', () => {
+    const mixed: DialogueSegment[] = [
+      { ch: 0, startSec: 0, endSec: 1, text: '甲' },
+      { ch: 1, startSec: 1, endSec: 2, text: '' },
+      { ch: 1, startSec: 2, endSec: 3, text: '乙' },
+    ];
+    const srt = buildSrtArtifact(mixed) as string;
+    const blocks = srt.trim().split('\n\n');
+    expect(blocks.map((b) => b.split('\n')[0])).toEqual(['1', '2']);
+    expect(srt).toContain('我方：甲');
+    expect(srt).toContain('对方（对端）：乙');
   });
 });
 

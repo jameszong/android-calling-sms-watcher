@@ -524,8 +524,12 @@ interface ElectronAPI {
   callAudioMirrorStart: (serial: string) => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState; alreadyRunning?: boolean; movedFrom?: string | null }>;
   /** 投影模式：收掉本工具自己开的镜像窗口 */
   callAudioMirrorStop: () => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState }>;
-  /** 生成带行号+时间区间的转写文本并确定性落盘 */
-  callAudioSaveTranscript: (id: number) => Promise<{ ok: boolean; error?: string | null; path?: string }>;
+  /**
+   * 生成转写并确定性落盘（D7-4A 加 format）：
+   * 'txt'（缺省，向后兼容=既有调用零行为变更）带行号+时间区间的行式件；
+   * 'srt' 字幕件（主进程按白名单归一，非 'srt' 值一律落 'txt'）。
+   */
+  callAudioSaveTranscript: (id: number, format?: 'txt' | 'srt') => Promise<{ ok: boolean; error?: string | null; path?: string }>;
   /** 失败纪要手动重试 */
   callAudioRetrySummary: (id: number) => Promise<{ ok: boolean; error?: string | null }>;
   /**

@@ -752,8 +752,10 @@ ipcMain.handle('callAudio:testCapture', async (_e, args) => { try { return { ok:
 // 投影模式（单实例镜像）：开/收。镜像状态本身随 callAudio:getState 一起返回，不另开轮询。
 ipcMain.handle('callAudio:mirrorStart', async (_e, serial) => { try { return { ok: true, ...(await callAudioMirrorStart(String(serial ?? ''), callAudioHost)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:mirrorStop', async () => { try { return { ok: true, ...(await callAudioMirrorStop()) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
-ipcMain.handle('callAudio:saveTranscript', (_e, id) => {
-  try { return callAudioSaveTranscript(Number(id)); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+// D7-4A：第二参 format 白名单归一（'srt' 之外任何值静默落 'txt'，不抛错；契约见 bootstrap JSDoc）
+ipcMain.handle('callAudio:saveTranscript', (_e, id, format) => {
+  const fmt = format === 'srt' ? 'srt' : 'txt';
+  try { return callAudioSaveTranscript(Number(id), fmt); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
 ipcMain.handle('callAudio:retrySummary', (_e, id) => {
   try { return callAudioRetrySummary(Number(id)); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }

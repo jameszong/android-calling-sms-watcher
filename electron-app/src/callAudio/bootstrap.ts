@@ -26,7 +26,7 @@ import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildr
 import type { AsrParsed } from './mimoAsr';
 import { loadVisionApiConfig } from '../settingsService';
 import { applyCorrections, correctionsAuditNote, parseDialogue } from './dialogue';
-import { buildLinedTranscript, type TranscriptHeaderInfo } from './transcriptExport';
+import { buildLinedTranscript, buildSrtArtifact, type TranscriptFormat, type TranscriptHeaderInfo } from './transcriptExport';
 import {
   applySettingsDefaults,
   assignCase,
@@ -622,16 +622,41 @@ export function callAudioStats() {
   return { stats: statsCallRecordings(), storage: storageStats() };
 }
 
+/** 转写导出「无可导出的分句」诚实错误文案单一出处（txt 前置校验与 srt 空产物守卫共用，D7-4A 不新造措辞） */
+const NO_EXPORTABLE_TRANSCRIPT_ERROR = '该记录暂无可导出的分句转写';
+
 /**
- * 生成行式转写并确定性落盘：<主档基名>.转写.txt（UTF-8 BOM）。
+ * 生成转写并确定性落盘：<主档基名>.转写.txt / .转写.srt（UTF-8 BOM）。
  * 只允许对已封存、未丢弃的记录操作；文件名走 sanitize、重名 _2。
+ *
+ * D7-4A 加 format 参数（向后兼容：缺省 'txt'＝既有调用零行为变更，产物逐字节不变）：
+ *  - 'txt'＝行式卷宗件（表头含 correctionsNote 审计行，既有路径零改动）；
+ *  - 'srt'＝字幕件：**SRT 格式无表头概念 ⇒ correctionsNote 仅 txt 有**，
+ *    SRT 正文本身＝校订后文本（applyCorrections 保证），内容准确不受影响——
+ *    这是格式限制非缺陷。零带时间戳分段 ⇒ 复用既有诚实错误文案、不写空文件。
+ *
+ * 有效读单点纪律覆盖两格式：txt 与 srt 的出件都必须经 applyCorrections 投影，
+ * 修复「改了校对、导出却是原文」的静默分叉（导出侧不存在第二读路径）。
  */
-export function callAudioSaveTranscript(id: number): { ok: boolean; error: string | null; path?: string } {
+export function callAudioSaveTranscript(id: number, format: TranscriptFormat = 'txt'): { ok: boolean; error: string | null; path?: string } {
   const row = getCallRecording(id);
   if (!row || !row.master_path) return { ok: false, error: '记录不存在或未封存' };
   if (row.keep_decision === 0) return { ok: false, error: '该记录已丢弃' };
   const parsed = parseDialogue(row.asr_dialogue_json);
-  if (!parsed) return { ok: false, error: '该记录暂无可导出的分句转写' };
+  if (!parsed) return { ok: false, error: NO_EXPORTABLE_TRANSCRIPT_ERROR };
+  // 有效读单点：txt 与 srt 两格式的出件都必须经 applyCorrections，
+  // 修复「改了校对、导出却是原文」的静默分叉
+  const corrected = applyCorrections(parsed.segments, row.corrections_json);
+  const baseName = path.basename(row.master_path, path.extname(row.master_path));
+  if (format === 'srt') {
+    // 空产物守卫（buildSrtArtifact）：零条带时间戳分段 ⇒ 复用既有诚实错误文案，不写空文件
+    const srt = buildSrtArtifact(corrected);
+    if (srt === null) return { ok: false, error: NO_EXPORTABLE_TRANSCRIPT_ERROR };
+    const outPath = uniquePathLike(path.join(path.dirname(row.master_path), `${baseName}.转写.srt`));
+    // BOM+utf8＝与 txt 先例一致（拍板固定：Windows 播放器中文字幕兼容）
+    fs.writeFileSync(outPath, `\uFEFF${srt}`, 'utf8');
+    return { ok: true, error: null, path: outPath };
+  }
   const header: TranscriptHeaderInfo = {
     peerNumber: row.number ?? undefined,
     callStartText: formatClockMs(row.call_start_ms),
@@ -642,9 +667,7 @@ export function callAudioSaveTranscript(id: number): { ok: boolean; error: strin
     // 卷宗审计面：有校订才出现这一行（文案出处=dialogue.correctionsAuditNote，零自造）
     correctionsNote: correctionsAuditNote(row.corrections_json) ?? undefined,
   };
-  // 有效读单点：导出必须经 applyCorrections，修复「改了校对、导出却是原文」的静默分叉
-  const { text } = buildLinedTranscript(applyCorrections(parsed.segments, row.corrections_json), { header });
-  const baseName = path.basename(row.master_path, path.extname(row.master_path));
+  const { text } = buildLinedTranscript(corrected, { header });
   const outPath = uniquePathLike(path.join(path.dirname(row.master_path), `${baseName}.转写.txt`));
   fs.writeFileSync(outPath, `\uFEFF${text}`, 'utf8');
   return { ok: true, error: null, path: outPath };
