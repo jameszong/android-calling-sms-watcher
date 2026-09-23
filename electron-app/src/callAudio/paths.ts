@@ -154,3 +154,31 @@ export function buildRecordingPaths(
     tmpPath: path.join(dir, `${base}.capturing.wav`),
   };
 }
+
+/* ==================== D7-6 断连重启的分段命名（纯函数） ====================
+ * 编号约定：**段 1 永远占用既有基名**（`<base>.raw.wav` / `<base>.capturing.wav`），
+ * 段 n≥2 才插 `.seg<n>` 中缀。这样单段录音（未发生重启）的路径与命名与 D7-6 之前
+ * 逐字节一致，purge/改名/证据链的既有语义零变化；分段只在真实发生时才出现。
+ */
+
+/** 段 n（n≥2）的采集中临时件路径；n<2 直接返回原 tmpPath（段 1 语义） */
+export function segmentTmpPath(baseTmpPath: string, n: number): string {
+  if (n < 2) return baseTmpPath;
+  return baseTmpPath.replace(/\.capturing\.wav$/, `.seg${n}.capturing.wav`);
+}
+
+/** 段 n（n≥2）的原始件路径；n<2 直接返回原 rawPath（段 1 语义） */
+export function segmentRawPath(baseRawPath: string, n: number): string {
+  if (n < 2) return baseRawPath;
+  return baseRawPath.replace(/\.raw\.wav$/, `.seg${n}.raw.wav`);
+}
+
+/**
+ * 由任一分段件路径反推主档路径（启动恢复面只有 raw_path 列可依据时用）：
+ * 剥掉 `.segN` 中缀与 `.capturing/.raw` 尾缀，补 `.wav`。
+ * 例：`x.seg3.capturing.wav` / `x.seg2.raw.wav` / `x.raw.wav` → `x.wav`。
+ */
+export function masterPathOfPiece(piecePath: string): string {
+  const noInfix = piecePath.replace(/\.seg\d+(?=\.(?:capturing|raw)\.wav$)/, '');
+  return noInfix.replace(/\.(?:capturing|raw)\.wav$/, '.wav');
+}

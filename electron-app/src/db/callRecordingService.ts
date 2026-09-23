@@ -588,6 +588,10 @@ export interface PurgeResult {
 /**
  * 清理到期原始件：删文件 + 清 raw_path/raw_size，**保留 raw_sha256**。
  * 由主进程定时调用（默认 7 天）。
+ * D7-6：拼接行（断连重启）的**全部段文件**以 integrity.segments[].rawPath 为枚举真值一并清理
+ * （raw_path 列只指向段 1；账本外没有第二份路径事实源）。任一文件删失败 ⇒ 本轮不清路径，
+ * 下轮幂等重试——沿用 D7-5「日志不成孤儿」同一纪律。deletedFiles 逐文件计数；freedBytes
+ * 只加 raw_size 一次（多段行封存时该列＝各段字节之和，逐段再加就是双记账）。
  */
 export function purgeExpiredRaw(
   opts: { nowMs?: number; limit?: number; removeFile?: (p: string) => void } = {},
@@ -602,17 +606,37 @@ export function purgeExpiredRaw(
   withDb((db) => {
     const rows = db
       .prepare(
-        `SELECT id, raw_path, raw_size FROM call_recordings
+        `SELECT id, raw_path, raw_size, integrity_json FROM call_recordings
           WHERE raw_path IS NOT NULL AND raw_path <> ''
             AND raw_expires_ms IS NOT NULL AND raw_expires_ms <= ?
           LIMIT ?`,
       )
-      .all(now, opts.limit ?? 500) as Array<{ id: number; raw_path: string; raw_size: number | null }>;
+      .all(now, opts.limit ?? 500) as Array<{
+        id: number; raw_path: string; raw_size: number | null; integrity_json: string | null;
+      }>;
     for (const r of rows) {
+      // D7-6 拼接段文件（跳过与 raw_path 列同路径的段 1：它由下面主删那一发处理）
+      let segFiles: string[] = [];
+      try {
+        const ig = JSON.parse(r.integrity_json ?? 'null') as { segments?: unknown } | null;
+        if (ig && Array.isArray(ig.segments)) {
+          for (const s of ig.segments as Array<{ rawPath?: string | null }>) {
+            if (s && typeof s.rawPath === 'string' && s.rawPath && s.rawPath !== r.raw_path) {
+              segFiles.push(s.rawPath);
+            }
+          }
+        }
+      } catch {
+        segFiles = []; // 账本坏 = 按普通行处理（宁漏删不删错），错误由下面正常暴露
+      }
       try {
         removeFile(r.raw_path);
         deletedFiles++;
         freedBytes += r.raw_size ?? 0;
+        for (const p of segFiles) {
+          removeFile(p);
+          deletedFiles++;
+        }
       } catch (e) {
         errors.push(`#${r.id}: ${e instanceof Error ? e.message : String(e)}`);
         continue; // 删不掉就不清路径，下次再试
@@ -804,15 +828,31 @@ export function deleteCallRecording(
 ): { rawPath: string | null; masterPath: string | null } {
   return withDb((db) => {
     const row = db
-      .prepare('SELECT raw_path, master_path FROM call_recordings WHERE id = ?')
-      .get(id) as { raw_path: string | null; master_path: string | null } | undefined;
+      .prepare('SELECT raw_path, master_path, integrity_json FROM call_recordings WHERE id = ?')
+      .get(id) as
+      | { raw_path: string | null; master_path: string | null; integrity_json: string | null }
+      | undefined;
     if (!row) return { rawPath: null, masterPath: null };
     const rm = removeFile ?? removeFileQuiet;
     // D7-5：会话日志随记录一起删（路径推导挂行 id，见 sessionLog.ts；存量无日志=空删）
     const logPath = row.master_path || row.raw_path
       ? sessionLogPathNear((row.master_path || row.raw_path) as string, id)
       : null;
-    for (const p of [row.raw_path, row.master_path, logPath]) {
+    // D7-6：拼接行的全部段文件（枚举真值＝integrity.segments 账本，与 purge 同一纪律）
+    const segFiles: string[] = [];
+    try {
+      const ig = JSON.parse(row.integrity_json ?? 'null') as { segments?: unknown } | null;
+      if (ig && Array.isArray(ig.segments)) {
+        for (const s of ig.segments as Array<{ rawPath?: string | null }>) {
+          if (s && typeof s.rawPath === 'string' && s.rawPath && s.rawPath !== row.raw_path) {
+            segFiles.push(s.rawPath);
+          }
+        }
+      }
+    } catch {
+      /* 账本坏：按普通行删，不猜路径 */
+    }
+    for (const p of [row.raw_path, row.master_path, logPath, ...segFiles]) {
       if (p) {
         try {
           rm(p);

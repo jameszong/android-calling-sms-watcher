@@ -490,6 +490,92 @@ describe('启动恢复与原始件清理', () => {
     expect(r.masterPath).toBeTruthy();
     expect(getCallRecording(id, dbFile)).toBeNull();
   });
+
+  // ---------- D7-6 拼接行的段文件清理 ----------
+  function seedSpliced() {
+    const id = seedFinalized();
+    finalizeRecording(
+      id,
+      {
+        raw_expires_ms: 1, // 立即到期
+        // 多段行 raw_size 语义＝各段字节之和（此处沿用 seedFinalized 的 1_000_000，freedBytes 只加它一次）
+        integrity: {
+          splice: true,
+          gapSec: 3,
+          segments: [
+            { index: 1, rawPath: path.join(tmpDir, `${id}.raw.wav`), wallSec: 1.2, packetSec: 1.2, endReason: 'device-lost' },
+            { index: 2, rawPath: path.join(tmpDir, `${id}.seg2.raw.wav`), wallSec: 0.8, packetSec: 0.8, endReason: 'call-end', bytes: 7 },
+          ],
+        },
+      },
+      dbFile,
+    );
+    return id;
+  }
+
+  it('D7-6 purge：到期拼接行删除全部段文件（枚举真值=integrity.segments），freedBytes 不逐段双计', () => {
+    const id = seedSpliced();
+    const deleted: string[] = [];
+    const res = purgeExpiredRaw({ removeFile: (p) => deleted.push(p) }, dbFile);
+    // raw_path 列（段1）先删 → 段2（账本里 ≠ raw_path）→ 会话日志
+    expect(deleted).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, `${id}.seg2.raw.wav`),
+      path.join(tmpDir, sessionLogFileName(id)),
+    ]);
+    // deletedFiles 只算 raw 类文件（段1+段2=2），会话日志不入计数（D7-5 既有纪律）
+    expect(res.deletedFiles).toBe(2);
+    // freedBytes 只等于 raw_size 一次（=各段字节之和），段2 的 bytes 不再重复累加
+    expect(res.freedBytes).toBe(1_000_000);
+    expect(res.errors).toEqual([]);
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeNull();
+  });
+
+  it('D7-6 purge：任一段文件删不掉则本轮不清路径，下轮幂等重试（日志不成孤儿纪律延伸）', () => {
+    const id = seedSpliced();
+    const res = purgeExpiredRaw(
+      {
+        removeFile: (p) => {
+          if (p.includes('.seg2.')) throw new Error('EBUSY-seg');
+        },
+      },
+      dbFile,
+    );
+    expect(res.errors[0]).toContain('EBUSY-seg');
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeTruthy(); // 未清，留待下轮
+    // 下轮全删成功才清
+    expect(purgeExpiredRaw({ removeFile: () => undefined }, dbFile).clearedPaths).toBe(1);
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeNull();
+  });
+
+  it('D7-6 delete：拼接行物理删除连段文件一起（raw/master/日志/段2）', () => {
+    const id = seedSpliced();
+    const removed: string[] = [];
+    deleteCallRecording(id, (p) => removed.push(p), dbFile);
+    expect(removed).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, `${id}.wav`),
+      path.join(tmpDir, sessionLogFileName(id)),
+      path.join(tmpDir, `${id}.seg2.raw.wav`),
+    ]);
+    expect(getCallRecording(id, dbFile)).toBeNull();
+  });
+
+  it('D7-6：integrity_json 坏（账本不可解析）时 purge 按普通行处理，宁漏删不删错', () => {
+    const id = seedFinalized();
+    finalizeRecording(id, { raw_expires_ms: 1 }, dbFile);
+    // 直接把 integrity_json 写成非法串模拟损坏
+    const db = new Database(dbFile);
+    db.prepare("UPDATE call_recordings SET integrity_json = '{坏掉的json' WHERE id = ?").run(id);
+    db.close();
+    const deleted: string[] = [];
+    const res = purgeExpiredRaw({ removeFile: (p) => deleted.push(p) }, dbFile);
+    expect(deleted).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, sessionLogFileName(id)),
+    ]);
+    expect(res.errors).toEqual([]);
+  });
 });
 
 describe('findCallIdNear', () => {

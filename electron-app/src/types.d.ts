@@ -655,6 +655,12 @@ interface CallAudioActiveInfo {
   outPath: string;
   /** 检测到其它 scrcpy 会话，并发捕获可能致静音 */
   conflictSuspect: boolean;
+  /** D7-6：已定格的采集段数（0＝从未断连的正常单路） */
+  sealedSegments: number;
+  /** D7-6：本通话已发起的自动重启次数（上限 3） */
+  restartAttempts: number;
+  /** D7-6：当前是否处于变盲区（设备失联/采集器死，等重连决定重启） */
+  blind: boolean;
 }
 
 interface CallAudioState {
@@ -718,9 +724,15 @@ type CallRecordingEvent =
   | { type: 'boot'; enabled: boolean; unavailable: string | null; requeuedAsr: number; repairedOnBoot: number; purgedRawFiles: number }
   | { type: 'error'; error: string }
   | { type: 'capturing'; id: number; serial: string; startedAt: number; source: string; conflictSuspect: boolean }
-  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
+  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean;
+      /** D7-6：拼接徽标数据（仅 ≥2 段的拼接件携带；单段录音三键缺省＝既有形状） */
+      splice?: boolean; segmentCount?: number; gapSec?: number }
   | { type: 'capture-failed'; id: number | null; serial: string; error: string }
   | { type: 'unavailable'; serial: string; error: string }
+  /** D7-6：采集变盲（设备失联/采集器已死）首观测；随后以 capture-restart 报告重启结局 */
+  | { type: 'capture-blind'; id: number; serial: string; reason: 'device-lost' | 'collector-dead' }
+  /** D7-6：一次自动重启的结局（segment=新一段段号；attemptsLeft=本通话剩余额度） */
+  | { type: 'capture-restart'; id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number }
   /** 投影模式状态变更（开/收/失败）：前端只要重新拉一次 getState 就能拿到完整状态 */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
   // summary phase 全集与主侧 summaryQueue.SummaryEvent.phase 对齐（D-SUM 裁决 4：

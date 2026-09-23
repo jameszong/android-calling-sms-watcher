@@ -70,7 +70,27 @@ export type SessionLogEvent =
   | (EvBase & { type: 'summary'; reason: string; wallSec: number; packetSec: number; voicedSec: number; truncated: boolean; ungracefulStop: boolean; collectorDiedEarly: boolean; repaired: boolean; coverage: string; verdict: string })
   /** 上次崩溃遗留行的启动修复（boot repairRow 成功升级可播） */
   | (EvBase & { type: 'boot-repair' })
-  /** 其它错误旁录（封存管线抛错等）；message 来自 Error.message，可能含路径→过 sanitize */
+  /* ---------- D7-6 断连重启事件（零 PII：只有枚举/整数/随机 scid，路径与号码不入） ---------- */
+  /**
+   * 采集变盲（250ms 轮询首次观测到）：device-lost＝adb 读不到通话态（USB 断连），
+   * collector-dead＝设备在但采集子进程已没了。此刻**只标记不封存**——
+   * 瞬断自愈（设备与采集器都回来了）就只是虚惊，一次冷启动代价都不该付。
+   */
+  | (EvBase & { type: 'capture-blind'; reason: 'device-lost' | 'collector-dead'; pid: number | null })
+  /** 虚惊自愈：变盲后又观测到设备可达且采集器存活，撤销重启计划（时长入 gapMs） */
+  | (EvBase & { type: 'blind-cleared'; gapMs: number })
+  /** 一段被定格封存（重启前或终封时）；bytes=0＝该路无产出（对应账本行 rawPath=null） */
+  | (EvBase & { type: 'segment-sealed'; index: number; leg: SessionLeg; endReason: string; packetSec: number; bytes: number })
+  /** 一次重启尝试开始（attempt 从 1 计，max 见 callAudioService.RESTART_MAX_ATTEMPTS） */
+  | (EvBase & { type: 'restart-attempt'; attempt: number; max: number })
+  /** 重启成功：新一路已在产字节，segment=新段号，gapMs=本处观测到的采集盲区时长 */
+  | (EvBase & { type: 'restart-ok'; segment: number; pid: number; scid: string; deviceScid: string | null; gapMs: number })
+  /** 重启失败（起不来/静默失败）；error 已过 sanitizeRunnerLine */
+  | (EvBase & { type: 'restart-failed'; attempt: number; error: string })
+  /** 本通话重启额度用尽：此后只记断连不再重启（防无限循环），等挂断正常封存 */
+  | (EvBase & { type: 'restart-given-up'; attempts: number })
+  /** 其它错误旁录（封存管线抛错等）；message 来自 Error.message，可能含路径→过 sanitize。
+   *  where 取值之一 `'seal-write'`＝定格落盘失败（字节有效但写不出去，tmp 保留作现场，见 sealSegmentLocked）。 */
   | (EvBase & { type: 'error'; where: string; message: string })
   /** 事件数触顶后写入且只写一次，之后全部丢弃（防病态 stderr 循环刷爆磁盘） */
   | (EvBase & { type: 'log-truncated'; cap: number });

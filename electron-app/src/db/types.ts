@@ -344,6 +344,11 @@ export interface CallRecordingRow {
   captured_sec: number | null;
   raw_path: string | null;
   raw_size: number | null;
+  /**
+   * 单段录音＝该 raw 文件的 SHA-256。⚠ 拼接行（integrity.splice===true）＝**concat 规范件的哈希**，
+   * 而 raw_path 只指段 1——「拿 raw_path 文件重算比对 raw_sha256」对拼接行必不匹配（非篡改）。
+   * 取证重算须按 integrity.segments 整组重拼、或以 master_sha256（对单文件成立）为准。
+   */
   raw_sha256: string | null;
   master_path: string | null;
   master_size: number | null;
@@ -400,6 +405,63 @@ export interface CallRecordingRow {
   note: string | null;
   created_at: string | null;
   updated_at: string | null;
+}
+
+/**
+ * 一个采集段的结束原因（D7-6 断连重启）。
+ * - `device-lost`：250ms 轮询读不到通话态（设备 USB 断连，`readCallState` 抛错）
+ * - `collector-dead`：设备在但采集子进程已没了（scrcpy 崩/被系统回收）
+ * - `call-end`：通话正常挂断（finalize 主路径）
+ * - `disabled`：用户中途关掉录音
+ * - `device-gone`：设备被取消监控
+ * - `shutdown`：App 退出前封存
+ * - `boot-repair`：上次崩溃遗留，启动时按已落盘分段拼接恢复
+ */
+export type CallRecordingSegmentEndReason =
+  | 'device-lost'
+  | 'collector-dead'
+  | 'call-end'
+  | 'disabled'
+  | 'device-gone'
+  | 'shutdown'
+  | 'boot-repair';
+
+/**
+ * 单个采集段的记账（D7-6）。USB 断连自动重启后，一通电话可能由多段拼成，
+ * 每段各留自己的 `.segN.raw.wav`，拼接件不含伪造静音（时基＝音频位置，gap 不进入音频）。
+ * 这些字段是渲染层「已拼接徽标 / 缺口标记 / 诊断区」（D7-6B Mary）的**唯一数据源**。
+ */
+export interface CallRecordingSegment {
+  /** 1-based 段序（拼接顺序） */
+  index: number;
+  /**
+   * 该段落盘的原始件路径（段 1 无 `.segN` 中缀，占既有基名）。
+   * null＝该段没产出一帧可用人声（如起录即断）：仍入账，缺口账本才诚实。
+   */
+  rawPath: string | null;
+  /**
+   * 该路采集确认开始产字节的墙钟（ms）。
+   * 与**前一段** endWallMs 之差＝该处缺口秒数（gap 的唯一算法出处 = service 层 computeSpliceLedger，
+   * 渲染层只消费 segments/splice/gapSec 三个成品字段，不得自行再算一套）。
+   */
+  legStartMs?: number;
+  /** 该段自身墙钟秒（采集器在位时长，与话单同量纲） */
+  wallSec: number;
+  /** 该段实收音频秒（该段 WAV 时长） */
+  packetSec: number;
+  /** 该段有声秒（可选，来自该段 analysis.voicedSec） */
+  voicedSec?: number;
+  /** 结束原因 */
+  endReason: CallRecordingSegmentEndReason;
+  /**
+   * 该段起点在拼接后主档音频时间轴上的偏移秒（gap 不计入，＝前面各段 packetSec 之和）。
+   * 拼接记账由 `computeSpliceLedger`（callAudioService）单点计算，渲染层不得自行累加。
+   */
+  offsetSec?: number;
+  /** 采集器存活期结束（墙钟 ms）；与下一段 liveTmp 首包时间之差＝该处 gap */
+  endWallMs?: number;
+  /** 该段原始件字节数（定格时记账，purge 的 freedBytes 依此累加；rawPath=null 时省略） */
+  bytes?: number;
 }
 
 /** integrity_json 的结构（写入时序列化为 JSON 字符串） */
@@ -507,6 +569,21 @@ export interface CallRecordingIntegrity {
   startRetries?: number;
   /** 去电靠 dialing 预启动而非 OFFHOOK，因此接前段也录到了 */
   dialingPreArm?: boolean;
+  /**
+   * D7-6：本条录音由**多个采集段**拼成（USB 断连重连自动重启）。单段录音不写此键。
+   * 段序＝拼接顺序；每段字段见 CallRecordingSegment。渲染层缺口/徽标唯一数据源。
+   */
+  segments?: CallRecordingSegment[];
+  /**
+   * D7-6：主档是拼接件的旗标（segments.length ≥ 2 时为 true）。
+   * 与 truncated 语义正交：截断＝尾部不完整，拼接＝中段缺口，可并存。
+   */
+  splice?: boolean;
+  /**
+   * D7-6：全部缺口总秒数（缺失的墙钟时长，不进入音频）。
+   * ＝相邻段之间 (后段起点墙钟 − 前段终点墙钟) 之和；0/缺失＝无采集断连。
+   */
+  gapSec?: number;
 }
 
 export interface CallRecordingListOptions {

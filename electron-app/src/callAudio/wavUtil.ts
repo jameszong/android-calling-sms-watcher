@@ -990,6 +990,43 @@ export function sliceWav(buf: Buffer, startSec: number, endSec: number): Buffer 
   return encodeWav(samples.subarray(from, to), info.sampleRate, info.channels);
 }
 
+/**
+ * 多条 PCM WAV 按序拼接为一条（D7-6 断连重启的分段拼接；纯函数，零 IO）。
+ *
+ * 语义纪律（计划文档 §6 D7-6 基线 1/2）：
+ *  - **只顺序连接 PCM 样本，零填充**：段与段之间的墙钟缺口（gap）不进入音频——
+ *    缺口是数据缺失，补零＝冒充真实时间的伪造静音，禁止；
+ *  - 不修改任何输入 buffer（各段原始件独立留存的契约由调用方的落盘侧保证）；
+ *  - 全部段的采样率/声道数/位深必须一致（同一通话同一采集源的正常形态），不一致即抛
+ *    `WavFormatError`——拼接数学没有"猜格式"的余地，静默混格式是最坏行为。
+ *
+ * 可用字节一律走 `parseWav.dataUsable`（不信任头部声明长度，同解析层的既有纪律）。
+ */
+export function concatWavPcm(bufs: Buffer[]): Buffer {
+  if (!bufs.length) throw new WavFormatError('拼接段列表为空');
+  const infos = bufs.map((b) => parseWav(b));
+  const first = infos[0];
+  for (let i = 1; i < infos.length; i++) {
+    const x = infos[i];
+    if (x.sampleRate !== first.sampleRate || x.channels !== first.channels || x.bitDepth !== first.bitDepth) {
+      throw new WavFormatError(
+        `分段格式不一致，无法拼接：段1 ${first.sampleRate}Hz/${first.channels}ch/${first.bitDepth}bit，` +
+        `段${i + 1} ${x.sampleRate}Hz/${x.channels}ch/${x.bitDepth}bit`,
+      );
+    }
+  }
+  const parts = infos.map((info, k) => readPcm16(bufs[k], info));
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Int16Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return encodeWav(out, first.sampleRate, first.channels);
+}
+
 /** 音频文件时长（秒）；解析失败返回 0，调用方自行判断 */
 export function wavDurationSec(buf: Buffer): number {
   try {

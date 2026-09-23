@@ -15,6 +15,7 @@
  */
 import {
   takeChildExit,
+  isChildAlive as runnerIsChildAlive,
   type CaptureSession,
   type ProcRunner,
   type StopResult,
@@ -26,12 +27,26 @@ import {
   type SessionLeg,
   type SessionLogWriter,
 } from './sessionLog';
-import { repairWav, toMasterWav, wavDurationSec, parseWav, describeCoverage, type MasterResult } from './wavUtil';
+import { repairWav, toMasterWav, wavDurationSec, parseWav, describeCoverage, concatWavPcm, analyzeWavBuffer, type MasterResult } from './wavUtil';
 import path from 'node:path';
-import { buildRecordingPaths, baseFileName, type RecordingPaths, type ScrcpyResolution } from './paths';
+import {
+  buildRecordingPaths,
+  baseFileName,
+  masterPathOfPiece,
+  segmentRawPath,
+  segmentTmpPath,
+  type RecordingPaths,
+  type ScrcpyResolution,
+} from './paths';
 import { AsrQueue, resolveGating, type AsrProgressEvent } from './asrQueue';
 import { applySettingsDefaults, parseCallTimeToMs } from '../db/callRecordingService';
-import type { CallAudioSettings, CallRecordingIntegrity, CallRecordingRow } from '../db/types';
+import type {
+  CallAudioSettings,
+  CallRecordingIntegrity,
+  CallRecordingRow,
+  CallRecordingSegment,
+  CallRecordingSegmentEndReason,
+} from '../db/types';
 
 /** 一路起完后等多久算“真的在产字节”（实测冷启动中位数 3377ms，留余量） */
 const LEG_PRODUCE_WAIT_MS = 9000;
@@ -140,6 +155,117 @@ export function planTransitions(
   return { kind: 'noop', reason: 'already-active' };
 }
 
+/* ============================ D7-6 断连重启（纯函数，单测覆盖） ============================ */
+
+/**
+ * 一次通话内自动重启采集的**总上限**（计划文档 §6 D7-6 基线 7「失败不无限循环」）。
+ * 实测 scrcpy 冷启动 ≈3.4s、一路起不来最多烧 9s（LEG_PRODUCE_WAIT_MS），
+ * 3 次已经把「USB 反复抖动但通话还在」救回来了；再多就是拿额度换幻觉。
+ */
+export const RESTART_MAX_ATTEMPTS = 3;
+
+/**
+ * 区分「真断连」与「adb 抖动虚惊」的最短确认盲区（ms）。
+ * 只有「设备回来、但采集器**还活着**」这一情形才需要它：250ms 轮询偶发读不到通话态
+ * （dumpsys 抢不到 adb、瞬时超时）不该付 3.4s 冷启动代价，盲区持续 < 本阈值 ⇒ 撤销（clear-blind）。
+ * **采集器已死（childDead）绕过本阈值立即重启**——那是真没了，等越久丢越多（id=21 就是这种）。
+ */
+export const GAP_CONFIRM_MS = 800;
+
+/**
+ * 两次重启尝试之间的**显式最小间隔**（ms，基线 7「有限重试 + 退避」的退避下限）。
+ * 与 LEG_PRODUCE_WAIT_MS(9s) 的关系是互补而非重复：慢失败路径（起了进程但 9s 内不产字节）
+ * 由 9s 等待天然错峰，本下限对它是 no-op；但**立即失败路径**（如 resolveExe 找不到 exe、
+ * scrcpy 秒退）没有这段等待，250ms 一拍会在 ~750ms 内烧光 3 次额度——那既无救回价值（环境没变），
+ * 又把 give-up 提前到通话刚开始。故派发 restart 前服务侧强制 ≥ 本间隔。取 2000ms：
+ * 明显大于轮询拍、小于一次完整冷启动+产字节确认的总时长，退避期间保持盲区（下拍重判）。
+ */
+export const RESTART_MIN_INTERVAL_MS = 2000;
+
+export interface CollectorWatchInput {
+  /** 250ms 轮询读到了通话态（false＝adb 不可达，通常＝设备从总线上消失） */
+  deviceReachable: boolean;
+  /** 通话仍活跃（OFFHOOK 或 RINGING） */
+  callActive: boolean;
+  /** 采集子进程已不在（scrcpy 崩/隧道断自退；来自 scrcpyRunner 登记表，零新增轮询） */
+  childDead: boolean;
+  /** 已处于变盲区（本轮之前就已观测到断，尚未清除/尚未重启） */
+  blind: boolean;
+  /** 盲区已持续 ≥ GAP_CONFIRM_MS（仅 childAlive 的虚惊撤销判定用） */
+  blindConfirmed: boolean;
+  /** 一次重启正在进行中（并发闩：tick 与 onCallState 两路输入互斥用） */
+  restarting: boolean;
+  /** 还有重启额度 */
+  attemptsLeft: boolean;
+}
+
+/**
+ * 重启监视决策（每拍一次，纯判定；副作用全在服务侧）。语义（基线 7）：
+ *  - **尚未标记**时设备不可达 或 采集器死 ⇒ `mark-blind`（只标记，不封存不冷启）；
+ *  - 已标记但设备还没回来 ⇒ `none`（没得重启，继续等重连）；
+ *  - 已标记、设备回来了、通话已挂断 ⇒ `none`（正常 finalize 封存＝「不重启、记断连」）；
+ *  - 已标记、设备回来、通话还在：
+ *      · 采集器**还活着**且盲区未过确认阈值 ⇒ `clear-blind`（adb 虚惊，撤销）；
+ *      · 否则（采集器死了，或盲区已过阈值）⇒ 有额度 `restart`，没额度 `give-up`。
+ */
+export function planCollectorWatch(i: CollectorWatchInput): 'none' | 'mark-blind' | 'clear-blind' | 'restart' | 'give-up' {
+  if (i.restarting) return 'none';
+  if (!i.blind) {
+    // 尚未标记：首次观测到「设备不可达 或 采集器死」才标盲
+    return !i.deviceReachable || i.childDead ? 'mark-blind' : 'none';
+  }
+  // 已标记：设备还没回来只能等
+  if (!i.deviceReachable) return 'none';
+  // 回线了但通话已挂断 ⇒ 不重启（正常 finalize 封存＝「记断连」）
+  if (!i.callActive) return 'none';
+  // 回线 + 通话还在：判真断 vs 虚惊
+  //   · 采集器已死 → 真没了，立即重启（不等阈值，越等丢越多；id=21 就是这种）
+  //   · 采集器看着活着但盲区 ≥ 阈值 → 隧道半开在录空档，也重启
+  //   · 采集器活着且盲区短暂 → adb 虚惊，撤销，绝不打断正常采集去冷启动
+  const realGap = i.childDead || i.blindConfirmed;
+  if (!realGap) return 'clear-blind';
+  return i.attemptsLeft ? 'restart' : 'give-up';
+}
+
+const round1 = (x: number): number => Math.round(x * 10) / 10;
+
+/**
+ * 分段拼接账的唯一计算入口（纯函数，零 IO）：
+ *  - `offsetSec[i]`＝前 i 段音频秒之和（**gap 不进入偏移**＝基线 1 推论：拼接件时基是
+ *    音频位置，缺的那段墙钟根本不在文件里，所以偏移天然连续，播放面「时间跳变」由
+ *    渲染层拿 segments[].legStartMs/endWallMs 呈现，音频本体无伪造静音）；
+ *  - `gapSec`＝相邻段之间 (后段首包墙钟 − 前段定格墙钟) 之和（缺失总秒；
+ *    任一侧缺时间戳的相邻对记 0，不猜）。
+ */
+export function computeSpliceLedger(segs: Array<Pick<CallRecordingSegment, 'packetSec' | 'legStartMs' | 'endWallMs'>>): {
+  offsets: number[];
+  gapSec: number;
+} {
+  const offsets: number[] = [];
+  let acc = 0;
+  for (const s of segs) {
+    offsets.push(round1(acc));
+    acc += s.packetSec;
+  }
+  let gapMs = 0;
+  for (let k = 1; k < segs.length; k++) {
+    const prev = segs[k - 1];
+    const cur = segs[k];
+    if (prev.endWallMs !== undefined && cur.legStartMs !== undefined) {
+      gapMs += Math.max(0, cur.legStartMs - prev.endWallMs);
+    }
+  }
+  return { offsets, gapSec: round1(gapMs / 1000) };
+}
+
+/** finalize 的 reason 串 → 末段 endReason 枚举（映射单点，渲染层不再自造词） */
+export function segmentReasonFromFinalize(reason: string): CallRecordingSegmentEndReason {
+  if (reason === 'shutdown') return 'shutdown';
+  if (reason === 'disabled') return 'disabled';
+  if (reason === 'device-gone') return 'device-gone';
+  return 'call-end';
+}
+
 /** 由原始字节得到缺尾秒数与“是否真缺”，完全复用 repairWav 的判定（避免两处事实）。
  *  注意：ffmpeg 用 0xFFFFFFFF 表示“长度待定”，占位值不算缺尾。 */
 export function rawLoss(raw: Buffer): { lostSec: number; truncated: boolean } {
@@ -188,13 +314,25 @@ export interface ActiveInfo {
   source: string;
   outPath: string;
   conflictSuspect: boolean;
+  /** D7-6：本通话已定格的分段数（0=正常单段在采） */
+  sealedSegments: number;
+  /** D7-6：已发起过的自动重启次数 */
+  restartAttempts: number;
+  /** D7-6：当前是否处于变盲区（设备不可达或采集器已死，等重连） */
+  blind: boolean;
 }
 
 export type CallAudioEvent =
   | ({ type: 'capturing'; id: number; serial: string; startedAt: number; source: string; conflictSuspect: boolean } & Partial<Record<string, unknown>>)
-  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
+  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean;
+      /** D7-6：主档为拼接件时随事件带回徽标数据（免渲染层再拉行；单段录音三键全缺省） */
+      splice?: boolean; segmentCount?: number; gapSec?: number }
   | { type: 'capture-failed'; id: number | null; serial: string; error: string }
   | { type: 'unavailable'; serial: string; error: string }
+  /** D7-6：采集变盲首观测（服务侧只标记，等重连再决定重启/封存） */
+  | { type: 'capture-blind'; id: number; serial: string; reason: 'device-lost' | 'collector-dead' }
+  /** D7-6：一次自动重启的结局（ok=false 时 segment 仍为下一段号，attemptsLeft 供 UI 显示剩余额度） */
+  | { type: 'capture-restart'; id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number }
   | AsrProgressEvent;
 
 /** 话单提示的复用窗口：超过这个时间的 IDLE 话单不再往新行上试挂 */
@@ -299,6 +437,11 @@ export interface CallAudioDeps {
   readCallCounts?(serial: string): Promise<CallCounts>;
   /** 等某一路开始产字节（错开启动与静默失败检测用）；未提供则视为立即成功 */
   waitProducing?(session: CaptureSession, outPath: string, timeoutMs: number): Promise<boolean>;
+  /**
+   * D7-6：采集子进程是否还活着（缺省=scrcpyRunner.isChildAlive 的进程登记表读，**零新增轮询/零 IO**；
+   * 测试注入假件以模拟「设备回来了但 scrcpy 已死」与「adb 抖动但隧道没断」两形态）。
+   */
+  isChildAlive?(pid: number): boolean;
   /** 读设备通话态（真实现：adb dumpsys + parseCallStateMax） */
   readCallState(serial: string): Promise<CallState>;
   /** 设备展示信息（名称、本机号码、SIM 槽） */
@@ -364,6 +507,34 @@ interface ActiveState {
   firstPacketAtMs?: number;
   /** 上行（MIC）路首包到达墙钟 */
   micFirstPacketAtMs?: number;
+  /* ---- D7-6 断连重启运行态（每设备一路，绝不跨设备共享） ---- */
+  /**
+   * **已定格**的分段账（消费式：段 tmp 一经 seal 即 rename 出局；空数组＝从未断过的正常单路，
+   * 封存走既有单段管线，integrity 形状与 D7-6 之前逐键一致）。当前在采段记在
+   * liveLegStartMs/liveTmpPath，终封时先定格并入本账再拼接。
+   */
+  segments: CallRecordingSegment[];
+  /**
+   * 当前活动段的采集起始墙钟（armLocked 起录时刻；一次自动重启后重置为该段首包时刻）。
+   * 与 segments 无关——它是「还没定格的那一段」的时间基。
+   */
+  liveLegStartMs: number;
+  /** 当前活动段实际写入的 tmp 路径（重启后为 `.segN.capturing.wav`，段 1 时＝paths.tmpPath） */
+  liveTmpPath: string;
+  /** 当前活动 MIC 段实际写入的 tmp 路径（无 MIC 时等于 micTmpPath，段 1 语义） */
+  liveMicTmpPath: string;
+  /** 变盲起点墙钟；null＝未变盲。mark-blind 时写入，restart 成功或 clear-blind 归零 */
+  blindAtMs: number | null;
+  /** 本通话累计已发起的自动重启次数（额度门禁，见 RESTART_MAX_ATTEMPTS） */
+  restartAttempts: number;
+  /** 上次派发 restartCapture 的墙钟（退避下限 RESTART_MIN_INTERVAL_MS 门禁用；0＝从未重启） */
+  lastRestartAtMs: number;
+  /** 一次重启进行中的并发闩（tick 与 onCallState 两路输入互斥） */
+  restarting: boolean;
+  /** 当前变盲的成因（mark 时记、seal 该段时作为 endReason 消费；null＝无待处理变盲） */
+  blindReason: 'device-lost' | 'collector-dead' | null;
+  /** 额度用尽告警幂等旗（give-up 每拍都会决策，日志与事件只落第一次） */
+  giveUpLogged: boolean;
 }
 
 /* ============================ 服务 ============================ */
@@ -593,6 +764,10 @@ export class CallAudioService {
         source: a.session.source,
         outPath: a.paths.masterPath,
         conflictSuspect: !!a.session.conflictSuspect,
+        // D7-6：诊断区/实时徽标的在采侧数据（封存侧一律看 integrity.segments）
+        sealedSegments: a.segments.length,
+        restartAttempts: a.restartAttempts,
+        blind: a.blindAtMs !== null,
       })),
       asrProcessingId: this.deps.asr.processingId,
       gating: resolveGating(cfg),
@@ -635,6 +810,10 @@ export class CallAudioService {
         if (!this.effectiveEnabled(serial)) continue;
         const st = await this.deps.readCallState(serial);
         await this.checkMultiCall(serial);
+        // D7-6：复用这一拍现成的通话态信号做重启监视（基线 7「零新增轮询」）——
+        // 必须在 `st === -1 continue` **之前**：设备失联恰恰是最需要标记变盲的一拍。
+        const rec = this.active.get(serial);
+        if (rec) await this.watchCollector(serial, rec, st);
         // 去电没有 RINGING，只能靠 dialing 态提前预启动（否则前 3.4s 冷启动必被吃掉）。
         // 放在 readCallState 之后：已经 OFFHOOK 就不必再查 dialing。
         if (st === CALL_STATE.IDLE && !this.active.has(serial) && !this.arming.has(serial)
@@ -709,6 +888,282 @@ export class CallAudioService {
         break;
       default:
         break;
+    }
+  }
+
+  /* ---------- D7-6 断连重连自动重启采集 ---------- */
+
+  private childAlive(pid: number): boolean {
+    return this.deps.isChildAlive ? this.deps.isChildAlive(pid) : runnerIsChildAlive(pid);
+  }
+
+  /** MIC 段原始件基名（与主路同目录；`.mic.capturing.wav` → `.mic.raw.wav` 一族） */
+  private micRawBase(a: ActiveState): string {
+    return a.paths.rawPath.replace(/\.raw\.wav$/, '.mic.raw.wav');
+  }
+
+  /**
+   * 消费式定格一段：tmp → `repairWav` → 落 `.raw.wav` 段文件 → 删 tmp。
+   * 内部**零 await**（rename/write 全同步），所以与 finalize 并发时不可能出现同段双写——
+   * 先到者把 tmp 改名出局，后到者 `exists()` 为假自然跳过。
+   * 返回 null 仅当 tmp 已不存在（被别人消费）；存在但无有效字节时返回 packetSec=0 的账目行，
+   * 缺口时长照记——**盲区必须诚实入账，哪怕该段颗粒无收**（禁伪造内容的推论）。
+   *
+   * **两类失败语义刻意不同（证据保全红线）**：
+   *  - ①「原件不可解析」（垃圾/非 RIFF，`repairWav` 抛）：该段确实没有可用音频，tmp 无价值，**删 tmp**；
+   *  - ②「写盘失败」（`writeFile(dest)` 抛：Windows 瞬时锁 / AV 扫描 / 盘满）：字节本来是**有效**的，
+   *    tmp 是此刻该段唯一的现场 ⇒ **保留 tmp 不删**（宁可留孤儿也不销毁可恢复的证据字节），
+   *    并落 `error` 事件（where='seal-write'）使其可见。
+   *  两者的**账目形状相同**（rawPath=null 且 packetSec=0）是硬约束而非省事：`computeSpliceLedger`
+   *  按账本行 packetSec 累加 offsetSec，若失败行带真实 packetSec 而 rawPath=null（该段不进
+   *  spliceFiles、不进拼接件），后续段的 offsetSec 就会指向不在主档里的音频＝时间轴谎报。
+   *  差异只在「tmp 是否留存」与「是否有可见 error 事件」。
+   */
+  private sealSegmentLocked(
+    a: ActiveState,
+    opts: {
+      leg: SessionLeg;
+      tmpPath: string;
+      rawBase: string;
+      index: number;
+      legStartMs: number;
+      endWallMs: number;
+      endReason: CallRecordingSegmentEndReason;
+    },
+  ): CallRecordingSegment | null {
+    if (!opts.tmpPath || !this.deps.fs.exists(opts.tmpPath)) return null;
+    const dest = segmentRawPath(opts.rawBase, opts.index);
+    let packetSec = 0;
+    let bytes = 0;
+    let rawPath: string | null = null;
+    // 失败类别决定 tmp 去留：默认可弃（解析失败/无字节），写盘失败时翻成「留现场」。
+    let discardTmp = true;
+    if (this.deps.fs.size(opts.tmpPath) >= MIN_RECORDING_BYTES) {
+      let repaired: ReturnType<typeof repairWav> | null = null;
+      try {
+        repaired = repairWav(this.deps.fs.readFile(opts.tmpPath));
+      } catch {
+        // ① 不可解析＝该段没有可用产物（禁"修修看"猜内容）；盲区仍入账，tmp 可弃
+        repaired = null;
+      }
+      if (repaired) {
+        try {
+          this.deps.fs.writeFile(dest, repaired.buffer);
+          rawPath = dest;
+          packetSec = round1(repaired.info.durationSec);
+          bytes = this.deps.fs.size(dest);
+        } catch (e) {
+          // ② 写盘失败：字节有效，tmp 是唯一现场 ⇒ 保留；账目与①同形（packetSec=0/rawPath=null）
+          discardTmp = false;
+          const msg = e instanceof Error ? e.message : String(e);
+          a.sessionLog.line({ type: 'error', where: 'seal-write', message: sanitizeRunnerLine(msg) });
+          this.deps.log(`段 ${opts.index} 落盘失败（${opts.leg}），保留采集临时件作现场：${msg}`);
+        }
+      }
+    }
+    if (discardTmp) {
+      try {
+        this.deps.fs.rm(opts.tmpPath);
+      } catch {
+        /* 删不掉不挡记账 */
+      }
+    }
+    a.sessionLog.line({
+      type: 'segment-sealed',
+      index: opts.index,
+      leg: opts.leg,
+      endReason: opts.endReason,
+      packetSec,
+      bytes,
+    });
+    return {
+      index: opts.index,
+      rawPath,
+      wallSec: round1(Math.max(0, opts.endWallMs - opts.legStartMs) / 1000),
+      packetSec,
+      endReason: opts.endReason,
+      legStartMs: opts.legStartMs,
+      endWallMs: opts.endWallMs,
+      ...(bytes ? { bytes } : {}),
+    };
+  }
+
+  /** 每拍监视一路在采会话（纯决策在 planCollectorWatch，本函数只落副作用） */
+  private async watchCollector(serial: string, a: ActiveState, st: CallState): Promise<void> {
+    const now = this.deps.now();
+    const decision = planCollectorWatch({
+      deviceReachable: st !== -1,
+      callActive: st === CALL_STATE.OFFHOOK || st === CALL_STATE.RINGING,
+      childDead: !this.childAlive(a.session.pid),
+      blind: a.blindAtMs !== null,
+      blindConfirmed: a.blindAtMs !== null && now - a.blindAtMs >= GAP_CONFIRM_MS,
+      restarting: a.restarting,
+      attemptsLeft: a.restartAttempts < RESTART_MAX_ATTEMPTS,
+    });
+    if (decision === 'none') return;
+    if (decision === 'mark-blind') {
+      a.blindAtMs = this.deps.now();
+      a.blindReason = st === -1 ? 'device-lost' : 'collector-dead';
+      a.sessionLog.line({ type: 'capture-blind', reason: a.blindReason, pid: a.session.pid });
+      this.deps.emit({ type: 'capture-blind', id: a.recordingId, serial, reason: a.blindReason });
+      this.deps.log(
+        `⚠ 采集变盲（${a.blindReason === 'device-lost' ? '设备失联' : '采集器已死'}），等重连决定重启：${serial}`,
+      );
+      return;
+    }
+    if (decision === 'clear-blind') {
+      const gapMs = this.deps.now() - (a.blindAtMs ?? this.deps.now());
+      a.blindAtMs = null;
+      a.blindReason = null;
+      a.sessionLog.line({ type: 'blind-cleared', gapMs });
+      this.deps.log(`采集盲区虚惊自愈（${(gapMs / 1000).toFixed(1)}s），不冷启动：${serial}`);
+      return;
+    }
+    if (decision === 'give-up') {
+      if (!a.giveUpLogged) {
+        a.giveUpLogged = true;
+        a.sessionLog.line({ type: 'restart-given-up', attempts: a.restartAttempts });
+        this.deps.log(
+          `自动重启额度用尽（${a.restartAttempts} 次），本通剩余部分不再重试，挂断按已有段封存：${serial}`,
+        );
+      }
+      return;
+    }
+    // 退避下限：距上次派发 restartCapture < RESTART_MIN_INTERVAL_MS 则该拍**跳过、保持盲区**，
+    // 下拍重判（不消耗额度、不烧 give-up）。慢失败路径靠 startLeg 9s 天然错峰，此处主要挡
+    // 立即失败形态（找不到 exe / scrcpy 秒退）在 ~750ms 内连烧 3 次（基线 7「有限重试+退避」）。
+    if (a.lastRestartAtMs !== 0 && now - a.lastRestartAtMs < RESTART_MIN_INTERVAL_MS) return;
+    await this.restartCapture(serial, a);
+  }
+
+  /**
+   * 设备已回、通话还在、采集器已死 ⇒ 定格当前段并起新一路。
+   * 重启**不新增建档**：同一 recordingId、同一会话日志、同一主档名（终封时拼接）。
+   * 上行（MIC）路只定格不复活（它本就是降级路，冷启代价不换半段错位音频；限制已记报告）。
+   */
+  private async restartCapture(serial: string, a: ActiveState): Promise<void> {
+    a.restarting = true;
+    a.restartAttempts++;
+    a.lastRestartAtMs = this.deps.now(); // 退避下限计时（watchCollector 派发前比对）
+    const attempt = a.restartAttempts;
+    const blindAt = a.blindAtMs ?? this.deps.now();
+    const endReason: CallRecordingSegmentEndReason = a.blindReason === 'device-lost' ? 'device-lost' : 'collector-dead';
+    a.sessionLog.line({ type: 'restart-attempt', attempt, max: RESTART_MAX_ATTEMPTS });
+    this.deps.log(`设备重连且通话仍在，自动重启采集（第 ${attempt}/${RESTART_MAX_ATTEMPTS} 次）：${serial}`);
+    try {
+      // ① 收旧路（进程大概率已自退；stopCapture 幂等，且只按本路 PID+scid 回收设备侧残留）
+      await this.stopOne(a.session, serial);
+      if (a.sessionMic) await this.stopOne(a.sessionMic, serial);
+      // ② 定格主路段
+      const idx = a.segments.length + 1;
+      const seg = this.sealSegmentLocked(a, {
+        leg: 'far',
+        tmpPath: a.liveTmpPath,
+        rawBase: a.paths.rawPath,
+        index: idx,
+        legStartMs: a.liveLegStartMs,
+        endWallMs: blindAt,
+        endReason,
+      });
+      if (seg) a.segments.push(seg);
+      a.liveTmpPath = '';
+      // ③ MIC 路同刻定格（不复活；liveMicTmpPath 改指已定格件，终封照常出 _我方MIC.wav）。
+      //    ⚠ mic 段**刻意不入 a.segments 账本**：拼接账本是主路（far）的真值序列，
+      //    computeSpliceLedger 的偏移数学按「主路各段 packetSec 累加」成立，混入 mic 段会当场算错偏移。
+      //    已知接受限制（低危）：mic 定格已落 `.mic.raw.wav`、到 finalize 把它转成 _我方MIC.wav 之间
+      //    若崩溃，会遗留一个 purge/delete 按账本枚举不到的 `.mic.raw` 孤儿（mic-fallback 本为降级路，
+      //    不为此引入第二份 mic 账本）。
+      if (a.sessionMic) {
+        const micSeg = this.sealSegmentLocked(a, {
+          leg: 'mic',
+          tmpPath: a.liveMicTmpPath,
+          rawBase: this.micRawBase(a),
+          index: idx,
+          legStartMs: a.micFirstPacketAtMs ?? a.liveLegStartMs,
+          endWallMs: blindAt,
+          endReason,
+        });
+        a.liveMicTmpPath = micSeg?.rawPath ?? '';
+        a.sessionMic = null;
+      }
+      a.blindReason = null;
+      // ④ 起新一路（同 startLeg 管线：产字节确认 + 失败自回收；retries:0——额度在**外层**记，
+      //    一次尝试＝一次机会，内层再试会让 max-attempts 语义说谎）
+      const cfg = this.settings();
+      const res = this.deps.resolveExe(cfg);
+      const nextIdx = a.segments.length + 1;
+      const fail = (error: string): void => {
+        a.sessionLog.line({ type: 'restart-failed', attempt, error: sanitizeRunnerLine(error) });
+        this.deps.emit({
+          type: 'capture-restart',
+          id: a.recordingId,
+          serial,
+          segment: nextIdx,
+          ok: false,
+          attemptsLeft: Math.max(0, RESTART_MAX_ATTEMPTS - attempt),
+        });
+        this.deps.log(`采集重启失败（第 ${attempt}/${RESTART_MAX_ATTEMPTS} 次）${serial}：${error}`);
+      };
+      if (!res.exe) {
+        fail('未找到 scrcpy 可执行文件');
+        return;
+      }
+      const newTmp = segmentTmpPath(a.paths.tmpPath, nextIdx);
+      const r = await this.startLeg(res.exe, serial, newTmp, cfg.source, {
+        retries: 0,
+        waitMs: LEG_PRODUCE_WAIT_MS,
+        onLog: (m) => a.sessionLog.line({ type: 'runner-line', leg: 'far', line: sanitizeRunnerLine(m) }),
+      });
+      if (!r.session) {
+        fail(r.error ?? '重启起录失败');
+        return;
+      }
+      if (this.active.get(serial) !== a) {
+        // 在途期间该行已被封存（挂断/关停/取消监控竞速）：新路没人认领，立即回收，不留孤儿
+        await this.stopOne(r.session, serial);
+        try {
+          this.deps.fs.rm(newTmp);
+        } catch {
+          /* 无产物可删 */
+        }
+        a.sessionLog.line({ type: 'restart-failed', attempt, error: '重启在途时该行已封存，新路已回收' });
+        return;
+      }
+      a.session = r.session;
+      a.liveTmpPath = newTmp;
+      a.liveLegStartMs = r.firstPacketAtMs ?? this.deps.now();
+      const gapMs = Math.max(0, a.liveLegStartMs - blindAt);
+      a.blindAtMs = null;
+      a.giveUpLogged = false;
+      a.sessionLog.line({
+        type: 'restart-ok',
+        segment: nextIdx,
+        pid: r.session.pid,
+        scid: r.session.scid,
+        deviceScid: r.session.deviceScid,
+        gapMs,
+      });
+      // 段账 + raw_path 指向新一段 tmp 落库：崩溃存活优先（下一段再断，账本与现场都在）
+      this.deps.db.finalizeRecording(a.recordingId, {
+        raw_path: newTmp,
+        integrity: { segments: a.segments },
+      });
+      this.deps.emit({
+        type: 'capture-restart',
+        id: a.recordingId,
+        serial,
+        segment: nextIdx,
+        ok: true,
+        attemptsLeft: Math.max(0, RESTART_MAX_ATTEMPTS - attempt),
+      });
+      this.deps.log(`采集已自动重启：${serial} 段 ${nextIdx}（盲区 ${(gapMs / 1000).toFixed(1)}s）`);
+    } catch (e) {
+      // 兜底：重启监视是**旁路能力**，任何抛错不得吃掉既有封存链
+      const msg = e instanceof Error ? e.message : String(e);
+      a.sessionLog.line({ type: 'restart-failed', attempt, error: sanitizeRunnerLine(msg) });
+      this.deps.log(`采集重启异常（第 ${attempt} 次）${serial}：${msg}`);
+    } finally {
+      a.restarting = false;
     }
   }
 
@@ -922,6 +1377,17 @@ export class CallAudioService {
       firstPacketAtMs: far.firstPacketAtMs,
       micFirstPacketAtMs: micFirstPacketMs,
       numberHint: null,
+      // D7-6 运行态初值：段 1 占用既有基名（paths.tmpPath/micTmpPath），无任何 `.segN` 中缀
+      segments: [],
+      liveLegStartMs: far.firstPacketAtMs ?? startMs,
+      liveTmpPath: paths.tmpPath,
+      liveMicTmpPath: micTmpPath,
+      blindAtMs: null,
+      blindReason: null,
+      restarting: false,
+      restartAttempts: 0,
+      lastRestartAtMs: 0,
+      giveUpLogged: false,
     });
     if (far.session.conflictSuspect) {
       this.deps.db.finalizeRecording(id, { integrity: { conflictSuspect: true } });
@@ -988,11 +1454,42 @@ export class CallAudioService {
     const endMs = this.deps.now();
     const cfg = this.settings();
 
+    // —— D7-6 多段分支入口：账本非空＝发生过「变盲→定格」。先把仍在盘的活段定格入账，
+    //    之后所有段一起拼接出**单一主档**（master_path 语义不变 ⇒ isPlayable/appmedia/导出零改动）。
+    //    账本为空＝从未断连，下面的代码路径与 D7-6 之前完全一致（tmp 命名、产物字节同）。
+    let segLedger: CallRecordingSegment[] = a.segments;
+    if (segLedger.length) {
+      const last = this.sealSegmentLocked(a, {
+        leg: 'far',
+        tmpPath: a.liveTmpPath,
+        rawBase: a.paths.rawPath,
+        index: segLedger.length + 1,
+        legStartMs: a.liveLegStartMs,
+        endWallMs: endMs,
+        endReason: segmentReasonFromFinalize(reason),
+      });
+      if (last) segLedger = [...segLedger, last];
+      a.liveTmpPath = '';
+    }
+    // 有效段文件一次读入（拼接与逐段有声秒都吃这份内存，不二次读盘）。
+    // **存在性防御在 try 之外**：seal 刚写的件理论上必在盘，但 Windows 文件锁/AV 可能瞬不可读，
+    // 若在 try 外抛 ENOENT 会击穿整个 finalize、丢掉所有已定格段——宁可少拼一段也不让整行崩。
+    const spliceFiles: Array<{ seg: CallRecordingSegment; buf: Buffer }> = [];
+    for (const s of segLedger) {
+      if (!s.rawPath || !this.deps.fs.exists(s.rawPath)) continue;
+      try {
+        spliceFiles.push({ seg: s, buf: this.deps.fs.readFile(s.rawPath) });
+      } catch {
+        /* 读不到的段跳过（下面全空守卫会兜住只剩 0 段的情形） */
+      }
+    }
+
     // 产物可用性一律走注入的 fs（不得直接读真实磁盘：既是测试需求，
     // 也因为 scrcpy 的 stderr 有无害 ERROR 行，判据只能是字节与可解析性）
-    const present = this.deps.fs.exists(a.paths.tmpPath);
-    const size = present ? this.deps.fs.size(a.paths.tmpPath) : 0;
-    if (!present || size < MIN_RECORDING_BYTES) {
+    const tmpNow = a.liveTmpPath || a.paths.tmpPath;
+    const present = this.deps.fs.exists(tmpNow);
+    const size = present ? this.deps.fs.size(tmpNow) : 0;
+    if (!segLedger.length && (!present || size < MIN_RECORDING_BYTES)) {
       const msg = size === 0 ? '采集产物为空' : `采集产物过小（${size}B），未录到有效音频`;
       slog.line({ type: 'error', where: 'artifact-check', message: msg });
       this.deps.db.finalizeRecording(a.recordingId, {
@@ -1005,24 +1502,72 @@ export class CallAudioService {
       this.deps.emit({ type: 'capture-failed', id: a.recordingId, serial, error: msg });
       return this.deps.db.getCallRecording(a.recordingId);
     }
+    if (segLedger.length && !spliceFiles.length) {
+      // 分段全空（如起录即断、每一路都没产字节）：**盲区账必须入库**——
+      // 不许假装成功，也不许把「确实断过」的事实混进普通 failed 行丢账
+      const msg = '各采集段均无有效音频（断连重启链）';
+      const led = computeSpliceLedger(segLedger);
+      slog.line({ type: 'error', where: 'artifact-check', message: msg });
+      this.deps.db.finalizeRecording(a.recordingId, {
+        status: 'failed',
+        call_end_ms: endMs,
+        captured_sec: 0,
+        truncated: true,
+        integrity: {
+          ...a.integrity,
+          ungracefulStop: !stop?.graceful,
+          error: msg,
+          segments: segLedger,
+          splice: segLedger.length >= 2 ? true : undefined,
+          gapSec: led.gapSec || undefined,
+        },
+      });
+      this.deps.emit({ type: 'capture-failed', id: a.recordingId, serial, error: msg });
+      return this.deps.db.getCallRecording(a.recordingId);
+    }
 
     try {
-      const rawBuf = this.deps.fs.readFile(a.paths.tmpPath);
+      let rawBuf: Buffer;
+      if (segLedger.length) {
+        // 拼接＝PCM 顺序连接、**零填充**（基线 1：gap 是数据缺失不是静音，不进音频时长）
+        rawBuf = spliceFiles.length >= 2
+          ? concatWavPcm(spliceFiles.map((x) => x.buf))
+          : spliceFiles[0].buf;
+        // 逐段有声秒：对该段**原始件**实测（与主档整测一次是两个不同对象的测量，非双记账）
+        if (segLedger.length >= 2) {
+          for (const x of spliceFiles) {
+            const av = analyzeWavBuffer(x.buf);
+            if (av) x.seg.voicedSec = round1(av.voicedSec);
+          }
+        }
+      } else {
+        rawBuf = this.deps.fs.readFile(tmpNow);
+      }
       const loss = rawLoss(rawBuf);
       const repaired = repairWav(rawBuf);
       // 先把 repaired 的一切用途在此处用尽（哈希、标量、落盘），后面不再引用它：
       // V8 以“最后一次使用”为变量生命期终点，这样 raw 副本在算主档前就可回收，
       // 30 分钟通话的 48k 立体声 raw 约 345MB，少一份同时存活的大拷贝。
-      // （彻底解法是流式写 + 分段落盘，已记入剩余风险）
+      // （彻底解法是流式写 + 分段落盘——D7-6 的分段定格落盘已把这条推进了一半）
+      // ⚠ raw_sha256 语义分叉（F-6）：单段行＝raw_path 那个文件的哈希（自洽，可「按 raw_path 重算校验」）。
+      //    **拼接行＝sha256(整组段件的规范 concat)，而 raw_path 列只指段 1**（下方 finalizeRecording）。
+      //    所以对拼接行，「拿 raw_path 文件重算比对 raw_sha256」必不匹配——这不是篡改。
+      //    取证重算须按 integrity.segments[].rawPath 整组重拼再哈希，或直接信 master_sha256
+      //    （master 是单文件、对拼接行仍逐字节成立）。同式见 repairRowSpliced 与 types.d.ts 列注。
       const rawSha = this.deps.sha256(repaired.buffer);
-      const rawWasRepaired = repaired.repaired;
-      this.deps.fs.writeFile(a.paths.rawPath, repaired.buffer);
-      const micPresent = !!a.sessionMic && this.deps.fs.exists(a.micTmpPath)
-        && this.deps.fs.size(a.micTmpPath) >= MIN_RECORDING_BYTES;
+      // 多段的每一段在 seal 时都已回填过头（能进账本的就是 repaired 规范件）
+      const rawWasRepaired = segLedger.length ? true : repaired.repaired;
+      if (!segLedger.length) {
+        // 单段：既有行为逐字节保持（回填头 → 写 paths.rawPath）
+        this.deps.fs.writeFile(a.paths.rawPath, repaired.buffer);
+      }
+      // 多段：各段原始件在 seal 时已各自落盘且**永不再改写**（基线 2），此处不写 raw
+      const micPresent = !!a.liveMicTmpPath && this.deps.fs.exists(a.liveMicTmpPath)
+        && this.deps.fs.size(a.liveMicTmpPath) >= MIN_RECORDING_BYTES;
       let micBuf: Buffer | null = null;
       if (micPresent) {
         try {
-          micBuf = this.deps.fs.readFile(a.micTmpPath);
+          micBuf = this.deps.fs.readFile(a.liveMicTmpPath);
         } catch {
           micBuf = null;
         }
@@ -1049,19 +1594,22 @@ export class CallAudioService {
         this.deps.fs.writeFile(micFilePath, toMasterWav(micBuf).buffer);
       } else if (micBuf !== null) {
         try {
-          this.deps.fs.rm(a.micTmpPath);
+          this.deps.fs.rm(a.liveMicTmpPath);
         } catch {
           /* 第二路产物不需要时清掉，避免垃圾 */
         }
       }
-      try {
-        this.deps.fs.rm(a.paths.tmpPath);
-      } catch {
-        /* 临时文件删不掉不影响证据 */
+      // 单段删采集 tmp；多段的 tmp 已在 seal 时被消费式 rename 出局，无需再删
+      if (!segLedger.length) {
+        try {
+          this.deps.fs.rm(tmpNow);
+        } catch {
+          /* 临时文件删不掉不影响证据 */
+        }
       }
       if (micPresent) {
         try {
-          this.deps.fs.rm(a.micTmpPath);
+          this.deps.fs.rm(a.liveMicTmpPath);
         } catch {
           /* 同上 */
         }
@@ -1074,12 +1622,16 @@ export class CallAudioService {
       // 没有对话内容，不配花一次云端额度。必须在 integrity 构建之前写，
       // 否则下面 {...a.integrity} 已经把旧值拷走了（第一版就踩了这个顺序坑）。
       if (a.preArmed) a.integrity.noConnect = true;
+      // D7-6 拼接账（仅定格段 ≥2 时入库；从未断连行的 integrity 键集与 D7-6 之前完全一致）
+      const led = segLedger.length >= 2 ? computeSpliceLedger(segLedger) : null;
       const integrity: CallRecordingIntegrity = {
         ...a.integrity,
         ungracefulStop: !stop?.graceful || (micFilePath && a.sessionMic ? !stopMic?.graceful : undefined),
         // 采集器半路自己死了（被杀/崩/看门狗）：墙钟照旧算得满、WAV 头也可能完好，
         // 不另记一笔就会以“完整录音”的面目入库（评审 P2-9，取证工具不可有这种静默完整）。
-        collectorDiedEarly: stop?.exitedEarly || (micFilePath ? !!stopMic?.exitedEarly : undefined) || undefined,
+        // D7-6：定格入账本身就意味着该段采集器在叫停前已没了——盲区不伪装成完整。
+        collectorDiedEarly: stop?.exitedEarly || (micFilePath ? !!stopMic?.exitedEarly : undefined)
+          || (segLedger.length ? true : undefined) || undefined,
         repaired: rawWasRepaired,
         lostSec: loss.lostSec || undefined,
         streamMode: master.layout === 'stereo' ? 'stereo-self-peer' : (cfg.source === 'mic' ? 'mono-mic' : 'mono-far'),
@@ -1114,6 +1666,14 @@ export class CallAudioService {
           f0MedianHz: c.f0MedianHz,
         })),
         channelGains: master.channelGains,
+        // D7-6：拼接账。offsetSec 单点来自 computeSpliceLedger（gap 不进偏移＝基线 1 推论），
+        // 渲染层「已拼接徽标/缺口标记/诊断区」只读这三键，不得自行再算一套。
+        // 显式 undefined＝**清掉在途 restart 持久化过的半成品 segments**（merge 语义下
+        // spread {} 是"不动"，会留下无 splice 旗的孤儿账本；JSON.stringify 丢 undefined 键，
+        // 单段行的 integrity 键集与 D7-6 之前逐键一致）。
+        segments: led ? segLedger.map((s, k) => ({ ...s, offsetSec: led.offsets[k] })) : undefined,
+        splice: led ? true : undefined,
+        gapSec: led ? led.gapSec : undefined,
       };
       const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall || !!stop?.exitedEarly;
       // Q6=A：自动路径保守——未接通不送云端；但人工在列表上点「转写」必须照办：
@@ -1134,8 +1694,12 @@ export class CallAudioService {
         // 另记 integrity.packetSec / voicedSec —— 静音期不产包是结构性的，拿包时长去比
         // 话单会让每一通正常电话都报“少了 N 秒”。
         captured_sec: Math.round(wallSec * 10) / 10,
-        raw_path: a.paths.rawPath,
-        raw_size: this.deps.fs.size(a.paths.rawPath),
+        // D7-6：多段行的 raw_path 列＝第一个有产物的段文件（通常就是段 1 基名件）；
+        // 全部段文件的枚举删单一出处＝integrity.segments 账本（见 purgeExpiredRaw）
+        raw_path: segLedger.length ? (spliceFiles[0].seg.rawPath ?? null) : a.paths.rawPath,
+        raw_size: segLedger.length
+          ? spliceFiles.reduce((n, x) => n + (x.seg.bytes ?? 0), 0)
+          : this.deps.fs.size(a.paths.rawPath),
         raw_sha256: rawSha,
         master_path: a.paths.masterPath,
         master_size: this.deps.fs.size(a.paths.masterPath),
@@ -1167,6 +1731,10 @@ export class CallAudioService {
       });
       this.lastFinalized.set(serial, a.recordingId);
       // 未接通的行不排队（省额度），但记录与音频照旧保留
+      // F-5（James 终裁背书，勿"修"回逐段送）：拼接主档走既有 asrQueue **整份提交**（内部 ≤180s 分片）。
+      //   时基＝音频位置，与基线 6「逐段送识别 + 前段累计偏移合并」**语义等价**——gap 不入偏移、
+      //   dialogue 形状不变、asr_text 仍由 segmentsToAsrText 单点投影；逐段送需 N×submit/跨段部分失败/
+      //   consent 重判，为罕见断连路径引入大得多的面，故取整份送。此单点为准，勿多处复述。
       if (auto.status === 'queued') this.deps.asr.enqueue(a.recordingId);
       // 封存完成是第二个会合时刻：话单可能比本行更早到（那时本行还不存在），只能在这补挂。
       await this.linkPending(serial);
@@ -1177,10 +1745,14 @@ export class CallAudioService {
         masterPath: a.paths.masterPath,
         capturedSec: Math.round(wallSec * 10) / 10,
         truncated,
+        // D7-6：拼接徽标数据随事件直达（渲染层免二次拉行；单段行三键缺省）
+        ...(led ? { splice: true, segmentCount: segLedger.length, gapSec: led.gapSec } : {}),
       });
       this.deps.log(
         `已封存 ${a.paths.masterPath}（墙钟 ${wallSec.toFixed(1)}s / 音频 ${master.durationSec.toFixed(1)}s / 有声 ${an.voicedSec.toFixed(1)}s`
-          + ` · ${cov.coverage}${cov.selfBleedSuspected ? '+疑似我方串音' : ''} · ${reason}）`,
+          + ` · ${cov.coverage}${cov.selfBleedSuspected ? '+疑似我方串音' : ''}`
+          + (led ? ` · 拼接 ${segLedger.length} 段/缺 ${led.gapSec}s` : '')
+          + ` · ${reason}）`,
       );
       return this.deps.db.getCallRecording(a.recordingId);
     } catch (e) {
@@ -1348,6 +1920,18 @@ export class CallAudioService {
   private applyNumberRename(id: number, number: string): void {
     const row = this.deps.db.getCallRecording(id);
     if (!row?.master_path) return;
+    // D7-6：拼接行**不改名**——段文件们各带自己的 `.segN.raw.wav` 路径，且 integrity.segments
+    // 是清理/诊断的权威真值；改一个主档名会让其余段名与账本集体脱钩（漏删 + 诊断指向错路径）。
+    // 号码仍写进 call_recordings.number 列（setNumber 已单独落库），只是文件名保留「未知号码」基名。
+    try {
+      const ig = JSON.parse(row.integrity_json ?? 'null') as { splice?: boolean; segments?: unknown } | null;
+      if (ig?.splice === true || (Array.isArray(ig?.segments) && ig.segments.length >= 2)) {
+        this.deps.log(`拼接录音 #${id} 跳过改名（段账本为路径唯一真值）：${number}`);
+        return;
+      }
+    } catch {
+      /* 解析不了 integrity 就按普通行走改名（既有行为） */
+    }
     const dir = path.dirname(row.master_path);
     // 改名不能把覆盖范围标弄丢（它只存在于文件名里）
     const keptTag = /_(仅对端|双方混音未验证)\.wav$/.exec(row.master_path)?.[1];
@@ -1382,7 +1966,17 @@ export class CallAudioService {
       const cand = [storedPath, row?.raw_path].filter((p): p is string => !!p);
       // 原始件是 .raw.wav；崩溃时可能还停在 .capturing.wav
       const tmpLike = cand.map((p) => p.replace(/\.raw\.wav$/, '.capturing.wav'));
-      const found = [...cand, ...tmpLike].find((p) => this.deps.fs.exists(p));
+      const found = [...cand, ...tmpLike].find((p) => this.deps.fs.exists(p)) ?? null;
+      // D7-6：崩溃前已发生过断连重启的行（restart-ok 已把段账持久化）走**分段恢复**——
+      // 只修单件会把已有段悄悄丢掉，那是比不修更坏的谎。
+      let storedSegs: CallRecordingSegment[] = [];
+      try {
+        const ig = JSON.parse(row?.integrity_json ?? 'null') as { segments?: unknown } | null;
+        if (ig && Array.isArray(ig.segments) && ig.segments.length) storedSegs = ig.segments as CallRecordingSegment[];
+      } catch {
+        storedSegs = [];
+      }
+      if (storedSegs.length) return this.repairRowSpliced(id, row, storedSegs, found, serial, startMs);
       if (!found) return false;
       const rawBuf = this.deps.fs.readFile(found);
       if (rawBuf.length < MIN_RECORDING_BYTES) return false;
@@ -1435,6 +2029,117 @@ export class CallAudioService {
       return true;
     } catch (e) {
       this.deps.log(`启动恢复 #${id} 失败：${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  }
+
+  /**
+   * D7-6 崩溃在多段行上的启动恢复：按持久化段账收集**所有还在盘的段** + 修好在途未定格
+   * 的活段（如有），拼接出单一主档。缺的时间戳不猜（boot 行 legStartMs/endWallMs 缺失 ⇒
+   * 该相邻对 gap 记 0）；恢复行必带 truncated/collectorDiedEarly——断连链行伪装完整是谎。
+   */
+  private repairRowSpliced(
+    id: number,
+    row: CallRecordingRow | null,
+    storedSegs: CallRecordingSegment[],
+    foundLive: string | null,
+    serial: string,
+    startMs: number,
+  ): boolean {
+    try {
+      const known = new Set(storedSegs.map((s) => s.rawPath));
+      const files: Array<{ seg: CallRecordingSegment; buf: Buffer }> = [];
+      for (const s of storedSegs) {
+        if (s.rawPath && this.deps.fs.exists(s.rawPath)) {
+          files.push({ seg: { ...s }, buf: this.deps.fs.readFile(s.rawPath) });
+        }
+      }
+      // 在途未定格的那一路（raw_path 列指向的 tmp/raw）：修头成段件并入账尾
+      if (foundLive && !known.has(foundLive) && this.deps.fs.size(foundLive) >= MIN_RECORDING_BYTES) {
+        try {
+          const repaired = repairWav(this.deps.fs.readFile(foundLive));
+          const dest = foundLive.replace(/\.capturing\.wav$/, '.raw.wav');
+          if (dest !== foundLive) this.deps.fs.writeFile(dest, repaired.buffer);
+          files.push({
+            seg: {
+              index: 0, // 下面统一重排
+              rawPath: dest,
+              wallSec: 0,
+              packetSec: round1(repaired.info.durationSec),
+              endReason: 'boot-repair',
+              bytes: this.deps.fs.size(dest),
+            },
+            buf: repaired.buffer,
+          });
+        } catch {
+          /* 在途件不可解析：保住已定格段，不拖垮整行恢复 */
+        }
+      }
+      if (!files.length) return false;
+      files.forEach((f, k) => { f.seg.index = k + 1; });
+      const rawBuf = files.length >= 2 ? concatWavPcm(files.map((f) => f.buf)) : files[0].buf;
+      for (const f of files) {
+        if (f.seg.voicedSec === undefined) {
+          const av = analyzeWavBuffer(f.buf);
+          if (av) f.seg.voicedSec = round1(av.voicedSec);
+        }
+      }
+      const ledger = files.map((f) => f.seg);
+      const led = ledger.length >= 2 ? computeSpliceLedger(ledger) : null;
+      const master = toMasterWav(rawBuf);
+      const masterPath = masterPathOfPiece(row?.raw_path ?? (ledger.find((s) => s.rawPath)?.rawPath as string));
+      this.deps.fs.writeFile(masterPath, master.buffer);
+      const src = row?.audio_source ?? 'voice-call';
+      const cov = describeCoverage({
+        analysis: master.analysis,
+        source: src,
+        layout: master.layout,
+        bleed: master.bleed,
+      });
+      const firstRaw = ledger.find((s) => s.rawPath)?.rawPath ?? null;
+      this.deps.db.finalizeRecording(id, {
+        status: 'finalized',
+        raw_path: firstRaw,
+        raw_size: ledger.reduce((n, s) => n + (s.bytes ?? 0), 0),
+        // 同 finalize：拼接恢复行 raw_sha256＝整组段件 concat 的哈希，raw_path 只指第一个有产物的段
+        // （取证重算按 integrity.segments 整组或信 master_sha256，勿按 raw_path 单文件比对，见 finalize F-6 注）
+        raw_sha256: this.deps.sha256(rawBuf),
+        master_path: masterPath,
+        master_size: this.deps.fs.size(masterPath),
+        master_sha256: this.deps.sha256(master.buffer),
+        captured_sec: Math.round(master.durationSec * 10) / 10,
+        sample_rate: master.sampleRate,
+        channels: master.channels,
+        truncated: true,
+        integrity: {
+          repaired: true,
+          collectorDiedEarly: true,
+          coverage: cov.coverage,
+          selfBleedSuspected: cov.selfBleedSuspected,
+          verdict: master.analysis.verdict,
+          streamMode: master.layout === 'stereo' ? 'stereo-self-peer' : (src === 'mic' ? 'mono-mic' : 'mono-far'),
+          packetSec: Math.round(master.durationSec * 10) / 10,
+          voicedSec: Math.round(master.analysis.voicedSec * 10) / 10,
+          // 同 finalize：≥2 段才写拼接账；单件恢复行显式 undefined 清掉在途半成品（见 finalize 注）
+          segments: led ? ledger.map((s, k) => ({ ...s, offsetSec: led.offsets[k] })) : undefined,
+          splice: led ? true : undefined,
+          gapSec: led ? led.gapSec : undefined,
+        },
+        asr_status: resolveGating(this.settings()).allowed ? 'queued' : 'skipped',
+      });
+      openSessionLog({
+        filePath: sessionLogPathNear((firstRaw ?? masterPath) as string, id),
+        append: (p, t) => this.deps.fs.append(p, t),
+        now: () => this.deps.now(),
+      }).line({ type: 'boot-repair' });
+      this.deps.log(
+        `启动恢复（分段）：#${id}（${serial} @${startMs}）已按 ${ledger.length} 段拼接升级为可播`
+        + (led ? `，缺 ${led.gapSec}s` : ''),
+      );
+      this.deps.asr.enqueue(id);
+      return true;
+    } catch (e) {
+      this.deps.log(`启动恢复（分段）#${id} 失败：${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
   }
