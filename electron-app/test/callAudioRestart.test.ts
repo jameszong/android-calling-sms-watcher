@@ -373,6 +373,11 @@ describe('D7-6 重启→拼接主链路（事故 id=21 复刻）', () => {
     for (let k = 1; k < attemptTs.length; k++) {
       expect(attemptTs[k] - attemptTs[k - 1]).toBeGreaterThanOrEqual(RESTART_MIN_INTERVAL_MS);
     }
+    // F-5 后端钉：额度用尽且仍在盲区 ⇒ getState().active[].giveUp 为真（渲染层据此把盲区文案
+    // 收敛为「额度已用尽、不再重试」）；该判定是既有两字段的纯派生，planCollectorWatch 零改动
+    const live = f.svc.getState().active;
+    expect(live).toHaveLength(1);
+    expect(live[0]).toMatchObject({ blind: true, restartAttempts: RESTART_MAX_ATTEMPTS, giveUp: true });
     // 挂断：段 1 已定格在盘 → 行仍按已有段封存（不伪装成功也不吞掉证据）
     await f.svc.onCallState('A', 0);
     const row = f.rows.get(100)!;
@@ -381,6 +386,28 @@ describe('D7-6 重启→拼接主链路（事故 id=21 复刻）', () => {
     expect(ig.splice).toBeUndefined(); // 只有 1 段有效产物＝谈不上拼接
     expect(ig.segments).toBeUndefined(); // 在途半成品账被显式清掉
     expect(ig.collectorDiedEarly).toBe(true);
+  });
+
+  it('F-5 giveUp 派生：正常在采 / 盲区但额度未尽一律 false（不谎报额度用尽）', async () => {
+    // (a) 正常单路在采：非盲、额度未动 ⇒ giveUp=false（并入既有「正常单路不上徽标」的语义）
+    const a = makeR({ states: [CALL_STATE.OFFHOOK] });
+    a.svc.trackDevice('A');
+    await a.svc.boot();
+    await a.tickOnce();
+    expect(a.svc.getState().active).toHaveLength(1);
+    expect(a.svc.getState().active[0]).toMatchObject({ blind: false, restartAttempts: 0, giveUp: false });
+    await a.svc.onCallState('A', 0);
+
+    // (b) 变盲但一次重启都还没发起（设备只是刚走开）⇒ giveUp=false：
+    //     此时仍该如实承诺「等待设备重连」，不许因「当下盲着」就谎报额度用尽
+    const b = makeR({ states: [CALL_STATE.OFFHOOK, -1] });
+    b.svc.trackDevice('A');
+    await b.svc.boot();
+    await b.tickOnce();
+    b.clock.ms += 1000;
+    await b.tickOnce(); // mark-blind（只标记，尚未重启）
+    expect(b.svc.getState().active[0]).toMatchObject({ blind: true, restartAttempts: 0, giveUp: false });
+    await b.svc.onCallState('A', 0);
   });
 
   it('mic-fallback：重启只复活主路，MIC 路定格入账（限制口径钉死）', async () => {

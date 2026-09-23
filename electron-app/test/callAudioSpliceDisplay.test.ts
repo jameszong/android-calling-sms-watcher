@@ -551,6 +551,36 @@ describe('captureLiveDisplay · 在采侧（盲区优先于续录态）', () => 
     expect(d.text).toContain('采集盲区');
   });
 
+  it('F-5 giveUp：盲区文案收敛为「额度已用尽、不再重试」，不再承诺「等待设备重连」', () => {
+    const d = captureLiveDisplay({ ...base, blind: true, sealedSegments: 2, restartAttempts: 3, giveUp: true })!;
+    // 盲区优先于续录态在 giveUp 下不破：仍不得出现「已续录」
+    expect(d.text).not.toContain('已续录');
+    expect(d.text).toContain('采集盲区');
+    expect(d.text).toContain('重启额度已用尽');
+    expect(d.text).not.toContain('等待设备重连');
+    expect(d.type).toBe('warning');
+    expect(d.note).toContain('不会再尝试续录');
+    expect(d.note).toContain(SPLICE_NO_SILENCE_NOTE);
+  });
+
+  it('F-5 giveUp 成因前缀照旧如实上屏；giveUp 缺席/为假时旧文案逐字不变', () => {
+    expect(captureLiveDisplay({ ...base, blind: true, giveUp: true, blindReason: 'device-lost' })!.text)
+      .toBe('采集盲区（设备失联）：重启额度已用尽，不再重试');
+    expect(captureLiveDisplay({ ...base, blind: true, giveUp: true, blindReason: 'collector-dead' })!.text)
+      .toBe('采集盲区（采集进程已退出）：重启额度已用尽，不再重试');
+    expect(captureLiveDisplay({ ...base, blind: true, blindReason: 'weird' })!.text)
+      .toBe('采集盲区：等待设备重连'); // giveUp 缺席 ⇒ 旧行为逐字不变
+    expect(captureLiveDisplay({ ...base, blind: true, giveUp: false })!.text)
+      .toBe('采集盲区：等待设备重连');
+  });
+
+  it('F-5 giveUp 只在盲区分支被消费：非盲时不产生徽标、也不把续录态改说成额度用尽', () => {
+    expect(captureLiveDisplay({ ...base, giveUp: true })).toBeNull();
+    // 非盲的续录态不因 giveUp 变脸（giveUp 是盲区专属收敛）
+    expect(captureLiveDisplay({ ...base, sealedSegments: 1, restartAttempts: 3, giveUp: true })!.text)
+      .toBe('已续录（定格 1 段·重启 3 次）');
+  });
+
   it('续录态（定格段/重启次数）⇒ info 徽标，两个计数按实际组合', () => {
     expect(captureLiveDisplay({ ...base, sealedSegments: 1, restartAttempts: 1 })!.text).toBe('已续录（定格 1 段·重启 1 次）');
     expect(captureLiveDisplay({ ...base, sealedSegments: 2, restartAttempts: 0 })!.text).toBe('已续录（定格 2 段）');
@@ -701,16 +731,29 @@ describe('D7-6B 接线守卫（readSrc；零 IO、不起组件）', () => {
     expect(timeline).toContain('MINI_COLORS.gapMark');
   });
 
-  it('在采侧：三字段经 captureLiveDisplay 转发，重启结局行走 captureRestartText（同一文案出处）', () => {
+  it('在采侧：四字段经 captureLiveDisplay 转发，重启结局行走 captureRestartText（同一文案出处）', () => {
     expect(store).toContain('captureLiveDisplay(');
     expect(store).toContain('captureRestartText(');
     expect(store).toContain('sealedSegments');
     expect(store).toContain('restartAttempts');
+    // F-5：giveUp 由后端 state 原样透传（渲染层不得自己推）
+    expect(store).toContain('giveUp: a.giveUp === true');
     expect(page).toContain('activeLiveHint(');
     expect(page).toContain('store.restartLine');
     expect(page).toContain('restartFailed');
-    // 三字段消费落在在采横幅内（盲区/续录徽标），不是首页/别的页面
+    // 四字段消费落在在采横幅内（盲区/续录徽标），不是首页/别的页面
     expect(page).toMatch(/cr-banner[\s\S]*?liveHint\(a\)[\s\S]*?store\.restartLine/);
+  });
+
+  it('F-5 红线：重启上限常量不下沉到渲染层（giveUp 只能来自后端，不许就地推导）', () => {
+    // 上限常量本体只在后端模块；渲染层（含呈现唯一出口、store、组件）的**代码面**一律不得出现
+    // （用 plain 去注释：注释里点名该常量是「指路」，不是第二出处——本文件同款先例）
+    expect(plain(mod)).not.toContain('RESTART_MAX_ATTEMPTS');
+    for (const [name, src] of [['store', store], ['page', page], ['dialog', dialog], ['timeline', timeline]] as const) {
+      expect(plain(src), name).not.toContain('RESTART_MAX_ATTEMPTS');
+      // 不得用「重启次数 ≥ 数字」自己判额度用尽（数字即第二出处）
+      expect(plain(src), name).not.toMatch(/restartAttempts\s*(?:>=|>|===|==)\s*\d/);
+    }
   });
 
   it('事件订阅可退订契约不破：capture-blind/capture-restart 走既有 attach/detach 单门（不加新监听）', () => {

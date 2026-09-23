@@ -472,9 +472,9 @@ export function segmentGapCellText(seg: SpliceSegmentView, isLast: boolean): str
   return seg.gapAfterSec == null ? '未记录' : `缺 ${seg.gapAfterSec.toFixed(1)}s`;
 }
 
-/* ============================ ⑤ 在采侧实时态（ActiveInfo 三字段 + capture-blind/restart 事件） ============================ */
+/* ============================ ⑤ 在采侧实时态（ActiveInfo 四字段 + capture-blind/restart 事件） ============================ */
 
-/** 在采一路的 D7-6 三字段（`getState().active[]`）+ 可选变盲成因（来自 capture-blind 事件） */
+/** 在采一路的 D7-6 四字段（`getState().active[]`）+ 可选变盲成因（来自 capture-blind 事件） */
 export interface CaptureLiveInput {
   /** 当前是否处于变盲区（设备不可达或采集器已死，等重连决定重启） */
   blind: boolean;
@@ -484,6 +484,12 @@ export interface CaptureLiveInput {
   restartAttempts: number;
   /** 变盲成因（'device-lost'/'collector-dead'；来自事件，state 里不带此字段） */
   blindReason?: string | null;
+  /**
+   * F-5：本通重启额度已尽、不会再重试（后端 `getState().active[].giveUp` 原样透传）。
+   * **只在盲区分支被消费**（非盲时额度用尽与否不影响「此刻是否在录」的呈现）；
+   * 上限常量是后端 RESTART_MAX_ATTEMPTS，渲染层不得复制数字来自己推这一点。
+   */
+  giveUp?: boolean;
 }
 
 export interface CaptureLiveDisplay {
@@ -495,6 +501,8 @@ export interface CaptureLiveDisplay {
 /**
  * 在采一路 → 徽标。**正常单路返回 null**（不产生任何"一切正常"的假徽标——正在录制本身
  * 已由横幅说清）。盲区优先于续录态：盲着的时候说「已续录」会让人以为此刻在录。
+ * F-5：盲区内再按 `giveUp` 二分——额度已尽时文案不再承诺「等待设备重连」（三分支优先级：
+ * 盲区+额度尽 > 盲区 > 续录态；`giveUp` 在非盲时不被消费，故不影响前两条既有断言）。
  */
 export function captureLiveDisplay(input: CaptureLiveInput): CaptureLiveDisplay | null {
   if (input.blind) {
@@ -503,6 +511,17 @@ export function captureLiveDisplay(input: CaptureLiveInput): CaptureLiveDisplay 
       : input.blindReason === 'collector-dead'
         ? '采集进程已退出'
         : '';
+    // F-5：额度用尽后若仍说「等待设备重连」，是在承诺一件不会发生的事（实已不再重启）。
+    // 故 giveUp 真时收敛为诚实短文案；成因前缀仍按事件如实上屏。
+    if (input.giveUp === true) {
+      return {
+        text: `采集盲区${why ? `（${why}）` : ''}：重启额度已用尽，不再重试`,
+        type: 'warning',
+        note:
+          '这一段时间的音频没有被采集；本通的自动重启额度已用尽，不会再尝试续录，请检查设备连接。'
+          + `随后挂断（或关闭录音/取消监控）时按已定格的段封存。${SPLICE_NO_SILENCE_NOTE}。`,
+      };
+    }
     return {
       text: `采集盲区${why ? `（${why}）` : ''}：等待设备重连`,
       type: 'warning',

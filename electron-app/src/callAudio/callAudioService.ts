@@ -320,12 +320,26 @@ export interface ActiveInfo {
   restartAttempts: number;
   /** D7-6：当前是否处于变盲区（设备不可达或采集器已死，等重连） */
   blind: boolean;
+  /**
+   * D7-6（F-5）：本通**重启额度已尽、不会再重试**＝盲区中且已用满 RESTART_MAX_ATTEMPTS。
+   * 由既有两字段**纯派生**（watchCollector/planCollectorWatch 决策逻辑零改动）：额度只增不减，
+   * 故本通一旦为真即恒真（直到封存）。
+   * 之所以不用 giveUpLogged：那是**日志/事件幂等旗**，只在「某一拍真的判出 give-up」后才置位，
+   * 且 restart-ok 时复位——于是「第 3 次重启刚成功、随即又断且设备没再回来」这段里它会留在 false，
+   * 渲染层就会继续承诺「等待设备重连」（而重连时已无额度可用＝实不会再重启）。派生判定无此窗口。
+   * 渲染层据此把盲区文案收敛为「额度已用尽、不再重试」；上限常量**不得**复制到渲染层。
+   */
+  giveUp: boolean;
 }
 
 export type CallAudioEvent =
   | ({ type: 'capturing'; id: number; serial: string; startedAt: number; source: string; conflictSuspect: boolean } & Partial<Record<string, unknown>>)
   | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean;
-      /** D7-6：主档为拼接件时随事件带回徽标数据（免渲染层再拉行；单段录音三键全缺省） */
+      /** D7-6：主档为拼接件时随事件附带的三键（单段录音全缺省）。**契约已发、不删**。
+       *  Q-1 纠偏（原注「免渲染层再拉行」与实况不符）：当前拼接徽标走**行回读**——store 收到
+       *  finalized 后 refresh 重读该行，徽标由 row.integrity_json → spliceDisplay.parseSpliceLedger 生成，
+       *  故三键眼下**无渲染层消费者**。保留是留给后续「事件即时性」消费（省一次回读），
+       *  而**不是当下的权威读面**：权威读面恒为行数据（integrity_json 单点）。 */
       splice?: boolean; segmentCount?: number; gapSec?: number }
   | { type: 'capture-failed'; id: number | null; serial: string; error: string }
   | { type: 'unavailable'; serial: string; error: string }
@@ -768,6 +782,8 @@ export class CallAudioService {
         sealedSegments: a.segments.length,
         restartAttempts: a.restartAttempts,
         blind: a.blindAtMs !== null,
+        // F-5：额度用尽的纯派生态（不依赖「本拍是否已判出 give-up」，故无 250ms 窗口谎报）
+        giveUp: a.blindAtMs !== null && a.restartAttempts >= RESTART_MAX_ATTEMPTS,
       })),
       asrProcessingId: this.deps.asr.processingId,
       gating: resolveGating(cfg),

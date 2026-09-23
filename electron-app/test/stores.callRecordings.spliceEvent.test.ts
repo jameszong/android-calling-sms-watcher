@@ -1,6 +1,6 @@
 /**
  * D7-6B：callRecordings store 对**采集分段实时事件**的消费（capture-blind / capture-restart）
- * 与在采侧三字段（blind / sealedSegments / restartAttempts）的转发。
+ * 与在采侧四字段（blind / sealedSegments / restartAttempts / giveUp）的转发。
  *
  * 走真实接线路径（先例 stores.callRecordings.summaryEvent.test.ts）：store.attach() →
  * electronAPI.onCallRecordingEvent(cb) 捕获到的 cb 才是主进程事件进 store 的唯一门，
@@ -26,7 +26,7 @@ import {
 
 let prevWindow: unknown;
 
-/** 在采一路（getState().active[] 的形状；D7-6 三字段显式给出） */
+/** 在采一路（getState().active[] 的形状；D7-6 三字段 + F-5 giveUp 显式给出） */
 function activeLeg(over: Partial<CallAudioActiveInfo> = {}): CallAudioActiveInfo {
   return {
     serial: 'R5CN90784DH',
@@ -39,6 +39,7 @@ function activeLeg(over: Partial<CallAudioActiveInfo> = {}): CallAudioActiveInfo
     sealedSegments: 0,
     restartAttempts: 0,
     blind: false,
+    giveUp: false,
     ...over,
   };
 }
@@ -105,6 +106,20 @@ describe('callRecordings store：采集分段实时事件（D7-6B，经 attach �
     expect(hint?.text).toBe('采集盲区（设备失联）：等待设备重连');
     // 盲着不说「已续录」（说人在录＝假元件）
     expect(hint?.text).not.toContain('已续录');
+  });
+
+  it('F-5 giveUp：状态回读 giveUp=true ⇒ 盲区徽标收敛为「额度已用尽、不再重试」（不再承诺重连）', async () => {
+    const { store, send } = makeHarness([
+      activeLeg({ blind: true, sealedSegments: 1, restartAttempts: 3, giveUp: true }),
+    ]);
+    send(blindEv());
+    await flush();
+    const hint = store.activeLiveHint(store.activeList[0]);
+    expect(hint?.type).toBe('warning');
+    expect(hint?.text).toBe('采集盲区（设备失联）：重启额度已用尽，不再重试');
+    expect(hint?.text).not.toContain('等待设备重连'); // 后端已停手，旧文案＝乐观谎
+    expect(hint?.text).not.toContain('已续录');
+    expect(hint?.note).toContain('不会再尝试续录');
   });
 
   it('两口径不打架：事件说盲但状态 blind=false ⇒ 不出盲区徽标（事件只补成因，不是权威）', async () => {

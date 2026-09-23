@@ -67,6 +67,9 @@ export interface CallAudioActiveInfo {
   restartAttempts: number;
   /** D7-6：当前是否处于变盲区（设备失联/采集器死，等重连决定重启） */
   blind: boolean;
+  /** D7-6（F-5）：本通重启额度已尽且不会再重试（后端 getState 纯派生原样透传；
+   *  上限是后端常量，渲染层不复写数字、也不就地推导） */
+  giveUp: boolean;
 }
 
 export interface CallAudioState {
@@ -227,9 +230,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
 
   /**
    * D7-6 在采一路的实时徽标（盲区 / 已续录）。**规则与文案全在 callAudio/spliceDisplay**
-   * （零依赖纯函数、表驱动单测），本层只把「事件里的变盲成因」与「state 里的三字段」拼起来转发；
+   * （零依赖纯函数、表驱动单测），本层只把「事件里的变盲成因」与「state 里的四字段」拼起来转发；
    * 正常单路返回 null（不出「一切正常」这种假徽标）。`blind` 以 **state 为权威**，
-   * 事件只补成因 ⇒ 两口径不会打架。
+   * 事件只补成因 ⇒ 两口径不会打架。F-5：`giveUp` 同样以 state 为权威（后端派生态原样透传）。
    */
   function activeLiveHint(a: CallAudioActiveInfo): CaptureLiveDisplay | null {
     return captureLiveDisplay({
@@ -237,6 +240,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
       sealedSegments: a.sealedSegments ?? 0,
       restartAttempts: a.restartAttempts ?? 0,
       blindReason: liveBlind.value && liveBlind.value.id === a.recordingId ? liveBlind.value.reason : null,
+      giveUp: a.giveUp === true,
     });
   }
 

@@ -657,10 +657,12 @@ interface CallAudioActiveInfo {
   conflictSuspect: boolean;
   /** D7-6：已定格的采集段数（0＝从未断连的正常单路） */
   sealedSegments: number;
-  /** D7-6：本通话已发起的自动重启次数（上限 3） */
+  /** D7-6：本通话已发起的自动重启次数（上限是后端常量，**不在渲染层复写数字**） */
   restartAttempts: number;
   /** D7-6：当前是否处于变盲区（设备失联/采集器死，等重连决定重启） */
   blind: boolean;
+  /** D7-6（F-5）：本通重启额度已尽且不会再重试（＝盲区中且重启次数已达上限） */
+  giveUp: boolean;
 }
 
 interface CallAudioState {
