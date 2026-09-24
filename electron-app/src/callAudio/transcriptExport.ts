@@ -95,8 +95,9 @@ export const CLUSTER_HEADER_NOTE =
   '说明：正文「说话人N」为模型声纹聚类所得编号，身份未经确认（无法据此判断哪一方是机主本人）。';
 
 /**
- * 气泡侧的展示槽位命名（CallTranscriptDialogue 图例与气泡题头共用这一出处，
- * 与导出行的「说话人N」同口径，UI 面追加身份未确认注记）：
+ * 气泡侧的展示槽位命名（气泡载体 CallTranscriptDialogue 已在 D8-1 退役、本函数暂无活UI消费者，
+ * 后续视图切换小卡若复活气泡须引本出处、不得另写一份；与导出行的「说话人N」同口径，
+ * UI 面追加身份未确认注记）：
  *  - 槽位只含一个聚类号 → 「说话人N（身份待确认）」；
  *  - ≥3 簇时 toBubbles 按同 ch 合并会把多个聚类号并进同一槽 → 「多个说话人（身份待确认）」，
  *    不挑一个编号谎称该气泡只有一个说话人；
@@ -114,8 +115,8 @@ export function clusterLabelForCh(segments: DialogueSegment[], ch: 0 | 1): strin
 }
 
 /**
- * 视图说话人标签（D7-1 提取为单一出处）：气泡图例（CallTranscriptDialogue）与
- * 时间轴（CallTranscriptTimeline）共用同一口径，两屏不得各写一份判定：
+ * 视图说话人标签（D7-1 提取为单一出处）：时间轴（CallTranscriptTimeline）图例与行钮文案都出自
+ * 本函数；旧气泡图例（CallTranscriptDialogue，D8-1 已退役）与本函数同口径，复活视图时不得另写判定：
  *  - 聚类件：两个槽位 = 「说话人N（身份待确认）」/「多个说话人（身份待确认）」，
  *    声道注记 = 聚类口径（单声道聚类件谈不上「采自左/右声道」）；
  *  - 物理声道件：dialogue.speakerOf（我方/对方（对端）），注记写明采自哪条声道。

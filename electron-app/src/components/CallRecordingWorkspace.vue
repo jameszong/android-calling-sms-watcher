@@ -1,0 +1,1161 @@
+<!--
+  通话录音 · 人工复核工作区（D8-1，2026-09-24：用户真机反馈驱动，替换 CallRecordingReviewDialog 弹窗载体）
+
+  职责不变（契约 §5.3）：一条已封存的录音 → 试听 → 校订转写 → 决定保存/丢弃 → 归入案件。
+  载体改为**全页三段式**（验收基准 docs/设计原型-录音转写时间轴-2026-09-22.html）：
+    A 顶栏＝行身份（对方/方向/设备/本机/卡槽/通话时间/案号）+ 状态/转写/拼接徽标 + 导出双钮 + 侧栏折叠 + 关闭返回；
+    B+C 主体＝CallTranscriptTimeline **全高渲染**（笔录正文是页面主体本身——用户核心痛点
+      「转写的文字区域没有地方显示」；工具栏搜索/筛选/对轨/校验/迷你图/**打印**/逐句校对/占位行/缺口面
+      全部内建保留，audio 属主仍是时间轴，本组件零 <audio> 元素）；
+    D 底部播放条＝时间轴自带播放条（主体列贴底），原件 D 区控件逐一对应（播放/暂停、进度、
+      当前/总时长、上一处/下一处重叠）；
+    侧栏（右，可折叠 380px）＝纪要（五态+重新生成+复制）/ 完整性与证据固定（SHA/打开件/完整度）/
+      采集分段诊断 / 完整性原始账（F-6 找回的折叠区，单源=store.parseIntegrity，打印不上纸）/
+      整片校对（仅无分段老录音）/ 归案 / 备注 / 转写状态智能单钮（降位）/ 保存·丢弃决策面。
+  打印按钮**不在顶栏重复**：打印的 hasTurns 门禁与 doPrint 会话（body.print-timeline 施加/摘除、
+  T2-2 竞态处置）唯一出处在时间轴工具栏（与原型同位：原型顶栏动作簇＝本组件工具栏行），
+  顶栏再挂一颗要么抄门禁谓词（违「一件事只允许一个出处」）要么跨组件 ref 掏状态（脆），故不出。
+
+  载体模式与「案件→案件详情」同构：可见性在 store（reviewVisible/reviewId，
+  openReviewWorkspace 置位 → 本页 v-if 挂载 → 本组件 onMounted 发起取数）；关闭单一门
+  closeReviewWorkspace（返回列表 / 保存·丢弃成功都走它），不存在「弹窗还开着但状态已关」的旁路。
+
+  三条不可让渡的正确性约束（承自旧弹窗，来源 docs/通话录音实测记录-2026-09-11.md）：
+   1. 只有 store.currentPlayable 为真才有播放器（判定权威在主进程 isPlayable）；
+   2. captured_sec ≤ 话单时长是"静音期不出包"的正常结果，但差值过大或 truncated 时必须红条警示；
+   3. 丢弃是软删（keep_decision=0），文件按 rawKeepDays 到期才清理，界面上必须写明。
+
+  D7-3B 校对面分工不变（用户拍板①）：有分段＝逐句内联校对（时间轴双击行，草稿经
+  corrections-payload 事件上报，随「确认保存/标记丢弃」提交）；无分段老录音＝侧栏整片
+  textarea 唯一校对面。每行恒一个有效写路径。
+
+  watch 纪律：全部原始值源（多源数组的每一项都是原始值 getter）。旧弹窗那条
+  `watch(() => [id, asr, note, case_id])`（getter 返新数组，架构审计 §381 点名 P1 未清）
+  在此拆为 watch([...四个原始 getter])——Vue 按位比较，不自触发。
+-->
+<template>
+  <div class="crw">
+    <!-- ============ A 顶栏（行身份 + 徽标 + 动作） ============ -->
+    <header class="crw-top">
+      <el-button size="small" @click="back">← 通话录音列表</el-button>
+      <h1 class="crw-title">通话录音复核</h1>
+      <template v-if="row">
+        <span class="crw-strong">{{ whoText }}</span>
+        <span v-if="row.contact_name && row.number" class="crw-sub">{{ row.number }}</span>
+        <el-tag size="small" :type="row.direction === 'in' ? 'success' : 'info'">{{ directionLabel }}</el-tag>
+        <span class="crw-sub">设备 {{ deviceDisplay(row) }}</span>
+        <span v-if="row.phone_number_owner" class="crw-sub">本机 {{ row.phone_number_owner }}</span>
+        <span v-if="row.sim_slot != null" class="crw-sub">卡{{ row.sim_slot + 1 }}</span>
+        <span class="crw-sub">{{ fmtTime(row.call_start_ms) }}</span>
+        <span class="crw-sub">案号 {{ caseText }}</span>
+        <el-tag size="small" :type="statusTag">{{ statusLabel }}</el-tag>
+        <el-tag size="small" :type="asrTag">{{ asrLabel }}</el-tag>
+        <!-- 多段拼接徽标：与列表行同源同文案（唯一出处 callAudio/spliceDisplay）。
+             与顶部「不完整」红条**正交**：红条讲尾部完整性，徽标讲中段缺口，可并存各成一面。 -->
+        <el-tooltip v-if="spliceInfo" :content="spliceInfo.note" placement="top">
+          <el-tag size="small" :type="spliceInfo.type" class="crw-splice-tag">{{ spliceInfo.text }}</el-tag>
+        </el-tooltip>
+      </template>
+      <div class="crw-actions">
+        <!-- 导出是次要动作：降 default 型；F-3′ gate 与 D7-4B 双格式钮纪律原样随迁——
+             导出主进程按**已落库** corrections 投影出件，有未保存载荷（≠null）即禁点 +
+             title 诚实指路；保存成功⇒等价抑制⇒payload 回 null⇒自动恢复（零新状态）。
+             loading 按格式分挂：只有正在出件的那一颗转圈，另一颗不冒充进度。 -->
+        <el-button
+          size="small"
+          :loading="exportingFormat === 'txt'"
+          :disabled="exportDisabled"
+          :title="exportDirtyTitle"
+          @click="doExport('txt')"
+        >导出转写 .txt</el-button>
+        <el-button
+          size="small"
+          :loading="exportingFormat === 'srt'"
+          :disabled="exportDisabled"
+          :title="exportDirtyTitle"
+          @click="doExport('srt')"
+        >导出转写 .srt</el-button>
+        <!-- F-7/N-6：空态/加载失败态（row=null）侧栏不存在，折叠钮是 no-op 控件 ⇒ 不渲染 -->
+        <el-button v-if="row" size="small" @click="sideCollapsed = !sideCollapsed">
+          {{ sideCollapsed ? '展开侧栏' : '收起侧栏' }}
+        </el-button>
+        <el-button size="small" @click="back">关闭返回</el-button>
+      </div>
+    </header>
+
+    <!-- ============ 完整性红条（横贯主体上方，全页宽度比弹窗更显眼） ============ -->
+    <el-alert
+      v-if="incomplete"
+      class="crw-alert"
+      type="error"
+      :closable="false"
+      show-icon
+      title="该录音可能不完整，不建议直接作为证据提交"
+      :description="incompleteDetail"
+    />
+
+    <!-- ============ B+C 主体（左＝时间轴全高，右＝侧栏） ============ -->
+    <div v-loading="store.detailLoading" class="crw-body">
+      <div class="crw-main">
+        <div v-if="!row && !store.detailLoading" class="crw-empty">
+          <el-empty description="没有可复核的记录" />
+        </div>
+        <!-- 时间轴主视图：笔录/对轨两态 + 证据条 + 工具栏（搜索/筛选/校验/迷你图/打印）+
+             逐句校对 + 占位行 + 缺口面 + 播放条（audio 属主，本组件不得有第二个 audio）。 -->
+        <CallTranscriptTimeline
+          v-else-if="row"
+          class="crw-timeline"
+          :row="row"
+          :playable="store.currentPlayable"
+          :case-number="timelineCaseNumber"
+          @corrections-payload="correctionsPayload = $event"
+        />
+      </div>
+
+      <!-- ============ 侧栏（可折叠；判据/文案零新造，全部转发单一出处模块） ============ -->
+      <aside v-if="row" class="crw-side" :class="{ 'is-collapsed': sideCollapsed }">
+        <!-- 通话纪要：转写完成后异步生成（两供应商都产，D-SUM 裁决 2；状态变化经 summary-event 分级刷新） -->
+        <div class="crw-summary">
+          <div class="crw-row-between">
+            <h4>通话纪要</h4>
+            <div class="crw-summary-head-actions">
+              <el-tag size="small" :type="summaryTagType">{{ summaryLabel }}</el-tag>
+              <!-- 手动生成入口（评审 F-1 必修）：skipped/none 行按新谓词**永不自动生成**，
+                   没有这个按钮，「配好 key 后可手动生成」的承诺就是假话 -->
+              <el-button
+                v-if="canRegenerateSummary"
+                size="small"
+                type="primary"
+                link
+                :loading="summaryRetrying"
+                :disabled="busy"
+                @click="doRetrySummary"
+              >{{ row.summary_status === 'failed' ? '重试纪要' : '重新生成纪要' }}</el-button>
+              <!-- 复制纪要（D7-4B）：复用 SHA 复制的 copy() 剪贴板先例（唯一剪贴板逻辑出处）；
+                   只读操作不绑写路径 busy gate。诚实态＝与正文同一 v-if 模式（done 且文本非空才渲染）。 -->
+              <el-button
+                v-if="row.summary_status === 'done' && row.summary_text"
+                size="small"
+                type="primary"
+                link
+                @click="copy(row.summary_text)"
+              >复制纪要</el-button>
+            </div>
+          </div>
+          <div v-if="row.summary_status === 'done'" class="crw-summary-text">{{ row.summary_text }}</div>
+          <div v-else-if="(row.summary_status === 'queued' || row.summary_status === 'running') && summaryFeatureEnabled" class="crw-sub">
+            正在生成纪要（串行队列，完成后本区块自动更新）…
+          </div>
+          <div v-else-if="row.summary_status === 'failed'" class="crw-summary-fail">
+            {{ row.summary_error || '纪要生成失败' }}
+          </div>
+          <div v-else-if="row.summary_status === 'skipped'" class="crw-summary-skipped">
+            {{ row.summary_error || '未配置火山引擎 API Key，无法生成纪要（转写文本未上传）；配好后可点右上「重新生成纪要」' }}
+          </div>
+          <div v-else class="crw-sub">{{ summaryNoneHint }}</div>
+        </div>
+
+        <!-- 证据固定信息（原左栏） -->
+        <h4 class="crw-h4">完整性与证据固定</h4>
+        <el-descriptions :column="1" size="small" border class="crw-desc">
+          <el-descriptions-item label="话单时长">{{ secText(row.bill_duration_sec) }}</el-descriptions-item>
+          <el-descriptions-item label="实收音频">{{ secText(row.captured_sec) }}</el-descriptions-item>
+          <el-descriptions-item label="完整度">
+            <span :class="mismatchClass">{{ completenessText }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="采集参数">
+            {{ row.sample_rate || '?' }}Hz · {{ row.channels || '?' }}声道 · {{ row.audio_source || '?' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="录到了谁">
+            <el-tag size="small" :type="store.coverageLabel(row).type">{{ store.coverageLabel(row).text }}</el-tag>
+            <div class="crw-cov-note">{{ store.coverageNote(row) }}</div>
+          </el-descriptions-item>
+        </el-descriptions>
+
+        <div v-for="f in hashFields" :key="f.label" class="crw-hash">
+          <div class="crw-hash-head">
+            <span>{{ f.label }}</span>
+            <span class="crw-sub">{{ f.size ? fmtBytes(f.size) : '—' }}</span>
+          </div>
+          <div class="crw-hash-row">
+            <code class="crw-sha">{{ f.sha || '未生成' }}</code>
+            <el-button v-if="f.sha" link type="primary" size="small" @click="copy(f.sha)">复制</el-button>
+          </div>
+          <div v-if="f.path" class="crw-sub crw-path" :title="f.path">{{ f.path }}</div>
+        </div>
+        <div class="crw-actions-block">
+          <el-button size="small" @click="store.openFile(row.id, 'file')">打开文件</el-button>
+          <el-button size="small" @click="store.openFile(row.id, 'folder')">打开所在目录</el-button>
+        </div>
+        <div v-if="rawExpiresText" class="crw-sub">{{ rawExpiresText }}</div>
+
+        <!-- 采集分段诊断（D7-6③ 折叠区；判据与逐格文案全在 callAudio/spliceDisplay，本块零判定）：
+             非拼接件与全空 failed 行 spliceLedger 为 null ⇒ 整块不渲染；splice 真但账缺失/损坏
+             ⇒ 显式空态（SPLICE_LEDGER_UNREADABLE_NOTE，说清哪几项不可核验）。
+             本块在侧栏，打印出件面（body.print-timeline）侧栏整列不出件；出件件里缺口事实由
+             时间轴的「采集缺口」分隔行与打印头缺口行承担（见 CallTranscriptTimeline）。 -->
+        <details v-if="spliceLedger" class="crw-splice">
+          <summary>
+            采集分段诊断
+            <span v-if="spliceInfo" class="crw-sub">{{ spliceInfo.text }}</span>
+          </summary>
+          <!-- 空态整句引 spliceDisplay 常量（F-1：不手写第二份） -->
+          <div v-if="!spliceLedger.ledgerReadable" class="crw-splice-empty">
+            {{ SPLICE_LEDGER_UNREADABLE_NOTE }}
+          </div>
+          <table v-else class="crw-splice-table">
+            <thead>
+              <tr>
+                <th>段</th>
+                <th>段件</th>
+                <th>音频</th>
+                <th>墙钟</th>
+                <th>有声</th>
+                <th>段后缺口</th>
+                <th>结束原因</th>
+              </tr>
+            </thead>
+            <tbody>
+              <!-- 行 key＝**位置键**（F-8）：脏账（重复段号）会撞 key，而 parseSpliceLedger
+                   只补缺失段号、不去重（不在这里改数据，只保证渲染稳定） -->
+              <tr v-for="(s, si) in spliceLedger.segments" :key="segKey(si)">
+                <td>{{ s.index }}</td>
+                <td class="crw-splice-file" :title="s.rawPath || '该段没有产出文件（rawPath 未记账）'">
+                  {{ s.rawName || '未产出' }}
+                </td>
+                <td>{{ segmentAudioCellText(s) }}</td>
+                <td>{{ segmentWallCellText(s) }}</td>
+                <td>{{ segmentVoicedCellText(s) }}</td>
+                <td>{{ segmentGapCellText(s, si === spliceLedger.segments.length - 1) }}</td>
+                <td>{{ s.endReason }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="crw-splice-note">{{ SPLICE_FORENSIC_NOTE }}</div>
+        </details>
+
+        <!-- 完整性原始账（N-5 找回：旧弹窗的原始 integrity 折叠区，首轮随载体退役删除未迁移）：
+             单源＝store.parseIntegrity（行 integrity_json 的唯一解析出口），本块只格式化呈现、
+             零新判定零二次解析；行无 integrity 或账不可解析 ⇒ null ⇒ 整块不渲染（不渲染空槽）。
+             打印不上纸：本块在侧栏 .crw-side 整列隐藏之下，打印块另点名一层双保险——
+             原始账是排障取证面，出件的结构化事实由诊断区/时间轴缺口面承担。 -->
+        <details v-if="integrityRaw" class="crw-integrity-raw">
+          <summary>完整性原始账</summary>
+          <pre>{{ integrityRaw }}</pre>
+        </details>
+
+        <!-- 转写（状态智能单钮，用户点名降位——列表行不再放，收这里；链路=store.transcribe 既有） -->
+        <h4 class="crw-h4">转写</h4>
+        <div class="crw-row-between">
+          <div class="crw-sub">{{ asrLabel }}<span v-if="row.asr_chunks"> · 分片 {{ row.asr_chunks }}</span></div>
+          <el-button
+            size="small"
+            :loading="busy"
+            :disabled="!canTranscribe"
+            @click="doTranscribe"
+          >
+            {{ row.asr_status === 'done' ? '重新转写' : row.asr_status === 'failed' ? '重试' : '转写' }}
+          </el-button>
+        </div>
+
+        <!-- 无分段老录音：整片 textarea 是唯一校对面（用户拍板①，行为零变更）；
+             有分段时**不渲染**（内联校对＝唯一校订写路径，灭双写覆盖分叉陷阱）。 -->
+        <details v-if="!hasDialogue" class="crw-edit">
+          <summary>校对 / 编辑整片文本</summary>
+          <el-input
+            v-model="text"
+            type="textarea"
+            :rows="10"
+            resize="vertical"
+            :placeholder="asrPlaceholder"
+          />
+        </details>
+        <div class="crw-sub crw-asrmeta">
+          <span v-if="textDirty" class="crw-dirty">已编辑 · 保存后记为「人工校订转写」</span>
+          <span v-if="correctionsPayload !== null" class="crw-dirty">有未保存的逐句校订 · 随「确认保存」落库</span>
+          <span v-if="row.asr_seconds">计费 {{ row.asr_seconds }}s</span>
+          <span v-if="row.asr_model">{{ row.asr_model }}</span>
+          <span v-if="row.asr_status === 'failed' && row.asr_error" class="crw-err">
+            {{ row.asr_error }}
+          </span>
+          <span v-if="row.asr_status === 'skipped'">
+            {{ row.asr_error || ASR_SKIPPED_HINT }}
+          </span>
+        </div>
+
+        <h4 class="crw-h4">归入案件</h4>
+        <!-- ⑩a §4：选案块共用组件（远程搜索/就地建案/清空语义逐条保留），零新取数：
+             已绑案件行取自 cases store 既有全量读（宿主页 onMounted 已加载，T-5 口径）。 -->
+        <CasePickerField v-model="caseId" :current-row="pickerCurrentRow" />
+
+        <h4 class="crw-h4">备注</h4>
+        <el-input v-model="note" type="textarea" :rows="3" resize="none" placeholder="例：对方承认欠款事实，出现在第 3 分钟" />
+
+        <!-- 决策面（保存/丢弃随草稿：整片校订 + 逐句载荷 + 归案 + 备注一次提交） -->
+        <div class="crw-decide">
+          <div class="crw-sub">{{ discardHint }}</div>
+          <div class="crw-actions-block">
+            <el-button type="warning" size="small" :loading="busy" :disabled="!row" @click="discard">标记丢弃</el-button>
+            <el-button type="success" size="small" :loading="busy" :disabled="!row" @click="save">确认保存</el-button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { parseDialogue } from '../callAudio/dialogue';
+import { billGapWarns } from '../callAudio/wavUtil';
+// 采集分段（拼接徽标 / 逐段诊断 / 取证提示）的判据与文案唯一出处（零依赖纯函数）
+import {
+  SPLICE_FORENSIC_NOTE,
+  SPLICE_LEDGER_UNREADABLE_NOTE,
+  parseSpliceLedger,
+  segmentAudioCellText,
+  segmentGapCellText,
+  segmentVoicedCellText,
+  segmentWallCellText,
+  spliceDisplay,
+  type SpliceDisplay,
+  type SpliceLedger,
+} from '../callAudio/spliceDisplay';
+import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useCasesStore } from '../stores/cases';
+import { useDevicesStore } from '../stores/devices';
+import CallTranscriptTimeline from './CallTranscriptTimeline.vue';
+import CasePickerField from './CasePickerField.vue';
+import { caseNumberCellLabel, type CaseOptionRow } from './caseOptionDisplay';
+// 展示文案走纯函数出口：skipped 兜底文案唯一出处 rendererUtil/format；日期格式化同（不手抄）
+import { ASR_SKIPPED_HINT, formatDateTime } from '../rendererUtil/format';
+import type { CallRecordingRow } from '../db/types';
+
+const store = useCallRecordingsStore();
+// T11-C：别名映射单一出处，本组件只转发
+const devicesStore = useDevicesStore();
+// T-5（⑩cB 附项）：已绑案件行取自 cases store 的全量选案读（宿主页 onMounted 已加载过该列表
+// ——本组件零新取数、零新 IPC），让远程搜索窗口外的当前案件在下拉里保持可读标签而非裸 id。
+// 列表未加载或案件落在 300 行窗外 → null，下拉行为与旧弹窗一致（诚实降级不谎报）。
+const casesStore = useCasesStore();
+
+/** T9b：设备显示名单一出处 = devices store labelFor（未注册 serial 原样返回） */
+function deviceDisplay(r: CallRecordingRow): string {
+  return devicesStore.labelFor(r.device_serial);
+}
+
+const row = computed<CallRecordingRow | null>(() => store.current);
+
+/* ---------- 编辑草稿（随「确认保存/标记丢弃」一次提交） ---------- */
+const text = ref('');
+const note = ref('');
+const caseId = ref<number | null>(null);
+const originalText = ref('');
+const busy = ref(false);
+/** 侧栏折叠（纯呈现态，不影响任何判据与数据） */
+const sideCollapsed = ref(false);
+/**
+ * 时间轴内联校对的 confirm 载荷（null=未提供/未动过，COALESCE 保留存量；
+ * ''=真清空；非空=全量替换 JSON）。构造唯一出处 = CallTranscriptTimeline 的
+ * corrections-payload 事件（底层 timelineLayout.correctionsPayloadOf，Y-A 三规则），
+ * 本组件只存储与转发，绝不自行序列化。
+ */
+const correctionsPayload = ref<string | null>(null);
+
+/**
+ * 拼接账与其徽标。**一次解析两处消费**（顶栏徽标 + 侧栏诊断区），
+ * 判据（splice===true ∧ 账目确有音频）与文案全在 callAudio/spliceDisplay：
+ * 非拼接件、全空 failed 行、在途半成品账 ⇒ null ⇒ 徽标与诊断区都不出现。
+ */
+const spliceLedger = computed<SpliceLedger | null>(() =>
+  row.value ? parseSpliceLedger(row.value.integrity_json) : null,
+);
+const spliceInfo = computed<SpliceDisplay | null>(() =>
+  spliceLedger.value ? spliceDisplay(spliceLedger.value) : null,
+);
+
+/**
+ * 完整性原始账文本（F-6/N-5 找回旧弹窗折叠区）。解析单源＝store.parseIntegrity
+ * （不在此 JSON.parse 第二份）；stringify 缩进只是格式化排版、不产生新口径。
+ * row 不存在 / 无 integrity / 解析失败 ⇒ '' ⇒ 模板整块隐藏（渲染层零判定）。
+ */
+const integrityRaw = computed<string>(() => {
+  const parsed = row.value ? store.parseIntegrity(row.value) : null;
+  return parsed ? JSON.stringify(parsed, null, 2) : '';
+});
+
+/** 诊断表行 key＝**位置键**。段号是脏数据可控字段（重复段号 ⇒ key 撞车），
+ *  而位置在账内唯一且稳定；本组件不改数据（只保证渲染不因脏账错位）。 */
+function segKey(i: number): string {
+  return `seg-${i}`;
+}
+
+const pickerCurrentRow = computed<CaseOptionRow | null>(() => {
+  const id = row.value?.case_id;
+  if (id == null) return null;
+  return casesStore.caseSelectRows.find((c) => c.id === id) ?? null;
+});
+
+/* ---------- 打开时取数，并把行数据同步进编辑区 ---------- */
+/**
+ * 挂载即取数（v-if 挂载模型：可见性由 openReviewWorkspace 置位，目标行=store.reviewId）。
+ * 旧弹窗的 openKey watch（含死循环事故注记）随载体退役移除；watch 死循环红线仍以
+ * **源全原始值**满足（见下方两个同步 watcher）。关闭单门=closeReviewWorkspace
+ * （内部 closeDetail 释放快照），不存在「还开着但状态已关」旁路，故无需卸载钩子。
+ */
+onMounted(() => {
+  const id = store.reviewId;
+  if (id == null) {
+    ElMessage.error('没有要复核的记录（入口异常），请返回列表重新点「复核」');
+    return;
+  }
+  void loadDetail(id);
+});
+
+/** 取数 + 把快照装进编辑区。失败要说得清，不能留一个空页面让人以为在转圈 */
+async function loadDetail(id: number): Promise<void> {
+  const res = await store.openDetail(id);
+  if (res && res.ok === false) {
+    ElMessage.error(`读取该条录音失败：${res.error || '未知原因'}`);
+    return;
+  }
+  const r = store.current;
+  if (r && r.id !== draftFor.value) {
+    draftFor.value = r.id;
+    text.value = r.asr_text ?? '';
+    originalText.value = r.asr_text ?? '';
+    note.value = r.note ?? '';
+    caseId.value = r.case_id ?? null;
+    // D7-3B：换行即清载荷，保存前时间轴会以基线（通常 null）重报；残留会把上一行的校订写进这一行
+    correctionsPayload.value = null;
+  }
+}
+
+/** 当前草稿归属行（服务端回推与本地草稿的配对锚） */
+const draftFor = ref<number | null>(null);
+
+// 工作区开着的时候后端回推了新的行数据（纪要/转写完成经 openDetail 重取），重新装一次草稿。
+// 源=四个**原始值** getter（旧弹窗同款 watch 的源返回新数组，架构审计点名 P1，此拆分清偿；
+// 关键不变：这个 watch 不反回去取数，不会和取数路径形成自触发环）。
+watch(
+  [
+    () => store.current?.id ?? null,
+    () => store.current?.asr_text ?? null,
+    () => store.current?.note ?? null,
+    () => store.current?.case_id ?? null,
+  ] as const,
+  ([id, asr, nt, cs]) => {
+    if (id == null) return;
+    if (id !== draftFor.value) {
+      draftFor.value = id;
+      text.value = asr ?? '';
+      originalText.value = asr ?? '';
+      note.value = nt ?? '';
+      caseId.value = cs ?? null;
+      return;
+    }
+    // 已经在编辑这一条：只在不冲掉用户未保存修改的前提下跟新服务端值
+    if (!textDirty.value && asr != null && asr !== text.value) {
+      text.value = asr;
+      originalText.value = asr;
+    }
+  },
+);
+
+/* D7-3B 修复轮 F-2（链 b）：整片缓冲随「识别身份」复位。
+   断链病根＝无分段行整片改过（textDirty 真）→ 重新转写 → 该行有分段 → textarea 被 v-if 隐藏，
+   但缓冲仍持旧整片草稿、textDirty 恒真 → 保存走 asrText 路径 ⇒ **陈旧整片文本覆盖刚生成的转写**
+   （静默写坏证据）。源=原始值字符串（watch 死循环红线合规）；触发面=分段结构本身
+   （asr_dialogue_json）：重新转写完成或换行 ⇒ 缓冲装回新 asr_text。
+   textDirty 是派生值不是状态——缓冲与行值同值后自动归假。
+   correctionsPayload 一并清零防残留（时间轴会经自身身份 watch 重报基线，双保险互不矛盾）。 */
+watch(
+  () => row.value?.asr_dialogue_json ?? '',
+  () => {
+    const asr = row.value?.asr_text ?? '';
+    text.value = asr;
+    originalText.value = asr;
+    correctionsPayload.value = null;
+  },
+);
+
+/* ---------- 顶栏 / 侧栏派生 ---------- */
+const whoText = computed(() => row.value?.contact_name || row.value?.number || '未知号码');
+/** 案号：已归案且案件行在已加载读面内才给号，否则 null→显示「—」（诚实降级，同 T-5 口径）；
+ *  同一入参喂顶栏文案与时间轴（打印头同源，两出处不得各推一遍） */
+const timelineCaseNumber = computed<string | null>(() => {
+  const r = row.value;
+  if (!r || r.case_id == null) return null;
+  return pickerCurrentRow.value ? caseNumberCellLabel(pickerCurrentRow.value) : null;
+});
+/** 顶栏案号显示（timelineCaseNumber 的「—」兜底投影，非第二判定源） */
+const caseText = computed(() => timelineCaseNumber.value || '—');
+
+const textDirty = computed(() => !!row.value && text.value !== (row.value.asr_text ?? ''));
+const mismatch = computed(() => (row.value ? store.mismatchSec(row.value) : null));
+/** 缺口判定/缺口句唯一出处 callAudio/wavUtil（D7-1 评审 P1-1，勿在此重抄阈值） */
+const bigGap = computed(() => billGapWarns(mismatch.value));
+const incomplete = computed(() => !!row.value && (row.value.truncated === 1 || bigGap.value));
+const incompleteDetail = computed(() => {
+  const r = row.value;
+  if (!r) return '';
+  const hints = store.integrityHints(r);
+  const parts: string[] = [];
+  // 缺口句不再本地重推：integrityHints 已含同一句（billGapSentence 单源，重推=复读）
+  parts.push(...hints);
+  parts.push('（静音期不出包属正常，少量差值不代表丢内容）');
+  return parts.join('；');
+});
+const completenessText = computed(() => {
+  const r = row.value;
+  if (!r) return '—';
+  const m = mismatch.value;
+  if (m == null) return '话单时长或实收时长未知，无法比对';
+  return `差 ${m.toFixed(1)} 秒${billGapWarns(m) ? '（偏大）' : '（正常范围）'}`;
+});
+const mismatchClass = computed(() => (bigGap.value || row.value?.truncated ? 'crw-warn' : ''));
+const hashFields = computed(() => {
+  const r = row.value;
+  if (!r) return [];
+  return [
+    { label: '原始件 SHA-256（scrcpy 直写件，到期清理后哈希仍留档）', sha: r.raw_sha256, size: r.raw_size, path: r.raw_path },
+    // 取证留痕位置不得写死声道/覆盖范围承诺（评审 P1-3）：一律取实测字段。
+    {
+      label: `主档 SHA-256（${r.sample_rate ?? '?'}Hz ${r.channels === 2 ? '立体声' : '单声道'}·${store.coverageLabel(r).text}，长期保留）`,
+      sha: r.master_sha256,
+      size: r.master_size,
+      path: r.master_path,
+    },
+  ];
+});
+const rawExpiresText = computed(() => {
+  const r = row.value;
+  if (!r?.raw_expires_ms) return '';
+  const left = r.raw_expires_ms - Date.now();
+  return left > 0
+    ? `原始件将在 ${Math.ceil(left / 86400000)} 天后由清理任务删除（主档长期保留）`
+    : '原始件已按保留策略清理，SHA-256 仍留档可比对';
+});
+const statusLabel = computed(() => {
+  const map: Record<string, string> = {
+    capturing: '录制中', captured: '待封存', finalized: '已封存',
+    ready: '可复核', aborted: '中断恢复', failed: '失败', discarded: '已丢弃',
+  };
+  return map[row.value?.status ?? ''] ?? row.value?.status ?? '';
+});
+const statusTag = computed(() => {
+  const s = row.value?.status;
+  if (s === 'ready' || s === 'finalized') return 'success';
+  if (s === 'failed' || s === 'aborted') return 'danger';
+  if (s === 'capturing' || s === 'captured') return 'warning';
+  return 'info';
+});
+const directionLabel = computed(() => {
+  const d = row.value?.direction;
+  return d === 'in' ? '来电' : d === 'out' ? '去电' : d === 'missed' ? '未接' : d || '未知';
+});
+const asrLabel = computed(() => {
+  const map: Record<string, string> = {
+    none: '未转写', skipped: '已跳过', queued: '排队中', running: '转写中', done: '已完成', failed: '失败',
+  };
+  return map[row.value?.asr_status ?? 'none'] ?? row.value?.asr_status ?? '';
+});
+const asrTag = computed(() => {
+  const s = row.value?.asr_status;
+  return s === 'done' ? 'success' : s === 'failed' ? 'danger' : s === 'skipped' ? 'info' : 'warning';
+});
+const asrPlaceholder = computed(() =>
+  row.value?.asr_status === 'done' ? '' : '尚无转写结果。可在上方「转写」区点「转写」立即送云端识别（音频将上传至你自配的服务）。',
+);
+const canTranscribe = computed(() => {
+  const r = row.value;
+  return !!r && r.status !== 'capturing' && r.status !== 'captured' && r.asr_status !== 'running' && r.asr_status !== 'queued';
+});
+const discardHint = computed(() => {
+  const days = store.state?.settings?.rawKeepDays ?? 7;
+  return `「标记丢弃」只是软删：仅从待处理列表移出，文件仍保留 ${days} 天后才清理，可随时改回保存`;
+});
+
+/**
+ * 是否有分段结构（非空 segments）＝内联校对与导出共同的谓词（单一出处 parseDialogue）：
+ *  - 真 → 时间轴逐句可编辑，**整片 textarea 不渲染**（用户拍板①：每行恒一个有效写路径）；
+ *  - 假 → textarea 保留为唯一校对面（无分段老录音）；导出按钮禁用（无分句可导）。
+ *  判据是「segments 非空」而非「DialogueTranscript 非空」（D7-3B）：合法 JSON 但零段的行
+ *  没有可编辑的笔录行，textarea 不能跟着消失。
+ */
+const hasDialogue = computed(() => {
+  const r = row.value;
+  return (parseDialogue(r?.asr_dialogue_json ?? null)?.segments.length ?? 0) > 0;
+});
+
+/* ---------- 通话纪要（状态口径的权威在行字段；文案真源见各行内注释） ---------- */
+/** 纪要功能开关（设置页 summaryEnabled）。关掉后主侧队列泵直接 break——手动按钮点了也不会有
+ *  任何状态变化，所以此时**藏按钮**而不是给一个假入口，状态牌也如实改口「已中止」。 */
+const summaryFeatureEnabled = computed(() => store.state?.settings?.summaryEnabled !== false);
+/** 进行中的两个相位：生成中禁点导出/重试（串行队列，重复提交没有第二语义） */
+const summaryGenerating = computed(
+  () => row.value?.summary_status === 'queued' || row.value?.summary_status === 'running',
+);
+/**
+ * 手动生成/重试入口的可见性，与主侧 callAudioRetrySummary 的前置**同谓词**
+ * （asr_status 必须 done，否则拒绝「转写尚未完成」）：不给按下去必被拒的按钮。
+ * 覆盖 failed（重试）与 skipped/none（重新生成——这两态按 D-SUM 新谓词永不自动生成，
+ * 本按钮是兑现「配好 key 后可手动生成」承诺的唯一入口，评审 F-1）。
+ */
+const canRegenerateSummary = computed(() => {
+  const r = row.value;
+  if (!r || !summaryFeatureEnabled.value || summaryGenerating.value) return false;
+  return (
+    r.asr_status === 'done' &&
+    (r.summary_status === 'failed' || r.summary_status === 'skipped' || r.summary_status === 'none')
+  );
+});
+const summaryLabel = computed(() => {
+  const st = row.value?.summary_status;
+  if (st === 'done') return '已生成';
+  // queued/running 合并为用户视角的「进行中」（D-UI：queued 不得显示「待生成」类等待反话）；
+  // 功能已关时残留 queued = 不会再被泵处理，如实显示「已中止」而不是继续谎称在排队。
+  if (st === 'queued' || st === 'running') return summaryFeatureEnabled.value ? '生成中' : '已中止';
+  if (st === 'failed') return '失败';
+  // skipped ≠ 待生成：它按新谓词永不自动生成（D-SUM 裁决 4），文案必须能解释「为什么没有」
+  if (st === 'skipped') return '已跳过';
+  return '未生成';
+});
+const summaryTagType = computed(() => {
+  const st = row.value?.summary_status;
+  if (st === 'done') return 'success';
+  if (st === 'failed') return 'danger';
+  if (st === 'queued' || st === 'running') return summaryFeatureEnabled.value ? 'warning' : 'info';
+  return 'info';
+});
+/** none 行的诚实引导：没入队的原因不同，下一步动作也不同；唯一说谎的是「将自动生成」用于 done 之后 */
+const summaryNoneHint = computed(() => {
+  const r = row.value;
+  if (!summaryFeatureEnabled.value) return '通话纪要在「设置 → 云端转写」中是关闭状态。';
+  if (r && r.asr_status !== 'done') return '转写完成后将自动生成（不超过 200 字）。';
+  return '本条未入队纪要生成（早于该功能的存量、或入队时纪要开关是关闭的），不会自动上传；可点右上「重新生成纪要」手动生成。';
+});
+
+/**
+ * 正在出件的格式（null=空闲）。两按钮共享互斥：一颗在途时另一颗的点击同样被 doExport 前置挡掉
+ * （后端串行落盘，重复提交没有第二语义），但 loading 只挂在在途那颗上——不冒充进度。 */
+const exportingFormat = ref<'txt' | 'srt' | null>(null);
+const summaryRetrying = ref(false);
+
+/**
+ * 导出 gate 单一出处（txt/srt 两钮共用，F-3′ 同挂两格式的依据：主进程**有效读单点**
+ * 按已落库 corrections 投影出件，对两格式同样成立，见 callAudio/bootstrap JSDoc）：
+ * 无分段结构不可导 / 任一写操作在途 / 纪要生成中（串行队列）/ 有未保存逐句校订。
+ */
+const exportDisabled = computed(
+  () => !hasDialogue.value || busy.value || summaryGenerating.value || correctionsPayload.value !== null,
+);
+/** 被未保存校订挡住时的指路文案（format 中立措辞，两钮共用一个字符串出处） */
+const exportDirtyTitle = computed(() =>
+  correctionsPayload.value !== null
+    ? '当前有未保存的逐句校订：导出按已落库状态出件，请先「确认保存」再导出'
+    : null,
+);
+
+async function doExport(format: 'txt' | 'srt'): Promise<void> {
+  const r = row.value;
+  if (!r || exportingFormat.value !== null || busy.value || summaryGenerating.value) return;
+  exportingFormat.value = format;
+  try {
+    const res = await store.saveTranscript(r.id, format);
+    if (res.ok) ElMessage.success(`已导出：${res.path}`);
+    else ElMessage.error(res.error || '导出失败');
+  } finally {
+    exportingFormat.value = null;
+  }
+}
+
+async function doRetrySummary(): Promise<void> {
+  const r = row.value;
+  if (!r || summaryRetrying.value || busy.value || summaryGenerating.value) return;
+  summaryRetrying.value = true;
+  try {
+    const res = await store.retrySummary(r.id);
+    if (!res.ok) ElMessage.error(res.error || '重试失败');
+    else ElMessage.success('已重新提交纪要生成');
+  } finally {
+    summaryRetrying.value = false;
+  }
+}
+
+/* ---------- 决策 ---------- */
+function finalNote(): string | undefined {
+  const user = note.value.trim();
+  // 后端逻辑：note 缺省时若检测到文本变化会自动写「人工校订转写」。
+  // 用户自己写了备注时，把校订标记并进去，避免这个证据信号被静默覆盖。
+  // D7-3B：逐句内联校对（correctionsPayload 非 null=有实际变更，等价抑制在构造点）同属校订信号。
+  if (!user) return undefined;
+  return textDirty.value || correctionsPayload.value !== null ? `${user}｜人工校订转写` : user;
+}
+
+async function save(): Promise<void> {
+  const r = row.value;
+  if (!r) return;
+  busy.value = true;
+  try {
+    const res = await store.confirm(r.id, {
+      keep: true,
+      caseId: caseId.value,
+      // 未动手改过就不上传（null=未提供）：避免用过期快照静默销毁刚跑完的转写。
+      // D7-3A 契约条款 1：correctionsJson 提供且本行有分段时 asrText 让位（后端从有效读重生成）。
+      asrText: textDirty.value ? text.value : null,
+      // D7-3B：内联校对草稿载荷（Y-A 三规则在构造点已定形；null=未动过，COALESCE 保留存量）
+      correctionsJson: correctionsPayload.value,
+      note: finalNote(),
+    });
+    if (res.ok) {
+      ElMessage.success(caseId.value ? '已保存并归入案件' : '已保存（未归案）');
+      back();
+    } else ElMessage.error(res.error || '保存失败');
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function discard(): Promise<void> {
+  const r = row.value;
+  if (!r) return;
+  try {
+    await ElMessageBox.confirm(
+      `${discardHint.value}。丢弃后仍可随时在列表里改回「保存」。`,
+      '确认标记丢弃',
+      { type: 'warning', confirmButtonText: '标记丢弃', cancelButtonText: '再想想' },
+    );
+  } catch {
+    return;
+  }
+  busy.value = true;
+  try {
+    const res = await store.confirm(r.id, {
+      keep: false,
+      caseId: caseId.value,
+      asrText: textDirty.value ? text.value : null,
+      // 与保存同构：软删不改内容语义，改过的校订照样落库（行仍可改回「保存」）
+      correctionsJson: correctionsPayload.value,
+      note: finalNote(),
+    });
+    if (res.ok) {
+      ElMessage.success('已标记丢弃');
+      back();
+    } else ElMessage.error(res.error || '操作失败');
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function doTranscribe(): Promise<void> {
+  const r = row.value;
+  if (!r) return;
+  busy.value = true;
+  try {
+    const res = await store.transcribe(r.id, { now: true });
+    if (!res.ok) ElMessage.error(res.error || '转写失败');
+    else ElMessage.success('已提交转写，完成后本页会自动刷新');
+    const after = store.current;
+    if (after && after.asr_text) {
+      text.value = after.asr_text;
+      originalText.value = after.asr_text;
+    }
+  } finally {
+    busy.value = false;
+  }
+}
+
+/** 关闭工作区返回列表（保存/丢弃成功也走这里；快照释放由 store 单门负责） */
+function back(): void {
+  store.closeReviewWorkspace();
+}
+
+/* ---------- 小工具（日期格式化走共享 util；secText/fmtBytes 随旧弹窗原样迁移，
+   提升进 rendererUtil/format 归后续卫生卡——见报告挂账） ---------- */
+function fmtTime(ms: number): string {
+  return formatDateTime(ms);
+}
+function secText(v: number | null | undefined): string {
+  if (v == null) return '未知';
+  return v >= 60 ? `${Math.floor(v / 60)} 分 ${Math.round(v % 60)} 秒` : `${Math.round(v)} 秒`;
+}
+function fmtBytes(n: number): string {
+  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+async function copy(s: string | null): Promise<void> {
+  if (!s) return;
+  try {
+    await navigator.clipboard.writeText(s);
+    ElMessage.success('已复制');
+  } catch {
+    ElMessage.warning('复制失败，请手动选中');
+  }
+}
+</script>
+
+<style scoped>
+/* ===== 全页三段式骨架（原型 .app{grid rows auto 1fr auto} 的等价 flex 实现：
+   顶栏/红条固定高，主体吃掉余量；播放条贴主体列底部由时间轴内部实现） ===== */
+.crw {
+  display: flex;
+  flex-direction: column;
+  /* app-main 上下各 20px padding（App.vue 恒定），工作区吃满视口剩余高度 */
+  height: calc(100vh - 40px);
+  min-height: 600px;
+}
+.crw-top {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: #fff;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  font-size: 13px;
+}
+.crw-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.crw-strong {
+  font-weight: 600;
+  font-size: 15px;
+}
+.crw-sub {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+.crw-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.crw-splice-tag {
+  white-space: normal;
+  height: auto;
+  line-height: 1.4;
+  padding: 1px 6px;
+  max-width: 240px;
+}
+.crw-alert {
+  flex: 0 0 auto;
+  margin-top: 10px;
+}
+.crw-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 10px;
+  margin-top: 10px;
+}
+.crw-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.crw-timeline {
+  flex: 1;
+  min-height: 0;
+}
+.crw-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #fff;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+}
+.crw-side {
+  flex: 0 0 380px;
+  min-width: 380px;
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  padding: 10px 12px 14px;
+  font-size: 13px;
+}
+.crw-side.is-collapsed {
+  display: none;
+}
+.crw-side h4 {
+  margin: 0;
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+.crw-h4 {
+  border-left: 3px solid var(--el-color-primary);
+  padding-left: 6px;
+  margin: 14px 0 8px !important;
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+.crw-warn {
+  color: var(--el-color-danger);
+  font-weight: 600;
+}
+.crw-desc {
+  margin-top: 6px;
+}
+.crw-hash {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 4px;
+}
+.crw-hash-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+.crw-hash-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.crw-sha {
+  font-family: Consolas, Menlo, monospace;
+  font-size: 11px;
+  word-break: break-all;
+  color: var(--el-text-color-regular);
+}
+.crw-path {
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.crw-cov-note {
+  color: var(--el-text-color-secondary);
+  font-size: 11px;
+  margin-top: 2px;
+}
+.crw-actions-block {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.crw-row-between {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.crw-asrmeta {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.crw-dirty {
+  color: var(--el-color-warning);
+  font-weight: 600;
+}
+.crw-err {
+  color: var(--el-color-danger);
+  word-break: break-all;
+}
+/* 通话纪要卡片（视觉语言承旧弹窗 .crd-summary 一族） */
+.crw-summary {
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-blank);
+}
+.crw-summary-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.crw-summary-text {
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--el-text-color-primary);
+  /* 纪要可能含换行（模型输出），按段呈现而不是挤成一行 */
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.crw-summary-fail {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-color-danger);
+  word-break: break-all;
+}
+.crw-summary-skipped {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+}
+.crw-edit {
+  margin: 8px 0;
+}
+.crw-edit > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #909399;
+  margin-bottom: 6px;
+}
+/* ---------- 采集分段诊断（折叠区；类族随 .crd-splice* 原样迁移改名） ---------- */
+.crw-splice {
+  margin-top: 10px;
+  font-size: 12px;
+}
+.crw-splice > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  margin-bottom: 6px;
+}
+.crw-splice-empty {
+  padding: 6px 8px;
+  border: 1px dashed var(--el-border-color);
+  border-radius: 4px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--el-text-color-secondary);
+}
+.crw-splice-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  table-layout: fixed;
+}
+.crw-splice-table th,
+.crw-splice-table td {
+  border: 1px solid var(--el-border-color-lighter);
+  padding: 2px 4px;
+  text-align: left;
+  vertical-align: top;
+  word-break: break-word;
+}
+.crw-splice-table th {
+  background: var(--el-fill-color-light);
+  font-weight: 600;
+  color: var(--el-text-color-regular);
+}
+/* 段件文件名可长：本格省略、全路径在 title（诊断区是「哪一段」的索引，不是路径枚举） */
+.crw-splice-file {
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.crw-splice-note {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--el-text-color-secondary);
+}
+/* ---------- 完整性原始账（F-6 折叠区；pre 几何承自 F-3 删净的旧 .cr-integrity pre 死样式，活消费者在此） ---------- */
+.crw-integrity-raw {
+  margin-top: 10px;
+  font-size: 12px;
+}
+.crw-integrity-raw > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  margin-bottom: 6px;
+}
+.crw-integrity-raw pre {
+  font-size: 11px;
+  color: #909399;
+  background: #f8f9fb;
+  padding: 6px;
+  border-radius: 4px;
+  max-height: 140px;
+  overflow: auto;
+  /* 侧栏 380px 窄列：长路径/号码折行比横向滚动条可读（原始账是排障面，字节值本身不改） */
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.crw-decide {
+  margin-top: 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+</style>
+
+<!--
+  打印出件 · 宿主层（D8-1：T2-1「谁持布局类谁管打印块」纪律随载体迁到这里——
+  crw-* 布局链归本文件所有，覆写也归本文件；时间轴不得隔空点名 crw-*）。
+  门控沿用 `body.print-timeline` 类：由 CallTranscriptTimeline 的 doPrint 施加、
+  printDone 摘除（打印会话唯一标记，施加/摘除单点在 Timeline）。
+
+  与旧弹窗宿主块的差异只有祖先链：旧载体是 el-dialog（teleport 到 body，Timeline 层
+  自己释放 overlay 链）；新载体是全页，App 布局链（el-container/el-aside/el-main）
+  的 100vh+overflow 裁剪必须由**宿主**（即本块）释放——同一条病，换一个祖先串。
+  出件整面的显隐规则仍单点在本块：顶栏/红条/侧栏全部不上纸，正文交还 Timeline 分页规则。
+-->
+<style>
+@media print {
+  /* App 布局链释放：100vh 定高与 overflow 滚动容器改文档流，侧栏菜单不上纸
+     （EP 结构类点名＝与旧宿主块点名 el-overlay/el-dialog 同一先例口径） */
+  body.print-timeline .el-container {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  body.print-timeline .el-aside {
+    display: none !important;
+  }
+  body.print-timeline .el-main {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  /* 工作区自身几何：三段式改文档流，侧栏整列不出件 */
+  body.print-timeline .crw {
+    display: block !important;
+    height: auto !important;
+    min-height: 0 !important;
+  }
+  body.print-timeline .crw-body {
+    display: block !important;
+  }
+  body.print-timeline .crw-main {
+    display: block !important;
+    min-height: 0 !important;
+  }
+  body.print-timeline .crw-top,
+  body.print-timeline .crw-alert,
+  body.print-timeline .crw-side,
+  body.print-timeline .crw-empty,
+  /* 完整性原始账（F-6）打印点名双保险：现居侧栏整列之下本已不上纸，
+     显式点名防未来块移出侧栏时悄悄上纸（出件走结构化诊断面即可） */
+  body.print-timeline .crw-integrity-raw,
+  body.print-timeline .el-loading-mask {
+    display: none !important;
+  }
+  /* 时间轴全高盒释放：正文多长页面就多长，交给 Timeline 层的话轮分页规则 */
+  body.print-timeline .crw-timeline {
+    height: auto !important;
+    min-height: 0 !important;
+  }
+  /* 删空占位行不上纸（ttl-tomb 类名归 Timeline 子树，但打印出件面的 CSS 统一归本宿主
+     非 scoped 块——T2-1 出处纪律：出件整面的显隐规则单点；屏显形态归 scoped）。 */
+  body.print-timeline .ttl-tomb {
+    display: none !important;
+  }
+}
+</style>

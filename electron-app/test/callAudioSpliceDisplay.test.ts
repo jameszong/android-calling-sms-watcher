@@ -640,22 +640,25 @@ describe('SPLICE_FORENSIC_NOTE · 取证提示（D7-6A 偏离 B 的对外说法�
 });
 
 describe('D7-6B 接线守卫（readSrc；零 IO、不起组件）', () => {
+  // D8-1（2026-09-24）：复核载体由弹窗改全页工作区（CallRecordingReviewDialog 退役删除），
+  // 本块原钉 `dialog` 消费者的各条一律**改对象为 ws（CallRecordingWorkspace）而意图不变**——
+  // 「一次解析两处消费 / 位置键 / 诚实空态 / 取证提示」这些不变量跟着能力走，不随载体死。
   const mod = readSrc('src/callAudio/spliceDisplay.ts');
   const page = readSrc('src/components/CallRecordingsPage.vue');
-  const dialog = readSrc('src/components/CallRecordingReviewDialog.vue');
+  const ws = readSrc('src/components/CallRecordingWorkspace.vue');
   const timeline = readSrc('src/components/CallTranscriptTimeline.vue');
   const store = readSrc('src/stores/callRecordings.ts');
 
   it('拼接判据单源：`splice === true` 只在 spliceDisplay.ts 出现（组件/store 零判据，不许各写一份）', () => {
     expect(mod).toContain('it.splice !== true');
-    for (const [name, src] of [['CallRecordingsPage', page], ['ReviewDialog', dialog], ['Timeline', timeline], ['store', store]] as const) {
+    for (const [name, src] of [['CallRecordingsPage', page], ['Workspace', ws], ['Timeline', timeline], ['store', store]] as const) {
       expect(plain(src), name).not.toMatch(/splice\s*===\s*true/);
       expect(plain(src), name).not.toMatch(/segments\.length\s*[>=]{1,2}\s*2/);
     }
   });
 
   it('文案单源：三个组件都不重写「不补静音/缺口未记录/时间跳变/段账缺失」等句子，只转发纯函数出口', () => {
-    for (const [name, src] of [['page', page], ['dialog', dialog], ['timeline', timeline]] as const) {
+    for (const [name, src] of [['page', page], ['workspace', ws], ['timeline', timeline]] as const) {
       expect(plain(src), name).not.toContain('不补静音');
       expect(plain(src), name).not.toContain('缺口时长未记录');
       expect(plain(src), name).not.toContain('未定义的结束原因');
@@ -664,10 +667,10 @@ describe('D7-6B 接线守卫（readSrc；零 IO、不起组件）', () => {
       expect(plain(src), name).not.toContain('时间跳变');
       expect(plain(src), name).not.toContain('实际缺口只会更多');
     }
-    // 时间轴出件行与弹窗空态引常量本身（同一句话一个出处，而非就地重写一遍）
+    // 时间轴出件行与宿主空态引常量本身（同一句话一个出处，而非就地重写一遍）
     expect(timeline).toContain('SPLICE_NO_SILENCE_NOTE');
     expect(timeline).toContain('SPLICE_TIME_JUMP_NOTE');
-    expect(dialog).toContain('SPLICE_LEDGER_UNREADABLE_NOTE');
+    expect(ws).toContain('SPLICE_LEDGER_UNREADABLE_NOTE');
     expect(mod).toContain("export const SPLICE_NO_SILENCE_NOTE = '中断期间没有音频、不补静音'");
     expect(mod).toContain('export const SPLICE_TIME_JUMP_NOTE =');
     expect(mod).toContain('export const SPLICE_LEDGER_UNREADABLE_NOTE =');
@@ -677,21 +680,34 @@ describe('D7-6B 接线守卫（readSrc；零 IO、不起组件）', () => {
     expect(hit(mod, SPLICE_NO_SILENCE_NOTE)).toBe(1);
   });
 
+  it('F-1（D8-1 修复轮）载体对齐：代码面零「复核弹窗」（防复苏）且指路区名与工作区实际块名逐字同', () => {
+    // 弹窗载体已退役改全页工作区：文案里指向的区/块名必须跟着载体走，
+    // 只做「弹窗→工作区」四字替换而区名不改＝假指路（N-3 口径）。
+    expect(plain(mod), 'spliceDisplay').not.toContain('复核弹窗');
+    expect(plain(mod), 'spliceDisplay').not.toContain('ReviewDialog');
+    // 指路落点与工作区 h4 / 折叠区标题同名（改名要两处一起改，不许单侧漂移）
+    expect(SPLICE_LEDGER_UNREADABLE_NOTE).toContain('完整性与证据固定');
+    expect(ws).toContain('完整性与证据固定');
+    expect(captureLiveDisplay({ blind: false, sealedSegments: 1, restartAttempts: 1 })!.note)
+      .toContain('复核工作区的「采集分段诊断」');
+    expect(ws).toContain('采集分段诊断');
+  });
+
   it('F-6 值集单源：模块引后端类型、不再就地声明第二份联合（跨源交叉由 Record 标注编译期拦）', () => {
     expect(plain(mod)).toContain("import type { CallRecordingSegmentEndReason } from '../db/types'");
     expect(plain(mod)).not.toContain('export type SegmentEndReason =');
     expect(mod).toContain('Record<CallRecordingSegmentEndReason, string>');
     // 组件/store 也不许自带第二份值集
-    for (const [name, src] of [['page', page], ['dialog', dialog], ['timeline', timeline]] as const) {
+    for (const [name, src] of [['page', page], ['workspace', ws], ['timeline', timeline]] as const) {
       expect(plain(src), name).not.toContain("'boot-repair'");
       expect(plain(src), name).not.toContain('SegmentEndReason');
     }
   });
 
   it('F-8 诊断表行 key＝位置键（脏账重复段号不会撞 key；parse 只补缺失段号不去重）', () => {
-    expect(dialog).not.toContain(':key="s.index"');
-    expect(dialog).toContain('segKey(si)');
-    expect(dialog).toMatch(/function segKey\([\s\S]{0,120}seg-\$\{i\}/);
+    expect(ws).not.toContain(':key="s.index"');
+    expect(ws).toContain('segKey(si)');
+    expect(ws).toMatch(/function segKey\([\s\S]{0,120}seg-\$\{i\}/);
   });
 
   it('列表行：徽标来自 spliceDisplayOf，且在**时长列**独立成面（不与 ⚠ 完整性串混在一处）', () => {
@@ -701,14 +717,14 @@ describe('D7-6B 接线守卫（readSrc；零 IO、不起组件）', () => {
     expect(page).toMatch(/spliceOf\(row\)[\s\S]{0,200}class="cr-splice-tag"/);
   });
 
-  it('复核弹窗：头部徽标 + 诊断区（逐段表/取证提示/诚实空态）三件齐备', () => {
-    expect(dialog).toContain('parseSpliceLedger(row.value.integrity_json)');
-    expect(dialog).toContain('spliceDisplay(spliceLedger.value)');
-    expect(dialog).toContain('SPLICE_FORENSIC_NOTE');
-    expect(dialog).toContain('crd-splice');
-    expect(dialog).toContain('crd-splice-empty');
-    expect(dialog).toContain('segmentGapCellText(');
-    expect(dialog).toContain('v-for="(s, si) in spliceLedger.segments"');
+  it('复核工作区（D8-1 新载体）：顶栏徽标 + 诊断区（逐段表/取证提示/诚实空态）三件齐备', () => {
+    expect(ws).toContain('parseSpliceLedger(row.value.integrity_json)');
+    expect(ws).toContain('spliceDisplay(spliceLedger.value)');
+    expect(ws).toContain('SPLICE_FORENSIC_NOTE');
+    expect(ws).toContain('crw-splice');
+    expect(ws).toContain('crw-splice-empty');
+    expect(ws).toContain('segmentGapCellText(');
+    expect(ws).toContain('v-for="(s, si) in spliceLedger.segments"');
   });
 
   it('时间轴：缺口标记消费 spliceGapMarkers，分隔行可点即真 seek（复用既有 seekTo 单点）', () => {
@@ -749,7 +765,7 @@ describe('D7-6B 接线守卫（readSrc；零 IO、不起组件）', () => {
     // 上限常量本体只在后端模块；渲染层（含呈现唯一出口、store、组件）的**代码面**一律不得出现
     // （用 plain 去注释：注释里点名该常量是「指路」，不是第二出处——本文件同款先例）
     expect(plain(mod)).not.toContain('RESTART_MAX_ATTEMPTS');
-    for (const [name, src] of [['store', store], ['page', page], ['dialog', dialog], ['timeline', timeline]] as const) {
+    for (const [name, src] of [['store', store], ['page', page], ['workspace', ws], ['timeline', timeline]] as const) {
       expect(plain(src), name).not.toContain('RESTART_MAX_ATTEMPTS');
       // 不得用「重启次数 ≥ 数字」自己判额度用尽（数字即第二出处）
       expect(plain(src), name).not.toMatch(/restartAttempts\s*(?:>=|>|===|==)\s*\d/);
@@ -761,12 +777,12 @@ describe('D7-6B 接线守卫（readSrc；零 IO、不起组件）', () => {
     expect(store).toContain("case 'capture-restart':");
     // 订阅仍是唯一一门：全仓渲染层只此一处 onCallRecordingEvent
     expect(page).not.toContain('onCallRecordingEvent');
-    expect(dialog).not.toContain('onCallRecordingEvent');
+    expect(ws).not.toContain('onCallRecordingEvent');
     expect(timeline).not.toContain('onCallRecordingEvent');
   });
 
-  it('媒体 URL 红线不破：D7-6B 零新增手拼 file:// / appmedia://', () => {
-    for (const [name, src] of [['page', page], ['dialog', dialog], ['timeline', timeline]] as const) {
+  it('媒体 URL 红线不破：D7-6B/D8-1 零新增手拼 file:// / appmedia://', () => {
+    for (const [name, src] of [['page', page], ['workspace', ws], ['timeline', timeline]] as const) {
       expect(src, name).not.toMatch(/['"`]file:\/\//);
       expect(src, name).not.toMatch(/['"`]appmedia:\/\//);
     }

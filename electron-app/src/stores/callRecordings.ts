@@ -187,12 +187,15 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   /** 主进程推来的最近一条异常，供页面横幅展示（不弹 toast，避免打扰） */
   const notice = ref<{ level: 'warn' | 'error'; text: string } | null>(null);
 
-  // ---- 详情弹窗 ----
+  // ---- 复核工作区（D8-1：弹窗退役改全页载体，CasesPage workspaceVisible + <CaseWorkspace v-if> 同构）----
   const current = ref<CallRecordingRow | null>(null);
   const currentPlayable = ref(false);
   // appmedia 协议化：详情不再单独回路径字段（currentPath 已删净）；路径证据仍随 row 既有字段展示，可播性=currentPlayable
   const detailLoading = ref(false);
-  const dialogVisible = ref(false);
+  /** 工作区可见性（旧名 dialogVisible，随弹窗退役更名——名字不得比载体活得久） */
+  const reviewVisible = ref(false);
+  /** 复核目标行 id：openReviewWorkspace 只置位不取数，取数由工作区组件挂载时发起（单一取数路径，勿在此双开） */
+  const reviewId = ref<number | null>(null);
   const busyIds = ref<number[]>([]);
   /** 投影模式开/收请求进行中（防连点：连点会“搬家”两次，窗口闪来闪去） */
   const mirrorBusy = ref(false);
@@ -447,9 +450,24 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     await load();
   }
 
+  /**
+   * 打开复核工作区（D8-1）：只置「看哪一行、开不开」，不取数——
+   * 取数由工作区组件挂载后调 openDetail 发起（错误上浮/草稿装载都在组件里，与旧弹窗分工一致）。
+   */
+  function openReviewWorkspace(id: number): void {
+    reviewId.value = id;
+    reviewVisible.value = true;
+  }
+
+  /** 关闭复核工作区：可见性/目标行/行快照一并释放（重开同行必重取，拿不到过期快照） */
+  function closeReviewWorkspace(): void {
+    reviewId.value = null;
+    closeDetail();
+  }
+
+  /** 拉单条详情进 current（工作区取数与事件回推重取共用的唯一读路径；不翻可见性——开合归 open/closeReviewWorkspace） */
   async function openDetail(id: number): Promise<{ ok: boolean; error?: string }> {
     detailLoading.value = true;
-    dialogVisible.value = true;
     try {
       const res = await api().callAudioGet(id);
       if (res?.ok === false) {
@@ -474,7 +492,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   }
 
   function closeDetail(): void {
-    dialogVisible.value = false;
+    reviewVisible.value = false;
     current.value = null;
     currentPlayable.value = false;
   }
@@ -759,16 +777,16 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
         break;
       case 'summary-event': {
         // D-SUM 事件链渲染层消费（四相位 running/done/failed/skipped）。
-        // 复核弹窗开着且 id 命中 → 重取该行（分级刷新，仿 asr-progress：
-        // 弹窗不关闭也能看到纪要状态变化；纪要正文/归因文案的真源是重取后的行字段）。
-        if (dialogVisible.value && current.value?.id === ev.id) void openDetail(ev.id);
+        // 复核工作区开着且 id 命中 → 重取该行（分级刷新，仿 asr-progress：
+        // 不离开工作区也能看到纪要状态变化；纪要正文/归因文案的真源是重取后的行字段）。
+        if (reviewVisible.value && current.value?.id === ev.id) void openDetail(ev.id);
         // 仿 asr 的 gating-skipped 先例：这两个相位若不吭声，用户会一直等一份永远不会到的纪要。
         // 横幅只给短指引，完整口径（SUMMARY_NO_KEY_NOTE 等）不在这里复制第二份。
         if (ev.phase === 'failed') {
-          notice.value = { level: 'warn', text: `纪要生成失败（#${ev.id}）：可在复核弹窗重试` };
+          notice.value = { level: 'warn', text: `纪要生成失败（#${ev.id}）：可在复核工作区重试` };
         }
         if (ev.phase === 'skipped') {
-          notice.value = { level: 'warn', text: `纪要未生成（#${ev.id}）：火山引擎 API Key 未配置，转写文本未上传；配好后可在复核弹窗手动生成` };
+          notice.value = { level: 'warn', text: `纪要未生成（#${ev.id}）：火山引擎 API Key 未配置，转写文本未上传；配好后可在复核工作区手动生成` };
         }
         refresh();
         break;
@@ -780,6 +798,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
           if (ev.phase === 'gating-skipped') {
             notice.value = { level: 'warn', text: `未上传（#${ev.id}）：${ev.error || '云端转写门禁未满足'}` };
           }
+          // F-2（D8-1 修复轮）：终态三路一律复取该行（照抄 summary-event 既有写法，同口径单出处）——
+          // 复核工作区开着且 id 命中 ⇒ 转写状态变化当场可见，不必离开工作区等列表刷新。
+          if (reviewVisible.value && reviewId.value === ev.id) void openDetail(ev.id);
           refresh();
         } else {
           loadState();
@@ -821,7 +842,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     // state
     rows, loading, filters, page, pageSize, hasMore, selectedIds, recent,
     stats, storage, state, notice,
-    current, currentPlayable, detailLoading, dialogVisible, busyIds,
+    current, currentPlayable, detailLoading, reviewVisible, reviewId, busyIds,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
     deviceEnabledMap, liveBlind, liveRestart, activeLiveHint, restartLine, restartFailed,
@@ -829,6 +850,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     mirror, mirrorBusy,
     // actions
     load, loadRecent, loadState, loadStats, refresh, resetFilters, showPending, goPage,
+    openReviewWorkspace, closeReviewWorkspace,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
     saveTranscript, retrySummary,
     getSettings, updateSettings, setDeviceEnabled, testCapture, mirrorStart, mirrorStop,

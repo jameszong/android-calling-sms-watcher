@@ -77,7 +77,7 @@ export const SPLICE_TIME_JUMP_NOTE = '播放到此处是时间跳变，不是静
 
 /**
  * 段账不可核验时的同一句说明（**同一句话只准有一个出处**）。
- * `splice=true` 而 `integrity.segments` 缺失/损坏 ⇒ 徽标 note 与复核弹窗诊断区的空态
+ * `splice=true` 而 `integrity.segments` 缺失/损坏 ⇒ 徽标 note 与复核工作区诊断区的空态
  * 必须逐字同串：此前弹窗空态是手写第二份，首句抄自本模块、后半句已各自漂移
  * （采集日志文件名只在模块侧）。指路三条＝段数/缺口/结束原因不可核验、取证改走主档
  * SHA-256、分段细节查该行采集日志。
@@ -85,7 +85,7 @@ export const SPLICE_TIME_JUMP_NOTE = '播放到此处是时间跳变，不是静
 export const SPLICE_LEDGER_UNREADABLE_NOTE =
   '本条被标记为多段拼接件（integrity.splice=true），但段账（integrity.segments）缺失或损坏：'
   + '无法列出逐段明细，段数、缺口秒数与各段结束原因都不可核验。取证改以主档 SHA-256 为准'
-  + '（复核弹窗「证据固定」区，主档是单文件、对该列逐字节成立）；需要分段细节请查该行的采集日志'
+  + '（复核工作区「完整性与证据固定」块，主档是单文件、对该列逐字节成立）；需要分段细节请查该行的采集日志'
   + '（采集日志-<行 id>.jsonl）。';
 
 /* ============================ ② parseSpliceLedger（integrity_json 抠取唯一出处） ============================ */
@@ -236,7 +236,7 @@ export function parseSpliceLedger(json: string | null | undefined): SpliceLedger
   };
 }
 
-/* ============================ ③ 徽标文案（列表行 + 复核弹窗头部共用） ============================ */
+/* ============================ ③ 徽标文案（列表行 + 复核工作区头部共用） ============================ */
 
 export interface SpliceDisplay {
   /** 徽标文本：`已拼接（N 段·缺 Xs）` / `已拼接（N 段）` / `已拼接（段数未记录）` */
@@ -539,7 +539,7 @@ export function captureLiveDisplay(input: CaptureLiveInput): CaptureLiveDisplay 
     type: 'info',
     note:
       '本通采集过程中断过并已自动重启续录：每段音频各自独立落盘，封存时按音频顺序拼成单一主档'
-      + `（${SPLICE_NO_SILENCE_NOTE}）。封存后可在复核弹窗的「采集分段诊断」看逐段明细。`,
+      + `（${SPLICE_NO_SILENCE_NOTE}）。封存后可在复核工作区的「采集分段诊断」看逐段明细。`,
   };
 }
 

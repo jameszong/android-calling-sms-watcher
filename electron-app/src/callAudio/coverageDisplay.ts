@@ -39,7 +39,7 @@ export interface CoverageInput {
 }
 
 export interface CoverageDisplay {
-  /** 徽标文案（列表「对方」列下方、复核弹窗「录到了谁」） */
+  /** 徽标文案（列表「对方」列下方、复核工作区「录到了谁」） */
   text: string;
   type: CoverageTone;
   /** tooltip / 详情说明：把口径与实测各自说清 */

@@ -7,9 +7,9 @@
   D7-3B 落逐句内联校对：**双击笔录行**编辑，草稿（键=dialogue.segmentKey，基线=存量校订）随宿主
   「确认保存」经 corrections-payload 事件提交（**零新按钮**，载荷构造唯一出处 correctionsPayloadOf）；
   「已校订」徽标＝键存在性派生，与 ⚠ 数据质量警示面完全分离。
-  归案仍在宿主弹窗（CasePickerField）；D7-4 落地的 SRT 导出与纪要复制同样在宿主弹窗
-  （ReviewDialog 导出区双格式按钮 / 纪要区复制按钮）——本时间轴组件自身不承载这些动作，
-  没有功能的按钮一个都不出现。
+  归案仍在宿主工作区侧栏（CasePickerField）；D7-4 落地的 SRT 导出与纪要复制同样在宿主
+  （D8-1 起=CallRecordingWorkspace：顶栏导出双格式钮 / 侧栏纪要区复制按钮）——
+  本时间轴组件自身不承载这些动作，没有功能的按钮一个都不出现。
   D7-6B 落**采集缺口面**（USB 断连自动重启续录的后果）：迷你图上的虚线竖线（位置=后段 offsetSec）、
   笔录正文化的「采集缺口」分隔行（只在筛选「全部」下出现，点击=seekTo 跳到缺口之后）、
   证据条缺口格、打印头的缺口行 + 出件不藏洞的缺口分隔行。位置/秒数/文案全部出自
@@ -20,7 +20,7 @@
       表驱动单测钉）；说话人 label 出自 transcriptExport.speakerViewLabels（与气泡视图同口径，
       聚类件严禁「我方/对方」）；排序唯一出处 dialogue.orderSegments。
    2. **<audio> 属主在本 SFC**：URL 只走 rendererUtil/recordingMediaUrl（appmedia 契约，
-      禁手拼 file://）；宿主弹窗内不得再有第二个 audio 元素（源守卫钉 frontend.commGuards）。
+      禁手拼 file://）；宿主工作区内不得再有第二个 audio 元素（源守卫钉 frontend.commGuards）。
       @error 行内「播放失败（文件不可读或已移动）」沿用 appmedia 显失败文案契约，src 变化复位。
    3. **证据条只报行字段真值**：SHA/文件时长/话单/精度全部来自 CallRecordingRow 与话轮实测形态，
       缺失显「—」，不得编造（时间戳精度一格按话轮 words 实测派生，不按供应商标注）。
@@ -28,15 +28,9 @@
 -->
 <template>
   <div class="ttl">
-    <!-- ============ 顶栏 ============ -->
-    <header class="ttl-top">
-      <h4 class="ttl-title">通话录音转写 · 时间轴视图</h4>
-      <div class="ttl-meta">
-        <span>案号 {{ caseText }}</span>
-        <span>对方号码 {{ peerText }}</span>
-        <span>通话开始 {{ startText }}</span>
-      </div>
-    </header>
+    <!-- D8-1：屏显顶栏（旧 .ttl-top：标题+案号/对方/通话开始）上收宿主工作区顶栏——
+         全页只留一条 meta 行，两屏各挂一份＝分叉起点。caseText/peerText/startText 仍喂
+         打印附卷头（ttl-print-top），展示派生零丢失。 -->
 
     <!-- ============ 证据可信度条 ============ -->
     <section class="ttl-evidence" aria-label="证据可信度披露">
@@ -108,7 +102,7 @@
         type="button"
         class="ttl-btn"
         :disabled="!hasTurns"
-        :title="hasTurns ? '按附卷出件打印：隐藏工具栏/迷你图/播放条，附重叠清单页（导出在弹窗导出区，不归本视图）' : '暂无话轮可打印'"
+        :title="hasTurns ? '按附卷出件打印：隐藏工具栏/迷你图/播放条，附重叠清单页（导出在工作区顶栏，不归本视图）' : '暂无话轮可打印'"
         @click="doPrint"
       >打印</button>
       <span v-if="hasTurns" class="ttl-legend">
@@ -405,7 +399,7 @@
       <p class="ttl-print-note">重叠仅表示发声时间交叠，不代表过错；本页由机器生成，须与录音原件核对。</p>
     </section>
 
-    <!-- 播放器属主：只此一个（宿主弹窗内不得再有第二个 audio，守卫钉） -->
+    <!-- 播放器属主：只此一个（宿主工作区内不得再有第二个 audio，守卫钉） -->
     <audio
       v-if="audioSrc"
       ref="audioEl"
@@ -488,7 +482,7 @@ import type { CallRecordingRow } from '../db/types';
 
 const props = withDefaults(
   defineProps<{
-    /** 复核对象行（store.current）；null = 弹窗还没取到数 */
+    /** 复核对象行（store.current）；null = 工作区还没取到数 */
     row?: CallRecordingRow | null;
     /** 可播性 = store.currentPlayable 的转发（权威判定在主进程 isPlayable，勿在此补条件） */
     playable?: boolean;
@@ -500,7 +494,7 @@ const props = withDefaults(
 
 const store = useCallRecordingsStore();
 
-/** D7-3B：校订载荷变化上报宿主（ReviewDialog 随既有「确认保存/标记丢弃」经 store.confirm 提交） */
+/** D7-3B：校订载荷变化上报宿主（D8-1 起=CallRecordingWorkspace，随既有「确认保存/标记丢弃」经 store.confirm 提交） */
 const emit = defineEmits<{ (e: 'corrections-payload', v: string | null): void }>();
 
 /* ---------- 展示数据管线（全部纯函数派生，零判定内联） ---------- */
@@ -589,7 +583,7 @@ const emptyHint = computed(() => {
   if (!(r.asr_text ?? '').trim()) {
     return '本条没有分句结构，也没有可显示的整片文本（转写数据可能不完整，可尝试重新转写）。';
   }
-  return '本条是整片转写（没有分句结构），时间轴无话轮；文本见弹窗「校对 / 编辑整片文本」。';
+  return '本条是整片转写（没有分句结构），时间轴无话轮；文本见复核工作区右侧「校对 / 编辑整片文本」。';
 });
 
 /* ---------- 音频属主（appmedia 契约） ---------- */
@@ -667,7 +661,7 @@ function seekTo(sec: number): void {
     el.currentTime = Math.max(0, sec);
     curSec.value = Math.max(0, sec);
   } catch {
-    /* 播放器还没就绪：忽略，用户再点一次即可（沿用复核弹窗既有语义） */
+    /* 播放器还没就绪：忽略，用户再点一次即可（语义沿用旧弹窗原样迁移） */
   }
 }
 
@@ -1287,27 +1281,8 @@ onBeforeUnmount(() => {
   color: #181c22;
 }
 
-/* ---------- 顶栏 ---------- */
-.ttl-top {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 8px 12px;
-  border-bottom: 1px solid #dfe3e9;
-}
-.ttl-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 700;
-}
-.ttl-meta {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-size: 11.5px;
-  color: #5b6472;
-}
+/* 屏显顶栏一族（.ttl-top/.ttl-title/.ttl-meta）随 D8-1 上收宿主工作区顶栏删除；
+   meta 三值（案号/对方/通话开始）仍由打印附卷头消费（数据路径未动）。 */
 
 /* ---------- 证据可信度条 ---------- */
 .ttl-evidence {
@@ -1510,7 +1485,7 @@ onBeforeUnmount(() => {
 }
 /* 修复轮 2 F-1 删空占位行：继承 .ttl-turn 网格（同列对位），灰字+虚线框弱化存在感。
    选择器与 .ttl-turn.is-* .ttl-main 同特异度、后置覆盖（is-self/is-peer 底色边框让位于占位形态）。
-   出件排除（display:none）归宿主 ReviewDialog 非scoped打印块同类名（T2-1 同门不同树出处纪律），
+   出件排除（display:none）归宿主 CallRecordingWorkspace 非scoped打印块同类名（T2-1 同门不同树出处纪律），
    本文件只管屏显形态。 */
 .ttl-turn.ttl-tomb .ttl-main {
   background: #fafbfc;
@@ -1893,10 +1868,13 @@ onBeforeUnmount(() => {
 </style>
 
 <!--
-  打印出件层（D7-2）**非 scoped**：需要穿透宿主弹窗（el-dialog 及其 overlay 祖先）的
+  打印出件层（D7-2）**非 scoped**：需要穿透宿主工作区正文容器（.ttl-body）的
   overflow/max-height 裁剪才能跨页排版。门控 body.print-timeline 类**只由本组件 doPrint 施加**、
-  printDone（afterprint + 2s 兜底 + 卸载）清理——其他页面/弹窗的打印路径完全不受影响
+  printDone（afterprint + 2s 兜底 + 卸载）清理——其他页面的打印路径完全不受影响
   （全仓 window.print 仅此一处，@page 无共享者）。
+  D8-1：旧宿主是 teleport 到 body 的 el-dialog（本层当时代管 overlay 链的裁剪释放）；
+  现宿主是全页工作区，App 布局链（el-container/el-aside/el-main）与 crw-* 几何的释放
+  **归宿主非 scoped 打印块**（T2-1「谁持布局类谁管打印块」）——本层不再点名任何宿主类。
 -->
 <style>
 @media print {
@@ -1912,11 +1890,7 @@ onBeforeUnmount(() => {
   body.print-timeline .ttl * {
     visibility: visible;
   }
-  /* 宿主弹窗祖先：释放 fixed/滚动/限高裁剪，否则内容在第一页后被截断 */
-  body.print-timeline .el-overlay,
-  body.print-timeline .el-overlay-dialog,
-  body.print-timeline .el-dialog,
-  body.print-timeline .el-dialog__body,
+  /* 本组件自持的正文容器：释放滚动/限高裁剪，否则内容在第一页后被截断 */
   body.print-timeline .ttl-body {
     position: static !important;
     overflow: visible !important;
@@ -1925,23 +1899,14 @@ onBeforeUnmount(() => {
     display: block !important;
     background: none !important;
   }
-  body.print-timeline .el-dialog {
-    width: auto !important;
-    max-width: none !important;
-    margin: 0 !important;
-    box-shadow: none !important;
-  }
   /* 交互 chrome 一律不出件（任务书：隐藏工具栏/迷你图/播放条） */
-  body.print-timeline .ttl-top,
   body.print-timeline .ttl-evidence,
   body.print-timeline .ttl-toolbar,
   body.print-timeline .ttl-miniwrap,
   body.print-timeline .ttl-player,
   body.print-timeline .ttl-audio,
   body.print-timeline .ttl-drawer,
-  body.print-timeline .ttl-rows,
-  body.print-timeline .el-dialog__header,
-  body.print-timeline .el-dialog__footer {
+  body.print-timeline .ttl-rows {
     display: none !important;
   }
   body.print-timeline .ttl {
