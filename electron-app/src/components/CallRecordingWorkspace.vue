@@ -9,7 +9,7 @@
       全部内建保留，audio 属主仍是时间轴，本组件零 <audio> 元素）；
     D 底部播放条＝时间轴自带播放条（主体列贴底），原件 D 区控件逐一对应（播放/暂停、进度、
       当前/总时长、上一处/下一处重叠）；
-    侧栏（右，可折叠 380px）＝纪要（五态+重新生成+复制）/ 完整性与证据固定（SHA/打开件/完整度）/
+    侧栏（右，可折叠 380px）＝纪要（五态+重新生成+复制+人工编辑 D9-1）/ 完整性与证据固定（SHA/打开件/完整度）/
       采集分段诊断 / 完整性原始账（F-6 找回的折叠区，单源=store.parseIntegrity，打印不上纸）/
       整片校对（仅无分段老录音）/ 归案 / 备注 / 转写状态智能单钮（降位）/ 保存·丢弃决策面。
   打印按钮**不在顶栏重复**：打印的 hasTurns 门禁与 doPrint 会话（body.print-timeline 施加/摘除、
@@ -29,6 +29,11 @@
   corrections-payload 事件上报，随「确认保存/标记丢弃」提交）；无分段老录音＝侧栏整片
   textarea 唯一校对面。每行恒一个有效写路径。
 
+  D9-1 纪要人工编辑是一条**独立于草稿的即时写路径**（保存即直写库、不经 LLM），与
+  「确认保存/标记丢弃」那条一次提交的路径互不重叠：因此编辑期间锁住行级决策（否则关载体
+  静默弃草稿）与重新转写（否则重生成的纪要会被旧草稿覆盖）。编辑态只活在组件里，
+  正文真源仍是行字段（写后回读）。
+
   watch 纪律：全部原始值源（多源数组的每一项都是原始值 getter）。旧弹窗那条
   `watch(() => [id, asr, note, case_id])`（getter 返新数组，架构审计 §381 点名 P1 未清）
   在此拆为 watch([...四个原始 getter])——Vue 按位比较，不自触发。
@@ -37,7 +42,9 @@
   <div class="crw">
     <!-- ============ A 顶栏（行身份 + 徽标 + 动作） ============ -->
     <header class="crw-top">
-      <el-button size="small" @click="back">← 通话录音列表</el-button>
+      <!-- 编辑中两个 back 钮同锁（与保存/丢弃同一条「写后关载体、未保存草稿会静默消失」的理由）：
+           编辑态的载体在，草稿才在；关掉工作区＝草稿随之蒸发，故先要求「保存」或「取消」。 -->
+      <el-button size="small" :disabled="isEditing" :title="editingDecideTitle" @click="back">← 通话录音列表</el-button>
       <h1 class="crw-title">通话录音复核</h1>
       <template v-if="row">
         <span class="crw-strong">{{ whoText }}</span>
@@ -79,7 +86,7 @@
         <el-button v-if="row" size="small" @click="sideCollapsed = !sideCollapsed">
           {{ sideCollapsed ? '展开侧栏' : '收起侧栏' }}
         </el-button>
-        <el-button size="small" @click="back">关闭返回</el-button>
+        <el-button size="small" :disabled="isEditing" :title="editingDecideTitle" @click="back">关闭返回</el-button>
       </div>
     </header>
 
@@ -120,29 +127,57 @@
             <h4>通话纪要</h4>
             <div class="crw-summary-head-actions">
               <el-tag size="small" :type="summaryTagType">{{ summaryLabel }}</el-tag>
-              <!-- 手动生成入口（评审 F-1 必修）：skipped/none 行按新谓词**永不自动生成**，
-                   没有这个按钮，「配好 key 后可手动生成」的承诺就是假话 -->
-              <el-button
-                v-if="canRegenerateSummary"
-                size="small"
-                type="primary"
-                link
-                :loading="summaryRetrying"
-                :disabled="busy"
-                @click="doRetrySummary"
-              >{{ row.summary_status === 'failed' ? '重试纪要' : '重新生成纪要' }}</el-button>
-              <!-- 复制纪要（D7-4B）：复用 SHA 复制的 copy() 剪贴板先例（唯一剪贴板逻辑出处）；
-                   只读操作不绑写路径 busy gate。诚实态＝与正文同一 v-if 模式（done 且文本非空才渲染）。 -->
-              <el-button
-                v-if="row.summary_status === 'done' && row.summary_text"
-                size="small"
-                type="primary"
-                link
-                @click="copy(row.summary_text)"
-              >复制纪要</el-button>
+              <!-- D9-1 纪要编辑：编辑态的**动作组整组换**（不是并存一排灰按钮）——编辑/重试/复制在
+                   编辑中不渲染，保存/取消取而代之。这组里没有一个是「按下去必被拒」的：判据
+                   canEdit（done ∧ ¬编辑中 ∧ 无在途写/生成/转写）＝UI 侧唯一门；后端不按状态拦
+                   （已知边界，见 callRecordingService.updateSummaryText JSDoc），非 done 行连
+                   「编辑纪要」都不出现（与 canRegenerateSummary 同一纪律：宁可藏，不给假入口）。 -->
+              <template v-if="!isEditing">
+                <el-button
+                  v-if="canEdit"
+                  size="small"
+                  type="primary"
+                  link
+                  @click="startEdit"
+                >编辑纪要</el-button>
+                <!-- 手动生成入口（评审 F-1 必修）：skipped/none 行按新谓词**永不自动生成**，
+                     没有这个按钮，「配好 key 后可手动生成」的承诺就是假话 -->
+                <el-button
+                  v-if="canRegenerateSummary"
+                  size="small"
+                  type="primary"
+                  link
+                  :loading="summaryRetrying"
+                  :disabled="busy"
+                  @click="doRetrySummary"
+                >{{ row.summary_status === 'failed' ? '重试纪要' : '重新生成纪要' }}</el-button>
+                <!-- 复制纪要（D7-4B）：复用 SHA 复制的 copy() 剪贴板先例（唯一剪贴板逻辑出处）；
+                     只读操作不绑写路径 busy gate。诚实态＝与正文同一 v-if 模式（done 且文本非空才渲染）。 -->
+                <el-button
+                  v-if="row.summary_status === 'done' && row.summary_text"
+                  size="small"
+                  type="primary"
+                  link
+                  @click="copy(row.summary_text)"
+                >复制纪要</el-button>
+              </template>
+              <!-- 编辑态：只有这两个出口。isSaving 期间双钮都锁（保存中再点取消=让在途写把草稿
+                   提交掉、界面却已退出编辑，语义矛盾），loading 只挂「保存」那颗。 -->
+              <template v-else>
+                <el-button size="small" type="primary" :loading="isSaving" @click="saveEdit">保存</el-button>
+                <el-button size="small" :disabled="isSaving" @click="cancelEdit">取消</el-button>
+              </template>
             </div>
           </div>
-          <div v-if="row.summary_status === 'done'" class="crw-summary-text">{{ row.summary_text }}</div>
+          <!-- 编辑面（D9-1）：**唯一**的人工写路径＝保存时 store.updateSummaryText（直写库，不经 LLM）。
+               取消＝只弃草稿，正文回落 row.summary_text（本地从不改行数据，见 startEdit/cancelEdit）。
+               排版走 el-input textarea，与侧栏另两处文本面同族（不新造裸 textarea 词汇）；
+               min/max-height 与 resize 见样式块 .crw-summary-edit。 -->
+          <div v-if="isEditing" class="crw-summary-edit">
+            <el-input v-model="editText" type="textarea" :rows="8" resize="vertical" placeholder="输入纪要内容..." />
+            <div class="crw-summary-hint">直接编辑纪要文本，保存后立即生效</div>
+          </div>
+          <div v-else-if="row.summary_status === 'done'" class="crw-summary-text">{{ row.summary_text }}</div>
           <div v-else-if="(row.summary_status === 'queued' || row.summary_status === 'running') && summaryFeatureEnabled" class="crw-sub">
             正在生成纪要（串行队列，完成后本区块自动更新）…
           </div>
@@ -251,7 +286,8 @@
           <el-button
             size="small"
             :loading="busy"
-            :disabled="!canTranscribe"
+            :disabled="!canTranscribe || isEditing"
+            :title="editingTranscribeTitle"
             @click="doTranscribe"
           >
             {{ row.asr_status === 'done' ? '重新转写' : row.asr_status === 'failed' ? '重试' : '转写' }}
@@ -295,8 +331,8 @@
         <div class="crw-decide">
           <div class="crw-sub">{{ discardHint }}</div>
           <div class="crw-actions-block">
-            <el-button type="warning" size="small" :loading="busy" :disabled="!row" @click="discard">标记丢弃</el-button>
-            <el-button type="success" size="small" :loading="busy" :disabled="!row" @click="save">确认保存</el-button>
+            <el-button type="warning" size="small" :loading="busy" :disabled="!row || isEditing" :title="editingDecideTitle" @click="discard">标记丢弃</el-button>
+            <el-button type="success" size="small" :loading="busy" :disabled="!row || isEditing" :title="editingDecideTitle" @click="save">确认保存</el-button>
           </div>
         </div>
       </aside>
@@ -642,6 +678,13 @@ const summaryNoneHint = computed(() => {
  * （后端串行落盘，重复提交没有第二语义），但 loading 只挂在在途那颗上——不冒充进度。 */
 const exportingFormat = ref<'txt' | 'srt' | null>(null);
 const summaryRetrying = ref(false);
+/**
+ * D9-1 纪要编辑态（组件局部，纯界面态——**不落 store、不写行快照**）：
+ * isEditing 是模板上编辑面/显示面的唯一开关，editText 是草稿（取消即弃、正文回落库值）。
+ */
+const isEditing = ref(false);
+const editText = ref('');
+const isSaving = ref(false);
 
 /**
  * 导出 gate 单一出处（txt/srt 两钮共用，F-3′ 同挂两格式的依据：主进程**有效读单点**
@@ -682,6 +725,77 @@ async function doRetrySummary(): Promise<void> {
   } finally {
     summaryRetrying.value = false;
   }
+}
+
+/* ---------- 通话纪要 · 人工编辑（D9-1：直接改文本、直写库、不经 LLM） ---------- */
+/**
+ * 可编辑判据（单源，模板编辑钮同挂它）：只有**已生成**（done）的纪要有正文可编辑，
+ * 且编辑中不重复进入、无三处在途（busy＝转发/重试/决策等写活在飞、summaryGenerating＝
+ * 纪要生成中、asr_status 为 queued/running＝转写在途）。**转写在途必须入判据**：转写在途时
+ * summary_status 仍是 done（生成链路还没落新状态），放进来就会出现
+ * 「ASR 完成⇒新纪要落到行上，手里还是旧文本⇒保存即覆盖刚生成的纪要」
+ * ——与重新转写钮被编辑态锁住的是同一条链（见 editingDecideTitle 的 JSDoc）。
+ * 非 done 行（生成中/失败/跳过/未生成）连「编辑纪要」按钮都不渲染
+ * ——与 canRegenerateSummary 同一纪律：不给按下去必被拒的入口。
+ *
+ * **UI 侧唯一门**；后端不按状态拦（已知边界，见 callRecordingService.updateSummaryText JSDoc）：
+ * 直连 IPC 可在生成途中写入，本判据不改变服务端语义，只保证界面不提供这条路径。
+ */
+const canEdit = computed(
+  () => row.value?.summary_status === 'done' && !isEditing.value && !busy.value && !summaryGenerating.value
+    && row.value?.asr_status !== 'queued' && row.value?.asr_status !== 'running',
+);
+
+/**
+ * 编辑中锁住其余出口的理由（**各说各的事**，不是同一口径的两份复制）：
+ *  - 关载体族（行级决策两钮 + 顶栏两个 back 钮，故共用 editingDecideTitle）：确认保存/标记
+ *    丢弃成功都会关掉工作区（closeReviewWorkspace），back 本身就是关载体，
+ *    未保存的纪要草稿会随载体一起**静默消失**；
+ *  - 重新转写：一次成功转写会经 asrQueue 端口 enqueueSummary 重新生成纪要，
+ *    新纪要落到行上时手里还是旧文本 ⇒ 保存即静默覆盖刚生成的纪要（D7-3B 链 b 同类病）。
+ * 都只是「编辑窗口内」的门，不改变按钮本来的可见性谓词。
+ */
+const editingDecideTitle = computed(() =>
+  isEditing.value ? '纪要正在编辑中：请先「保存」或「取消」，避免未保存的纪要编辑被丢弃' : null);
+const editingTranscribeTitle = computed(() =>
+  isEditing.value ? '纪要正在编辑中：重新转写会重新生成纪要，可能覆盖你正在编辑的内容' : null);
+
+/** 进入编辑：草稿＝当前正文快照（本地从不改行数据，取消即回落这个库值） */
+function startEdit(): void {
+  editText.value = row.value?.summary_text || '';
+  isEditing.value = true;
+}
+
+/**
+ * 保存：唯一写路径＝store.updateSummaryText（组件不直调 IPC）。
+ * **空内容/不存在/trim 归一的口径全在后端单点**（本层不复读第二份校验、不动手 trim：
+ * 界面回显真源是 store 写后回读的行，与库内同一串）。失败原因原样上浮给用户，
+ * 异常也收敛成同一种提示（不静默吞错）。保存成功才退出编辑态。
+ */
+async function saveEdit(): Promise<void> {
+  const r = row.value;
+  if (!r || isSaving.value) return;
+  isSaving.value = true;
+  try {
+    const res = await store.updateSummaryText(r.id, editText.value);
+    if (res.ok) {
+      isEditing.value = false;
+      editText.value = '';
+      ElMessage.success('纪要已保存');
+    } else {
+      ElMessage.error(res.error || '保存失败');
+    }
+  } catch (e) {
+    ElMessage.error(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    isSaving.value = false;
+  }
+}
+
+/** 取消：只弃草稿（正文未被本地改动过，回到的就是库值本身） */
+function cancelEdit(): void {
+  isEditing.value = false;
+  editText.value = '';
 }
 
 /* ---------- 决策 ---------- */
@@ -991,6 +1105,23 @@ async function copy(s: string | null): Promise<void> {
   /* 纪要可能含换行（模型输出），按段呈现而不是挤成一行 */
   white-space: pre-wrap;
   word-break: break-word;
+}
+/* 纪要编辑面（D9-1）：文本域尺寸纪律＝矮可读、高不失控。纵向拖拽由 el-input 的
+   resize="vertical" 给（与侧栏另两处文本面同参数），这里只补 min/max 与同族排版。 */
+.crw-summary-edit {
+  margin-top: 8px;
+}
+.crw-summary-edit :deep(.el-textarea__inner) {
+  min-height: 100px;
+  max-height: 300px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.crw-summary-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 .crw-summary-fail {
   margin-top: 8px;

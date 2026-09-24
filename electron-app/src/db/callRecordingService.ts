@@ -760,6 +760,52 @@ export function updateSummary(id: number, patch: SummaryPatch, dbPath?: string):
 }
 
 /**
+ * D9-1：纪要**手动编辑**——不经 LLM 的纯持久化写，用户直接改文本、保存后立即生效。
+ *
+ * 与 `updateSummary` 的分工（一件事一个出处）：后者是纪要**生成链路**的列级白名单局部写
+ * （多列、可空补丁、无成败语义）；本函数是**「用户手改纪要」这一条语义**的唯一出口
+ * （trim → 空值拒绝 → 未知 id 拒绝 → 成败信封）。两条路径同表不同语义，故并列而互不转发。
+ *
+ * 契约（渲染层 `saveEdit` 直读，通道 `summary:update`）：
+ *  - `{ok:true}`：`summary_text` 已写入 **trim 后**的文本（前后空白不落库，内部换行原样保留，
+ *    无 200 字上限——任务书 §5.2 明确取消长度限制）；
+ *  - `{ok:false, error:'纪要内容不能为空'}`：trim 后为空串；**非串入参**（undefined/null/数字/
+ *    对象，即 textarea 之外的调用方）**一律按空拒绝**——宁可让非法入参看到明确失败，也不
+ *    把 `String(obj)` 这类垃圾静默写进卷宗文本；不为这条不可达路径另造第四条错误串；
+ *  - `{ok:false, error:'录音不存在'}`：id 无匹配行（`changes === 0`），非法/NaN id 同此路；
+ *  - 其余异常（SQLITE_BUSY/磁盘满/表缺失）一律收敛为 `{ok:false, error:String(e)}`，
+ *    **绝不向 IPC 抛**：渲染层只拿到可展示字符串，不会变成看不懂的 rejection
+ *    （与 `callAudio:confirm` 同先例：服务自带错误信封，main.js 注册点零逻辑）。
+ *
+ * **只写 `summary_text` + `updated_at`**：不改 `summary_status`——用户手改不改变
+ * 「这份纪要由 AI 生成/已生成」的事实，状态机仍归生成链路所有。
+ * `updated_at` 与全表同口径用 `NOW()`（本地时间字串），**绝不写 `Date.now()`**：
+ * 该列语义是 `datetime('now','localtime')` 文本，混 epoch 会毒化整列。
+ *
+ * 已知边界（本卡不处理，留档）：本函数不拦 `queued/running`——UI 只在
+ * `summary_status === 'done'` 时开放编辑（Mary 侧 canEdit），但直连 IPC 可在生成途中写入，
+ * 生成结果仍会覆盖手改（并发/乐观锁属后续版本，见任务书 §5.1/§6）。
+ */
+export function updateSummaryText(id: number, text: string, dbPath?: string): { ok: boolean; error?: string } {
+  try {
+    // 边界归一：非串/未传一律按空串走「不能为空」分支——既不炸出 TypeError，
+    // 也不把 String(非串) 的垃圾静默写进卷宗文本
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed) return { ok: false, error: '纪要内容不能为空' };
+    return withDb((db) => {
+      const info = db
+        .prepare('UPDATE call_recordings SET summary_text = ?, updated_at = ? WHERE id = ?')
+        .run(trimmed, NOW(), id);
+      // SQLite 的 changes = 语句实际命中的行数：同文本重复保存照样算命中（幂等 ok:true）
+      if (info.changes === 0) return { ok: false, error: '录音不存在' };
+      return { ok: true };
+    }, dbPath);
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+/**
  * 待纪要任务：ASR 完成（done）、有文本、未丢弃、纪要状态为 **queued/failed**。
  *
  * **不区分 asr_provider**：两供应商的 done 行同权（D-SUM 卡要求 3——旧口径"MiMo

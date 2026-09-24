@@ -608,6 +608,22 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   }
 
   /**
+   * D9-1：纪要文本人工编辑的**唯一写出口**（组件不直调 IPC）。口径全部在后端单点——
+   * 空内容拒写、行不存在、落库前的 trim 归一都在那里，本层不复读第二份校验也不动手 trim。
+   *
+   * 写成功后**重取该行**（写后回读＝权威口径，仿 updateSettings/setDeviceEnabled 先例）：
+   * 界面回显的真源是库值，所以「界面带空白、库里已裁剪」这类两处不一致不会出现。
+   * 失败**不乐观回显**（本地行不动，由调用方按信封 error 说清）。
+   * 只重取「当前正被复核的那一行」——别的行被改时不惊动已打开的工作区（调用方自行决定刷新）。
+   */
+  async function updateSummaryText(id: number, text: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await window.electronAPI.updateSummaryText(id, text);
+    const ok = res?.ok === true;
+    if (ok && current.value?.id === id) await openDetail(id);
+    return { ok, error: res?.error ?? undefined };
+  }
+
+  /**
    * T11c：录音设置读写的唯一出口（组件不再直调 callAudio:* 设置 IPC）。
    * getSettings 薄转发后端 envelope；masked 语义在后端（两把 key 各自
    * '••••'+后4位 / 常量掩码 + configured 布尔），本层不改值。
@@ -852,7 +868,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     load, loadRecent, loadState, loadStats, refresh, resetFilters, showPending, goPage,
     openReviewWorkspace, closeReviewWorkspace,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
-    saveTranscript, retrySummary,
+    saveTranscript, retrySummary, updateSummaryText,
     getSettings, updateSettings, setDeviceEnabled, testCapture, mirrorStart, mirrorStop,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,

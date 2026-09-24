@@ -533,6 +533,13 @@ interface ElectronAPI {
   /** 失败纪要手动重试 */
   callAudioRetrySummary: (id: number) => Promise<{ ok: boolean; error?: string | null }>;
   /**
+   * D9-1：纪要手动编辑——不经 LLM，直接写用户文本，保存后立即生效（通道 `summary:update`）。
+   * 落库前 trim；空内容 ⇒ `{ok:false, error:'纪要内容不能为空'}`，未知 id ⇒
+   * `{ok:false, error:'录音不存在'}`；两者都不得当作「已保存」处理。无长度上限。
+   * 服务实现唯一出处 src/db/callRecordingService.ts 的 updateSummaryText。
+   */
+  updateSummaryText: (id: number, text: string) => Promise<{ ok: boolean; error?: string }>;
+  /**
    * ⑩-0A（R4）：单设备录音开/关。canonicalId 入参（与首页设备行同维），主进程边界解析为
    * active serial；无通道（未监测/离线）时只落 KV，接入时承接。persisted=false 表示
    * legacy 裸 serial 且 registry 查无 canonical、未持久化。回显走 callAudioGetState().deviceEnabled。

@@ -760,6 +760,13 @@ ipcMain.handle('callAudio:saveTranscript', (_e, id, format) => {
 ipcMain.handle('callAudio:retrySummary', (_e, id) => {
   try { return callAudioRetrySummary(Number(id)); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
+// D9-1：纪要手动编辑（不经 LLM，纯持久化写）。服务实现唯一出处
+// src/db/callRecordingService.ts 的 updateSummaryText（自带 {ok,error} 信封，同
+// callAudio:confirm 先例：此处只注册通道与参数归一，不做二次包装、零业务逻辑）。
+ipcMain.handle('summary:update', async (_e, id, text) => {
+  const { updateSummaryText } = await import('./db/callRecordingService');
+  return updateSummaryText(Number(id), text);
+});
 
 // ⑩-0A（R4）：每设备录音开关。canonicalId 进、**在本边界解析为 active serial**
 //（与监测开关 startMonitoringInternal/stopMonitoringInternal 同一先例：优先监控实例
