@@ -682,6 +682,8 @@ function makeDoubaoPorts(opts: {
   stopAfterSleepTicks?: number;
   /** 时钟注入：测 30 分钟硬期限分支用（缺省每次 +1ms） */
   now?: () => number;
+  /** 主档读口注入（D8-0）：缺省同步 Buffer；可给异步口测「生产异步读」路径 */
+  readMasterWav?: () => Buffer | Promise<Buffer>;
 } = {}): DoubaoHarness {
   const updates: Array<{ id: number; patch: AsrPatch }> = [];
   const events: AsrProgressEvent[] = [];
@@ -702,7 +704,7 @@ function makeDoubaoPorts(opts: {
   let stopFlag = false;
   const ports: AsrPorts = {
     loadSettings: () => settings,
-    readMasterWav: () => wavOf(3),
+    readMasterWav: opts.readMasterWav ?? (() => wavOf(3)),
     request: async () => okParsed('不该走到 MiMo request'),
     submitDoubao: async (spec) => {
       submitCalls += 1;
@@ -994,5 +996,51 @@ describe('done→纪要单一出口（AsrQueue.pump，两 provider 一处分发�
     const h = makeDoubaoPorts();
     await transcribeOne(row(), { ...h.ports, enqueueSummary: () => { direct += 1; } });
     expect(direct).toBe(0);
+  });
+});
+
+/* ==================== D8-0：主进程不再被同步重活卡住 ==================== */
+
+describe('D8-0 豆包路径不再同步阻塞主进程（首转与重转共用同一条路）', () => {
+  it('主档读口返回 Promise（生产异步读装配）照样走通，仍提交 mp3 且首条更新仍是 running 预写', async () => {
+    const h = makeDoubaoPorts({ readMasterWav: async () => wavOf(3) });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(true);
+    expect(h.submitCalls()).toBe(1);
+    expect(JSON.parse(h.submitSpecs[0].body).audio.format).toBe('mp3');
+    expect(h.updates[0].patch.asr_status).toBe('running');
+  });
+
+  it('异步读口拒绝 → failed + 既有诚实文案，一次 submit 都不发（不重试轰炸）', async () => {
+    const h = makeDoubaoPorts({
+      readMasterWav: async () => {
+        throw new Error('ENOENT: master 文件不存在');
+      },
+    });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(false);
+    expect(h.submitCalls()).toBe(0);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('failed');
+    expect(String(p.asr_error)).toContain('主档读取失败');
+  });
+
+  it('转写期间 event loop 持续可呼吸（真编码 + 默认宏任务让出）：同步实现下这里恒为 0', async () => {
+    const h = makeDoubaoPorts();
+    let spins = 0;
+    let alive = true;
+    const spin = (): void => {
+      if (!alive) return;
+      spins += 1;
+      setImmediate(spin);
+    };
+    setImmediate(spin);
+    try {
+      await transcribeOne(row(), h.ports);
+    } finally {
+      alive = false;
+    }
+    // 3s 单声道主档 = 42 个编码块 ⇒ 块边界逐次让出；改前同步编码期间轮数为 0
+    expect(spins).toBeGreaterThanOrEqual(20);
   });
 });

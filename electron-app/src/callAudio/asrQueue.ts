@@ -196,7 +196,13 @@ export interface AsrPorts {
   enqueueSummary?(id: number): void;
   /** 等待（限流窗口与片段重试用）。未提供 = 不等待（单测里通常不需要限流） */
   sleep?(ms: number): Promise<void>;
-  readMasterWav(path: string): Buffer;
+  /**
+   * 读主档。**允许返回 Promise**（D8-0）：主档可达 ~99MB，同步 `readFileSync` 实测在
+   * 用户数据盘上要 3.0–3.4s 连续占住主进程 event loop（同为"假死"段），故生产装配走
+   * `fs.promises.readFile`。既有单测注入同步 Buffer 仍然合法（`await` 非 Promise 即取原值），
+   * 所以本口是「同步/异步双收」的并集签名，不是双出处的两套实现。
+   */
+  readMasterWav(path: string): Buffer | Promise<Buffer>;
   request(spec: ReturnType<typeof buildAsrRequest>): Promise<AsrParsed>;
   /**
    * 豆包 submit/query 网络端口（与 `request` 同纪律：单测注入假实现，零网络）。
@@ -297,7 +303,9 @@ export async function transcribeOne(
 
   let buf: Buffer;
   try {
-    buf = ports.readMasterWav(row.master_path);
+    // await 双收：同步 Buffer（既有假端口）与异步读（生产装配，D8-0）同一行；Promise 拒绝
+    // 也落在同一个 catch 里，错误文案与状态与旧同步抛错逐字一致
+    buf = await ports.readMasterWav(row.master_path);
   } catch (e) {
     // 文件不在了：不重试（重试也不会自己出现），但也不静默——留下明确错误
     const msg = safe(`主档读取失败：${e instanceof Error ? e.message : String(e)}`);
@@ -540,8 +548,9 @@ async function transcribeDoubao(
     info = parseWav(buf);
     pcm = readPcm16(buf, info);
     const channels = info.channels;
-    // 默认码率：立体声 48/单声道 24（kbps=总码率）
-    const mp3Buf = encodeMp3FromPcm({ channels, sampleRate: info.sampleRate, samples: pcm });
+    // 默认码率：立体声 48/单声道 24（kbps=总码率）。
+    // 必须 await：编码器内部按块让出 event loop（D8-0 假死修复），漏 await 就退回同步阻塞
+    const mp3Buf = await encodeMp3FromPcm({ channels, sampleRate: info.sampleRate, samples: pcm });
     dataB64 = mp3Buf.toString('base64');
     format = 'mp3';
   } catch (e) {
@@ -1140,7 +1149,8 @@ export function createDefaultAsrPorts(input: DefaultPortsInput): AsrPorts {
   return {
     loadSettings: input.loadSettings,
     ...(input.enqueueSummary ? { enqueueSummary: input.enqueueSummary } : {}),
-    readMasterWav: (p) => fs.readFileSync(p),
+    // 异步读（D8-0）：主档可达 ~99MB，同步读实测占住主进程 event loop 3.0–3.4s
+    readMasterWav: (p) => fs.promises.readFile(p),
     request: (spec) => transcribeChunk(spec, input.fetchImpl),
     // 豆包薄壳与 MiMo request 走同一 fetchImpl 注入口（单测零网络的端口纪律一致）
     submitDoubao: (spec) => submitDoubaoTask(spec, doubaoFetch),
