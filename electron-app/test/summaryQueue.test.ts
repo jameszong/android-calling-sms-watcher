@@ -14,6 +14,11 @@
  *  - **F-5**：stop() 后至多一个在途请求完成且被丢弃（零写库零事件）；
  *  - **wake()（D-UI 修复轮 T-1）**：关闭期滞留 queued ⇒ 翻开后 wake 消费到终态；
  *    空队列 wake = no-op；泵在途 wake 不引发重复处理（scheduled 单飞 + running 守卫）。
+ *  - **D9-2 校订 `refineSummary`**（人工一次性请求，**不走泵**）：四前置 + 两条并发门
+ *    （行状态 / 同 id 在途）全为 {ok:false} 且零网络；未配 key ⇒ 回 `{ok:true, skipped:true,
+ *    note}`（F-1：行状态零改动、零事件）；LLM 失败 ⇒ 回 `{ok:false, error}` 且**不自动重试**、
+ *    **行状态零改动**（F-1：保 done + 旧正文、零事件、全程不写 running）；请求在途时
+ *    stop() ⇒ 结果丢弃（零写零事件）；成功后可再次调整（在途集合 finally 释放）。
  */
 import { describe, it, expect } from 'vitest';
 import {
@@ -60,7 +65,7 @@ function harness(opts: {
   const remaining = [...(opts.results ?? [])];
   const job: SummaryJobRow | null =
     opts.row === undefined
-      ? { id: 7, asrStatus: 'done', asrText: '甲：下周去法院拿材料。', summaryStatus: 'none' }
+      ? { id: 7, asrStatus: 'done', asrText: '甲：下周去法院拿材料。', summaryStatus: 'none', summaryText: null }
       : opts.row;
   const deps: SummaryQueueDeps = {
     loadEnabled: () => opts.enabled ?? true,
@@ -352,5 +357,200 @@ describe('wake()（D-UI 修复轮 T-1，wake-on-enable；根因＝「关了再�
     expect(h.q.busy).toBe(false);
     expect(h.specs).toHaveLength(1); // 全程至多一次 POST
     expect(h.events.map((e) => e.phase)).toEqual(['running', 'done']);
+  });
+});
+
+/* ============ D9-2 校订：人工触发的一次性请求，**不走泵** ============
+   与泵的对照是本组测试的核心：不落 queued、不排程、不重试、不受 enabled 门禁，
+   但共用同一份 request 端口 / 事件链 / 停机纪律。 */
+describe('D9-2 · refineSummary（按指令校订）', () => {
+  const refineRow = (over: Partial<SummaryJobRow> = {}): SummaryJobRow => ({
+    id: 7,
+    asrStatus: 'done',
+    asrText: '甲：下周三上午九点开庭，带齐材料。',
+    summaryStatus: 'done',
+    summaryText: '双方约定下周去法院。',
+    ...over,
+  });
+
+  it('happy：只发 done 一事件（校订全程不写 running，F-1）；请求体含转写+当前纪要+指令；落新正文与完成时间；回 {ok:true}', async () => {
+    const h = harness({
+      row: refineRow(),
+      results: [{ ok: true, text: '双方下周三9:00在法院开庭，需带齐材料。', trimmed: false }],
+    });
+    const r = await h.q.refineSummary(7, '请强调法院开庭时间');
+    expect(r).toEqual({ ok: true });
+    expect(h.specs).toHaveLength(1);
+    const content = JSON.parse(h.specs[0].body).messages[0].content as string;
+    expect(content).toContain('下周三上午九点开庭');   // 事实源＝转写
+    expect(content).toContain('双方约定下周去法院');   // 改写基底＝当前纪要
+    expect(content).toContain('请强调法院开庭时间');   // 用户指令
+    // 唯一事件是 done：不写 running（F-1），故无 running 事件、无 failed/skipped
+    expect(h.events.map((e) => e.phase)).toEqual(['done']);
+    // 唯一一次写库＝成功落新正文（无 running 预写）
+    expect(h.updates).toHaveLength(1);
+    const last = h.updates.at(-1)!.patch;
+    expect(last.summary_status).toBe('done');
+    expect(last.summary_text).toBe('双方下周三9:00在法院开庭，需带齐材料。');
+    expect(last.summary_completed_at).toBeTypeOf('number');
+    // 不走泵：零 queued 落标、零排程（flushTimers 无待触发回调）
+    expect(h.updates.some((u) => u.patch.summary_status === 'queued')).toBe(false);
+    expect(h.flushTimers()).toBe(0);
+  });
+
+  it('指令两侧空白由服务侧 trim（渲染层原样透传，口径加工唯一出处）', async () => {
+    const h = harness({ row: refineRow(), results: [{ ok: true, text: '新纪要', trimmed: false }] });
+    await h.q.refineSummary(7, '  请强调法院开庭时间  ');
+    const content = JSON.parse(h.specs[0].body).messages[0].content as string;
+    expect(content).toContain('请强调法院开庭时间');
+    expect(content).not.toContain('  请强调法院开庭时间'); // 指令块无前导空白
+  });
+
+  it('失败（F-2）：行状态零改动（保 done + 旧正文）+ 零事件 + {ok:false}；只发一次（人工触发不重试）', async () => {
+    const h = harness({
+      row: refineRow(),
+      // retryable=true 也不重试——重试策略只属于自动链
+      results: [{ ok: false, error: 'HTTP 503', retryable: true }],
+    });
+    const r = await h.q.refineSummary(7, '指令');
+    expect(r).toEqual({ ok: false, error: 'HTTP 503' });
+    expect(h.specs).toHaveLength(1);
+    // F-1：失败不落库、不发事件——done 行与旧正文原文与可见性都保住
+    expect(h.updates).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+  });
+
+  it.each([
+    ['录音不存在', null, '指令', '录音不存在'],
+    ['转写文本空白', refineRow({ asrText: '   ' }), '指令', '无转写文本'],
+    ['转写文本为 null', refineRow({ asrText: null }), '指令', '无转写文本'],
+    ['无现有纪要（null）', refineRow({ summaryText: null }), '指令', '无现有纪要'],
+    ['无现有纪要（空白）', refineRow({ summaryText: '  ' }), '指令', '无现有纪要'],
+    ['空白指令（纵深防御，防白烧额度）', refineRow(), '   ', '调整指令不能为空'],
+  ] as Array<[string, SummaryJobRow | null, string, string]>)(
+    '前置不满足 · %s ⇒ {ok:false} + 原因，零网络零写零事件',
+    async (_n, row, instruction, expected) => {
+      const h = harness({ row });
+      const r = await h.q.refineSummary(7, instruction);
+      expect(r.ok).toBe(false);
+      expect(r.error).toBe(expected);
+      expect(h.specs).toHaveLength(0);
+      expect(h.updates).toHaveLength(0);
+      expect(h.events).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['queued（已入队待泵消费）', 'queued'],
+    ['running（泵正在生成同一行）', 'running'],
+  ] as const)('并发门 · 行处于 %s ⇒ 拒（挡与泵互写），零网络零写零事件', async (_n, st) => {
+    const h = harness({ row: refineRow({ summaryStatus: st }) });
+    const r = await h.q.refineSummary(7, '指令');
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain('生成中');
+    expect(h.specs).toHaveLength(0);
+    expect(h.updates).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+  });
+
+  it('并发门 · 同 id 校订在途 ⇒ 第二枪被拒（额度与结果都不翻倍），首个仍成功；在途期零写行（F-1）', async () => {
+    let release: ((r: SummaryParseResult) => void) | null = null;
+    const h = harness({ row: refineRow(), requestImpl: () => new Promise<SummaryParseResult>((res) => (release = res)) });
+    const first = h.q.refineSummary(7, '指令一');
+    await new Promise((r) => setImmediate(r)); // 停在 await request：在途窗口
+    // F-1：在途期不写 running（行保持 done）⇒ 工作区不会出现假「生成中」、崩溃也不会遗留 running
+    expect(h.updates).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+    const second = await h.q.refineSummary(7, '指令二');
+    expect(second.ok).toBe(false);
+    expect(String(second.error)).toContain('正在进行中');
+    expect(h.specs).toHaveLength(1);
+    release!({ ok: true, text: '新纪要', trimmed: false });
+    expect(await first).toEqual({ ok: true });
+    expect(h.updates.at(-1)!.patch.summary_status).toBe('done');
+  });
+
+  it('未配 AI key ⇒ 回 {ok:true, skipped:true, note}；行状态零改动（保 done + 旧正文）、零网络零事件', async () => {
+    const h = harness({ row: refineRow(), apiKey: '   ' });
+    const r = await h.q.refineSummary(7, '指令');
+    expect(r).toEqual({ ok: true, skipped: true, note: SUMMARY_NO_KEY_NOTE });
+    expect(h.specs).toHaveLength(0);
+    // F-1：不落 skipped、不发事件——旧纪要原文与可见性都保住，跳过只在信封里说
+    expect(h.updates).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+  });
+
+  it('配置读取崩 ⇒ {ok:false} + 真实原因 + 日志；绝不吞成 skipped、也零写行（F-1）', async () => {
+    const h = harness({ row: refineRow(), chatConfigError: new Error('settings NOT_INITIALIZED') });
+    const r = await h.q.refineSummary(7, '指令');
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain('NOT_INITIALIZED');
+    expect(String(r.error)).not.toContain('未配置 AI API Key');
+    expect(h.specs).toHaveLength(0);
+    expect(h.updates).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+    expect(h.logs.join('\n')).toContain('id=7');
+  });
+
+  it('请求端口抛错 ⇒ {ok:false} + 真实原因；零写行零事件（不留在 running、旧纪要原样）', async () => {
+    const h = harness({
+      row: refineRow(),
+      requestImpl: () => {
+        throw new Error('boom: socket hang up');
+      },
+    });
+    const r = await h.q.refineSummary(7, '指令');
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain('boom');
+    expect(h.updates).toHaveLength(0); // 无 running 预写、无 failed 落库
+    expect(h.events).toHaveLength(0);
+    expect(h.logs.join('\n')).toContain('id=7');
+  });
+
+  it('停机纪律 · stop() 后起手即拒（不留 running 残行），零网络零写零事件', async () => {
+    const h = harness({ row: refineRow() });
+    h.q.stop();
+    const r = await h.q.refineSummary(7, '指令');
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain('退出');
+    expect(h.specs).toHaveLength(0);
+    expect(h.updates).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+  });
+
+  it('停机纪律 · 请求在途时 stop() ⇒ 结果被丢弃（零写零事件、旧纪要未被覆盖），回 {ok:false}', async () => {
+    let release: ((r: SummaryParseResult) => void) | null = null;
+    const h = harness({ row: refineRow(), requestImpl: () => new Promise<SummaryParseResult>((res) => (release = res)) });
+    const p = h.q.refineSummary(7, '指令');
+    await new Promise((r) => setImmediate(r));
+    // 在途期零写行（F-1：不写 running）⇒ stop 后也没有 running 残行要等 boot 捡回
+    expect(h.updates).toHaveLength(0);
+    const writesBefore = h.updates.length;
+    const eventsBefore = h.events.length;
+    h.q.stop();
+    release!({ ok: true, text: '不该落库的校订正文', trimmed: false });
+    const r = await p;
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain('未保存');
+    expect(h.updates).toHaveLength(writesBefore);
+    expect(h.events).toHaveLength(eventsBefore);
+    expect(h.updates.some((u) => u.patch.summary_text === '不该落库的校订正文')).toBe(false);
+  });
+
+  it('可多次调整（验收标准末条）：成功/失败后都释放在途集合，第二次基于最新一版', async () => {
+    const h = harness({
+      row: refineRow(),
+      results: [
+        { ok: false, error: 'HTTP 500', retryable: true },  // 第一枪失败
+        { ok: true, text: '第一版校订', trimmed: false },    // 第二枪成功
+        { ok: true, text: '第二版校订', trimmed: false },    // 第三枪成功
+      ],
+    });
+    expect((await h.q.refineSummary(7, '指令一')).ok).toBe(false);
+    expect(await h.q.refineSummary(7, '指令二')).toEqual({ ok: true });
+    expect(await h.q.refineSummary(7, '指令三')).toEqual({ ok: true });
+    expect(h.specs).toHaveLength(3); // 三枪三请求（失败后不被在途集合永久占住）
+    const prompts = h.specs.map((s) => JSON.parse(s.body).messages[0].content as string);
+    expect(prompts[2]).toContain('指令三');
   });
 });

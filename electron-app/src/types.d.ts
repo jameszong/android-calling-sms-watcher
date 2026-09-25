@@ -540,6 +540,17 @@ interface ElectronAPI {
    */
   updateSummaryText: (id: number, text: string) => Promise<{ ok: boolean; error?: string }>;
   /**
+   * D9-2：按指令二次调整纪要（通道 `summary:refine`）——把「原始转写 + 当前纪要 + 用户指令」
+   * 交给 LLM 重出一版纪要（消耗一次 API 调用）。信封只报「这次请求本身」的成败：
+   * 前置不满足（无转写文本/无现有纪要/录音不存在）⇒ `{ok:false, error}`；未配 AI key ⇒
+   * `{ok:true, skipped:true, note}`（**不是** ok:false：一次请求都没发出去）。
+   * **失败与 skipped 都零改动行状态**（F-1：保 done + 旧正文、不发 summary-event）——
+   * 渲染层据信封给反馈，不看行状态；成功才落新正文（发 done 事件）。
+   * **LLM 请求结束后才 resolve**（实现 await 完整请求）⇒ 调用方的「正在调整…」态覆盖整个窗口；
+   * 结果正文不回信封，回显走行字段（store 写后回读）。
+   */
+  refineSummary: (id: number, instruction: string) => Promise<{ ok: boolean; error?: string; skipped?: boolean; note?: string }>;
+  /**
    * ⑩-0A（R4）：单设备录音开/关。canonicalId 入参（与首页设备行同维），主进程边界解析为
    * active serial；无通道（未监测/离线）时只落 KV，接入时承接。persisted=false 表示
    * legacy 裸 serial 且 registry 查无 canonical、未持久化。回显走 callAudioGetState().deviceEnabled。

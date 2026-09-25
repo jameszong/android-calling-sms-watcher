@@ -624,6 +624,35 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   }
 
   /**
+   * D9-2：按用户指令二次调整纪要（LLM 校订）的**唯一写出口**（组件不直调 IPC）。
+   * 前置门禁全在后端单点——无转写文本 / 无现有纪要都由服务侧拒绝并回 error 信封，
+   * 本层不复读第二份前置校验。
+   *
+   * 信封三态（F-1 契约，后端 summaryQueue.refineSummary 为单一出处）：
+   *  - 成功 `{ok:true}` ⇒ 落 done + 新正文（发 `done` 事件）；
+   *  - 跳过 `{ok:true, skipped:true, note}` ⇒ 未配 AI key，后端回 `{ok:true, skipped:true}`，
+   *    **行状态零改动**（旧纪要原文与可见性都保住），本层原样透传 skipped/note、不伪造失败；
+   *  - 失败 `{ok:false, error}` ⇒ **行状态零改动**，error 原样上浮。
+   *
+   * **只有真成功才重取该行**（写后回读＝界面真源是库值，仿 updateSummaryText 先例）；
+   * 跳过与失败都不回读——行没变，回读只会白跑一次 IPC，也谈不上「不乐观回显」的补救。
+   * 只重取「当前正被复核的那一行」——别的行被调整时不惊动已打开的工作区。
+   *
+   * 契约假设（出处＝任务书 §3.1.2）：IPC 在 LLM 请求结束后才 resolve（后端 await 完整请求
+   * 后才回 {ok}）。调用方（SummaryRefineDialog）的「正在调整…」态据此覆盖整个请求窗口；
+   * 若后端改为「入队即返回」，调用方的成功文案需同步改成「已提交调整」。
+   */
+  async function refineSummary(
+    id: number,
+    instruction: string,
+  ): Promise<{ ok: boolean; error?: string; skipped?: boolean; note?: string }> {
+    const res = await window.electronAPI.refineSummary(id, instruction);
+    const ok = res?.ok === true;
+    if (ok && !res.skipped && current.value?.id === id) await openDetail(id);
+    return { ok, error: res?.error ?? undefined, skipped: res?.skipped, note: res?.note };
+  }
+
+  /**
    * T11c：录音设置读写的唯一出口（组件不再直调 callAudio:* 设置 IPC）。
    * getSettings 薄转发后端 envelope；masked 语义在后端（两把 key 各自
    * '••••'+后4位 / 常量掩码 + configured 布尔），本层不改值。
@@ -868,7 +897,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     load, loadRecent, loadState, loadStats, refresh, resetFilters, showPending, goPage,
     openReviewWorkspace, closeReviewWorkspace,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
-    saveTranscript, retrySummary, updateSummaryText,
+    saveTranscript, retrySummary, updateSummaryText, refineSummary,
     getSettings, updateSettings, setDeviceEnabled, testCapture, mirrorStart, mirrorStop,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,

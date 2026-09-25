@@ -9,7 +9,8 @@
       全部内建保留，audio 属主仍是时间轴，本组件零 <audio> 元素）；
     D 底部播放条＝时间轴自带播放条（主体列贴底），原件 D 区控件逐一对应（播放/暂停、进度、
       当前/总时长、上一处/下一处重叠）；
-    侧栏（右，可折叠 380px）＝纪要（五态+重新生成+复制+人工编辑 D9-1）/ 完整性与证据固定（SHA/打开件/完整度）/
+    侧栏（右，可折叠 380px）＝纪要（五态+重新生成+复制+人工编辑 D9-1+按指令调整 D9-2）/
+      完整性与证据固定（SHA/打开件/完整度）/
       采集分段诊断 / 完整性原始账（F-6 找回的折叠区，单源=store.parseIntegrity，打印不上纸）/
       整片校对（仅无分段老录音）/ 归案 / 备注 / 转写状态智能单钮（降位）/ 保存·丢弃决策面。
   打印按钮**不在顶栏重复**：打印的 hasTurns 门禁与 doPrint 会话（body.print-timeline 施加/摘除、
@@ -33,6 +34,14 @@
   「确认保存/标记丢弃」那条一次提交的路径互不重叠：因此编辑期间锁住行级决策（否则关载体
   静默弃草稿）与重新转写（否则重生成的纪要会被旧草稿覆盖）。编辑态只活在组件里，
   正文真源仍是行字段（写后回读）。
+
+  D9-2 纪要按指令调整（LLM 校订）＝第二条改纪要的路径，与人工编辑并排在同一个动作组里，
+  但落到独立 SFC SummaryRefineDialog.vue：本组件只持一个可见性开关（指令草稿与在途态归
+  对话框自己，宿主不留无人消费的态），取数与落库同样经 store 单门，宿主零 IPC 直调。
+  校订**不写行状态**（F-1：失败/未配 key 都保 done + 旧正文），行上不会有 running 可用 ⇒
+  在途面只剩对话框自己的在途态，而它是模态遮罩（工作区此时本就不可点）；本组件的
+  summaryGenerating 只反映泵的生成链（行状态 queued/running），宿主不另造第二份在途口径，
+  同一行的二次校订由后端 refining Set 单点挡。
 
   watch 纪律：全部原始值源（多源数组的每一项都是原始值 getter）。旧弹窗那条
   `watch(() => [id, asr, note, case_id])`（getter 返新数组，架构审计 §381 点名 P1 未清）
@@ -140,6 +149,17 @@
                   link
                   @click="startEdit"
                 >编辑纪要</el-button>
+                <!-- D9-2 按指令调整（LLM 校订）：与「编辑纪要」并排的两条改纪要路径，判据
+                     canRefineSummary（已生成 ∧ 有正文 ∧ 无在途写/生成/转写）＝不给按下去必被拒
+                     的入口——非 done 行不渲染。**编辑态的排除由外层 v-if="!isEditing" 承担**
+                     （单一门，判据里不复读第二份 isEditing）。落点是独立 SFC，点开才挂草稿。 -->
+                <el-button
+                  v-if="canRefineSummary"
+                  size="small"
+                  type="primary"
+                  link
+                  @click="openRefineDialog"
+                >调整纪要</el-button>
                 <!-- 手动生成入口（评审 F-1 必修）：skipped/none 行按新谓词**永不自动生成**，
                      没有这个按钮，「配好 key 后可手动生成」的承诺就是假话 -->
                 <el-button
@@ -337,6 +357,16 @@
         </div>
       </aside>
     </div>
+
+    <!-- D9-2 纪要按指令调整对话框（独立 SFC；teleport 到 body，与工作区三段式布局无关）。
+         宿主只持可见性一个开关；指令草稿/在途态在组件内，预览回显＝当前行正文
+         row.summary_text（只读）。无行时 recordingId=null ⇒ 组件内提交禁用；入口钮
+         （canRefineSummary 要求 done ∧ 有正文）也不会出现。 -->
+    <SummaryRefineDialog
+      v-model="showRefineDialog"
+      :recording-id="row?.id ?? null"
+      :current-summary="row?.summary_text || ''"
+    />
   </div>
 </template>
 
@@ -363,6 +393,8 @@ import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
 import CallTranscriptTimeline from './CallTranscriptTimeline.vue';
 import CasePickerField from './CasePickerField.vue';
+// D9-2：纪要按指令调整对话框（独立 SFC，宿主只持一个可见性开关）
+import SummaryRefineDialog from './SummaryRefineDialog.vue';
 import { caseNumberCellLabel, type CaseOptionRow } from './caseOptionDisplay';
 // 展示文案走纯函数出口：skipped 兜底文案唯一出处 rendererUtil/format；日期格式化同（不手抄）
 import { ASR_SKIPPED_HINT, formatDateTime } from '../rendererUtil/format';
@@ -687,6 +719,12 @@ const editText = ref('');
 const isSaving = ref(false);
 
 /**
+ * D9-2 按指令调整对话框的可见性（**宿主唯一的机器态**）：指令草稿与在途态归对话框组件
+ * （唯一消费者），宿主不持第二份转发态。关闭走 v-model 单向 + 组件内 emit（取消/提交成功）。
+ */
+const showRefineDialog = ref(false);
+
+/**
  * 导出 gate 单一出处（txt/srt 两钮共用，F-3′ 同挂两格式的依据：主进程**有效读单点**
  * 按已落库 corrections 投影出件，对两格式同样成立，见 callAudio/bootstrap JSDoc）：
  * 无分段结构不可导 / 任一写操作在途 / 纪要生成中（串行队列）/ 有未保存逐句校订。
@@ -725,6 +763,33 @@ async function doRetrySummary(): Promise<void> {
   } finally {
     summaryRetrying.value = false;
   }
+}
+
+/* ---------- 通话纪要 · 按指令调整（D9-2：LLM 校订，落点在独立 SFC） ----------
+   放在 LLM 生成族（重新生成/重试）旁边：它同样是「一次真实调用 + 结果经行字段回流」的路径；
+   紧接其后的 D9-1 人工编辑是纯持久化写（不经 LLM），两族各成一段，顺序不表优先级。 */
+/**
+ * 「调整纪要」入口的可见性（单源，模板入口钮同挂它）：已生成且**有正文**才是可调整的对象；
+ * 无在途写（busy＝转发/重试/决策等写活在飞）、无生成中（summaryGenerating＝行状态
+ * queued/running，**只反映泵的生成链**——D9-2 校订不写 running（F-1），校订在途面只剩
+ * 对话框自己的 isRefining，同一行二次校订由后端 refining Set 挡）、无转写在途（ASR 重跑会
+ * 重新生成纪要，此刻发出的调整会被随后的新纪要覆盖＝静默丢失，与 canEdit 同一条链）。
+ *
+ * **编辑态（isEditing）不在本判据里**：入口钮所在动作组的外层 `v-if="!isEditing"` 已是那道门
+ * ——同一条件只留一个出处，判据里不复读第二份。非 done 行连按钮都不渲染（宁可藏，不给按下去
+ * 必被拒的入口，与 canEdit/canRegenerateSummary 同一纪律）。
+ */
+const canRefineSummary = computed(
+  () => row.value?.summary_status === 'done' && !!row.value?.summary_text && !busy.value
+    && !summaryGenerating.value && row.value?.asr_status !== 'queued' && row.value?.asr_status !== 'running',
+);
+
+/**
+ * 打开调整对话框：宿主唯一动作是置位可见性（指令草稿在对话框组件内，开窗即空）。
+ * 不改任何行数据、不预取数——对话框自己经 store 单门提交。
+ */
+function openRefineDialog(): void {
+  showRefineDialog.value = true;
 }
 
 /* ---------- 通话纪要 · 人工编辑（D9-1：直接改文本、直写库、不经 LLM） ---------- */

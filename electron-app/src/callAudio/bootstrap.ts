@@ -20,7 +20,7 @@ import { app, BrowserWindow, shell } from 'electron';
 import { CallAudioService, parseDialingActive, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
 import { MirrorManager, MIRROR_OFF, type MirrorActionResult, type MirrorState } from './mirrorService';
 import { AsrQueue, createDefaultAsrPorts, type AsrQueueDeps } from './asrQueue';
-import { SummaryQueue, createDefaultSummaryDeps } from './summaryQueue';
+import { SummaryQueue, createDefaultSummaryDeps, type SummaryRefineResult } from './summaryQueue';
 import { resolveScrcpy, type ScrcpyResolution } from './paths';
 import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren } from './scrcpyRunner';
 import type { AsrParsed } from './mimoAsr';
@@ -183,6 +183,8 @@ function buildSummaryQueue0(): SummaryQueue {
       return {
         id: r.id, asrStatus: r.asr_status, asrText: r.asr_text,
         summaryStatus: r.summary_status ?? 'none',
+        // D9-2：校订要读当前纪要正文（改写基底 + 「无现有纪要」前置判定）
+        summaryText: r.summary_text ?? null,
       };
     },
     setTimer: (ms, run) => {
@@ -706,6 +708,34 @@ export function callAudioRetrySummary(id: number): { ok: boolean; error: string 
   if (row.asr_status !== 'done') return { ok: false, error: '转写尚未完成，无法生成纪要' };
   summaryQueue?.enqueueNow(id);
   return { ok: true, error: null };
+}
+
+/**
+ * D9-2：按指令二次调整纪要（LLM 校订）——通道 `summary:refine`。
+ *
+ * 归口在本层而非 `callAudioService`：`summaryQueue` 由 bootstrap 持有、未注入服务
+ * （与既有 `callAudioRetrySummary` 同族先例；任务书 §3.1.3 的 `callAudioService.refineSummary`
+ * 是示意名）。**信封由队列侧给出**（服务自带 `{ok,error}` ⇒ main.js 注册点零逻辑，
+ * 与 `summary:update`/`callAudio:confirm` 同纪律）。
+ *
+ * 参数归一：`Number(id)`（同侪先例）+ 指令原样透传（口径加工＝服务侧 trim 单点）。
+ * 信封**原样透传**（含 `skipped`/`note`，F-1）：前置不满足/请求失败/停机都回
+ * `{ok:false, error}`；未配 AI key 回 `{ok:true, skipped:true, note}`（行状态零改动、
+ * 旧纪要原样，见 summaryQueue.refineSummary 契约）。
+ */
+export async function callAudioRefineSummary(
+  id: number,
+  instruction: string,
+): Promise<SummaryRefineResult> {
+  try {
+    if (!summaryQueue) getCallAudio();
+    if (!summaryQueue) return { ok: false, error: '通话录音模块未启动' };
+    return await summaryQueue.refineSummary(Number(id), String(instruction ?? ''));
+  } catch (e) {
+    // 兜底（接线层本身抛错，如 app.getPath 未就绪）：收敛成同一种信封，
+    // 绝不让渲染层拿到看不懂的 IPC rejection（main.js 注册点因此保持一行转发、零 try/catch）
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 export function callAudioReadSettings(): CallAudioSettingsView {
