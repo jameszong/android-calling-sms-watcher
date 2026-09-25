@@ -857,6 +857,35 @@ export function analyzeWavBuffer(buf: Buffer, targetRate = 16000): ChannelAnalys
   }
 }
 
+/* ============================ 话单缺口判定（阈值口径单一出处） ============================ */
+
+/** 实收比话单少多少秒**以内**仍属静音期正常差（唯一阈值出处，D7-1 评审 P1-1 收编三处拷贝） */
+export const BILL_GAP_TOLERANCE_SEC = 3;
+
+/**
+ * 「话单缺口需要人工留意」判定的唯一出口（口径/阈值类判定放本文件，同 describeCoverage 先例）。
+ * `mismatchSec` = 话单时长 − 实收时长（数值本身由 store.mismatchSec 单源提供）：
+ *  - null / undefined / 非有限数 = 无法比较 → false；
+ *  - 负差（实收比话单长）不是"缺口"（多为话单挂错/墙钟误差）→ false；
+ *  - 判定为**严格大于**阈值：恰等于容差值不告警。
+ */
+export function billGapWarns(mismatchSec: number | null | undefined): boolean {
+  return (
+    typeof mismatchSec === 'number' &&
+    Number.isFinite(mismatchSec) &&
+    mismatchSec > BILL_GAP_TOLERANCE_SEC
+  );
+}
+
+/**
+ * 面向用户的缺口句模板（**句子本体唯一出处**；各布局只允许加自己的前后缀语境，
+ * 不得重抄句子）。非缺口/无法比较 → 空串（与 billGapWarns 成对使用）。
+ */
+export function billGapSentence(mismatchSec: number | null | undefined): string {
+  if (mismatchSec == null || !billGapWarns(mismatchSec)) return '';
+  return `实收音频比话单少 ${Math.round(mismatchSec)} 秒`;
+}
+
 /* ============================ 分帧增益 + 限幅 ============================ */
 
 export interface AdaptiveGainOptions {
@@ -959,6 +988,43 @@ export function sliceWav(buf: Buffer, startSec: number, endSec: number): Buffer 
   const from = startFrame * info.channels;
   const to = endFrame * info.channels;
   return encodeWav(samples.subarray(from, to), info.sampleRate, info.channels);
+}
+
+/**
+ * 多条 PCM WAV 按序拼接为一条（D7-6 断连重启的分段拼接；纯函数，零 IO）。
+ *
+ * 语义纪律（计划文档 §6 D7-6 基线 1/2）：
+ *  - **只顺序连接 PCM 样本，零填充**：段与段之间的墙钟缺口（gap）不进入音频——
+ *    缺口是数据缺失，补零＝冒充真实时间的伪造静音，禁止；
+ *  - 不修改任何输入 buffer（各段原始件独立留存的契约由调用方的落盘侧保证）；
+ *  - 全部段的采样率/声道数/位深必须一致（同一通话同一采集源的正常形态），不一致即抛
+ *    `WavFormatError`——拼接数学没有"猜格式"的余地，静默混格式是最坏行为。
+ *
+ * 可用字节一律走 `parseWav.dataUsable`（不信任头部声明长度，同解析层的既有纪律）。
+ */
+export function concatWavPcm(bufs: Buffer[]): Buffer {
+  if (!bufs.length) throw new WavFormatError('拼接段列表为空');
+  const infos = bufs.map((b) => parseWav(b));
+  const first = infos[0];
+  for (let i = 1; i < infos.length; i++) {
+    const x = infos[i];
+    if (x.sampleRate !== first.sampleRate || x.channels !== first.channels || x.bitDepth !== first.bitDepth) {
+      throw new WavFormatError(
+        `分段格式不一致，无法拼接：段1 ${first.sampleRate}Hz/${first.channels}ch/${first.bitDepth}bit，` +
+        `段${i + 1} ${x.sampleRate}Hz/${x.channels}ch/${x.bitDepth}bit`,
+      );
+    }
+  }
+  const parts = infos.map((info, k) => readPcm16(bufs[k], info));
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Int16Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return encodeWav(out, first.sampleRate, first.channels);
 }
 
 /** 音频文件时长（秒）；解析失败返回 0，调用方自行判断 */

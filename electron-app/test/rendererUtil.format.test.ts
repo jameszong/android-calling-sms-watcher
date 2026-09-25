@@ -123,7 +123,7 @@ describe('rendererUtil/format · formatMb（原 Page 有守卫 vs Settings 无�
 });
 
 describe('rendererUtil/format · ASR_SKIPPED_HINT', () => {
-  it('文案钉（Page/ReviewDialog 共用兜底，改字即红）', () => {
+  it('文案钉（Page/Workspace 共用兜底，改字即红）', () => {
     expect(ASR_SKIPPED_HINT).toBe('转写未开启或未配 key，请到「设置 → 通话录音」处理');
   });
 });

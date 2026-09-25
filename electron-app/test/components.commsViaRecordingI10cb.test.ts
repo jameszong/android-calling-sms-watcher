@@ -82,8 +82,8 @@ describe('CaseWorkspace · 通话行消费 commCallBadges（静态钉）', () =>
   });
 });
 
-describe('CallRecordingReviewDialog · T-5 current-row 廉价传参（静态钉）', () => {
-  const src = readSrc('src/components/CallRecordingReviewDialog.vue');
+describe('复核宿主（D8-1 起=CallRecordingWorkspace） · T-5 current-row 廉价传参（静态钉，改对象保意图）', () => {
+  const src = readSrc('src/components/CallRecordingWorkspace.vue');
 
   it('CasePickerField 传入 :current-row，行取自 cases store 既有全量读', () => {
     expect(src).toContain('<CasePickerField v-model="caseId" :current-row="pickerCurrentRow" />');

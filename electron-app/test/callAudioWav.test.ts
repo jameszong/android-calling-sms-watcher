@@ -9,6 +9,8 @@ import { describe, it, expect } from 'vitest';
 import {
   WavFormatError,
   base64Length,
+  billGapSentence,
+  billGapWarns,
   downmixMono,
   encodeWav,
   fitsBase64Limit,
@@ -364,5 +366,26 @@ describe('sliceWav / 分片规划', () => {
     expect(max).toBeLessThan(240);
     expect(fitsBase64Limit(max)).toBe(true);
     expect(fitsBase64Limit(max + 1)).toBe(false);
+  });
+});
+
+/* ===================== 话单缺口判定（D7-1 评审 P1-1：三处拷贝收编为唯一出处） ===================== */
+
+describe('billGapWarns / billGapSentence · 缺口阈值判定与句子单一出处', () => {
+  it.each([
+    ['恰等于容差 3s（严格大于才告警）', 3, false],
+    ['略超容差', 3.1, true],
+    ['无法比较 null', null, false],
+    ['字段缺失 undefined', undefined, false],
+    ['负差（实收比话单长，不是缺口）', -5, false],
+    ['非有限数 NaN', Number.NaN, false],
+  ])('%s → warns=%s', (_name, input, expected) => {
+    expect(billGapWarns(input)).toBe(expected);
+  });
+
+  it('缺口句模板钉（句子本体唯一出处；各布局只能加前后缀）', () => {
+    expect(billGapSentence(12.6)).toBe('实收音频比话单少 13 秒');
+    expect(billGapSentence(3)).toBe(''); // 非缺口 → 空串，与 warns 成对
+    expect(billGapSentence(null)).toBe('');
   });
 });

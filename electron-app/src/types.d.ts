@@ -506,7 +506,7 @@ interface ElectronAPI {
   callAudioGetState: () => Promise<{ ok: boolean; error?: string } & Partial<CallAudioState>>;
   callAudioList: (opts?: CallAudioListOpts) => Promise<{ ok: boolean; error?: string; rows: CallRecordingRow[]; total: number }>;
   callAudioGet: (id: number) => Promise<{ ok: boolean; error?: string; row: CallRecordingRow | null; playable: boolean; path: string | null }>;
-  callAudioConfirm: (id: number, input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null }) => Promise<{ ok: boolean; error: string | null }>;
+  callAudioConfirm: (id: number, input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null; correctionsJson?: string | null }) => Promise<{ ok: boolean; error: string | null }>;
   callAudioAssignCase: (id: number, caseId: number | null) => Promise<{ ok: boolean; error: string | null }>;
   callAudioTranscribe: (id: number, opts?: { now?: boolean }) => Promise<{ ok: boolean; error?: string }>;
   callAudioDelete: (id: number) => Promise<{ ok: boolean; error?: string; rawPath?: string | null; masterPath?: string | null }>;
@@ -516,13 +516,40 @@ interface ElectronAPI {
   callAudioSetNumber: (id: number, number: string) => Promise<{ ok: boolean; error?: string; linked?: boolean; number?: string | null }>;
   callAudioStats: () => Promise<{ ok: boolean; error?: string; stats?: CallRecordingStats; storage?: CallStorageStats }>;
   callAudioGetSettings: () => Promise<{ ok: boolean; view: CallAudioSettingsView }>;
-  callAudioUpdateSettings: (patch: Partial<CallAudioSettingsView> & { asrApiKey?: string }) => Promise<{ ok: boolean; error: string | null; view: CallAudioSettingsView }>;
+  /** 两把独立 key（D-ASR 二选一契约）：asrApiKey=MiMo / asrApiKeyDoubao=豆包语音；空 key 保存会被后端守卫拒存 */
+  callAudioUpdateSettings: (patch: Partial<CallAudioSettingsView> & { asrApiKey?: string; asrApiKeyDoubao?: string }) => Promise<{ ok: boolean; error: string | null; view: CallAudioSettingsView }>;
   callAudioOpen: (id: number, mode: 'file' | 'folder') => Promise<{ ok: boolean; error: string | null }>;
   callAudioTestCapture: (args: { serial: string; seconds?: number; source?: string }) => Promise<{ ok: boolean; error?: string; result?: CallAudioTestResult }>;
   /** 投影模式：开（或换）镜像窗口。单实例——同设备幂等，异设备先收旧窗口 */
   callAudioMirrorStart: (serial: string) => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState; alreadyRunning?: boolean; movedFrom?: string | null }>;
   /** 投影模式：收掉本工具自己开的镜像窗口 */
   callAudioMirrorStop: () => Promise<{ ok: boolean; error?: string | null; state?: CallAudioMirrorState }>;
+  /**
+   * 生成转写并确定性落盘（D7-4A 加 format）：
+   * 'txt'（缺省，向后兼容=既有调用零行为变更）带行号+时间区间的行式件；
+   * 'srt' 字幕件（主进程按白名单归一，非 'srt' 值一律落 'txt'）。
+   */
+  callAudioSaveTranscript: (id: number, format?: 'txt' | 'srt') => Promise<{ ok: boolean; error?: string | null; path?: string }>;
+  /** 失败纪要手动重试 */
+  callAudioRetrySummary: (id: number) => Promise<{ ok: boolean; error?: string | null }>;
+  /**
+   * D9-1：纪要手动编辑——不经 LLM，直接写用户文本，保存后立即生效（通道 `summary:update`）。
+   * 落库前 trim；空内容 ⇒ `{ok:false, error:'纪要内容不能为空'}`，未知 id ⇒
+   * `{ok:false, error:'录音不存在'}`；两者都不得当作「已保存」处理。无长度上限。
+   * 服务实现唯一出处 src/db/callRecordingService.ts 的 updateSummaryText。
+   */
+  updateSummaryText: (id: number, text: string) => Promise<{ ok: boolean; error?: string }>;
+  /**
+   * D9-2：按指令二次调整纪要（通道 `summary:refine`）——把「原始转写 + 当前纪要 + 用户指令」
+   * 交给 LLM 重出一版纪要（消耗一次 API 调用）。信封只报「这次请求本身」的成败：
+   * 前置不满足（无转写文本/无现有纪要/录音不存在）⇒ `{ok:false, error}`；未配 AI key ⇒
+   * `{ok:true, skipped:true, note}`（**不是** ok:false：一次请求都没发出去）。
+   * **失败与 skipped 都零改动行状态**（F-1：保 done + 旧正文、不发 summary-event）——
+   * 渲染层据信封给反馈，不看行状态；成功才落新正文（发 done 事件）。
+   * **LLM 请求结束后才 resolve**（实现 await 完整请求）⇒ 调用方的「正在调整…」态覆盖整个窗口；
+   * 结果正文不回信封，回显走行字段（store 写后回读）。
+   */
+  refineSummary: (id: number, instruction: string) => Promise<{ ok: boolean; error?: string; skipped?: boolean; note?: string }>;
   /**
    * ⑩-0A（R4）：单设备录音开/关。canonicalId 入参（与首页设备行同维），主进程边界解析为
    * active serial；无通道（未监测/离线）时只落 KV，接入时承接。persisted=false 表示
@@ -646,6 +673,14 @@ interface CallAudioActiveInfo {
   outPath: string;
   /** 检测到其它 scrcpy 会话，并发捕获可能致静音 */
   conflictSuspect: boolean;
+  /** D7-6：已定格的采集段数（0＝从未断连的正常单路） */
+  sealedSegments: number;
+  /** D7-6：本通话已发起的自动重启次数（上限是后端常量，**不在渲染层复写数字**） */
+  restartAttempts: number;
+  /** D7-6：当前是否处于变盲区（设备失联/采集器死，等重连决定重启） */
+  blind: boolean;
+  /** D7-6（F-5）：本通重启额度已尽且不会再重试（＝盲区中且重启次数已达上限） */
+  giveUp: boolean;
 }
 
 interface CallAudioState {
@@ -709,11 +744,20 @@ type CallRecordingEvent =
   | { type: 'boot'; enabled: boolean; unavailable: string | null; requeuedAsr: number; repairedOnBoot: number; purgedRawFiles: number }
   | { type: 'error'; error: string }
   | { type: 'capturing'; id: number; serial: string; startedAt: number; source: string; conflictSuspect: boolean }
-  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
+  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean;
+      /** D7-6：拼接徽标数据（仅 ≥2 段的拼接件携带；单段录音三键缺省＝既有形状） */
+      splice?: boolean; segmentCount?: number; gapSec?: number }
   | { type: 'capture-failed'; id: number | null; serial: string; error: string }
   | { type: 'unavailable'; serial: string; error: string }
+  /** D7-6：采集变盲（设备失联/采集器已死）首观测；随后以 capture-restart 报告重启结局 */
+  | { type: 'capture-blind'; id: number; serial: string; reason: 'device-lost' | 'collector-dead' }
+  /** D7-6：一次自动重启的结局（segment=新一段段号；attemptsLeft=本通话剩余额度） */
+  | { type: 'capture-restart'; id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number }
   /** 投影模式状态变更（开/收/失败）：前端只要重新拉一次 getState 就能拿到完整状态 */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
+  // summary phase 全集与主侧 summaryQueue.SummaryEvent.phase 对齐（D-SUM 裁决 4：
+  // 'skipped'＝未配 AI key 静默跳过，转写文本未上传；渲染层据此显示说明而非报错）
+  | { type: 'summary-event'; id: number; phase: 'running' | 'done' | 'failed' | 'skipped' }
   | {
       type: 'asr-progress';
       id: number;

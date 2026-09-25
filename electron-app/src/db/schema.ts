@@ -159,6 +159,20 @@ export const CALL_RECORDINGS_ADD_COLUMNS: string[] = [
   // calls(physical_device_id, identity_epoch, android_id) 即可，epoch 冗余
   // 在此没有第二个 _id 空间要隔离，写两处只会制造口径分叉。
   'physical_device_id TEXT',
+  // 豆包 ASR：submit 返回的任务 UUID（= X-Api-Request-Id），重启后只 query 不重提。
+  'asr_task_id TEXT',
+  // 异步纪要（none/queued/running/done/failed）。
+  "summary_status TEXT DEFAULT 'none'",
+  'summary_text TEXT',
+  'summary_error TEXT',
+  'summary_requested_at INTEGER',
+  'summary_completed_at INTEGER',
+  // D7-3A 校对持久化（2026-09-23）：对话分段的逐句校订旁路 JSON。
+  // 键 = dialogue.segmentKey(ch,startSec,endSec)，值 = {t,at?}（形状权威见
+  // dialogue.ts parseCorrections JSDoc）。唯一写入口 = confirmCallRecording；
+  // 任何写 asr_dialogue_json 的 UPDATE（updateAsr 单点）同句清 NULL——
+  // 校订绑定「该次识别」的段身份，段换了旧校订就是失配死数据（用户拍板②）。
+  'corrections_json TEXT',
 ];
 
 /* ==========================================================================

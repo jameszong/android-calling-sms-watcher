@@ -1,0 +1,22 @@
+# EOL 统一（2026-09-23，D7-5 Y-1 实证后由挂账小卡升格立即处理）：
+# 根因＝系统级 core.autocrlf=true 历史 checkout 遗留——部分 worktree 磁盘文件为 CRLF，
+# 而 index stat-cache 记录 CRLF 尺寸短路重哈希 ⇒ git status 假 clean（EOL 12 次同源事故面）。
+# 仓库 blob 恒 LF：text=auto 使 add/比较按归一化进行（磁盘 CRLF 不再产生幻影 modified），
+# eol=lf 使未来 checkout 一律写 LF（不再复现 CRLF 磁盘态）。
+* text=auto eol=lf
+
+# 二进制显式声明（text=auto 已按内容探测，此处为双保险兼防大文件误判）
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.wav binary
+*.mp3 binary
+*.pdf binary
+*.node binary
+*.wasm binary
+*.exe binary
+*.dll binary
+*.zip binary
+*.7z binary

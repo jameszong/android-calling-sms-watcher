@@ -14,6 +14,13 @@ import { defineStore } from 'pinia';
 import { ref, reactive, computed } from 'vue';
 import { useDevicesStore } from './devices';
 import { coverageDisplay, type CoverageDisplay, type CoverageTone } from '../callAudio/coverageDisplay';
+import { billGapWarns, billGapSentence } from '../callAudio/wavUtil';
+// D7-6 在采侧（盲区/续录/重启结局）的规则与文案唯一出处（零依赖纯函数，本层只转发）
+import {
+  captureLiveDisplay,
+  captureRestartText,
+  type CaptureLiveDisplay,
+} from '../callAudio/spliceDisplay';
 import type { MirrorState } from '../callAudio/mirrorService';
 
 /** 后端未就绪时的空态（与 mirrorService 的 MIRROR_OFF 同形状；type-only 导入不进运行时） */
@@ -54,6 +61,15 @@ export interface CallAudioActiveInfo {
   source: string;
   outPath: string;
   conflictSuspect: boolean;
+  /** D7-6：本通话已定格的采集段数（0＝从未断连的正常单路） */
+  sealedSegments: number;
+  /** D7-6：本通话已发起的自动重启次数 */
+  restartAttempts: number;
+  /** D7-6：当前是否处于变盲区（设备失联/采集器死，等重连决定重启） */
+  blind: boolean;
+  /** D7-6（F-5）：本通重启额度已尽且不会再重试（后端 getState 纯派生原样透传；
+   *  上限是后端常量，渲染层不复写数字、也不就地推导） */
+  giveUp: boolean;
 }
 
 export interface CallAudioState {
@@ -89,11 +105,19 @@ export type CallRecordingEvent =
   | { type: 'boot'; enabled: boolean; unavailable: string | null; requeuedAsr: number; repairedOnBoot: number; purgedRawFiles: number }
   | { type: 'error'; error: string }
   | { type: 'capturing'; id: number; serial: string; startedAt: number; source: string; conflictSuspect: boolean }
-  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean }
+  | { type: 'finalized'; id: number; serial: string; masterPath: string | null; capturedSec: number; truncated: boolean;
+      /** D7-6：拼接件时随事件直达（仅 ≥2 段的拼接件携带；单段录音三键缺省＝既有形状） */
+      splice?: boolean; segmentCount?: number; gapSec?: number }
   | { type: 'capture-failed'; id: number | null; serial: string; error: string }
   | { type: 'unavailable'; serial: string; error: string }
+  /** D7-6：采集变盲首观测（服务侧只标记，等重连再决定重启/封存） */
+  | { type: 'capture-blind'; id: number; serial: string; reason: 'device-lost' | 'collector-dead' }
+  /** D7-6：一次自动重启的结局（segment=新一段段号；attemptsLeft=本通话剩余额度） */
+  | { type: 'capture-restart'; id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number }
   /** 投影模式状态变更（开/收/失败） */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
+  /** phase 全集对齐主侧 summaryQueue.SummaryEvent（'skipped'＝未配 AI key 静默跳过，D-SUM 裁决 4） */
+  | { type: 'summary-event'; id: number; phase: 'running' | 'done' | 'failed' | 'skipped' }
   | { type: 'asr-progress'; id: number; phase: 'start' | 'gating-skipped' | 'chunk-start' | 'chunk-done' | 'done' | 'failed' | 'retry-scheduled'; chunkIndex?: number; chunkCount?: number; error?: string };
 
 /** 列表筛选条件（界面态）；'' 表示不限 */
@@ -163,15 +187,31 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   /** 主进程推来的最近一条异常，供页面横幅展示（不弹 toast，避免打扰） */
   const notice = ref<{ level: 'warn' | 'error'; text: string } | null>(null);
 
-  // ---- 详情弹窗 ----
+  // ---- 复核工作区（D8-1：弹窗退役改全页载体，CasesPage workspaceVisible + <CaseWorkspace v-if> 同构）----
   const current = ref<CallRecordingRow | null>(null);
   const currentPlayable = ref(false);
   // appmedia 协议化：详情不再单独回路径字段（currentPath 已删净）；路径证据仍随 row 既有字段展示，可播性=currentPlayable
   const detailLoading = ref(false);
-  const dialogVisible = ref(false);
+  /** 工作区可见性（旧名 dialogVisible，随弹窗退役更名——名字不得比载体活得久） */
+  const reviewVisible = ref(false);
+  /** 复核目标行 id：openReviewWorkspace 只置位不取数，取数由工作区组件挂载时发起（单一取数路径，勿在此双开） */
+  const reviewId = ref<number | null>(null);
   const busyIds = ref<number[]>([]);
   /** 投影模式开/收请求进行中（防连点：连点会“搬家”两次，窗口闪来闪去） */
   const mirrorBusy = ref(false);
+
+  /**
+   * D7-6 在采侧实时态（**事件侧真源**，与 `state.active[]` 的持久真值分开）：
+   *  - `liveBlind`：最近一次 capture-blind（只多给一个**成因**：state.active[].blind 是布尔，
+   *    事件里才有 device-lost/collector-dead）。**仅在对应行 blind===true 时**才被消费，
+   *    所以不会出现「事件说盲、状态说好」两口径打架；
+   *  - `liveRestart`：最近一次 capture-restart 的结局（段号/成败/剩余额度），供在采横幅
+   *    与告警条共用一个文案出处（spliceDisplay.captureRestartText）。
+   * 两者都按 recordingId 门控显示（见 activeLiveHint / restartLine）：**不靠清理，靠判据**，
+   * 上一通的残留事件不会冒充这一通的状态；capturing/finalized 命中同 id 时顺手清干净。
+   */
+  const liveBlind = ref<{ id: number; serial: string; reason: 'device-lost' | 'collector-dead' } | null>(null);
+  const liveRestart = ref<{ id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number } | null>(null);
 
   let unsubscribe: (() => void) | null = null;
 
@@ -190,6 +230,36 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   /** ⑩-0B：每设备开关回显视图（state 未取到给恒定空对象，UI 不用到处判空） */
   const deviceEnabledMap = computed<Record<string, boolean>>(() => state.value?.deviceEnabled ?? {});
   const unavailable = computed(() => state.value?.unavailable ?? null);
+
+  /**
+   * D7-6 在采一路的实时徽标（盲区 / 已续录）。**规则与文案全在 callAudio/spliceDisplay**
+   * （零依赖纯函数、表驱动单测），本层只把「事件里的变盲成因」与「state 里的四字段」拼起来转发；
+   * 正常单路返回 null（不出「一切正常」这种假徽标）。`blind` 以 **state 为权威**，
+   * 事件只补成因 ⇒ 两口径不会打架。F-5：`giveUp` 同样以 state 为权威（后端派生态原样透传）。
+   */
+  function activeLiveHint(a: CallAudioActiveInfo): CaptureLiveDisplay | null {
+    return captureLiveDisplay({
+      blind: a.blind === true,
+      sealedSegments: a.sealedSegments ?? 0,
+      restartAttempts: a.restartAttempts ?? 0,
+      blindReason: liveBlind.value && liveBlind.value.id === a.recordingId ? liveBlind.value.reason : null,
+      giveUp: a.giveUp === true,
+    });
+  }
+
+  /**
+   * 最近一次自动重启结局行（文案单源=captureRestartText）。
+   * 门控＝**该 recordingId 仍在在采列表中**：上一通的残留事件不会冒充这一通（不靠清理靠判据）。
+   * F-4：多设备可各启一路，行首带设备前缀（走 captureRestartText 的 serial 出口）——
+   * 本行与告警条调**同一个函数、同一份入参对象**，所以两处逐字同串，不是各拼一份前缀。
+   */
+  const restartLine = computed<string | null>(() => {
+    const r = liveRestart.value;
+    if (!r) return null;
+    return activeList.value.some((a) => a.recordingId === r.id) ? captureRestartText(r) : null;
+  });
+  /** 重启失败（横幅据此上警示色；同 restartLine 门控，无残留） */
+  const restartFailed = computed(() => liveRestart.value?.ok === false && restartLine.value !== null);
 
   /** 设备下拉：运行态里的受控设备 ∪ 历史里出现过的设备（含已拔线的）。
    *  T11-C：label 统一走 devices store 的 labelFor（别名映射单一出处，未命中原样 serial）；
@@ -277,7 +347,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     if (it?.lostSec && it.lostSec > 0.5) out.push(`头部声明比实际音频多 ${it.lostSec.toFixed(1)}s`);
     if (it?.conflictSuspect) out.push('采集时检测到其它 scrcpy 会话，音频可能被并发策略静音');
     const d = mismatchSec(row);
-    if (d != null && d > 3) out.push(`实收比话单少 ${Math.round(d)}s（静音期不出包属正常，差过大请试听确认）`);
+    if (billGapWarns(d)) out.push(`${billGapSentence(d)}（静音期不出包属正常，差过大请试听确认）`);
     return out;
   }
 
@@ -380,9 +450,24 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     await load();
   }
 
+  /**
+   * 打开复核工作区（D8-1）：只置「看哪一行、开不开」，不取数——
+   * 取数由工作区组件挂载后调 openDetail 发起（错误上浮/草稿装载都在组件里，与旧弹窗分工一致）。
+   */
+  function openReviewWorkspace(id: number): void {
+    reviewId.value = id;
+    reviewVisible.value = true;
+  }
+
+  /** 关闭复核工作区：可见性/目标行/行快照一并释放（重开同行必重取，拿不到过期快照） */
+  function closeReviewWorkspace(): void {
+    reviewId.value = null;
+    closeDetail();
+  }
+
+  /** 拉单条详情进 current（工作区取数与事件回推重取共用的唯一读路径；不翻可见性——开合归 open/closeReviewWorkspace） */
   async function openDetail(id: number): Promise<{ ok: boolean; error?: string }> {
     detailLoading.value = true;
-    dialogVisible.value = true;
     try {
       const res = await api().callAudioGet(id);
       if (res?.ok === false) {
@@ -407,7 +492,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   }
 
   function closeDetail(): void {
-    dialogVisible.value = false;
+    reviewVisible.value = false;
     current.value = null;
     currentPlayable.value = false;
   }
@@ -419,10 +504,16 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     busyIds.value = [...s];
   }
 
-  /** 人工确认：保存/丢弃 + 归案 + 可校订的转写文本 */
+  /** 人工确认：保存/丢弃 + 归案 + 可校订的转写文本（D7-3A 起可带 correctionsJson 逐句校订） */
   async function confirm(
     id: number,
-    input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null },
+    input: {
+      keep: boolean;
+      caseId?: number | null;
+      asrText?: string | null;
+      note?: string | null;
+      correctionsJson?: string | null;
+    },
   ): Promise<{ ok: boolean; error?: string }> {
     setBusy(id, true);
     try {
@@ -499,17 +590,80 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     return { ok: res?.ok === true, error: res?.error ?? undefined };
   }
 
+  /** 导出转写（确定性落盘）。format：'txt'（缺省，带行号+时间区间）/ 'srt'（字幕，D7-4A 契约）。
+   *  两格式同为**已落库 corrections 投影**出件（有效读单点），本层只透传不改值；
+   *  缺省单参调用与旧行为逐字节一致（主进程白名单归一：非 'srt' 一律落 'txt'）。 */
+  async function saveTranscript(
+    id: number,
+    format?: 'txt' | 'srt',
+  ): Promise<{ ok: boolean; error?: string; path?: string }> {
+    const res = await api().callAudioSaveTranscript(id, format);
+    return { ok: res?.ok === true, error: res?.error ?? undefined, path: res?.path };
+  }
+
+  /** 纪要失败手动重试 */
+  async function retrySummary(id: number): Promise<{ ok: boolean; error?: string }> {
+    const res = await api().callAudioRetrySummary(id);
+    return { ok: res?.ok === true, error: res?.error ?? undefined };
+  }
+
+  /**
+   * D9-1：纪要文本人工编辑的**唯一写出口**（组件不直调 IPC）。口径全部在后端单点——
+   * 空内容拒写、行不存在、落库前的 trim 归一都在那里，本层不复读第二份校验也不动手 trim。
+   *
+   * 写成功后**重取该行**（写后回读＝权威口径，仿 updateSettings/setDeviceEnabled 先例）：
+   * 界面回显的真源是库值，所以「界面带空白、库里已裁剪」这类两处不一致不会出现。
+   * 失败**不乐观回显**（本地行不动，由调用方按信封 error 说清）。
+   * 只重取「当前正被复核的那一行」——别的行被改时不惊动已打开的工作区（调用方自行决定刷新）。
+   */
+  async function updateSummaryText(id: number, text: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await window.electronAPI.updateSummaryText(id, text);
+    const ok = res?.ok === true;
+    if (ok && current.value?.id === id) await openDetail(id);
+    return { ok, error: res?.error ?? undefined };
+  }
+
+  /**
+   * D9-2：按用户指令二次调整纪要（LLM 校订）的**唯一写出口**（组件不直调 IPC）。
+   * 前置门禁全在后端单点——无转写文本 / 无现有纪要都由服务侧拒绝并回 error 信封，
+   * 本层不复读第二份前置校验。
+   *
+   * 信封三态（F-1 契约，后端 summaryQueue.refineSummary 为单一出处）：
+   *  - 成功 `{ok:true}` ⇒ 落 done + 新正文（发 `done` 事件）；
+   *  - 跳过 `{ok:true, skipped:true, note}` ⇒ 未配 AI key，后端回 `{ok:true, skipped:true}`，
+   *    **行状态零改动**（旧纪要原文与可见性都保住），本层原样透传 skipped/note、不伪造失败；
+   *  - 失败 `{ok:false, error}` ⇒ **行状态零改动**，error 原样上浮。
+   *
+   * **只有真成功才重取该行**（写后回读＝界面真源是库值，仿 updateSummaryText 先例）；
+   * 跳过与失败都不回读——行没变，回读只会白跑一次 IPC，也谈不上「不乐观回显」的补救。
+   * 只重取「当前正被复核的那一行」——别的行被调整时不惊动已打开的工作区。
+   *
+   * 契约假设（出处＝任务书 §3.1.2）：IPC 在 LLM 请求结束后才 resolve（后端 await 完整请求
+   * 后才回 {ok}）。调用方（SummaryRefineDialog）的「正在调整…」态据此覆盖整个请求窗口；
+   * 若后端改为「入队即返回」，调用方的成功文案需同步改成「已提交调整」。
+   */
+  async function refineSummary(
+    id: number,
+    instruction: string,
+  ): Promise<{ ok: boolean; error?: string; skipped?: boolean; note?: string }> {
+    const res = await window.electronAPI.refineSummary(id, instruction);
+    const ok = res?.ok === true;
+    if (ok && !res.skipped && current.value?.id === id) await openDetail(id);
+    return { ok, error: res?.error ?? undefined, skipped: res?.skipped, note: res?.note };
+  }
+
   /**
    * T11c：录音设置读写的唯一出口（组件不再直调 callAudio:* 设置 IPC）。
-   * getSettings 薄转发后端 envelope；masked 语义在后端（asrApiKeyMasked
-   * 只回 '••••'+后4位 / 常量掩码 + asrKeyConfigured 布尔），本层不改值。
+   * getSettings 薄转发后端 envelope；masked 语义在后端（两把 key 各自
+   * '••••'+后4位 / 常量掩码 + configured 布尔），本层不改值。
+   * D-ASR 二选一契约：asrApiKey=MiMo、asrApiKeyDoubao=豆包语音，明文只进（保存）、永不回（回显 masked）。
    */
   async function getSettings(): Promise<{ ok: boolean; view?: CallAudioSettingsView }> {
     return window.electronAPI.callAudioGetSettings();
   }
 
   async function updateSettings(
-    patch: Partial<CallAudioSettingsView> & { asrApiKey?: string },
+    patch: Partial<CallAudioSettingsView> & { asrApiKey?: string; asrApiKeyDoubao?: string },
   ): Promise<{ ok: boolean; error?: string; view?: CallAudioSettingsView }> {
     const res = await api().callAudioUpdateSettings(patch);
     if (res?.ok && state.value) state.value = { ...state.value, settings: res.view };
@@ -633,8 +787,23 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   function onEvent(ev: CallRecordingEvent): void {
     switch (ev.type) {
       case 'capturing':
+        // 新一通开始（本 id 刚建档）：上一条留在事件侧的在采残留（盲区成因/重启结局）一并作废
+        liveBlind.value = null;
+        liveRestart.value = null;
         loadState();
         load();
+        break;
+      case 'capture-blind':
+        // 只标记、不冷启（后端 planCollectorWatch 语义）：成因存事件侧，盲区本身以 getState 回读为准
+        liveBlind.value = { id: ev.id, serial: ev.serial, reason: ev.reason };
+        loadState();
+        break;
+      case 'capture-restart':
+        liveRestart.value = { id: ev.id, serial: ev.serial, segment: ev.segment, ok: ev.ok, attemptsLeft: ev.attemptsLeft };
+        // 失败＝这一段音频大概率丢了，值得一条能留住眼的警示；成功只进在采横幅（不打扰）。
+        // 文案与横幅同串：同一函数、同一事件对象（F-4 前缀也在这一个出口里，别在这里再拼一次）。
+        if (!ev.ok) notice.value = { level: 'warn', text: captureRestartText(ev) };
+        loadState();
         break;
       case 'mirror':
         // 投影窗口开/关不成都会影响顶部状态牌；失败时还要说人话
@@ -646,8 +815,27 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
       case 'unavailable':
         if (ev.type === 'capture-failed') notice.value = { level: 'error', text: `${ev.serial}：${ev.error}` };
         if (ev.type === 'unavailable') notice.value = { level: 'error', text: `${ev.serial}：${ev.error}` };
+        // 该行已封存：在采残留（盲区成因/重启结局）随之作废（restartLine 的门控本就挡住，这里顺手清）
+        if (liveBlind.value?.id === (ev as { id?: number }).id) liveBlind.value = null;
+        if (liveRestart.value?.id === (ev as { id?: number }).id) liveRestart.value = null;
         refresh();
         break;
+      case 'summary-event': {
+        // D-SUM 事件链渲染层消费（四相位 running/done/failed/skipped）。
+        // 复核工作区开着且 id 命中 → 重取该行（分级刷新，仿 asr-progress：
+        // 不离开工作区也能看到纪要状态变化；纪要正文/归因文案的真源是重取后的行字段）。
+        if (reviewVisible.value && current.value?.id === ev.id) void openDetail(ev.id);
+        // 仿 asr 的 gating-skipped 先例：这两个相位若不吭声，用户会一直等一份永远不会到的纪要。
+        // 横幅只给短指引，完整口径（SUMMARY_NO_KEY_NOTE 等）不在这里复制第二份。
+        if (ev.phase === 'failed') {
+          notice.value = { level: 'warn', text: `纪要生成失败（#${ev.id}）：可在复核工作区重试` };
+        }
+        if (ev.phase === 'skipped') {
+          notice.value = { level: 'warn', text: `纪要未生成（#${ev.id}）：火山引擎 API Key 未配置，转写文本未上传；配好后可在复核工作区手动生成` };
+        }
+        refresh();
+        break;
+      }
       case 'asr-progress':
         if (ev.phase === 'done' || ev.phase === 'failed' || ev.phase === 'gating-skipped') {
           if (ev.phase === 'failed') notice.value = { level: 'warn', text: `转写失败（#${ev.id}）：${ev.error || '未知原因'}` };
@@ -655,6 +843,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
           if (ev.phase === 'gating-skipped') {
             notice.value = { level: 'warn', text: `未上传（#${ev.id}）：${ev.error || '云端转写门禁未满足'}` };
           }
+          // F-2（D8-1 修复轮）：终态三路一律复取该行（照抄 summary-event 既有写法，同口径单出处）——
+          // 复核工作区开着且 id 命中 ⇒ 转写状态变化当场可见，不必离开工作区等列表刷新。
+          if (reviewVisible.value && reviewId.value === ev.id) void openDetail(ev.id);
           refresh();
         } else {
           loadState();
@@ -696,15 +887,17 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     // state
     rows, loading, filters, page, pageSize, hasMore, selectedIds, recent,
     stats, storage, state, notice,
-    current, currentPlayable, detailLoading, dialogVisible, busyIds,
+    current, currentPlayable, detailLoading, reviewVisible, reviewId, busyIds,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
-    deviceEnabledMap,
+    deviceEnabledMap, liveBlind, liveRestart, activeLiveHint, restartLine, restartFailed,
     deviceOptions, mismatchSec, integrityHints, parseIntegrity, coverageLabel, coverageNote, asrStateText,
     mirror, mirrorBusy,
     // actions
     load, loadRecent, loadState, loadStats, refresh, resetFilters, showPending, goPage,
+    openReviewWorkspace, closeReviewWorkspace,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
+    saveTranscript, retrySummary, updateSummaryText, refineSummary,
     getSettings, updateSettings, setDeviceEnabled, testCapture, mirrorStart, mirrorStop,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,

@@ -10,10 +10,12 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   AsrQueue,
+  ASR_POLL_TICK_MS,
   MAX_ASR_ATTEMPTS,
   backoffMs,
   isRateLimited,
   joinChunkTexts,
+  napInterruptible,
   resolveGating,
   shouldRetry,
   transcribeOne,
@@ -60,6 +62,8 @@ function makePorts(opts: {
   const queue = [...(opts.results ?? [])];
   const settings: Partial<CallAudioSettings> = {
     asrEnabled: true,
+    // 既有用例测的是 MiMo 路径：harness 默认 mimo，需要测豆包的用例显式覆盖
+    asrProvider: 'mimo',
     asrConsentAt: '2026-09-11 10:00:00',
     asrApiKey: KEY,
     ...opts.settings,
@@ -97,18 +101,26 @@ const row = (over: Partial<AsrJobRow> = {}): AsrJobRow => ({
 
 /* ============================ 纯函数 ============================ */
 
-describe('resolveGating 三重门禁', () => {
-  const ok = { asrEnabled: true, asrConsentAt: 't', asrApiKey: 'k' };
+describe('resolveGating 三重门禁（D-ASR：二选一、无回退链）', () => {
+  const ok = { asrEnabled: true, asrConsentAt: 't', asrProvider: 'mimo' as const, asrApiKey: 'k' };
   it.each([
-    ['三项齐备', ok, true, ''],
+    ['三项齐备（mimo：本家 key）', ok, true, ''],
     ['开关关闭', { ...ok, asrEnabled: false }, false, 'asrDisabled'],
     ['未勾合规确认', { ...ok, asrConsentAt: '' }, false, 'noConsent'],
     ['确认串是空白', { ...ok, asrConsentAt: '   ' }, false, 'noConsent'],
     ['没有 key', { ...ok, asrApiKey: '' }, false, 'noApiKey'],
     ['key 是空白', { ...ok, asrApiKey: '  ' }, false, 'noApiKey'],
     ['什么都没配', {}, false, 'asrDisabled'],
-  ])('%s → allowed=%s reason=%s', (_name, s, allowed, reason) => {
-    const g = resolveGating(s as Partial<CallAudioSettings>);
+    // —— 门禁矩阵核心：provider × 本家/另一家/都没有 ——
+    ['doubao：本家 doubao key 有 → 放行', { asrEnabled: true, asrConsentAt: 't', asrProvider: 'doubao', asrApiKeyDoubao: 'd-key' }, true, ''],
+    ['doubao：只配了 MiMo 那把 → 不放行（二选一语义核心）', { asrEnabled: true, asrConsentAt: 't', asrProvider: 'doubao', asrApiKey: 'm-key' }, false, 'noApiKey'],
+    ['doubao：两把都没有 → 不放行', { asrEnabled: true, asrConsentAt: 't', asrProvider: 'doubao' }, false, 'noApiKey'],
+    ['mimo：本家 asrApiKey 有 → 放行', { asrEnabled: true, asrConsentAt: 't', asrProvider: 'mimo', asrApiKey: 'm-key' }, true, ''],
+    ['mimo：只配了豆包那把 → 不放行', { asrEnabled: true, asrConsentAt: 't', asrProvider: 'mimo', asrApiKeyDoubao: 'd-key' }, false, 'noApiKey'],
+    ['mimo：两把都有但本家空白 → 不放行（空白不算）', { asrEnabled: true, asrConsentAt: 't', asrProvider: 'mimo', asrApiKey: '  ', asrApiKeyDoubao: 'd-key' }, false, 'noApiKey'],
+    ['默认供应商（未设 provider=doubao）：只有 MiMo key → 不放行', { asrEnabled: true, asrConsentAt: 't', asrApiKey: 'm-key' }, false, 'noApiKey'],
+  ] as Array<[string, Partial<CallAudioSettings>, boolean, string]>)('%s → allowed=%s reason=%s', (_name, s, allowed, reason) => {
+    const g = resolveGating(s);
     expect(g.allowed).toBe(allowed);
     expect(g.reason).toBe(reason);
   });
@@ -510,7 +522,8 @@ describe('transcribeOne 对话式转写路径', () => {
       expect(s.endSec).toBeGreaterThan(s.startSec);
       expect(s.text.trim().length).toBeGreaterThan(0);
     }
-    expect(dlg.speakers).toEqual({ self: '我方', peer: '对方（对端）' });
+    expect(dlg.speakers).toEqual({ self: '我方', peer: '对方（对端）' });
+
     expect(dlg.mergeLabel).toContain('1.2');   // Q3=A：默认第一档
     // 请求次数 = 片段数（成本必须可核对）
     expect(dlg.requests).toBe(h.specs.length);
@@ -622,5 +635,412 @@ describe('transcribeOne 对话式转写路径', () => {
     const out = await transcribeOne(row({ channels: 2, coverage: 'stereo-self-peer' }), h.ports);
     expect(out.ok).toBe(false);
     expect(h.specs).toHaveLength(0);
+  });
+});
+
+/* ==================== 豆包路径：submit 幂等 + 轮询停机（D-ASR 裁决 5/6/7） ==================== */
+
+import type {
+  DoubaoQueryOutcome,
+  DoubaoSubmitResult,
+  DoubaoUtteranceInput,
+  HttpRequestSpec,
+} from '../src/callAudio/doubaoAsr';
+
+// 中性假 key（修复轮 Tom D8/凭证卫生）：不用任何真实 key 的前缀做夹具
+const DKEY = 'deadbeef-secret-uuid-0000';
+
+const submitOk = (): DoubaoSubmitResult => ({ httpStatus: 200, code: '20000000', message: 'OK', logId: 'l' });
+const submitErr = (code: string, message = 'boom'): DoubaoSubmitResult => ({ httpStatus: 200, code, message, logId: '' });
+const queryDone = (utterances: DoubaoUtteranceInput[] = []): DoubaoQueryOutcome =>
+  ({ phase: 'done', code: '20000000', text: '', utterances });
+const queryProcessing = (): DoubaoQueryOutcome => ({ phase: 'processing', code: '20000001' });
+const queryQueued = (): DoubaoQueryOutcome => ({ phase: 'queued', code: '20000003' });
+const querySilent = (): DoubaoQueryOutcome => ({ phase: 'silent', code: '20000002' });
+
+interface DoubaoHarness {
+  ports: AsrPorts;
+  updates: Array<{ id: number; patch: AsrPatch }>;
+  events: AsrProgressEvent[];
+  submitSpecs: HttpRequestSpec[];
+  querySpecs: HttpRequestSpec[];
+  /** 每次 sleep 实际请求的毫秒数（tick 分片可观察：修复轮 Tom D3） */
+  sleepSlices: number[];
+  /** 手动置位停机信号（模拟「sleep  await 期间才翻转」的时序） */
+  stop: () => void;
+  submitCalls: () => number;
+  queryCalls: () => number;
+}
+
+/** 豆包假端口：submit/query 全注入，零网络；sleep 记录 tick 不真等 */
+function makeDoubaoPorts(opts: {
+  submit?: () => Promise<DoubaoSubmitResult>;
+  query?: (round: number) => Promise<DoubaoQueryOutcome>;
+  shutdownAfterRound?: number;
+  settings?: Partial<CallAudioSettings>;
+  /** 第 N 次 sleep 返回时置位停机（精确测「≤1 tick 退出」） */
+  stopAfterSleepTicks?: number;
+  /** 时钟注入：测 30 分钟硬期限分支用（缺省每次 +1ms） */
+  now?: () => number;
+  /** 主档读口注入（D8-0）：缺省同步 Buffer；可给异步口测「生产异步读」路径 */
+  readMasterWav?: () => Buffer | Promise<Buffer>;
+} = {}): DoubaoHarness {
+  const updates: Array<{ id: number; patch: AsrPatch }> = [];
+  const events: AsrProgressEvent[] = [];
+  const submitSpecs: HttpRequestSpec[] = [];
+  const querySpecs: HttpRequestSpec[] = [];
+  const sleepSlices: number[] = [];
+  let submitCalls = 0;
+  let queryCalls = 0;
+  const settings: Partial<CallAudioSettings> = {
+    asrEnabled: true,
+    asrProvider: 'doubao',
+    asrConsentAt: '2026-09-22 10:00:00',
+    asrApiKeyDoubao: DKEY,
+    ...opts.settings,
+  };
+  let now = 1_000;
+  let round = 0;
+  let stopFlag = false;
+  const ports: AsrPorts = {
+    loadSettings: () => settings,
+    readMasterWav: opts.readMasterWav ?? (() => wavOf(3)),
+    request: async () => okParsed('不该走到 MiMo request'),
+    submitDoubao: async (spec) => {
+      submitCalls += 1;
+      submitSpecs.push(spec);
+      return opts.submit ? opts.submit() : submitOk();
+    },
+    queryDoubao: async (spec) => {
+      queryCalls += 1;
+      querySpecs.push(spec);
+      round += 1;
+      return opts.query ? opts.query(round) : queryDone();
+    },
+    shutdownRequested: () =>
+      stopFlag || (opts.shutdownAfterRound !== undefined && round >= opts.shutdownAfterRound),
+    sleep: async (ms) => {
+      sleepSlices.push(ms);
+      if (opts.stopAfterSleepTicks !== undefined && sleepSlices.length >= opts.stopAfterSleepTicks) {
+        stopFlag = true;
+      }
+    },
+    updateAsr: (id, patch) => updates.push({ id, patch }),
+    now: opts.now ?? (() => ++now),
+    log: () => undefined,
+    onEvent: (ev) => events.push(ev),
+  };
+  return {
+    ports, updates, events, submitSpecs, querySpecs, sleepSlices,
+    stop: () => { stopFlag = true; },
+    submitCalls: () => submitCalls,
+    queryCalls: () => queryCalls,
+  };
+}
+
+describe('豆包 submit 幂等（裁决 5：task_id 只在发送成功后落库）', () => {
+  it('submit 成功前不写 asr_task_id；成功后立刻写，且与请求头 X-Api-Request-Id 同值', async () => {
+    const h = makeDoubaoPorts();
+    await transcribeOne(row(), h.ports);
+    // 第 1 条更新 = running 预写：不得携带 task_id（旧实现先发后写 ⇒ 瞬时网络错永卡假任务）
+    expect(h.updates[0].patch.asr_status).toBe('running');
+    expect(h.updates[0].patch.asr_requested_at).toBeTruthy();
+    expect(h.updates[0].patch.asr_task_id).toBeUndefined();
+    // submit 成功后、进入轮询前的那条更新 = 只写 task_id
+    expect(h.updates[1].patch.asr_task_id).toBe(h.submitSpecs[0].headers['X-Api-Request-Id']);
+  });
+
+  it('瞬时网络错（空 code）→ queued + attempts=1 + 退避，且 task_id 显式清空、不发 query', async () => {
+    const h = makeDoubaoPorts({ submit: async () => submitErr('', '提交失败：fetch failed') });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(false);
+    expect(h.queryCalls()).toBe(0);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('queued');
+    expect(p.asr_attempts).toBe(1);
+    expect(p.asr_next_retry_ms).toBeTypeOf('number');
+    expect(p.asr_task_id).toBeNull();
+  });
+
+  it('550 网关类可重试；45000010（key 无效）与 45000151（格式）终态 failed', async () => {
+    for (const [code, want] of [['55000001', 'queued'], ['45000010', 'failed'], ['45000151', 'failed']] as const) {
+      const h = makeDoubaoPorts({ submit: async () => submitErr(code, 'x') });
+      await transcribeOne(row(), h.ports);
+      expect(h.updates.at(-1)!.patch.asr_status).toBe(want);
+    }
+  });
+
+  it('到尝试上限的瞬时错 → 终态 failed（与 MiMo 退避口径同出处）', async () => {
+    const h = makeDoubaoPorts({ submit: async () => submitErr('', 'net') });
+    await transcribeOne(row({ asr_attempts: MAX_ASR_ATTEMPTS - 1 }), h.ports);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('failed');
+    expect(p.asr_attempts).toBe(MAX_ASR_ATTEMPTS);
+    expect(p.asr_next_retry_ms).toBeNull();
+  });
+
+  it('错误文本入库前脱敏：豆包 key 明文不得出现', async () => {
+    const h = makeDoubaoPorts({ submit: async () => submitErr('45000010', `X-Api-Key ${DKEY} invalid`) });
+    await transcribeOne(row(), h.ports);
+    const p = h.updates.at(-1)!.patch;
+    expect(String(p.asr_error)).not.toContain(DKEY);
+  });
+
+  it('query 退避重试（queued）保留 task_id 续查；终态 failed 清 task_id 使手动重转重新提交', async () => {
+    const qFail = (retryable: boolean): DoubaoQueryOutcome =>
+      ({ phase: 'failed', code: retryable ? '55000001' : '45000004', message: 'x', retryable });
+    const keep = makeDoubaoPorts({ query: async () => qFail(true) });
+    await transcribeOne(row({ asr_task_id: 'resume-1' }), keep.ports);
+    const kp = keep.updates.at(-1)!.patch;
+    expect(kp.asr_status).toBe('queued');
+    expect('asr_task_id' in kp).toBe(false); // 不清：下一轮凭它只 query 不重提
+    const wipe = makeDoubaoPorts({ query: async () => qFail(false) });
+    await transcribeOne(row({ asr_task_id: 'resume-2' }), wipe.ports);
+    const wp = wipe.updates.at(-1)!.patch;
+    expect(wp.asr_status).toBe('failed');
+    expect(wp.asr_task_id).toBeNull();
+  });
+
+  it('行上已有 task_id（重启续查）→ 绝不再 submit，只 query 同一 UUID', async () => {
+    const h = makeDoubaoPorts();
+    await transcribeOne(row({ asr_task_id: 'resume-uuid-1' }), h.ports);
+    expect(h.submitCalls()).toBe(0);
+    expect(h.querySpecs[0].headers['X-Api-Request-Id']).toBe('resume-uuid-1');
+    expect(h.updates.at(-1)!.patch.asr_status).toBe('done');
+  });
+});
+
+describe('豆包轮询停机响应（裁决 6）', () => {
+  it('stop 于第 2 轮 → 循环退出，录音回到 queued 可重试态且不留终态半态', async () => {
+    const h = makeDoubaoPorts({ query: async () => queryProcessing(), shutdownAfterRound: 2 });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(false);
+    const last = h.updates.at(-1)!.patch;
+    expect(last.asr_status).toBe('queued');
+    expect(last.asr_next_retry_ms).toBeNull();
+    expect(String(last.asr_error)).toContain('中断');
+    // task_id 已在 submit 成功后落库：停机不得再改写/清空它
+    expect(h.updates.some((u) => 'asr_task_id' in u.patch && u.patch.asr_task_id === null)).toBe(false);
+    expect(h.events.at(-1)!.phase).toBe('retry-scheduled');
+    // 停机后不再发 query
+    expect(h.queryCalls()).toBe(2);
+  });
+
+  it('未停机时 processing 会持续轮询（对照：证明上一例的退出确由停机信号触发）', async () => {
+    const h = makeDoubaoPorts({ query: async (r) => (r >= 3 ? queryDone() : queryProcessing()) });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(true);
+    expect(h.queryCalls()).toBe(3);
+  });
+});
+
+describe('豆包 cluster 落库数据面（裁决 7：不翻译身份）', () => {
+  it('单声道聚类：rawSpeaker 逐句原样落库；asr_text 用「说话人N」，无我方/对方字样', async () => {
+    const utts: DoubaoUtteranceInput[] = [
+      { text: '你好', startMs: 0, endMs: 1000, additions: { speaker: '2' }, words: [] },
+      { text: '喂', startMs: 500, endMs: 900, additions: { speaker: '1' }, words: [] },
+      { text: '是我', startMs: 1200, endMs: 1800, additions: { speaker: '2' }, words: [] },
+    ];
+    const h = makeDoubaoPorts({ query: async () => queryDone(utts) });
+    await transcribeOne(row(), h.ports);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('done');
+    const t = JSON.parse(String(p.asr_dialogue_json)) as {
+      mode: string;
+      segments: Array<{ rawSpeaker?: string; ch: number; text: string }>;
+    };
+    expect(t.mode).toBe('dialogue');
+    // 首现序只决定**展示槽位**（speaker '2' 首现 → ch0）；聚类号原样随句落库
+    expect(t.segments.map((s) => s.rawSpeaker)).toEqual(['2', '1', '2']);
+    expect(String(p.asr_text)).toContain('说话人2');
+    expect(String(p.asr_text)).not.toMatch(/我方|对方/);
+  });
+});
+
+/* ============ 修复轮（2026-09-22 Tom D2/D3/D6）：终态 task_id 纪律 + 轮询可中断 ============ */
+
+describe('豆包 query 三终态统一「清 task_id」、硬期限唯一保留（Tom D2）', () => {
+  it('done：落库即清 task_id——改参数重新转写必须重新 submit，否则按钮说谎', async () => {
+    const h = makeDoubaoPorts();
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(true);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('done');
+    expect(p.asr_task_id).toBeNull();
+  });
+  it('silent（skipped）：同样清 task_id——静音判定不追旧任务', async () => {
+    const h = makeDoubaoPorts({ query: async () => querySilent() });
+    await transcribeOne(row(), h.ports);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('skipped');
+    expect(p.asr_task_id).toBeNull();
+  });
+  it('30 分钟硬期限 failed：**保留** task_id（唯一续查是设计路径的终态）', async () => {
+    let rounds = 0;
+    const h = makeDoubaoPorts({
+      query: async () => { rounds += 1; return queryProcessing(); },
+      // 第 2 轮起时钟跳到 31 分钟后 ⇒ while 条件失效走出硬期限分支
+      now: () => (rounds >= 2 ? 1_000 + 31 * 60_000 : 1_000),
+    });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(false);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('failed');
+    expect(String(p.asr_error)).toContain('硬期限');
+    expect('asr_task_id' in p).toBe(false); // 不写不清 = 行上 submit 后落的号原样保留
+    expect(h.queryCalls()).toBe(2);
+  });
+});
+
+describe('停机不丢弃刚拿到的终态结果（Tom D6）', () => {
+  it('query 等待期间 stop 置位、返回 done ⇒ 仍走 done 落库并成功返回，不被 queued 覆盖', async () => {
+    // stopRef 注入：模拟「query 在途时用户才按下退出」的时序（不自我引用 const，lint 干净）
+    let stopRef: (() => void) | null = null;
+    const h = makeDoubaoPorts({
+      query: async () => { stopRef?.(); return queryDone(); },
+    });
+    stopRef = h.stop;
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(true);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('done');
+    expect(h.events.at(-1)!.phase).toBe('done');
+    // 没有任何一条「轮询已中断」的 queued 覆盖写入
+    expect(h.updates.some((u) => String(u.patch.asr_error ?? '').includes('中断'))).toBe(false);
+  });
+});
+
+describe('轮询长 sleep 的 tick 分片停机（Tom D3）', () => {
+  it('queued 排队长等待中 stop ⇒ ≤1 tick 退出；行 queued + task_id 保留 + next_retry 清', async () => {
+    // 第 1 轮 processing（2000ms = 4 tick），第 2 轮起 queued（delay 跳 15000ms 长等待）；
+    // 第 5 个 tick（= 长等待的第 1 个 tick）结束时置位停机 ⇒ 当 tick 即退。
+    const h = makeDoubaoPorts({
+      query: async (r) => (r === 1 ? queryProcessing() : queryQueued()),
+      stopAfterSleepTicks: 5,
+    });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(false);
+    expect(h.sleepSlices).toEqual([500, 500, 500, 500, 500]); // 30s 级等待没有睡完整轮
+    expect(h.queryCalls()).toBe(1);                            // 停在本该发第 2 发 query 之前
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('queued');
+    expect(String(p.asr_error)).toContain('中断');
+    expect(p.asr_next_retry_ms).toBeNull();
+    expect('asr_task_id' in p).toBe(false); // 保留：重启后只续查不重提
+    expect(h.submitCalls()).toBe(1);
+  });
+});
+
+describe('napInterruptible（纯函数，表驱动）', () => {
+  it('tick 粒度常量 = 500ms（停机延迟上限的口径出处）', () => {
+    expect(ASR_POLL_TICK_MS).toBe(500);
+  });
+  it.each([
+    ['睡满正常返回：2000ms → 4×500', 2000, 0, false, [500, 500, 500, 500], undefined],
+    ['末片取余数：1200ms → 500/500/200', 1200, 0, false, [500, 500, 200], undefined],
+    ['第 3 tick 命中停机：只睡 1500ms 就返回 true', 30_000, 3, true, [500, 500, 500], undefined],
+    ['totalMs=0：一次都不 sleep', 0, 1, false, [], undefined],
+    ['自定义 tick：3000ms@1000 → 3×1000', 3000, 0, false, [1000, 1000, 1000], 1000],
+  ] as Array<[string, number, number, boolean, number[], number | undefined]>)('%s', async (_n, total, stopAt, wantRet, wantSlices, tickMs) => {
+    const got: number[] = [];
+    const r = await napInterruptible(total, async (ms) => { got.push(ms); }, () => stopAt > 0 && got.length >= stopAt, tickMs);
+    expect(r).toBe(wantRet);
+    expect(got).toEqual(wantSlices);
+  });
+});
+
+/* ==================== D-SUM 裁决 2：done→纪要触发唯一出口在队列泵 ==================== */
+
+describe('done→纪要单一出口（AsrQueue.pump，两 provider 一处分发）', () => {
+  function pumpDeps(ports: AsrPorts, enq: number[]) {
+    return {
+      ...ports,
+      enqueueSummary: (id: number) => enq.push(id),
+      pendingIds: () => [],
+      loadJob: (id: number) => row({ id }),
+      requeueStale: () => 0,
+      hasDeferred: () => false,
+      setTimer: (_ms: number, _run: () => void) => () => undefined,
+    };
+  }
+
+  it('MiMo 成功 ⇒ pump 恰一次 enqueueSummary(id)', async () => {
+    const enq: number[] = [];
+    const mp = makePorts({ results: [okParsed('转写文本')] });
+    const q = new AsrQueue(pumpDeps(mp.ports, enq));
+    q.enqueue(7);
+    await q.pump();
+    expect(enq).toEqual([7]);
+  });
+
+  it('豆包成功 ⇒ 同一出口恰一次（不再各写一遍：done 分支的直接调用已删）', async () => {
+    const enq: number[] = [];
+    const h = makeDoubaoPorts();
+    const q = new AsrQueue(pumpDeps(h.ports, enq));
+    q.enqueue(7);
+    await q.pump();
+    expect(enq).toEqual([7]);
+  });
+
+  it('转写未成功（门禁 skipped）⇒ 一次都不挂', async () => {
+    const enq: number[] = [];
+    const mp = makePorts({ settings: { asrEnabled: false } });
+    const q = new AsrQueue(pumpDeps(mp.ports, enq));
+    q.enqueue(7);
+    await q.pump();
+    expect(enq).toEqual([]);
+  });
+
+  it('transcribeOne 内不再直接触碰 ports.enqueueSummary（防第二出处复活）', async () => {
+    let direct = 0;
+    const h = makeDoubaoPorts();
+    await transcribeOne(row(), { ...h.ports, enqueueSummary: () => { direct += 1; } });
+    expect(direct).toBe(0);
+  });
+});
+
+/* ==================== D8-0：主进程不再被同步重活卡住 ==================== */
+
+describe('D8-0 豆包路径不再同步阻塞主进程（首转与重转共用同一条路）', () => {
+  it('主档读口返回 Promise（生产异步读装配）照样走通，仍提交 mp3 且首条更新仍是 running 预写', async () => {
+    const h = makeDoubaoPorts({ readMasterWav: async () => wavOf(3) });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(true);
+    expect(h.submitCalls()).toBe(1);
+    expect(JSON.parse(h.submitSpecs[0].body).audio.format).toBe('mp3');
+    expect(h.updates[0].patch.asr_status).toBe('running');
+  });
+
+  it('异步读口拒绝 → failed + 既有诚实文案，一次 submit 都不发（不重试轰炸）', async () => {
+    const h = makeDoubaoPorts({
+      readMasterWav: async () => {
+        throw new Error('ENOENT: master 文件不存在');
+      },
+    });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(false);
+    expect(h.submitCalls()).toBe(0);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('failed');
+    expect(String(p.asr_error)).toContain('主档读取失败');
+  });
+
+  it('转写期间 event loop 持续可呼吸（真编码 + 默认宏任务让出）：同步实现下这里恒为 0', async () => {
+    const h = makeDoubaoPorts();
+    let spins = 0;
+    let alive = true;
+    const spin = (): void => {
+      if (!alive) return;
+      spins += 1;
+      setImmediate(spin);
+    };
+    setImmediate(spin);
+    try {
+      await transcribeOne(row(), h.ports);
+    } finally {
+      alive = false;
+    }
+    // 3s 单声道主档 = 42 个编码块 ⇒ 块边界逐次让出；改前同步编码期间轮数为 0
+    expect(spins).toBeGreaterThanOrEqual(20);
   });
 });

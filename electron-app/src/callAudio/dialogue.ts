@@ -19,17 +19,32 @@
  */
 
 /** 一个说话片段：ch 0=物理左声道(本端)、1=物理右声道(对端)，时间相对主档起点 */
+export interface DialogueWord {
+  text: string;
+  startSec: number;
+  endSec: number;
+  blankSec?: number;
+}
+
 export interface DialogueSegment {
   ch: 0 | 1;
   startSec: number;
   endSec: number;
   text: string;
+  /** 豆包 ASR：字级时间戳（MiMo 路径无） */
+  words?: DialogueWord[];
+  /** 单声道聚类时豆包给的原始说话人编号（身份待人工绑定） */
+  rawSpeaker?: string;
 }
 
 /** 存在 `call_recordings.asr_dialogue_json` 里的结构 */
 export interface DialogueTranscript {
   /** 生成时的模式；mono = 没走对话路径，UI 要说明为什么 */
   mode: 'dialogue' | 'mono';
+  /** ASR 供应商标识（豆包/MiMo） */
+  provider?: 'doubao' | 'mimo';
+  /** 豆包资源 ID */
+  resourceId?: string;
   /** 降级/未走对话的原因（mode=mono 时必填，UI 原样呈现） */
   reason?: DialogueFallbackReason | '';
   /** 声道语义（写给事后读库的人看，不要靠猜） */
@@ -120,7 +135,7 @@ function mergeRuns(runs: VoicedRun[], ch: 0 | 1) {
 function sortItems(
   xs: Array<{ ch: 0 | 1; startSec: number; endSec: number; text?: string }>,
 ): Array<{ ch: 0 | 1; startSec: number; endSec: number; text?: string }> {
-  return [...xs].sort((a, b) => a.startSec - b.startSec || a.ch - b.ch);
+  return orderSegments(xs as Array<{ ch: 0 | 1; startSec: number }>) as typeof xs;
 }
 
 /**
@@ -185,17 +200,64 @@ export function segmentKey(ch: 0 | 1, startSec: number, endSec: number): string 
   return `${ch}@${startSec.toFixed(2)}-${endSec.toFixed(2)}`;
 }
 
-/** 解 asr_dialogue_json：脏值/半截 JSON 一律当"没有"，不抛（UI 会退回整片文本） */
+/**
+ * 片段按时间升序排列（startSec 相同则 ch 小的在前）。**排序唯一出处**：
+ * parseDialogue 只做合法性过滤不排序，写库/气泡/导出统一先过本函数。
+ */
+export function orderSegments<T extends { startSec: number; ch: 0 | 1 }>(segments: T[]): T[] {
+  return [...segments].sort((a, b) => a.startSec - b.startSec || a.ch - b.ch);
+}
+
+/** 解 asr_dialogue_json：脏值/半截 JSON 一律当“没有”，不抛（UI 会退回整片文本） */
 export function parseDialogue(raw: string | null | undefined): DialogueTranscript | null {
   if (!raw) return null;
   try {
     const v = JSON.parse(raw) as DialogueTranscript;
     if (!v || (v.mode !== 'dialogue' && v.mode !== 'mono') || !Array.isArray(v.segments)) return null;
-    const segments = v.segments.filter(
-      (s) => s && typeof s.text === 'string' && s.text.trim() && (s.ch === 0 || s.ch === 1)
-        && Number.isFinite(s.startSec) && Number.isFinite(s.endSec),
+    const segments = orderSegments(
+      v.segments.filter(
+        (s) => s && typeof s.text === 'string' && s.text.trim() && (s.ch === 0 || s.ch === 1)
+          && Number.isFinite(s.startSec) && Number.isFinite(s.endSec),
+      ),
     );
     return segments.length ? { ...v, segments } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * mono 降级结构信息（D7-1 提取）：`asr_dialogue_json` 是 mode=mono 时，
+ * 给出「为什么不是分句结构」的官方 reason + 阶梯尝试 + 预算；其余一律 null。
+ * 气泡视图与时间轴视图共用本出处，两屏不得各写一份 JSON 抠取逻辑。
+ */
+export interface MonoDegradeInfo {
+  reason: string;
+  tried: LadderTry[];
+  budget?: number;
+}
+
+export function monoDegradeInfo(raw: string | null | undefined): MonoDegradeInfo | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as {
+      mode?: unknown;
+      reason?: unknown;
+      budget?: unknown;
+      mergeLabel?: unknown;
+      tried?: unknown;
+    };
+    if (!v || v.mode !== 'mono') return null;
+    const reason = String(v.reason ?? '');
+    const budget = typeof v.budget === 'number' ? v.budget : undefined;
+    let tried: LadderTry[] = [];
+    if (Array.isArray(v.tried)) {
+      tried = v.tried as LadderTry[];
+    } else if (typeof v.mergeLabel === 'string' && v.mergeLabel) {
+      // 旧数据只存了字符串标签，回推出来给用户看，不编造段数
+      tried = v.mergeLabel.split(' | ').map((x) => ({ label: x, segments: 0, budget: 0 }));
+    }
+    return { reason, tried, budget };
   } catch {
     return null;
   }
@@ -223,7 +285,7 @@ export function toBubbles(
   mergeGapSec = BUBBLE_MERGE_GAP_SEC,
 ): DialogueBubble[] {
   const out: DialogueBubble[] = [];
-  for (const s of sortItems(segments) as DialogueSegment[]) {
+  for (const s of orderSegments(segments)) {
     const last = out[out.length - 1];
     if (last && last.ch === s.ch && s.startSec - last.endSec <= mergeGapSec) {
       last.endSec = Math.max(last.endSec, s.endSec);
@@ -242,6 +304,135 @@ export function dialogueToText(segments: DialogueSegment[]): string {
     .map((s) => `${speakerOf(s.ch)}：${s.text.trim()}`)
     .filter((l) => !l.endsWith('：'))
     .join('\n');
+}
+
+/**
+ * **asr_text 投影单一出处（channel 感知，D7-3A 修复轮 Y-F）**：
+ * D-ASR 裁决 7 红线——cluster 模式 ch 0/1 只是首现序展示槽位，**永不**译成
+ * 「我方/对方」；channel 模式 ch 有物理声道实测（coverage=stereo-self-peer）背书，
+ * 才走 dialogueToText 的我方/对方口径。分支依据**段自身标记**：`rawSpeaker`
+ * cluster 恒有、channel 恒无（取证 = doubaoAsr.utterancesToSegments）。
+ *  - cluster ⇒ 先剔空句（`text.trim()===''`，修复轮 2 F-2：校订删空的占位句不得在
+ *    asr_text 投影里留悬空「说话人N：」行——CorrectionEntry 契约「导出与整片投影会剔除空句」，
+ *    与 buildTurns/toTranscriptLines 同一 trim 口径；channel 分支 dialogueToText 早有等价过滤），
+ *    再逐句 `说话人${rawSpeaker ?? '?'}：${text}` join('\n')，
+ *    **逐字保留**旧 asrQueue done 分支的手写形态（text 不 trim、`?? '?'` 兜底）；
+ *  - 纯 channel（含空数组）⇒ dialogueToText，零行为变更。
+ * 消费方：asrQueue done 分支（旧手写第二副本已收编于此）+ confirmCallRecording
+ * 校订重生成（cluster 件重生成体=「说话人N：」，撞红线路径已灭）。
+ * 刻意豁免（修复轮 F-4）：asrQueue MiMo 对话式路径数处直调 dialogueToText **不收编**——
+ * 那条路是纯 channel 的唯一权威生产者（物理分轨切片，结构上不可能带 rawSpeaker，
+ * 谓词恒 false），收编只是空转，改它反而扩大回归面。
+ * 谓词前提的生产侧强制（F-1）：doubaoAsr.utterancesToSegments cluster 分支
+ * `(speaker ?? '').trim() || '1'` 归一保证 cluster 件恒带非空 rawSpeaker，勿回退。
+ * 判定谓词与 transcriptExport.hasClusterSegments 同形但**刻意各存一份一行谓词**：
+ * 用途不同（整片投影 vs 导出标签），且 dialogue 是后者的依赖底层，反向 import 成环。
+ */
+export function segmentsToAsrText(segments: DialogueSegment[]): string {
+  const isCluster = segments.some((s) => (s.rawSpeaker ?? '').trim() !== '');
+  if (!isCluster) return dialogueToText(segments);
+  return segments
+    .filter((s) => s.text.trim() !== '')
+    .map((s) => `说话人${s.rawSpeaker ?? '?'}：${s.text}`)
+    .join('\n');
+}
+
+/* ============================ 校对持久化（D7-3A，2026-09-23） ============================ */
+
+/** corrections_json 解析后的单条校订（键=segmentKey 原文，值展开形态） */
+export interface CorrectionEntry {
+  /** 校订后文本。允许空串 = 用户把这句删空（导出与整片投影会剔除空句） */
+  text: string;
+  /** 校订时刻（ISO 串，卷宗审计用；旧数据或客户端未写时可缺） */
+  at?: string;
+}
+
+/**
+ * 解 `call_recordings.corrections_json`（**落库形状唯一权威在此**）：
+ * ```json
+ * { "0@1.00-4.00": { "t": "校订后文本", "at": "2026-09-23T12:00:00.000Z" } }
+ * ```
+ * 键 = `segmentKey(ch,startSec,endSec)`（断点续传先例，零新造格式）；值字段刻意用
+ * 紧凑的 `t`/`at`（旁路数据随行走，省体积），解析后展开为 `text`/`at`——
+ * 序列化回库时须反向写 `{t,at}`，本 Map 不是可直接回写的形态。
+ * 防御性口径（**永不抛**，与 parseDialogue 同族）：null/undefined/空串/损坏 JSON/
+ * 顶层非对象（数组/标量）一律按空 Map；单条值非对象或 `t` 非字符串只丢该键，
+ * 不连带毒化其余键——一行脏数据不能毁掉整份校订。
+ */
+export function parseCorrections(json: string | null | undefined): Map<string, CorrectionEntry> {
+  const out = new Map<string, CorrectionEntry>();
+  if (!json) return out;
+  let v: unknown;
+  try {
+    v = JSON.parse(json);
+  } catch {
+    return out;
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+  for (const [k, raw] of Object.entries(v as Record<string, unknown>)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const e = raw as { t?: unknown; at?: unknown };
+    if (typeof e.t !== 'string') continue;
+    out.set(
+      k,
+      typeof e.at === 'string' && e.at ? { text: e.t, at: e.at } : { text: e.t },
+    );
+  }
+  return out;
+}
+
+/**
+ * **有效读唯一出处**（全仓不得第二处手写替换逻辑）：segments + corrections_json
+ * → 应用校订后的 segments，导出/打印/整片重生成都只能经过本函数拿"用户看到的文本"。
+ *  - 命中（键 = `segmentKey(seg.ch, seg.startSec, seg.endSec)`）⇒
+ *    `{...seg, text: 校订文本, words: undefined}`。**被校订段 words 必清**：
+ *    词级对齐是针对 ASR 原文本产出的，人工改字后逐字对齐即失定义，
+ *    留着旧 words 是拿假对齐喂时间轴；words 缺失走 D7-1 既有 hasWords=false
+ *    非警示路径，⚠ 面零新分支。
+ *  - 失配键静默忽略：重新识别清空由写侧保证（updateAsr 写 asr_dialogue_json 的
+ *    同一 UPDATE 清 corrections_json），读侧不报错也不清其余命中键。
+ *  - 零命中（空 Map 或全失配）⇒ 原样返回**原数组引用**（调用方可按引用判"无变化"）。
+ */
+export function applyCorrections(
+  segments: DialogueSegment[],
+  correctionsJson: string | null | undefined,
+): DialogueSegment[] {
+  const corr = parseCorrections(correctionsJson);
+  if (!corr.size) return segments;
+  let touched = false;
+  const out = segments.map((s) => {
+    const hit = corr.get(segmentKey(s.ch, s.startSec, s.endSec));
+    if (!hit) return s;
+    touched = true;
+    return { ...s, text: hit.text, words: undefined };
+  });
+  return touched ? out : segments;
+}
+
+/** 「已校订」徽标文案（行级 chip、件级计数与下方导出审计行**共用同一词根**；
+ *  与 ⚠ 数据质量警示面完全分离。F-4 修复轮 2：自 timelineLayout §⑦ 迁入文案家） */
+export const CORRECTED_BADGE_LABEL = '已校订';
+
+/** 件级徽标文本：`已校订 N 句`（N=草稿键数=当前生效的逐句校订意图数） */
+export function correctedBadgeLabel(count: number): string {
+  return `${CORRECTED_BADGE_LABEL} ${count} 句`;
+}
+
+/**
+ * 导出表头的「已校订」审计行（文案唯一出处；无校订返回 null，调用方不加行）。
+ * N = 落库校订键数；「最近一次」取最大 `at`（ISO 串字典序即时间序）。
+ * 失配键在写侧清空保证下不存在（见 corrections_json 列注释），计数无需扣失配。
+ * F-4（修复轮 2）：前缀由 correctedBadgeLabel 派生（与时间轴徽标同一文案出处，
+ * 两面各写一遍必漂移；无 latest 形态与旧字节等价，有 latest=「label（最近一次 at）」）。
+ */
+export function correctionsAuditNote(json: string | null | undefined): string | null {
+  const corr = parseCorrections(json);
+  if (!corr.size) return null;
+  let latest = '';
+  for (const e of corr.values()) {
+    if (e.at && e.at > latest) latest = e.at;
+  }
+  return latest ? `${correctedBadgeLabel(corr.size)}（最近一次 ${latest}）` : correctedBadgeLabel(corr.size);
 }
 
 /** mm:ss（气泡上的时间角标；超过 1 小时补时） */

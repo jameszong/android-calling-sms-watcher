@@ -29,8 +29,17 @@ import {
   bubbleSide,
   speakerOf,
   segmentKey,
+  monoDegradeInfo,
+  parseCorrections,
+  applyCorrections,
+  correctionsAuditNote,
+  segmentsToAsrText,
+  type DialogueSegment,
   type VoicedRun,
 } from '../src/callAudio/dialogue';
+// F-4（修复轮 2）漂移钉：故意从 timelineLayout 的 re-export 路径引徽标文案——
+// 与 correctionsAuditNote（dialogue 本家）跨模块字节相等，两处各写一遍必红。
+import { correctedBadgeLabel } from '../src/callAudio/timelineLayout';
 
 const RATE = 16000;
 
@@ -291,5 +300,244 @@ describe('降级理由的文案（每种理由都要有人话答案）', () => {
     expect(secToClock(75)).toBe('01:15');
     expect(secToClock(3725)).toBe('1:02:05');
     expect(secToClock(-3)).toBe('00:00');
+  });
+});
+
+describe('monoDegradeInfo（D7-1 提取：mono 降级结构的抠取唯一出处，气泡与时间轴共用）', () => {
+  it.each([
+    { name: 'null/空串', raw: null, want: null },
+    { name: '半截 JSON 不抛', raw: '{"mode":"mo', want: null },
+    { name: 'dialogue 模式不是降级', raw: '{"mode":"dialogue","segments":[]}', want: null },
+  ])('$name → null', ({ raw, want }) => {
+    expect(monoDegradeInfo(raw)).toBe(want);
+  });
+
+  it('mono：reason/tried/budget 原样带出', () => {
+    const raw = JSON.stringify({
+      mode: 'mono',
+      reason: 'too-many-segments',
+      budget: 42,
+      tried: [{ label: 'gap≤1.2s', segments: 99, budget: 42 }],
+    });
+    expect(monoDegradeInfo(raw)).toEqual({
+      reason: 'too-many-segments',
+      tried: [{ label: 'gap≤1.2s', segments: 99, budget: 42 }],
+      budget: 42,
+    });
+  });
+
+  it('旧数据只有 mergeLabel 字符串：回推档位、段数记 0 不编造', () => {
+    const got = monoDegradeInfo(JSON.stringify({ mode: 'mono', reason: 'disabled', mergeLabel: 'gap≤1.2s | gap≤2.0s·弃<0.6s' }));
+    expect(got?.tried).toEqual([
+      { label: 'gap≤1.2s', segments: 0, budget: 0 },
+      { label: 'gap≤2.0s·弃<0.6s', segments: 0, budget: 0 },
+    ]);
+    expect(got?.budget).toBeUndefined();
+  });
+});
+
+/* ============================ D7-3A 校对持久化（parseCorrections / applyCorrections） ============================ */
+
+describe('parseCorrections · 防御性永不抛（与 parseDialogue 同族）', () => {
+  it.each([
+    { name: 'null', raw: null },
+    { name: 'undefined', raw: undefined },
+    { name: '空串', raw: '' },
+    { name: '半截 JSON', raw: '{"0@1.00-2.00":{"t"' },
+    { name: '顶层数组', raw: '[{"t":"x"}]' },
+    { name: '顶层标量', raw: '"只有一句文本"' },
+    { name: '顶层数字', raw: '42' },
+    { name: '空对象', raw: '{}' },
+  ])('$name → 空 Map', ({ raw }) => {
+    const m = parseCorrections(raw);
+    expect(m.size).toBe(0);
+  });
+
+  it('单条脏值只丢该键，不毒化其余键', () => {
+    const m = parseCorrections(JSON.stringify({
+      'k-ok': { t: '正常', at: '2026-09-23T00:00:00.000Z' },
+      'k-no-t': { at: '2026-09-23T00:00:00.000Z' },
+      'k-t-num': { t: 42 },
+      'k-arr': ['x'],
+      'k-str': '直接一句',
+      'k-null': null,
+    }));
+    expect([...m.keys()]).toEqual(['k-ok']);
+    expect(m.get('k-ok')).toEqual({ text: '正常', at: '2026-09-23T00:00:00.000Z' });
+  });
+
+  it('at 非字符串/空串 ⇒ 只留 text（时间缺失不编造）', () => {
+    const m = parseCorrections('{"k":{"t":"甲","at":123}}');
+    expect(m.get('k')).toEqual({ text: '甲' });
+    expect(m.get('k')!.at).toBeUndefined();
+  });
+
+  it('t 为空串是合法校订（= 用户删空这句），不被丢弃', () => {
+    const m = parseCorrections('{"k":{"t":""}}');
+    expect(m.size).toBe(1);
+    expect(m.get('k')!.text).toBe('');
+  });
+});
+
+describe('applyCorrections · 有效读唯一出处', () => {
+  const segs: DialogueSegment[] = [
+    { ch: 0, startSec: 0, endSec: 1, text: '甲', words: [{ text: '甲', startSec: 0, endSec: 0.5 }] },
+    { ch: 1, startSec: 1, endSec: 2, text: '乙' },
+  ];
+
+  it('命中替换 text 且被校订段 words 必清（人工改字后旧对齐失定义）；未命中段原样', () => {
+    const json = JSON.stringify({ [segmentKey(0, 0, 1)]: { t: '甲改' } });
+    const out = applyCorrections(segs, json);
+    expect(out[0].text).toBe('甲改');
+    expect(out[0].words).toBeUndefined();
+    expect(out[1]).toBe(segs[1]); // 未命中段保持原引用
+    expect(segs[0].words).toHaveLength(1); // 原数组不被就地修改
+  });
+
+  it('失配键静默忽略：其余命中键照常生效，不抛不报', () => {
+    const json = JSON.stringify({
+      '9@99.00-99.50': { t: '幽灵句' },
+      [segmentKey(1, 1, 2)]: { t: '乙改' },
+    });
+    const out = applyCorrections(segs, json);
+    expect(out.map((s) => s.text)).toEqual(['甲', '乙改']);
+  });
+
+  it.each([
+    { name: '空 Map（null/损坏/空串）', json: null },
+    { name: '全部失配', json: '{"nope":{"t":"x"}}' },
+  ])('$name ⇒ 返回原数组引用（零命中不改形）', ({ json }) => {
+    expect(applyCorrections(segs, json)).toBe(segs);
+  });
+
+  it('空 segments + 有校订 ⇒ 空数组（不抛）', () => {
+    expect(applyCorrections([], '{"k":{"t":"x"}}')).toEqual([]);
+  });
+
+  it('键边界：toFixed(2) 两位小数稳定——毫秒级抖动（1 vs 1.0 vs 1.001）落同一键', () => {
+    expect(segmentKey(0, 1, 2)).toBe(segmentKey(0, 1.0, 2.0));
+    expect(segmentKey(0, 1, 2)).toBe(segmentKey(0, 1.001, 2));
+    // 用整数坐标写的校订能命中三位小数坐标的段（同一 toFixed 口径 ⇒ 同一键）
+    const seg: DialogueSegment[] = [{ ch: 0, startSec: 1.001, endSec: 2, text: '抖' }];
+    const json = JSON.stringify({ [segmentKey(0, 1, 2)]: { t: '稳' } });
+    expect(applyCorrections(seg, json)[0].text).toBe('稳');
+    // 第三位越过舍入边界（1.006→"1.01"）则是另一个键——刻意失配，不猜近似
+    expect(applyCorrections(seg, JSON.stringify({ [segmentKey(0, 1.006, 2)]: { t: 'X' } }))[0].text).toBe('抖');
+  });
+});
+
+describe('correctionsAuditNote · 导出表头审计行文案单源', () => {
+  it('无校订（空/损坏/空对象）⇒ null，调用方不加行', () => {
+    for (const raw of [null, undefined, '', 'broken{', '{}']) {
+      expect(correctionsAuditNote(raw)).toBeNull();
+    }
+  });
+
+  it('有 at ⇒ 「已校订 N 句（最近一次 X）」，N=键数、X=最大 ISO 串', () => {
+    const note = correctionsAuditNote(JSON.stringify({
+      a: { t: '甲', at: '2026-09-23T08:00:00.000Z' },
+      b: { t: '乙', at: '2026-09-24T09:30:00.000Z' },
+    }));
+    expect(note).toBe('已校订 2 句（最近一次 2026-09-24T09:30:00.000Z）');
+  });
+
+  it('全无 at ⇒ 只报句数，不为缺失的时间编造“最近一次”', () => {
+    expect(correctionsAuditNote('{"a":{"t":"甲"}}')).toBe('已校订 1 句');
+  });
+
+  it('部分有 at ⇒ 只带有的那个，不因缺项降级整行', () => {
+    expect(correctionsAuditNote(JSON.stringify({
+      a: { t: '甲' },
+      b: { t: '乙', at: '2026-09-25T00:00:00.000Z' },
+    }))).toBe('已校订 2 句（最近一次 2026-09-25T00:00:00.000Z）');
+  });
+
+  it('F-4（修复轮 2）：审计行前缀=徽标文案单源拼接（跨 timelineLayout re-export 路径字节等价，两处各写一遍即漂移红）', () => {
+    expect(correctionsAuditNote('{"a":{"t":"甲"}}')).toBe(correctedBadgeLabel(1));
+    const latest = '2026-09-24T09:30:00.000Z';
+    expect(correctionsAuditNote(JSON.stringify({
+      a: { t: '甲', at: '2026-09-23T08:00:00.000Z' },
+      b: { t: '乙', at: latest },
+    }))).toBe(`${correctedBadgeLabel(2)}（最近一次 ${latest}）`);
+  });
+});
+
+/* ================= D7-3A 修复轮 Y-F：segmentsToAsrText（asr_text 投影单点，channel 感知） ================= */
+
+describe('segmentsToAsrText · cluster 件永不译成我方/对方（D-ASR 裁决 7 红线）', () => {
+  // 收编等价钉：旧 asrQueue done 分支手写形态（本卡已删），期望串按旧码逐字手抄，
+  // 不从实现借——text **不 trim**、缺 rawSpeaker 走 `?? '?'` 兜底。
+  // 「空行不滤」条款已被 D7-3B 修复轮 2 F-2 作废（CorrectionEntry 契约：整片投影剔除删空句，
+  // 不留悬空「说话人N：」行——旧钉冻结的是违规形态）：三态样本第 3 段改非空以保 `?` 兜底可达，
+  // 追加第 4 段删空句钉过滤。
+  const clusterOldHandwritten = '说话人1： 甲 \n说话人2：乙\n说话人?：丙';
+
+  it.each([
+    {
+      name: 'cluster 三态（正常/带空格 text/缺 rawSpeaker 兜底 ?）≡ 旧手写串逐字；删空句不出行（F-2）',
+      segs: [
+        { ch: 0, startSec: 0, endSec: 1, text: ' 甲 ', rawSpeaker: '1' },
+        { ch: 1, startSec: 1, endSec: 2, text: '乙', rawSpeaker: '2' },
+        { ch: 0, startSec: 2, endSec: 3, text: '丙' },
+        { ch: 1, startSec: 3, endSec: 4, text: '' },
+      ] as DialogueSegment[],
+      expectText: clusterOldHandwritten,
+    },
+    {
+      name: '一份件里只要有一段带 rawSpeaker ⇒ 整体走说话人体（混样不拆两口径）',
+      segs: [
+        { ch: 0, startSec: 0, endSec: 1, text: '我方位但聚类', rawSpeaker: '5' },
+        { ch: 1, startSec: 1, endSec: 2, text: '另一段无标记' },
+      ] as DialogueSegment[],
+      expectText: '说话人5：我方位但聚类\n说话人?：另一段无标记',
+    },
+    {
+      name: '纯 channel（无任何 rawSpeaker）⇒ 逐字等于 dialogueToText 同输入',
+      segs: [
+        { ch: 0, startSec: 0, endSec: 1, text: '甲' },
+        { ch: 1, startSec: 1, endSec: 2, text: '乙' },
+      ] as DialogueSegment[],
+      expectText: '我方：甲\n对方（对端）：乙',
+    },
+    {
+      name: 'rawSpeaker 仅空白 ⇒ 视作无标记走 channel 口径（谓词 trim）',
+      segs: [
+        { ch: 0, startSec: 0, endSec: 1, text: '甲', rawSpeaker: '  ' },
+      ] as DialogueSegment[],
+      expectText: '我方：甲',
+    },
+    { name: '空数组 ⇒ 空串（两分支都自然为空，无特判）', segs: [] as DialogueSegment[], expectText: '' },
+  ])('$name', ({ segs, expectText }) => {
+    expect(segmentsToAsrText(segs)).toBe(expectText);
+  });
+
+  it('cluster 输出含「说话人」且不含「我方」不含「对方」（红线输出级反钉）', () => {
+    const out = segmentsToAsrText([
+      { ch: 0, startSec: 0, endSec: 1, text: '甲', rawSpeaker: '1' },
+      { ch: 1, startSec: 1, endSec: 2, text: '乙', rawSpeaker: '2' },
+    ]);
+    expect(out).toContain('说话人1：');
+    expect(out).not.toContain('我方');
+    expect(out).not.toContain('对方');
+  });
+
+  it('channel 分支与 dialogueToText 对同一输入恒等（收编不破 channel 零变更）', () => {
+    const chan: DialogueSegment[] = [
+      { ch: 1, startSec: 0, endSec: 1.5, text: ' 带空格的乙方 ' },
+      { ch: 0, startSec: 1.5, endSec: 2, text: '' },
+      { ch: 0, startSec: 2, endSec: 3, text: '甲方' },
+    ];
+    expect(segmentsToAsrText(chan)).toBe(dialogueToText(chan));
+  });
+
+  it('F-2（修复轮 2）：cluster 含校订删空段（空串/纯空白）⇒ 投影无悬空「说话人N：」行', () => {
+    const out = segmentsToAsrText([
+      { ch: 0, startSec: 0, endSec: 1, text: '甲', rawSpeaker: '1' },
+      { ch: 1, startSec: 1, endSec: 2, text: '', rawSpeaker: '1' },
+      { ch: 0, startSec: 2, endSec: 3, text: '  ', rawSpeaker: '2' },
+      { ch: 1, startSec: 3, endSec: 4, text: '乙', rawSpeaker: '2' },
+    ]);
+    expect(out).toBe('说话人1：甲\n说话人2：乙');
+    expect(out).not.toContain('说话人1：\n');
   });
 });

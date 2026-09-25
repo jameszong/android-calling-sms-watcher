@@ -109,17 +109,17 @@ describe('CaseAssignDialog / CasePickerField · 共用块存在与纪律（⑩a 
   });
 });
 
-describe('CallRecordingReviewDialog · 内联搜索块已收敛（⑩a §4 负向钉）', () => {
-  const src = readSrc('src/components/CallRecordingReviewDialog.vue');
+describe('复核宿主（D8-1 起=CallRecordingWorkspace） · 内联搜索块已收敛（⑩a §4 负向钉，改对象保意图）', () => {
+  const src = readSrc('src/components/CallRecordingWorkspace.vue');
 
-  it('不再内联 caseListV2/caseEnsureByNumber 直调，api() any 桥随之消失', () => {
+  it('不再内联 caseListV2/caseEnsureByNumber 直调，api() any 桥不许随迁移复活', () => {
     expect(src).not.toContain('caseListV2');
     expect(src).not.toContain('caseEnsureByNumber');
     expect(src).not.toContain('(window as any).electronAPI');
     expect(src).not.toContain('function api()');
   });
 
-  it('归入案件块换用共用组件（行为等价的载体在 CasePickerField）', () => {
+  it('归入案件块沿用共用组件（行为等价的载体在 CasePickerField）', () => {
     expect(src).toContain("import CasePickerField from './CasePickerField.vue'");
     expect(src).toContain('<CasePickerField v-model="caseId"');
   });

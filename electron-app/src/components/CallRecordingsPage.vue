@@ -1,5 +1,15 @@
+<!--
+  通话录音列表页。D8-1 起「复核」不再是弹窗：点复核 = store.openReviewWorkspace(id)
+  置位 → 本组件 v-if 挂载 CallRecordingWorkspace（全页三段式，CasesPage→CaseWorkspace
+  同构），列表整体让位（v-show）。**一切播放在工作区**（列表零 audio：旧「试听」钮与
+  行内展开播放器已删净，audio 属主唯一 = 工作区内的 CallTranscriptTimeline）。
+  行操作精简（用户点名）：复核（主动作）+ 保存 + 丢弃 + 更多（打开件/归案/重跑匹配/手动补号）；
+  「转写」收进工作区侧栏状态智能单钮（降位），列表不再摆。批量工具栏不动。
+-->
 <template>
   <div class="cr-page">
+    <!-- 工作区打开时列表整体让位（v-show 保状态：筛选/分页/勾选原样留着） -->
+    <div v-show="!store.reviewVisible">
     <div class="page-header">
       <h2>🎙️ 通话录音</h2>
       <div class="cr-toolbar">
@@ -51,7 +61,17 @@
       <b>正在录制 {{ store.activeList.length }} 路：</b>
       <span v-for="a in store.activeList" :key="a.serial" class="cr-rec-item">
         {{ labelOf(a.serial) }} {{ a.preArmed ? '(振铃预启动)' : '' }} ({{ elapsed(a.startedAt) }})
+        <!-- D7-6④ 在采实时态（盲区 / 已续录）：文案与判据唯一出处＝callAudio/spliceDisplay.captureLiveDisplay
+             （盲区以 state.active[].blind 为权威、事件只补成因；正常单路返回 null ⇒ 不出现「一切正常」假徽标） -->
+        <el-tooltip v-if="liveHint(a)" :content="liveHint(a)!.note" placement="top">
+          <el-tag size="small" :type="liveHint(a)!.type" class="cr-live-tag">{{ liveHint(a)!.text }}</el-tag>
+        </el-tooltip>
       </span>
+      <!-- D7-6④ 自动重启结局（成功/失败同一文案出处 captureRestartText，本组件零文案）；
+           门控在 store：该 recordingId 已不在在采列表即不显示（上一通的残留不冒充这一通） -->
+      <div v-if="store.restartLine" class="cr-restart-line">
+        <el-tag size="small" :type="store.restartFailed ? 'danger' : 'info'" class="cr-live-tag">{{ store.restartLine }}</el-tag>
+      </div>
     </el-card>
 
     <el-alert v-if="store.conflictSuspect" type="warning" show-icon :closable="false" class="cr-alert"
@@ -106,56 +126,6 @@
       :empty-text="emptyText"
       @selection-change="onSelectionChange"
     >
-      <el-table-column type="expand">
-        <template #default="{ row }">
-          <div class="cr-expand">
-            <div class="cr-expand-col">
-              <div class="cr-label">音频</div>
-              <!-- 只有 playable（已 finalize 且头已回填）才可渲染播放器：
-                   未回填长度的 WAV 会被播放器当 0 长度而静默失败，见实测记录 §6 -->
-              <audio
-                v-if="canPlay(row)"
-                :src="audioSrc(row)"
-                controls
-                preload="none"
-                class="cr-audio"
-                @error="audioFailed[row.id] = true"
-              />
-              <!-- appmedia 404/文件缺失的兜底：点了没反应至少要让人看见原因 -->
-              <div v-if="!canPlay(row)" class="cr-dim">
-                {{ row.status === 'capturing' ? '录制中，尚未封存，不可播放' : `当前状态（${statusLabel(row.status)}）不可播放` }}
-              </div>
-              <div v-else-if="audioFailed[row.id]" class="cr-dim">播放失败（文件不可读或已移动）</div>
-              <div class="cr-meta">
-                采样 {{ row.sample_rate || '—' }}Hz / {{ row.channels || '—' }}ch ·
-                源 {{ row.audio_source || '—' }} ·
-                主档 {{ kb(row.master_size) }} KB ·
-                <el-link :underline="false" @click="copySha(row.master_sha256)">主档 SHA-256</el-link>
-              </div>
-            </div>
-            <div class="cr-expand-col">
-              <div class="cr-label">转写文本</div>
-              <!-- 对话视图：按左右声道分人、按发言时序排列；没有对话结构时组件自己说清原因 -->
-              <CallTranscriptDialogue
-                v-if="row.asr_text || row.asr_dialogue_json"
-                :dialogue-json="row.asr_dialogue_json"
-                :text="row.asr_text"
-                :asr-status="row.asr_status"
-                @seek="seekFromRow(row, $event)"
-              />
-              <div v-else-if="row.asr_status === 'failed'" class="cr-err">转写失败：{{ row.asr_error || '未知原因' }}（已试 {{ row.asr_attempts ?? 0 }} 次）</div>
-              <div v-else class="cr-dim">
-                {{ asrLabel(row.asr_status) }}
-                <template v-if="row.asr_status === 'skipped'">——转写未开启或未配 key，请到「设置 → 通话录音」开启并确认合规告知</template>
-              </div>
-              <div v-if="parseIntegrity(row)" class="cr-integrity">
-                <div class="cr-label">完整性明细</div>
-                <pre>{{ JSON.stringify(parseIntegrity(row), null, 2) }}</pre>
-              </div>
-            </div>
-          </div>
-        </template>
-      </el-table-column>
       <el-table-column type="selection" width="40" :selectable="(r: CallRecordingRow) => r.status !== 'capturing'" />
 
       <el-table-column label="通话时间" width="150">
@@ -182,11 +152,9 @@
               <el-tag size="small" :type="store.coverageLabel(row).type">{{ store.coverageLabel(row).text }}</el-tag>
             </el-tooltip>
           </div>
-          <!-- R1/R4：关联没对上时不给“死”的未知，给两个回收入口（只看不背锅：重跑不成会告知） -->
-          <div v-if="!row.call_id || !row.number" class="cr-sub">
-            <el-link type="primary" :underline="false" :disabled="isBusy(row.id)" @click="onRelink(row)">重跑匹配</el-link>
-            <el-link type="primary" :underline="false" :disabled="isBusy(row.id)" @click="onSetNumber(row)">手动补号</el-link>
-          </div>
+          <!-- R1/R4 回收（重跑匹配/手动补号）D8-1 起归「更多」下拉（操作区精简，用户点名）；
+               关联没对上时的行内提示保留在此：不给“死”的未知，指路去更多（只看不背锅：重跑不成会告知） -->
+          <div v-if="!row.call_id || !row.number" class="cr-sub cr-dim">未关联话单/号码 → 「更多」里可重跑匹配或手动补号</div>
         </template>
       </el-table-column>
 
@@ -205,13 +173,22 @@
             <span class="cr-warn-time">⚠ {{ sec(row.bill_duration_sec) }} / {{ sec1(row.captured_sec) }}s</span>
           </el-tooltip>
           <span v-else>{{ sec(row.bill_duration_sec) }} / {{ sec1(row.captured_sec) }}s</span>
+          <!-- D7-6① 多段拼接徽标：自成一面，**不并进上面那串 ⚠**——截断（尾部不完整）与
+               拼接（中段缺口）是两个独立事实、可并存，混进同一串会把语义读混。
+               判据/文案/缺失说明的唯一出处＝callAudio/spliceDisplay（本行零判定；
+               单段录音、全空 failed 行、无拼接旗标的行一律返回 null ⇒ 不出徽标）。 -->
+          <div v-if="spliceOf(row)" class="cr-splice-cell">
+            <el-tooltip :content="spliceOf(row)!.note" placement="top">
+              <el-tag size="small" :type="spliceOf(row)!.type" class="cr-splice-tag">{{ spliceOf(row)!.text }}</el-tag>
+            </el-tooltip>
+          </div>
         </template>
       </el-table-column>
 
       <el-table-column label="转写" width="260">
         <template #default="{ row }">
           <el-tag size="small" :type="asrTag(row.asr_status)">{{ store.asrStateText(row) }}</el-tag>
-          <!-- 转写文本此前只在展开行里，列表上看不到（真机反馈“转录成功但找不到文本”） -->
+          <!-- 列表给单行摘要（真机反馈“转录成功但找不到文本”的兜底）；全文与逐句在复核工作区 -->
           <div v-if="row.asr_text" class="cr-sub cr-text-brief" :title="row.asr_text">
             {{ row.asr_text.slice(0, 60) }}{{ row.asr_text.length > 60 ? '…' : '' }}
           </div>
@@ -231,15 +208,13 @@
         </template>
       </el-table-column>
 
-      <el-table-column label="操作" width="230" fixed="right">
+      <el-table-column label="操作" width="170" fixed="right">
         <template #default="{ row }">
+          <!-- D8-1：行操作＝复核（主动作，进全页工作区）+ 保存 + 丢弃 + 更多。
+               「试听」删（一切播放在工作区，弹窗合并=用户裁决③）；「转写」删（收工作区
+               侧栏状态智能单钮，用户裁决④「重新转写按钮冗余」）。 -->
           <el-button link type="primary" size="small" :disabled="row.status === 'capturing'"
-            @click="openReview(row)">复核</el-button>
-          <el-button link type="primary" size="small" :disabled="!canPlay(row)" @click="toggleExpand(row)">试听</el-button>
-          <el-button link type="primary" size="small" :loading="isBusy(row.id)"
-            :disabled="row.status === 'capturing'" @click="doTranscribe(row)">
-            {{ row.asr_status === 'done' ? '重新转写' : row.asr_status === 'failed' ? '重试' : '转写' }}
-          </el-button>
+            @click="store.openReviewWorkspace(row.id)">复核</el-button>
           <el-button link type="success" size="small" :disabled="row.status === 'capturing' || row.keep_decision === 1"
             @click="doKeep(row)">保存</el-button>
           <el-button link type="danger" size="small" :disabled="row.status === 'capturing' || row.keep_decision === 0"
@@ -252,6 +227,9 @@
                 <el-dropdown-item command="folder" :disabled="!canPlay(row)">打开所在目录</el-dropdown-item>
                 <el-dropdown-item command="case" divided>归入案件…</el-dropdown-item>
                 <el-dropdown-item command="uncase" :disabled="row.case_id == null">移出案件</el-dropdown-item>
+                <!-- R1/R4 回收入口（原「对方」列行内链接，D8-1 降进更多；条件与旧行内一致 -->
+                <el-dropdown-item v-if="!row.call_id || !row.number" command="relink" :disabled="isBusy(row.id)" divided>重跑匹配</el-dropdown-item>
+                <el-dropdown-item v-if="!row.call_id || !row.number" command="setnumber" :disabled="isBusy(row.id)">手动补号…</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
@@ -265,9 +243,11 @@
       <el-button size="small" :disabled="!store.hasMore" @click="store.goPage(1)">下一页</el-button>
       <span class="cr-dim">（设备 {{ store.deviceOptions.length }} 台 · 多手机的录音按设备分列，不会互相串号）</span>
     </div>
+    </div><!-- /v-show 列表让位块 -->
 
-    <!-- 人工复核弹窗：试听 + 校订转写 + 保存/丢弃 + 归案 -->
-    <CallRecordingReviewDialog v-model="reviewVisible" :id="reviewId" />
+    <!-- 人工复核工作区（D8-1 全页三段式；旧 CallRecordingReviewDialog 弹窗退役删除，
+         能力零丢失迁入：试听/校订/导出/纪要/证据/诊断/归案/备注/保存·丢弃/打印） -->
+    <CallRecordingWorkspace v-if="store.reviewVisible" />
 
     <!-- 归案对话框（⑩a §4）：保存→「去归案」 与 更多→「归入案件…」 两入口共用 -->
     <CaseAssignDialog
@@ -280,16 +260,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { useCallRecordingsStore } from '../stores/callRecordings';
-// appmedia 协议化（2026-09-22）：URL 形态唯一出处 rendererUtil/mediaUrl，只传 id
-import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
+import { useCallRecordingsStore, type CallAudioActiveInfo } from '../stores/callRecordings';
 import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
-import CallRecordingReviewDialog from './CallRecordingReviewDialog.vue';
+import CallRecordingWorkspace from './CallRecordingWorkspace.vue';
 import CaseAssignDialog from './CaseAssignDialog.vue';
-import CallTranscriptDialogue from './CallTranscriptDialogue.vue';
 import MirrorModeControl from './MirrorModeControl.vue';
 import {
   caseNumberCellLabel,
@@ -297,6 +274,9 @@ import {
 } from './caseOptionDisplay';
 // T15c：#15 点名手抄口径收编进 rendererUtil/format（本组件只转发）
 import { formatDateTime, formatElapsedMmSs, formatDateDay, formatMb, ASR_SKIPPED_HINT } from '../rendererUtil/format';
+// D7-6：分段拼接/缺口/在采实时态的**判据与文案唯一出处**（零依赖纯函数，表驱动单测钉；
+// 与后端 callAudioService 的拼接记账同源形状——见 spliceDisplay.ts 头注三条口径纪律）
+import { spliceDisplayOf } from '../callAudio/spliceDisplay';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -307,16 +287,10 @@ const batching = ref(false);
 const batchCaseId = ref<number | null>(null);
 const tableRef = ref<any>(null);
 
-/** 人工复核弹窗：弹窗内部用 store.openDetail 拉单条详情，这里只管开关与目标 id */
-const reviewVisible = ref(false);
-const reviewId = ref<number | null>(null);
-/** R1：重跑话单匹配 */
-/** 展开行里点气泡：直接开播放器所在行不方便，就用系统播放器打开主档（至少给一个可用的下一步） */
-function seekFromRow(row: CallRecordingRow, sec: number): void {
-  void row;
-  ElMessage.info(`该句在主档第 ${Math.round(sec)} 秒；逐句定位与试听请在「复核」里点气泡`);
-}
+/* 复核载体（D8-1）：可见性与目标行在 store（openReviewWorkspace/closeReviewWorkspace），
+   列表让位与挂载都钉 store.reviewVisible——旧 reviewVisible/reviewId 组件级双状态随弹窗退役。 */
 
+/* R1：重跑话单匹配 / R4：手动补号（D8-1 起入口在「更多」下拉；处理逻辑逐字未动） */
 async function onRelink(row: CallRecordingRow): Promise<void> {
   const r = await store.relink(row.id);
   if (!r.ok) {
@@ -344,11 +318,6 @@ async function onSetNumber(row: CallRecordingRow): Promise<void> {
   if (!r.ok) ElMessage.error(r.error || '补号失败');
   else if (r.linked) ElMessage.success('已补号并关联到话单');
   else ElMessage.success('已补号（仍未找到对应话单，可稍后再“重跑匹配”）');
-}
-
-function openReview(row: CallRecordingRow): void {
-  reviewId.value = row.id;
-  reviewVisible.value = true;
 }
 
 /** 未开启 / 缺能力时的空态文案：必须给下一步动作，不只是"暂无数据" */
@@ -444,11 +413,8 @@ function filterAsrFailed() {
   void store.load();
 }
 
-async function doTranscribe(row: CallRecordingRow) {
-  const r = await store.transcribe(row.id);
-  if (r.ok) ElMessage.success('已加入转写队列');
-  else ElMessage.warning(r.error || '无法转写');
-}
+/* 单条「转写」钮已随 D8-1 收进复核工作区侧栏（用户裁决④：列表行操作区冗余）。
+   批量转写仍在批量工具栏（store.batchTranscribe，不经此页任何本地函数）。 */
 
 async function doKeep(row: CallRecordingRow) {
   if (row.case_id == null) {
@@ -503,6 +469,9 @@ async function onRowCommand(row: CallRecordingRow, cmd: string) {
     const r = await store.assignCase(row.id, null);
     if (r.ok) ElMessage.success('已移出案件');
   }
+  // D8-1：R1/R4 回收入口从「对方」列行内链接降进本下拉（动作函数逐字未动）
+  if (cmd === 'relink') return void (await onRelink(row));
+  if (cmd === 'setnumber') return void (await onSetNumber(row));
 }
 
 async function doBatch(kind: 'transcribe' | 'assign' | 'keep' | 'discard') {
@@ -531,29 +500,13 @@ function isBusy(id: number) {
   return store.busyIds.includes(id);
 }
 
-function toggleExpand(row: CallRecordingRow) {
-  tableRef.value?.toggleRowExpansion?.(row);
-}
-
 /** 可播判据：已封存 + 有主档 + 未被标丢弃（与后端 isPlayable 保持同一套条件，
- *  否则会出现“展开行能播、「打开文件」被拒”这种互相打脸的观感） */
+ *  否则会出现「工作区能播、「打开文件」被拒」这种互相打脸的观感）。
+ *  D8-1：列表不再自放音频（试听并入工作区，audio 属主唯一=CallTranscriptTimeline），
+ *  本判据只剩「更多」下拉的打开文件/目录两钮在用。 */
 function canPlay(row: CallRecordingRow) {
   return (row.status === 'finalized' || row.status === 'ready') && !!row.master_path && row.keep_decision !== 0;
 }
-
-function audioSrc(row: CallRecordingRow) {
-  // 单一来源：appmedia://recording/<id>（mediaProtocol.ts 查库拿路径 + 可播门禁；dev/prod 同路）
-  return recordingMediaUrl(row.id);
-}
-
-/** 行内播放失败标记（audio error 事件）；行集变化（src 随之变化）即整体复位 */
-const audioFailed = reactive<Record<number, boolean>>({});
-watch(
-  () => store.rows,
-  () => {
-    for (const k of Object.keys(audioFailed)) delete audioFailed[Number(k)];
-  },
-);
 
 function labelOf(serial: string) {
   // T9b：显示名单一出处 = devices store labelFor，纯转发（历史行 device_name 快照级已删；
@@ -568,8 +521,14 @@ function caseNoOf(caseId: number | null) {
   return hit ? caseNumberCellLabel(hit) : '';
 }
 
-function parseIntegrity(row: CallRecordingRow) {
-  return store.parseIntegrity(row);
+/** D7-6①：多段拼接徽标（null＝不出徽标——单段/无 splice 旗标/全空 failed 行；判据全在纯函数） */
+function spliceOf(row: CallRecordingRow) {
+  return spliceDisplayOf(row.integrity_json);
+}
+
+/** D7-6④：在采一路的实时徽标（盲区/已续录；正常单路 null。文案与判据在 spliceDisplay） */
+function liveHint(a: CallAudioActiveInfo) {
+  return store.activeLiveHint(a);
 }
 
 const now = ref(Date.now());
@@ -583,22 +542,11 @@ function elapsed(startMs: number) {
 const sec = (v: number | null | undefined) => (v == null ? '—' : String(Math.round(v)));
 const sec1 = (v: number | null | undefined) => (v == null ? '—' : v.toFixed(1));
 const mb = formatMb;
-const kb = (v: number | null | undefined) => (v ? Math.round(v / 1024) : 0);
 
-async function copySha(sha: string | null) {
-  if (!sha) return;
-  try {
-    await navigator.clipboard.writeText(sha);
-    ElMessage.success('SHA-256 已复制（随录音一并归档可证文件未被改）');
-  } catch {
-    ElMessage.info(sha);
-  }
-}
-
+/* 状态中文映射随展开行退役删净（statusLabel/asrLabel 两份全页零消费者）：
+   列表列文案权威在 store.asrStateText（skipped 双因区分）；录音状态中文的呈现面归复核工作区。 */
 const dirLabel = (d: string | null) => (({ in: '来电', out: '去电', missed: '未接', incoming: '来电', outgoing: '去电' } as Record<string, string>)[d || ''] || d || '—');
 const dirTag = (d: string | null) => (({ missed: 'danger', in: 'success', incoming: 'success', out: '', outgoing: '' } as Record<string, any>)[d || ''] || 'info');
-const statusLabel = (s: string) => (({ capturing: '录制中', captured: '待封存', finalized: '已封存', ready: '可用', aborted: '中途中断', failed: '失败', discarded: '已丢弃' } as Record<string, string>)[s] || s);
-const asrLabel = (s: string) => (({ none: '未转写', skipped: '未开启', queued: '排队中', running: '转写中', done: '已完成', failed: '失败' } as Record<string, string>)[s] || s);
 const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: 'warning', failed: 'danger', skipped: 'info' } as Record<string, any>)[s] || 'info');
 </script>
 
@@ -631,6 +579,18 @@ const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: '
   margin-right: 14px;
   color: #c45656;
 }
+/* D7-6：横幅里的实时徽标与重启结局行。徽标文案可能是整句（「采集盲区（设备失联）：等待设备重连」），
+   与 .cr-sub 同族必须能换行，否则会撑破横幅。 */
+.cr-live-tag {
+  white-space: normal;
+  height: auto;
+  line-height: 1.4;
+  padding: 1px 6px;
+  margin-left: 4px;
+}
+.cr-restart-line {
+  margin-top: 4px;
+}
 .cr-alert {
   margin-bottom: 10px;
 }
@@ -651,40 +611,12 @@ const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: '
   gap: 8px;
   align-items: center;
 }
-.cr-expand {
-  display: flex;
-  gap: 20px;
-  padding: 8px 16px;
-  flex-wrap: wrap;
-}
-.cr-expand-col {
-  flex: 1 1 380px;
-  min-width: 320px;
-}
-.cr-label {
-  font-size: 12px;
-  color: #909399;
-  margin-bottom: 4px;
-}
-.cr-audio {
-  width: 100%;
-  height: 32px;
-}
-.cr-text {
-  white-space: pre-wrap;
-  max-height: 220px;
-  overflow: auto;
-  background: #f8f9fb;
-  padding: 8px;
-  border-radius: 4px;
-  font-size: 13px;
-  line-height: 1.7;
-}
+/* 行内展开播放器一族样式（cr-expand、cr-label、cr-audio、cr-text、cr-meta、cr-integrity）
+   随「试听并入复核工作区」（D8-1）整族删净——列表零 audio。 */
 .cr-err {
   color: #f56c6c;
   font-size: 13px;
 }
-.cr-meta,
 .cr-sub {
   font-size: 11px;
   color: #909399;
@@ -698,25 +630,27 @@ const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: '
   padding: 1px 6px;
   margin-top: 2px;
 }
-/* 转写摘要：单行省略，全文在 title 提示与展开行/复核弹窗里 */
+/* 转写摘要：单行省略，全文在 title 提示与复核工作区（时间轴/整片校对面）里 */
 .cr-text-brief {
   max-width: 250px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cr-integrity pre {
-  font-size: 11px;
-  color: #909399;
-  background: #f8f9fb;
-  padding: 6px;
-  border-radius: 4px;
-  max-height: 140px;
-  overflow: auto;
-}
 .cr-warn-time {
   color: #e6a23c;
   font-weight: 600;
+}
+/* 拼接徽标（D7-6①）：时长列下的独立一行；文案形如「已拼接（2 段·缺 12.3s）」，140px 列内必须可换行 */
+.cr-splice-cell {
+  margin-top: 2px;
+}
+.cr-splice-tag {
+  white-space: normal;
+  height: auto;
+  line-height: 1.4;
+  padding: 1px 6px;
+  max-width: 100%;
 }
 .cr-dim {
   color: #a8abb2;

@@ -20,6 +20,13 @@ import {
   CREATE_CALL_RECORDINGS_TABLE,
 } from './schema';
 import { DEFAULT_RATE_LIMITS } from '../callAudio/asrRateLimit';
+// D7-3A：校对有效读 + asr_text 投影单点的唯一出处（dialogue.ts 零依赖，不构成循环）
+import { applyCorrections, parseDialogue, segmentsToAsrText } from '../callAudio/dialogue';
+// D-ASR：供应商→key 解析与写入门禁的单一出处（该模块零值依赖，不构成循环）
+import { evaluateAsrSettingsGate, looksLikeDoubaoKey } from '../callAudio/asrProvider';
+// D7-5：采集会话日志路径推导的单一出处（sessionLog.ts 零 IO 纯函数，不构成循环）——
+// 日志与到期原始件**同批清理**，命名/位置判定不在本层另写第二遍字面量。
+import { sessionLogPathNear } from '../callAudio/sessionLog';
 import type {
   AsrStatus,
   CallAudioSettings,
@@ -314,29 +321,74 @@ export function listCallRecordings(
   }, dbPath);
 }
 
-/** 人工确认：保存/丢弃 + 可同时写回归案与校订后的转写文本 */
+/**
+ * 人工确认：保存/丢弃 + 可同时写回归案与校订后的转写文本。
+ *
+ * **校对持久化优先级契约（D7-3A，唯一出处；修复「改整片 asr_text、导出/打印却没改」的静默分叉）**：
+ *  1. `correctionsJson` 提供（非 null/undefined）**且**本行 `asr_dialogue_json` 能
+ *     `parseDialogue` 出非空 segments ⇒ `asr_text` **恒**从校订重生成，重生成体走
+ *     **channel 感知投影单点** `segmentsToAsrText(applyCorrections(segments, correctionsJson))`：
+ *     channel 件=「我方/对方：」体，cluster 件=「说话人N：」体且**永不**含我方/对方
+ *     （D-ASR 裁决 7 红线，修复轮 Y-F；曾误用无条件 dialogueToText 会毁 cluster 件）。
+ *     即使同时传了 `asrText` 参数也**让位**——对话分段是权威，整片列只是投影视图
+ *     （列表摘要 / LIKE 检索 / AI 纪要读的都会是校订后文本，纪要管线零改动）。
+ *  2. 无 dialogue 结构（老录音/整片路径）⇒ `asrText` 参数路径不变（那是它唯一的校对面）；
+ *     `correctionsJson` 照写，但读侧没有段可命中，不产生效果。
+ *     **本条款同样覆盖「dialogue 存在 + asrText 独供（无 corrections）」**（F-3 显式声明）：
+ *     此时仍可写任意整片文本——该列与 dialogue 投影**分叉是钉住的契约行为**（测试
+ *     「asrText 独供⇒原参数路径不变」所钉），导出面从 segments 重建、不反映此手改。
+ *     D7-3B「textarea 条件隐藏」将关闭分段件的这一 UI 写入口，届时勿把现存的这条
+ *     旁路误判为漏网 bug 而「顺手修复」。
+ *  3. `null`/`undefined` 一律 = 未提供 ⇒ COALESCE 保留存量（corrections 与 asr_text 同语义；
+ *     真要清空请传 ''，空串是真实写入）。
+ *  4. note 自动标记条件 = `textChanged || correctionsChanged`（任一校对面有实际变化
+ *     即标「人工校订转写」，沿用既有拼合逻辑，不另起第二处 note 判定）。
+ */
 export function confirmCallRecording(
   id: number,
-  patch: { keep: 0 | 1; caseId?: number | null; asrText?: string | null; note?: string | null },
+  patch: {
+    keep: 0 | 1;
+    caseId?: number | null;
+    asrText?: string | null;
+    note?: string | null;
+    /** 逐句校订旁路 JSON（落库形状权威 = dialogue.ts parseCorrections JSDoc） */
+    correctionsJson?: string | null;
+  },
   dbPath?: string,
 ): void {
   withDb((db) => {
-    const cur = db.prepare('SELECT asr_text FROM call_recordings WHERE id = ?').get(id) as
-      | { asr_text: string | null }
+    const cur = db
+      .prepare(
+        'SELECT asr_text, asr_dialogue_json, corrections_json FROM call_recordings WHERE id = ?',
+      )
+      .get(id) as
+      | { asr_text: string | null; asr_dialogue_json: string | null; corrections_json: string | null }
       | undefined;
     if (!cur) return;
-    // `null` 与 `undefined` 一律视为“未提供新文本”，不得覆盖已有转写；
-    // 人工真要清空文本请传 ''（空串是真实写入，COALESCE 不会过滤它）。
+    // `null` 与 `undefined` 一律视为“未提供”，不得覆盖存量（asr_text 与 corrections 同语义）。
     // 这层防护针对的事故：弹窗拿的是打开时的快照，后台转写完成后不会同步，
     // 无条件上传空文本会把刚跑完的转写静默销毁并误标「人工校订」。
+    const correctionsProvided = patch.correctionsJson !== undefined && patch.correctionsJson !== null;
     const provided = patch.asrText !== undefined && patch.asrText !== null;
-    const textChanged = provided && patch.asrText !== (cur.asr_text ?? '');
-    const note = patch.note ?? (textChanged ? '人工校订转写' : null);
+    const dialogue = parseDialogue(cur.asr_dialogue_json);
+    // 优先级 1：corrections 提供 + 有分段 ⇒ asr_text 恒重生成，asrText 参数让位。
+    // 投影用 segmentsToAsrText（channel 感知）而非 dialogueToText——cluster 件
+    // 的 ch 无声道语义，直译「我方/对方」即违反 D-ASR 裁决 7（修复轮 Y-F）。
+    const regenerated =
+      correctionsProvided && dialogue
+        ? segmentsToAsrText(applyCorrections(dialogue.segments, patch.correctionsJson))
+        : null;
+    const asrTextNext = regenerated !== null ? regenerated : provided ? (patch.asrText as string) : null;
+    const textChanged = asrTextNext !== null && asrTextNext !== (cur.asr_text ?? '');
+    const correctionsChanged =
+      correctionsProvided && (patch.correctionsJson as string) !== (cur.corrections_json ?? '');
+    const note = patch.note ?? (textChanged || correctionsChanged ? '人工校订转写' : null);
     db.prepare(
       `UPDATE call_recordings SET
          keep_decision = ?,
          case_id = COALESCE(?, case_id),
          asr_text = COALESCE(?, asr_text),
+         corrections_json = COALESCE(?, corrections_json),
          -- note 也不能无条件覆盖：不改文本也不写备注地保存一次，
          -- 就会把已有备注清成 NULL（证据备注静默销毁）。要清空请传 ''。
          note = COALESCE(?, note),
@@ -346,7 +398,8 @@ export function confirmCallRecording(
     ).run(
       patch.keep,
       patch.caseId ?? null,
-      patch.asrText ?? null,
+      asrTextNext,
+      patch.correctionsJson ?? null,
       note,
       patch.keep,
       NOW(),
@@ -393,8 +446,14 @@ export interface AsrPatch {
   asr_next_retry_ms?: number | null;
   asr_requested_at?: number | null;
   asr_completed_at?: number | null;
-  /** 对话式转写结果（JSON 串）；null = 清空（重新转写时先清，避免旧的对话结构挂着新文本） */
+  /**
+   * 对话式转写结果（JSON 串）；null = 清空（重新转写时先清，避免旧的对话结构挂着新文本）。
+   * ⚠ 本列**每被写入一次**，updateAsr 就在同一 UPDATE 里清 corrections_json（见其注释）——
+   * 这是「重新识别 ⇒ 校订清空」的全仓唯一执行点，勿在别处补第二刀。
+   */
   asr_dialogue_json?: string | null;
+  /** 豆包任务 UUID */
+  asr_task_id?: string | null;
   integrity?: CallRecordingIntegrity | null;
 }
 
@@ -413,6 +472,7 @@ const ASR_COLUMNS = [
   'asr_requested_at',
   'asr_completed_at',
   'asr_dialogue_json',
+  'asr_task_id',
 ] as const;
 
 /** 局部更新 ASR 字段；只写传入的列，未传的保持原值 */
@@ -432,6 +492,14 @@ export function updateAsr(id: number, patch: AsrPatch, dbPath?: string): void {
         | undefined;
       sets.push('integrity_json = ?');
       params.push(mergeIntegrity(cur?.integrity_json ?? null, patch.integrity));
+    }
+    // 重新识别清空单点（用户 2026-09-23 拍板②）：本函数每写一次 asr_dialogue_json =
+    // 段身份重产，旧校订（键=segmentKey 绑「该次识别」的段）随之全是失配死数据
+    // ⇒ 同一 UPDATE 清 corrections_json。asrQueue 全部写点（done/persist/失败快照/
+    // mono 标记/no-voice-skip）都经 ports.updateAsr 进本函数，零散落第二处清空；
+    // 逐段 persist（断点续传中途落库）同样算「本次识别在重产」，一并清是刻意口径。
+    if (patch.asr_dialogue_json !== undefined) {
+      sets.push('corrections_json = NULL');
     }
     if (!sets.length) return;
     sets.push('updated_at = ?');
@@ -520,6 +588,10 @@ export interface PurgeResult {
 /**
  * 清理到期原始件：删文件 + 清 raw_path/raw_size，**保留 raw_sha256**。
  * 由主进程定时调用（默认 7 天）。
+ * D7-6：拼接行（断连重启）的**全部段文件**以 integrity.segments[].rawPath 为枚举真值一并清理
+ * （raw_path 列只指向段 1；账本外没有第二份路径事实源）。任一文件删失败 ⇒ 本轮不清路径，
+ * 下轮幂等重试——沿用 D7-5「日志不成孤儿」同一纪律。deletedFiles 逐文件计数；freedBytes
+ * 只加 raw_size 一次（多段行封存时该列＝各段字节之和，逐段再加就是双记账）。
  */
 export function purgeExpiredRaw(
   opts: { nowMs?: number; limit?: number; removeFile?: (p: string) => void } = {},
@@ -534,20 +606,49 @@ export function purgeExpiredRaw(
   withDb((db) => {
     const rows = db
       .prepare(
-        `SELECT id, raw_path, raw_size FROM call_recordings
+        `SELECT id, raw_path, raw_size, integrity_json FROM call_recordings
           WHERE raw_path IS NOT NULL AND raw_path <> ''
             AND raw_expires_ms IS NOT NULL AND raw_expires_ms <= ?
           LIMIT ?`,
       )
-      .all(now, opts.limit ?? 500) as Array<{ id: number; raw_path: string; raw_size: number | null }>;
+      .all(now, opts.limit ?? 500) as Array<{
+        id: number; raw_path: string; raw_size: number | null; integrity_json: string | null;
+      }>;
     for (const r of rows) {
+      // D7-6 拼接段文件（跳过与 raw_path 列同路径的段 1：它由下面主删那一发处理）
+      let segFiles: string[] = [];
+      try {
+        const ig = JSON.parse(r.integrity_json ?? 'null') as { segments?: unknown } | null;
+        if (ig && Array.isArray(ig.segments)) {
+          for (const s of ig.segments as Array<{ rawPath?: string | null }>) {
+            if (s && typeof s.rawPath === 'string' && s.rawPath && s.rawPath !== r.raw_path) {
+              segFiles.push(s.rawPath);
+            }
+          }
+        }
+      } catch {
+        segFiles = []; // 账本坏 = 按普通行处理（宁漏删不删错），错误由下面正常暴露
+      }
       try {
         removeFile(r.raw_path);
         deletedFiles++;
         freedBytes += r.raw_size ?? 0;
+        for (const p of segFiles) {
+          removeFile(p);
+          deletedFiles++;
+        }
       } catch (e) {
         errors.push(`#${r.id}: ${e instanceof Error ? e.message : String(e)}`);
         continue; // 删不掉就不清路径，下次再试
+      }
+      // D7-5：会话日志与到期原始件**同批清理**（生命周期随录音，契约见 sessionLog.ts 头注）。
+      // 日志删失败 ⇒ 本轮不清 raw_path（raw 已没了，下轮对不存在的路径幂等重删），
+      // 保证日志不会成为无人认领的孤儿文件；deletedFiles/freedBytes 语义不变（只算 raw）。
+      try {
+        removeFile(sessionLogPathNear(r.raw_path as string, r.id));
+      } catch (e) {
+        errors.push(`#${r.id} 会话日志: ${e instanceof Error ? e.message : String(e)}`);
+        continue;
       }
       db.prepare(
         `UPDATE call_recordings SET raw_path = NULL, raw_size = NULL, updated_at = ? WHERE id = ?`,
@@ -625,6 +726,131 @@ export function requeueStaleAsr(maxAgeMs = 10 * 60_000, dbPath?: string): number
   }, dbPath);
 }
 
+/* ============================ 纪要 ============================ */
+
+export interface SummaryPatch {
+  summary_status?: 'none' | 'queued' | 'running' | 'done' | 'failed' | 'skipped';
+  summary_text?: string | null;
+  summary_error?: string | null;
+  summary_requested_at?: number | null;
+  summary_completed_at?: number | null;
+}
+
+const SUMMARY_COLUMNS = [
+  'summary_status', 'summary_text', 'summary_error',
+  'summary_requested_at', 'summary_completed_at',
+] as const;
+
+/** 局部更新纪要字段 */
+export function updateSummary(id: number, patch: SummaryPatch, dbPath?: string): void {
+  withDb((db) => {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    for (const col of SUMMARY_COLUMNS) {
+      if (patch[col] !== undefined) {
+        sets.push(`${col} = ?`);
+        params.push(patch[col]);
+      }
+    }
+    if (!sets.length) return;
+    sets.push('updated_at = ?');
+    params.push(NOW(), id);
+    db.prepare(`UPDATE call_recordings SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+  }, dbPath);
+}
+
+/**
+ * D9-1：纪要**手动编辑**——不经 LLM 的纯持久化写，用户直接改文本、保存后立即生效。
+ *
+ * 与 `updateSummary` 的分工（一件事一个出处）：后者是纪要**生成链路**的列级白名单局部写
+ * （多列、可空补丁、无成败语义）；本函数是**「用户手改纪要」这一条语义**的唯一出口
+ * （trim → 空值拒绝 → 未知 id 拒绝 → 成败信封）。两条路径同表不同语义，故并列而互不转发。
+ *
+ * 契约（渲染层 `saveEdit` 直读，通道 `summary:update`）：
+ *  - `{ok:true}`：`summary_text` 已写入 **trim 后**的文本（前后空白不落库，内部换行原样保留，
+ *    无 200 字上限——任务书 §5.2 明确取消长度限制）；
+ *  - `{ok:false, error:'纪要内容不能为空'}`：trim 后为空串；**非串入参**（undefined/null/数字/
+ *    对象，即 textarea 之外的调用方）**一律按空拒绝**——宁可让非法入参看到明确失败，也不
+ *    把 `String(obj)` 这类垃圾静默写进卷宗文本；不为这条不可达路径另造第四条错误串；
+ *  - `{ok:false, error:'录音不存在'}`：id 无匹配行（`changes === 0`），非法/NaN id 同此路；
+ *  - 其余异常（SQLITE_BUSY/磁盘满/表缺失）一律收敛为 `{ok:false, error:String(e)}`，
+ *    **绝不向 IPC 抛**：渲染层只拿到可展示字符串，不会变成看不懂的 rejection
+ *    （与 `callAudio:confirm` 同先例：服务自带错误信封，main.js 注册点零逻辑）。
+ *
+ * **只写 `summary_text` + `updated_at`**：不改 `summary_status`——用户手改不改变
+ * 「这份纪要由 AI 生成/已生成」的事实，状态机仍归生成链路所有。
+ * `updated_at` 与全表同口径用 `NOW()`（本地时间字串），**绝不写 `Date.now()`**：
+ * 该列语义是 `datetime('now','localtime')` 文本，混 epoch 会毒化整列。
+ *
+ * 已知边界（本卡不处理，留档）：本函数不拦 `queued/running`——UI 只在
+ * `summary_status === 'done'` 时开放编辑（Mary 侧 canEdit），但直连 IPC 可在生成途中写入，
+ * 生成结果仍会覆盖手改（并发/乐观锁属后续版本，见任务书 §5.1/§6）。
+ */
+export function updateSummaryText(id: number, text: string, dbPath?: string): { ok: boolean; error?: string } {
+  try {
+    // 边界归一：非串/未传一律按空串走「不能为空」分支——既不炸出 TypeError，
+    // 也不把 String(非串) 的垃圾静默写进卷宗文本
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed) return { ok: false, error: '纪要内容不能为空' };
+    return withDb((db) => {
+      const info = db
+        .prepare('UPDATE call_recordings SET summary_text = ?, updated_at = ? WHERE id = ?')
+        .run(trimmed, NOW(), id);
+      // SQLite 的 changes = 语句实际命中的行数：同文本重复保存照样算命中（幂等 ok:true）
+      if (info.changes === 0) return { ok: false, error: '录音不存在' };
+      return { ok: true };
+    }, dbPath);
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+/**
+ * 待纪要任务：ASR 完成（done）、有文本、未丢弃、纪要状态为 **queued/failed**。
+ *
+ * **不区分 asr_provider**：两供应商的 done 行同权（D-SUM 卡要求 3——旧口径"MiMo
+ * 行不可见"实为 done 钩子没挂（已由 AsrQueue.pump 单一出口修复），本查询从来不带
+ * provider 过滤）。
+ *
+ * **`none` 不在射程（D-SUM 收口，评审 P1）**：历史「已转写无纪要」行**不再**被
+ * boot 全量扫上传云端——自动补挂等于升级首启把所有存量转写文本静默 POST 给方舟。
+ * `none` 行入队只经两径：新转写 done 钩子、用户手动 `callAudioRetrySummary`。
+ * `skipped`（未配 key）与 `done` 同样不捡：不重试、不轰炸。
+ */
+export function pendingSummaryIds(limit = 20, dbPath?: string): number[] {
+  return withDb((db) => {
+    const rows = db
+      .prepare(
+        `SELECT id FROM call_recordings
+          WHERE status IN ('finalized','ready')
+            AND keep_decision IS NOT 0
+            AND asr_status = 'done'
+            AND TRIM(IFNULL(asr_text,'')) <> ''
+            AND summary_status IN ('queued','failed')
+          ORDER BY asr_completed_at ASC, id ASC
+          LIMIT ?`,
+      )
+      .all(limit) as Array<{ id: number }>;
+    return rows.map((r) => r.id);
+  }, dbPath);
+}
+
+/** boot：崩溃遗留的纪要 running → queued */
+export function requeueStaleSummary(maxAgeMs = 10 * 60_000, dbPath?: string): number {
+  return withDb((db) => {
+    const cutoff = Date.now() - Math.max(0, maxAgeMs);
+    const info = db
+      .prepare(
+        `UPDATE call_recordings
+            SET summary_status = 'queued'
+          WHERE summary_status = 'running'
+            AND (summary_requested_at IS NULL OR summary_requested_at <= ?)`,
+      )
+      .run(cutoff);
+    return info.changes;
+  }, dbPath);
+}
+
 /** 是否存在“退避等待中”的转写任务（供队列自驱动重泵） */
 export function hasDeferredAsr(dbPath?: string): boolean {
   return withDb(
@@ -648,11 +874,31 @@ export function deleteCallRecording(
 ): { rawPath: string | null; masterPath: string | null } {
   return withDb((db) => {
     const row = db
-      .prepare('SELECT raw_path, master_path FROM call_recordings WHERE id = ?')
-      .get(id) as { raw_path: string | null; master_path: string | null } | undefined;
+      .prepare('SELECT raw_path, master_path, integrity_json FROM call_recordings WHERE id = ?')
+      .get(id) as
+      | { raw_path: string | null; master_path: string | null; integrity_json: string | null }
+      | undefined;
     if (!row) return { rawPath: null, masterPath: null };
     const rm = removeFile ?? removeFileQuiet;
-    for (const p of [row.raw_path, row.master_path]) {
+    // D7-5：会话日志随记录一起删（路径推导挂行 id，见 sessionLog.ts；存量无日志=空删）
+    const logPath = row.master_path || row.raw_path
+      ? sessionLogPathNear((row.master_path || row.raw_path) as string, id)
+      : null;
+    // D7-6：拼接行的全部段文件（枚举真值＝integrity.segments 账本，与 purge 同一纪律）
+    const segFiles: string[] = [];
+    try {
+      const ig = JSON.parse(row.integrity_json ?? 'null') as { segments?: unknown } | null;
+      if (ig && Array.isArray(ig.segments)) {
+        for (const s of ig.segments as Array<{ rawPath?: string | null }>) {
+          if (s && typeof s.rawPath === 'string' && s.rawPath && s.rawPath !== row.raw_path) {
+            segFiles.push(s.rawPath);
+          }
+        }
+      }
+    } catch {
+      /* 账本坏：按普通行删，不猜路径 */
+    }
+    for (const p of [row.raw_path, row.master_path, logPath, ...segFiles]) {
       if (p) {
         try {
           rm(p);
@@ -963,9 +1209,16 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
     rawKeepDays: Number.isFinite(s.rawKeepDays) ? Math.max(0, Number(s.rawKeepDays)) : 7,
     scrcpyPath: s.scrcpyPath || '',
     asrEnabled: s.asrEnabled ?? false,
+    asrProvider: s.asrProvider === 'mimo' ? 'mimo' : 'doubao',
     asrApiKey: s.asrApiKey || '',
+    asrApiKeyDoubao: s.asrApiKeyDoubao || '',
     asrBase: s.asrBase || '',
     asrModel: s.asrModel || '',
+    asrSpeakerInfo: s.asrSpeakerInfo ?? true,
+    asrEnablePunc: s.asrEnablePunc ?? true,
+    asrEnableItn: s.asrEnableItn ?? true,
+    asrEnableDdc: s.asrEnableDdc ?? false,
+    summaryEnabled: s.summaryEnabled ?? true,
     asrLanguage: s.asrLanguage || 'zh',
     /**
      * 上限 200 秒不是拍脑袋：16k 单声道 PCM16 分片后走 base64，
@@ -1013,7 +1266,10 @@ export function normalizeUplinkMode(v: unknown): 'off' | 'mic-fallback' {
  */
 export const SETTINGS_PREFIX = 'callAudio.';
 
-const SETTINGS_BOOL_KEYS = ['enabled', 'asrEnabled', 'warnOnConflict', 'pauseMirrorHint', 'asrDialogue'] as const;
+const SETTINGS_BOOL_KEYS = [
+  'enabled', 'asrEnabled', 'warnOnConflict', 'pauseMirrorHint', 'asrDialogue',
+  'asrSpeakerInfo', 'asrEnablePunc', 'asrEnableItn', 'asrEnableDdc', 'summaryEnabled',
+] as const;
 const SETTINGS_NUM_KEYS = ['rawKeepDays', 'asrMaxSec', 'asrRpm', 'asrTpm'] as const;
 const SETTINGS_STR_KEYS = [
   'source',
@@ -1021,8 +1277,10 @@ const SETTINGS_STR_KEYS = [
   'dir',
   'scrcpyPath',
   'asrApiKey',
+  'asrApiKeyDoubao',
   'asrBase',
   'asrModel',
+  'asrProvider',
   'asrLanguage',
   'asrConsentAt',
 ] as const;
@@ -1033,7 +1291,7 @@ function parseBoolSetting(v: string | null | undefined): boolean {
 }
 
 /** 读取全部 callAudio.* 设置（缺失的键不出现，交由 applySettingsDefaults 兜底） */
-export function readCallAudioSettings(): Partial<CallAudioSettings> {
+export function readCallAudioSettings(dbPath?: string): Partial<CallAudioSettings> {
   return withDb((db) => {
     const rows = db
       .prepare('SELECT key, value FROM settings WHERE key LIKE ?')
@@ -1048,11 +1306,11 @@ export function readCallAudioSettings(): Partial<CallAudioSettings> {
       // 未知键丢弃：宁可用默认值，也不让脏数据进类型化对象
     }
     return out as Partial<CallAudioSettings>;
-  });
+  }, dbPath);
 }
 
 /** 写入设置（只接受已知键；undefined 跳过，空字符串照写以便“清空”） */
-export function writeCallAudioSettings(patch: Partial<CallAudioSettings>): Partial<CallAudioSettings> {
+export function writeCallAudioSettings(patch: Partial<CallAudioSettings>, dbPath?: string): Partial<CallAudioSettings> {
   withDb((db) => {
     const upsert = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
     for (const [k, v] of Object.entries(patch)) {
@@ -1065,8 +1323,66 @@ export function writeCallAudioSettings(patch: Partial<CallAudioSettings>): Parti
       const stored = typeof v === 'boolean' ? (v ? '1' : '0') : String(v ?? '');
       upsert.run(`${SETTINGS_PREFIX}${k}`, stored);
     }
-  });
-  return readCallAudioSettings();
+  }, dbPath);
+  return readCallAudioSettings(dbPath);
+}
+
+/**
+ * 带守卫的设置写入（D-ASR 裁决 3，判定唯一出处 `asrProvider.evaluateAsrSettingsGate`）：
+ * 合并补丁得到**生效态**后先过门禁——云端转写开着而所选供应商 key 为空（或未勾合规确认）
+ * ⇒ 拒绝，**失败路径零触库**（连 dir 这类无关键也不写，保证一次保存要么全生效要么全无）。
+ * dir 清空回默认等展示层语义仍由调用方（bootstrap）处理后再进本函数。
+ */
+export function writeCallAudioSettingsGuarded(
+  patch: Partial<CallAudioSettings>,
+  dbPath?: string,
+): { ok: boolean; error: string | null } {
+  const before = readCallAudioSettings(dbPath);
+  const gate = evaluateAsrSettingsGate(applySettingsDefaults({ ...before, ...patch }));
+  if (!gate.ok) return { ok: false, error: gate.error };
+  writeCallAudioSettings(patch, dbPath);
+  return { ok: true, error: null };
+}
+
+/**
+ * 存量回填（D-ASR 裁决 4 + 修复轮 Tom D1 形状嗅探，幂等）：
+ * `callAudio.asrProvider` **无有效值**（行缺失或空串）时分三支——
+ *  1. 旧 `callAudio.asrApiKey` 命中豆包 key 形状（36 位小写 hex UUID）⇒ 归向 'doubao'，
+ *     且豆包字段为空时**把值迁移**过去、清空 `asrApiKey`（research 期文档旧口径
+ *     让用户把火山语音 Key 填进了 MiMo 字段，不迁移则该批用户升级后永久 401）；
+ *     豆包字段已有值则**不覆盖**（那是用户手动配好的，MiMo 字段留着由用户自清）。
+ *  2. 旧 key 非空但未命中形状 ⇒ 'mimo'（原行为；调用方需打 [ASR] 提示可手动切换）。
+ *  3. 无 key ⇒ 'doubao'（与现行默认一致）。
+ * 已有非空 provider 一律不动（人工选过的供应商是决策）。
+ * 首跑后 provider 键必然有值 ⇒ 重跑 no-op（迁移分支同理：provider 已是 doubao）。
+ * 返回值 = 本次写入的供应商，null = 未动。
+ */
+export function backfillAsrProvider(dbPath?: string): 'doubao' | 'mimo' | null {
+  return withDb((db) => {
+    const read = (k: string): string => {
+      const r = db.prepare('SELECT value FROM settings WHERE key = ?').get(k) as
+        | { value: string | null }
+        | undefined;
+      return (r?.value ?? '').trim();
+    };
+    if (read(`${SETTINGS_PREFIX}asrProvider`)) return null;
+    const oldKey = read(`${SETTINGS_PREFIX}asrApiKey`);
+    const up = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+    let target: 'doubao' | 'mimo';
+    if (looksLikeDoubaoKey(oldKey)) {
+      // 命中形状 ⇒ 归向 doubao（即便豆包字段已有值：用户已在新 UI 配过 doubao，
+      // 把 MiMo 字段判成"另一家备用 key"才是错的）；仅豆包字段为空时做值迁移。
+      if (!read(`${SETTINGS_PREFIX}asrApiKeyDoubao`)) {
+        up.run(`${SETTINGS_PREFIX}asrApiKeyDoubao`, oldKey);
+        up.run(`${SETTINGS_PREFIX}asrApiKey`, '');
+      }
+      target = 'doubao';
+    } else {
+      target = oldKey ? 'mimo' : 'doubao';
+    }
+    up.run(`${SETTINGS_PREFIX}asrProvider`, target);
+    return target;
+  }, dbPath);
 }
 
 /* ===================== 每设备录音开关 KV（⑩-0A，R1 单一出处） ===================== */
@@ -1189,8 +1505,14 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
     rawKeepDays: cfg.rawKeepDays,
     scrcpyPath: cfg.scrcpyPath,
     asrEnabled: cfg.asrEnabled,
+    asrProvider: cfg.asrProvider,
     asrBase: cfg.asrBase,
     asrModel: cfg.asrModel,
+    asrSpeakerInfo: cfg.asrSpeakerInfo,
+    asrEnablePunc: cfg.asrEnablePunc,
+    asrEnableItn: cfg.asrEnableItn,
+    asrEnableDdc: cfg.asrEnableDdc,
+    summaryEnabled: cfg.summaryEnabled,
     asrLanguage: cfg.asrLanguage,
     asrMaxSec: cfg.asrMaxSec,
     asrConsentAt: cfg.asrConsentAt,
@@ -1200,8 +1522,12 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
     warnOnConflict: cfg.warnOnConflict,
     pauseMirrorHint: cfg.pauseMirrorHint,
     uplinkMode: cfg.uplinkMode,
+    // D-ASR 二选一：两把 key 各自掩码回显。旧两字段语义收窄为 MiMo 那把（名字不动，
+    // 既有消费者不破）；豆包那把走新增的 Doubao 后缀字段。UI 按当前供应商取对应组。
     asrApiKeyMasked: maskSecretValue(key),
     asrKeyConfigured: key.length > 0,
+    asrApiKeyDoubaoMasked: maskSecretValue(cfg.asrApiKeyDoubao || ''),
+    asrDoubaoKeyConfigured: (cfg.asrApiKeyDoubao || '').trim().length > 0,
   };
 }
 

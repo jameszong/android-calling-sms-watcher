@@ -20,9 +20,13 @@ import { app, BrowserWindow, shell } from 'electron';
 import { CallAudioService, parseDialingActive, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
 import { MirrorManager, MIRROR_OFF, type MirrorActionResult, type MirrorState } from './mirrorService';
 import { AsrQueue, createDefaultAsrPorts, type AsrQueueDeps } from './asrQueue';
+import { SummaryQueue, createDefaultSummaryDeps, type SummaryRefineResult } from './summaryQueue';
 import { resolveScrcpy, type ScrcpyResolution } from './paths';
 import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren } from './scrcpyRunner';
 import type { AsrParsed } from './mimoAsr';
+import { loadVisionApiConfig } from '../settingsService';
+import { applyCorrections, correctionsAuditNote, parseDialogue } from './dialogue';
+import { buildLinedTranscript, buildSrtArtifact, type TranscriptFormat, type TranscriptHeaderInfo } from './transcriptExport';
 import {
   applySettingsDefaults,
   assignCase,
@@ -53,7 +57,8 @@ import {
   storageStats,
   toSettingsView,
   updateAsr,
-  writeCallAudioSettings,
+  backfillAsrProvider,
+  writeCallAudioSettingsGuarded,
   writeDeviceRecordingEnabled,
   type AsrPatch,
   type FinalizeInput,
@@ -136,6 +141,7 @@ function sendToAll(channel: string, payload: unknown): void {
 
 let service: CallAudioService | null = null;
 let queue: AsrQueue | null = null;
+let summaryQueue: SummaryQueue | null = null;
 let mirror: MirrorManager | null = null;
 
 /**
@@ -167,12 +173,38 @@ export function getMirror(host: HostAdapters = {}): MirrorManager {
   return mirror;
 }
 
+function buildSummaryQueue0(): SummaryQueue {
+  const deps = createDefaultSummaryDeps({
+    loadEnabled: () => loadSettingsResolved().summaryEnabled,
+    loadChatConfig: () => loadVisionApiConfig(),
+    loadJob: (id) => {
+      const r = getCallRecording(id);
+      if (!r) return null;
+      return {
+        id: r.id, asrStatus: r.asr_status, asrText: r.asr_text,
+        summaryStatus: r.summary_status ?? 'none',
+        // D9-2：校订要读当前纪要正文（改写基底 + 「无现有纪要」前置判定）
+        summaryText: r.summary_text ?? null,
+      };
+    },
+    setTimer: (ms, run) => {
+      const t = setTimeout(run, ms);
+      t.unref?.();
+      return () => clearTimeout(t);
+    },
+    log: (msg) => console.log(`[CallSummary] ${msg}`),
+    onEvent: (ev) => sendToAll('call-recording-event', ev),
+  });
+  return new SummaryQueue(deps, { limit: 20 });
+}
+
 function buildAsrQueue(): AsrQueue {
   const ports = createDefaultAsrPorts({
     loadSettings: () => loadSettingsResolved(),
     updateAsr: (id: number, patch: AsrPatch) => updateAsr(id, patch),
     onEvent: (ev) => sendToAll('call-recording-event', ev),
     log: (msg) => console.log(`[CallASR] ${msg}`),
+    enqueueSummary: (id) => summaryQueue?.enqueue(id),
   });
   const deps: AsrQueueDeps = {
     ...ports,
@@ -213,6 +245,7 @@ function buildAsrQueue(): AsrQueue {
         voicedTotalSec,
         channelPeaks,
         asr_dialogue_json: r.asr_dialogue_json ?? null,
+        asr_task_id: r.asr_task_id ?? null,
       };
     },
     requeueStale: (maxAgeMs) => requeueStaleAsr(maxAgeMs),
@@ -325,6 +358,9 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
       },
       mkdir: (p) => fs.mkdirSync(p, { recursive: true }),
       rename: (from, to) => fs.renameSync(from, to),
+      // D7-5 采集会话日志：逐事件同步 append（返回即已交 OS——collector 早死也留得下）。
+      // 抛错由 sessionLog 写入器吞并计数，采集主链路不感知（旁路记账纪律）。
+      append: (p, text) => fs.appendFileSync(p, text, 'utf8'),
     },
     sha256: (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('hex'),
     db: {
@@ -362,23 +398,46 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
 /** 单例：主进程只持一个 service（内部按 serial 分设备，多手机互不串号） */
 export function getCallAudio(host: HostAdapters = {}): CallAudioService {
   if (service) return service;
+  // 纪要队列先建：ASR 端口的 enqueueSummary 闭包引用它
+  summaryQueue = buildSummaryQueue0();
   queue = buildAsrQueue();
   service = new CallAudioService(buildDeps(host, queue));
   return service;
 }
 
-/** 启动：boot 内部已做「遗留 ASR 恢复 + 未封存录音修头 + 过期原始件清理」 */
+/** 启动：先做 ASR 供应商存量回填，再「遗留 ASR 恢复 + 未封存录音修头 + 过期原始件清理」 */
 export async function bootCallAudio(host: HostAdapters = {}): Promise<StartResult> {
-  return getCallAudio(host).boot();
+  // D-ASR 裁决 4 + 修复轮形状嗅探（幂等）：无 asrProvider 时，旧 asrApiKey 命中豆包
+  // UUID 形状 ⇒ doubao 并迁移键值；非空未命中 ⇒ mimo；空 ⇒ doubao。
+  // 必须先于队列实例化：泵一旦被 start 就用生效设置做门禁判定。
+  const backfilled = backfillAsrProvider();
+  if (backfilled) {
+    console.log(`[CallAudio] 存量 ASR 供应商回填：asrProvider=${backfilled}`);
+    if (backfilled === 'mimo') {
+      // best-effort 嗅探的兜底提示：形状没命中不代表 key 来源没错（非常规形态的
+      // 火山 key 理论上存在），把纠偏路径显式告诉用户，而不是让他对着 401 猜。
+      console.log('[ASR] 回填按 MiMo Key 处理：若该 Key 实为火山语音（豆包）服务 Key，请在设置中把供应商切换为豆包并将 Key 填入豆包字段');
+    }
+  }
+  getCallAudio(host);   // 确保两个队列已实例化
+  summaryQueue?.start();
+  const r = await service?.boot();
+  return r as StartResult;
 }
 
-/** 退出：停轮询与队列 → 封存所有在录 → 收掉投影窗口 → 兜底杀掉仍活着的子进程 */
+/** 退出：先置位 ASR 停机信号 → 停轮询与队列并封存所有在录 → 收掉投影窗口 → 兜底杀子进程 */
 export async function shutdownCallAudio(): Promise<{ activeFinalized: number; killed: number }> {
+  // 停机信号必须先于逐设备封存循环置位（修复轮 Tom D3）：封存循环逐台 await，
+  // 若按旧序（service.shutdown 尾部才 asr.stop()），豆包轮询里正在长 sleep 的
+  // 任务要到全部封存完才看得见信号。queue.stop() 是幂等闩，service 内部再调一次无害。
+  queue?.stop();
   let activeFinalized = 0;
   if (service) {
     activeFinalized = service.getState().active.length;
     await service.shutdown();
   }
+  // 纪要队列先停（不接受新任务）
+  summaryQueue?.stop();
   // 投影窗口是本工具开的 ⇒ 退出前必须自己收干净（只能按 PID+scid，不得按名字杀）
   if (mirror) await mirror.shutdown();
   const killed = killAllLiveChildren();
@@ -499,7 +558,14 @@ export function callAudioGet(id: number) {
 
 export function callAudioConfirm(
   id: number,
-  input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null },
+  input: {
+    keep: boolean;
+    caseId?: number | null;
+    asrText?: string | null;
+    note?: string | null;
+    /** 校对旁路 JSON（形状权威 = dialogue.ts parseCorrections；null/未提供=不动存量） */
+    correctionsJson?: string | null;
+  },
 ): { ok: boolean; error: string | null } {
   try {
     confirmCallRecording(id, {
@@ -507,6 +573,7 @@ export function callAudioConfirm(
       caseId: input.caseId === undefined ? undefined : input.caseId,
       asrText: input.asrText,
       note: input.note,
+      correctionsJson: input.correctionsJson,
     });
     return { ok: true, error: null };
   } catch (e) {
@@ -560,37 +627,149 @@ export function callAudioStats() {
   return { stats: statsCallRecordings(), storage: storageStats() };
 }
 
+/** 转写导出「无可导出的分句」诚实错误文案单一出处（txt 前置校验与 srt 空产物守卫共用，D7-4A 不新造措辞） */
+const NO_EXPORTABLE_TRANSCRIPT_ERROR = '该记录暂无可导出的分句转写';
+
+/**
+ * 生成转写并确定性落盘：<主档基名>.转写.txt / .转写.srt（UTF-8 BOM）。
+ * 只允许对已封存、未丢弃的记录操作；文件名走 sanitize、重名 _2。
+ *
+ * D7-4A 加 format 参数（向后兼容：缺省 'txt'＝既有调用零行为变更，产物逐字节不变）：
+ *  - 'txt'＝行式卷宗件（表头含 correctionsNote 审计行，既有路径零改动）；
+ *  - 'srt'＝字幕件：**SRT 格式无表头概念 ⇒ correctionsNote 仅 txt 有**，
+ *    SRT 正文本身＝校订后文本（applyCorrections 保证），内容准确不受影响——
+ *    这是格式限制非缺陷。零带时间戳分段 ⇒ 复用既有诚实错误文案、不写空文件。
+ *
+ * 有效读单点纪律覆盖两格式：txt 与 srt 的出件都必须经 applyCorrections 投影，
+ * 修复「改了校对、导出却是原文」的静默分叉（导出侧不存在第二读路径）。
+ */
+export function callAudioSaveTranscript(id: number, format: TranscriptFormat = 'txt'): { ok: boolean; error: string | null; path?: string } {
+  const row = getCallRecording(id);
+  if (!row || !row.master_path) return { ok: false, error: '记录不存在或未封存' };
+  if (row.keep_decision === 0) return { ok: false, error: '该记录已丢弃' };
+  const parsed = parseDialogue(row.asr_dialogue_json);
+  if (!parsed) return { ok: false, error: NO_EXPORTABLE_TRANSCRIPT_ERROR };
+  // 有效读单点：txt 与 srt 两格式的出件都必须经 applyCorrections，
+  // 修复「改了校对、导出却是原文」的静默分叉
+  const corrected = applyCorrections(parsed.segments, row.corrections_json);
+  const baseName = path.basename(row.master_path, path.extname(row.master_path));
+  if (format === 'srt') {
+    // 空产物守卫（buildSrtArtifact）：零条带时间戳分段 ⇒ 复用既有诚实错误文案，不写空文件
+    const srt = buildSrtArtifact(corrected);
+    if (srt === null) return { ok: false, error: NO_EXPORTABLE_TRANSCRIPT_ERROR };
+    const outPath = uniquePathLike(path.join(path.dirname(row.master_path), `${baseName}.转写.srt`));
+    // BOM+utf8＝与 txt 先例一致（拍板固定：Windows 播放器中文字幕兼容）
+    fs.writeFileSync(outPath, `\uFEFF${srt}`, 'utf8');
+    return { ok: true, error: null, path: outPath };
+  }
+  const header: TranscriptHeaderInfo = {
+    peerNumber: row.number ?? undefined,
+    callStartText: formatClockMs(row.call_start_ms),
+    callDurationText: row.captured_sec != null ? `${row.captured_sec.toFixed(0)}秒` : undefined,
+    fileName: path.basename(row.master_path),
+    fileDurationText: undefined,
+    deviceName: row.device_name ?? undefined,
+    // 卷宗审计面：有校订才出现这一行（文案出处=dialogue.correctionsAuditNote，零自造）
+    correctionsNote: correctionsAuditNote(row.corrections_json) ?? undefined,
+  };
+  const { text } = buildLinedTranscript(corrected, { header });
+  const outPath = uniquePathLike(path.join(path.dirname(row.master_path), `${baseName}.转写.txt`));
+  fs.writeFileSync(outPath, `\uFEFF${text}`, 'utf8');
+  return { ok: true, error: null, path: outPath };
+}
+
+/** ms → YYYY-MM-DD HH:mm:ss（本地时区） */
+function formatClockMs(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  const datePart = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  const timePart = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `${datePart} ${timePart}`;
+}
+
+/** 重名避让：已存在则追加 _2/_3 */
+function uniquePathLike(p: string): string {
+  if (!fs.existsSync(p)) return p;
+  const ext = path.extname(p);
+  const stem = p.slice(0, p.length - ext.length);
+  for (let i = 2; i < 100; i++) {
+    const cand = `${stem}_${i}${ext}`;
+    if (!fs.existsSync(cand)) return cand;
+  }
+  return `${stem}_x${ext}`;
+}
+
+/** 失败纪要手动重试（插队） */
+export function callAudioRetrySummary(id: number): { ok: boolean; error: string | null } {
+  if (!summaryQueue) getCallAudio();
+  const row = getCallRecording(id);
+  if (!row) return { ok: false, error: '记录不存在' };
+  if (row.asr_status !== 'done') return { ok: false, error: '转写尚未完成，无法生成纪要' };
+  summaryQueue?.enqueueNow(id);
+  return { ok: true, error: null };
+}
+
+/**
+ * D9-2：按指令二次调整纪要（LLM 校订）——通道 `summary:refine`。
+ *
+ * 归口在本层而非 `callAudioService`：`summaryQueue` 由 bootstrap 持有、未注入服务
+ * （与既有 `callAudioRetrySummary` 同族先例；任务书 §3.1.3 的 `callAudioService.refineSummary`
+ * 是示意名）。**信封由队列侧给出**（服务自带 `{ok,error}` ⇒ main.js 注册点零逻辑，
+ * 与 `summary:update`/`callAudio:confirm` 同纪律）。
+ *
+ * 参数归一：`Number(id)`（同侪先例）+ 指令原样透传（口径加工＝服务侧 trim 单点）。
+ * 信封**原样透传**（含 `skipped`/`note`，F-1）：前置不满足/请求失败/停机都回
+ * `{ok:false, error}`；未配 AI key 回 `{ok:true, skipped:true, note}`（行状态零改动、
+ * 旧纪要原样，见 summaryQueue.refineSummary 契约）。
+ */
+export async function callAudioRefineSummary(
+  id: number,
+  instruction: string,
+): Promise<SummaryRefineResult> {
+  try {
+    if (!summaryQueue) getCallAudio();
+    if (!summaryQueue) return { ok: false, error: '通话录音模块未启动' };
+    return await summaryQueue.refineSummary(Number(id), String(instruction ?? ''));
+  } catch (e) {
+    // 兜底（接线层本身抛错，如 app.getPath 未就绪）：收敛成同一种信封，
+    // 绝不让渲染层拿到看不懂的 IPC rejection（main.js 注册点因此保持一行转发、零 try/catch）
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 export function callAudioReadSettings(): CallAudioSettingsView {
   return toSettingsView(loadSettingsResolved());
 }
 
 /**
- * 写设置。两条隐私门禁在此处硬挡（架构宪法第 1/4 条）：
- *  1. `asrEnabled=true` 必须已有合规确认时间 + 非空 key，否则拒绝且一次请求都不发；
+ * 写设置。隐私/密钥门禁（架构宪法第 1/4 条 + D-ASR 裁决 3）收口在数据层
+ * `writeCallAudioSettingsGuarded`（判定纯函数 `asrProvider.evaluateAsrSettingsGate`）：
+ *  1. **生效态**（合并补丁后）开着云端转写 ⇒ 必须有合规确认 + **所选供应商那一把 key**
+ *     （二选一、无回退链；只配了另一家的 key 同样拒存），否则拒绝且**失败路径零触库**；
+ *     旧实现只看 `patch.asrEnabled===true`，挡不住「开着切换供应商到无 key 一家」/「清空已启用 key」。
  *  2. 返回一律是 masked 视图，明文 key 不穿 IPC、不回显。
+ *
+ * **wake-on-enable（D-UI 修复轮 T-1，P1）**：写库成功且 merged 态 `summaryEnabled===true`
+ *  ⇒ `summaryQueue.wake()`。根因：旧触发点仅 boot start / ASR done / 手动 enqueueNow，
+ *  「关了再开」后关闭期滞留的 queued 行永久卡「生成中」且无入口。**采「enabled 即唤醒」形态**
+ *  （零先态记账；wake 复用 schedule 单飞通道、空队列至多一次空转、不绕过泵顶 loadEnabled
+ *  门禁，重复保存的代价=一次 pendingIds 空读——读码未发现在途 wake 引重复处理的副作用）；
+ *  拒绝/失败分支（gate.ok=false）**不唤醒**。summaryQueue 未 boot（null）时跳过即可：
+ *  其后 `start()` 自会排程，不存在丢失唤醒窗口。
  */
 export function callAudioWriteSettings(
   patch: Partial<CallAudioSettings>,
 ): { ok: boolean; error: string | null; view: CallAudioSettingsView } {
   const before = loadSettingsResolved();
-  const merged = applySettingsDefaults({ ...before, ...patch });
-  if (patch.asrEnabled === true) {
-    if (!merged.asrConsentAt.trim()) {
-      return {
-        ok: false,
-        error: '开启云端转写前必须先勾选合规确认（通话录音属敏感个人信息，且本方式对方无提示音）',
-        view: toSettingsView(before),
-      };
-    }
-    if (!merged.asrApiKey.trim()) {
-      return { ok: false, error: '未填写 API Key，无法开启云端转写', view: toSettingsView(before) };
-    }
-  }
-  // 用户把目录清空 = 回到默认目录，不能让空串穿透到落盘层
-  if (patch.dir !== undefined && !patch.dir.trim()) writeCallAudioSettings({ dir: defaultRecordingRoot() });
-  writeCallAudioSettings(patch);
+  // 用户把目录清空 = 回到默认目录，不能让空串穿透到落盘层（默认值在本层落地，见 loadSettingsResolved 注）
+  const eff: Partial<CallAudioSettings> = { ...patch };
+  if (eff.dir !== undefined && !eff.dir.trim()) eff.dir = defaultRecordingRoot();
+  const gate = writeCallAudioSettingsGuarded(eff);
+  if (!gate.ok) return { ok: false, error: gate.error, view: toSettingsView(before) };
   const after = loadSettingsResolved();
   if (patch.enabled !== undefined) void getCallAudio().setEnabled(after.enabled);
+  if (after.summaryEnabled) summaryQueue?.wake();
   return { ok: true, error: null, view: toSettingsView(after) };
 }
 

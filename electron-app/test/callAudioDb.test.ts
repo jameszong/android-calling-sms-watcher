@@ -46,6 +46,8 @@ import {
   writeCallAudioSettings,
   writeDeviceRecordingEnabled,
 } from '../src/db/callRecordingService.js';
+// D7-5：会话日志命名推导的单一出处（断言与清理共用同名函数=同口径守卫，不另写字面量）
+import { sessionLogFileName } from '../src/callAudio/sessionLog.js';
 
 let tmpDir: string;
 let dbFile: string;
@@ -411,7 +413,7 @@ describe('启动恢复与原始件清理', () => {
     expect(JSON.parse(row.integrity_json!).repaired).toBe(true);
   });
 
-  it('只删到期原始件，保留 sha256 与主档；未到期不动', () => {
+  it('只删到期原始件，保留 sha256 与主档；未到期不动（D7-5：会话日志同批清理）', () => {
     const expiring = seedFinalized();
     const staying = seedFinalized();
     updateAsr(expiring, {}, dbFile);
@@ -419,10 +421,14 @@ describe('启动恢复与原始件清理', () => {
     finalizeRecording(staying, { raw_expires_ms: Date.now() + 864e5 }, dbFile);
     const deleted: string[] = [];
     const res = purgeExpiredRaw({ removeFile: (p) => deleted.push(p) }, dbFile);
-    expect(res.deletedFiles).toBe(1);
+    expect(res.deletedFiles).toBe(1); // 计数语义不变：只算 raw
     expect(res.clearedPaths).toBe(1);
     expect(res.errors).toEqual([]);
-    expect(deleted).toHaveLength(1);
+    // D7-5：raw 与同目录会话日志**同批**删除（生命周期随录音）
+    expect(deleted).toEqual([
+      path.join(tmpDir, `${expiring}.raw.wav`),
+      path.join(tmpDir, sessionLogFileName(expiring)),
+    ]);
     const gone = getCallRecording(expiring, dbFile)!;
     expect(gone.raw_path).toBeNull();
     expect(gone.raw_size).toBeNull();
@@ -448,13 +454,127 @@ describe('启动恢复与原始件清理', () => {
     expect(purgeExpiredRaw({ removeFile: () => undefined }, dbFile).deletedFiles).toBe(1);
   });
 
-  it('deleteCallRecording 同时删两个文件并移除记录', () => {
+  it('D7-5：会话日志删不掉时本轮不清 raw_path（日志永不成为无主孤儿），下轮幂等重试', () => {
+    const id = seedFinalized();
+    finalizeRecording(id, { raw_expires_ms: 1 }, dbFile);
+    const deleted: string[] = [];
+    const res = purgeExpiredRaw(
+      {
+        removeFile: (p) => {
+          if (p.endsWith('.jsonl')) throw new Error('ELocked');
+          deleted.push(p);
+        },
+      },
+      dbFile,
+    );
+    expect(res.deletedFiles).toBe(1); // raw 删成功照记
+    expect(res.clearedPaths).toBe(0); // 但日志没落地 ⇒ 路径不清，保留重试线索
+    expect(res.errors[0]).toContain('会话日志');
+    expect(res.errors[0]).toContain('ELocked');
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeTruthy();
+    // 第二轮（日志也删得掉）：raw 路径虽已空文件，removeFile 幂等，路径此时才清
+    const res2 = purgeExpiredRaw({ removeFile: () => undefined }, dbFile);
+    expect(res2.clearedPaths).toBe(1);
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeNull();
+  });
+
+  it('deleteCallRecording 同时删 raw/主档/会话日志三个文件并移除记录', () => {
     const id = seedFinalized();
     const removed: string[] = [];
     const r = deleteCallRecording(id, (p) => removed.push(p), dbFile);
-    expect(removed).toHaveLength(2);
+    expect(removed).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, `${id}.wav`),
+      path.join(tmpDir, sessionLogFileName(id)),
+    ]);
     expect(r.masterPath).toBeTruthy();
     expect(getCallRecording(id, dbFile)).toBeNull();
+  });
+
+  // ---------- D7-6 拼接行的段文件清理 ----------
+  function seedSpliced() {
+    const id = seedFinalized();
+    finalizeRecording(
+      id,
+      {
+        raw_expires_ms: 1, // 立即到期
+        // 多段行 raw_size 语义＝各段字节之和（此处沿用 seedFinalized 的 1_000_000，freedBytes 只加它一次）
+        integrity: {
+          splice: true,
+          gapSec: 3,
+          segments: [
+            { index: 1, rawPath: path.join(tmpDir, `${id}.raw.wav`), wallSec: 1.2, packetSec: 1.2, endReason: 'device-lost' },
+            { index: 2, rawPath: path.join(tmpDir, `${id}.seg2.raw.wav`), wallSec: 0.8, packetSec: 0.8, endReason: 'call-end', bytes: 7 },
+          ],
+        },
+      },
+      dbFile,
+    );
+    return id;
+  }
+
+  it('D7-6 purge：到期拼接行删除全部段文件（枚举真值=integrity.segments），freedBytes 不逐段双计', () => {
+    const id = seedSpliced();
+    const deleted: string[] = [];
+    const res = purgeExpiredRaw({ removeFile: (p) => deleted.push(p) }, dbFile);
+    // raw_path 列（段1）先删 → 段2（账本里 ≠ raw_path）→ 会话日志
+    expect(deleted).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, `${id}.seg2.raw.wav`),
+      path.join(tmpDir, sessionLogFileName(id)),
+    ]);
+    // deletedFiles 只算 raw 类文件（段1+段2=2），会话日志不入计数（D7-5 既有纪律）
+    expect(res.deletedFiles).toBe(2);
+    // freedBytes 只等于 raw_size 一次（=各段字节之和），段2 的 bytes 不再重复累加
+    expect(res.freedBytes).toBe(1_000_000);
+    expect(res.errors).toEqual([]);
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeNull();
+  });
+
+  it('D7-6 purge：任一段文件删不掉则本轮不清路径，下轮幂等重试（日志不成孤儿纪律延伸）', () => {
+    const id = seedSpliced();
+    const res = purgeExpiredRaw(
+      {
+        removeFile: (p) => {
+          if (p.includes('.seg2.')) throw new Error('EBUSY-seg');
+        },
+      },
+      dbFile,
+    );
+    expect(res.errors[0]).toContain('EBUSY-seg');
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeTruthy(); // 未清，留待下轮
+    // 下轮全删成功才清
+    expect(purgeExpiredRaw({ removeFile: () => undefined }, dbFile).clearedPaths).toBe(1);
+    expect(getCallRecording(id, dbFile)!.raw_path).toBeNull();
+  });
+
+  it('D7-6 delete：拼接行物理删除连段文件一起（raw/master/日志/段2）', () => {
+    const id = seedSpliced();
+    const removed: string[] = [];
+    deleteCallRecording(id, (p) => removed.push(p), dbFile);
+    expect(removed).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, `${id}.wav`),
+      path.join(tmpDir, sessionLogFileName(id)),
+      path.join(tmpDir, `${id}.seg2.raw.wav`),
+    ]);
+    expect(getCallRecording(id, dbFile)).toBeNull();
+  });
+
+  it('D7-6：integrity_json 坏（账本不可解析）时 purge 按普通行处理，宁漏删不删错', () => {
+    const id = seedFinalized();
+    finalizeRecording(id, { raw_expires_ms: 1 }, dbFile);
+    // 直接把 integrity_json 写成非法串模拟损坏
+    const db = new Database(dbFile);
+    db.prepare("UPDATE call_recordings SET integrity_json = '{坏掉的json' WHERE id = ?").run(id);
+    db.close();
+    const deleted: string[] = [];
+    const res = purgeExpiredRaw({ removeFile: (p) => deleted.push(p) }, dbFile);
+    expect(deleted).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, sessionLogFileName(id)),
+    ]);
+    expect(res.errors).toEqual([]);
   });
 });
 
@@ -994,5 +1114,160 @@ describe('⑩-0A 每设备开关 KV：R1 读法 = 每设备键 ?? 旧全局键 ?
     db.close();
     // readCallAudioSettings 的键过滤：专用读仍然命中
     expect(readDeviceRecordingEnabled('canon-A', dbFile)).toBe(true);
+  });
+});
+
+/* ============================ D7-3A 校对持久化：confirm 写通道 + 重新识别清空 ============================ */
+
+describe('D7-3A confirmCallRecording 校对补丁（correctionsJson 与 asr_text 重生成）', () => {
+  /** 两条分轨片段（0@0-1=甲、1@1-2=乙），dialogueToText 的期望投影手算不借实现 */
+  const dialogueJson = JSON.stringify({
+    mode: 'dialogue',
+    segments: [
+      { ch: 0, startSec: 0, endSec: 1, text: '甲' },
+      { ch: 1, startSec: 1, endSec: 2, text: '乙' },
+    ],
+  });
+  const ORIG_TEXT = '我方：甲\n对方（对端）：乙';
+  const corrJson = (t: string) => JSON.stringify({ '0@0.00-1.00': { t, at: '2026-09-23T12:00:00.000Z' } });
+
+  function seededWithDialogue(asrText = ORIG_TEXT) {
+    const id = seedFinalized();
+    updateAsr(id, { asr_status: 'done', asr_text: asrText, asr_dialogue_json: dialogueJson }, dbFile);
+    return id;
+  }
+
+  it('行投影：list/get 都带 corrections_json 列（初值 null）', () => {
+    const id = seededWithDialogue();
+    expect(getCallRecording(id, dbFile)!.corrections_json).toBeNull();
+    expect(listCallRecordings({}, dbFile).rows[0]).toHaveProperty('corrections_json');
+  });
+
+  it('corrections 独供 + 有 dialogue ⇒ asr_text 恒从校订重生成，note 标「人工校订转写」', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('我方：甲改\n对方（对端）：乙');
+    expect(JSON.parse(row.corrections_json!)['0@0.00-1.00'].t).toBe('甲改');
+    expect(row.note).toContain('人工校订');
+  });
+
+  it('双提供 ⇒ 重生成让位规则：asrText 参数被忽略（分段是唯一权威）', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, asrText: '整片手改（应让位）', correctionsJson: corrJson('甲改') }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('我方：甲改\n对方（对端）：乙');
+  });
+
+  it('corrections 独供 + 无 dialogue ⇒ asr_text 原样保留（corrections 落库但读侧无段可命中）', () => {
+    const id = seedFinalized();
+    updateAsr(id, { asr_status: 'done', asr_text: '整片原文' }, dbFile);
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('整片原文');
+    expect(row.corrections_json).not.toBeNull();
+    expect(row.note).toContain('人工校订'); // correctionsChanged 也标
+  });
+
+  it('asrText 独供（无 corrections）⇒ 原参数路径不变；有 dialogue 也不触发重生成', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, asrText: '只改整片' }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('只改整片');
+    expect(row.corrections_json).toBeNull();
+  });
+
+  it('双缺省（null/undefined）⇒ COALESCE 保留存量文本与存量校订；两态皆未变 ⇒ 不写 note', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    confirmCallRecording(id, { keep: 1, asrText: null, correctionsJson: null }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('我方：甲改\n对方（对端）：乙');
+    expect(row.corrections_json).toContain('甲改');
+    // 第三次：不提供任何校对，只翻 keep —— note 已有则保留（COALESCE），不得清成 NULL
+    confirmCallRecording(id, { keep: 1, note: '当事人确认无误' }, dbFile);
+    expect(getCallRecording(id, dbFile)!.note).toBe('当事人确认无误');
+  });
+
+  it('corrections 传 ""（真实清空）⇒ 存量校订被清，asr_text 回到未校订重生成态', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    confirmCallRecording(id, { keep: 1, correctionsJson: '' }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.corrections_json).toBe('');
+    expect(row.asr_text).toBe(ORIG_TEXT);
+  });
+
+  it('note 三态：文本变→标；文本不变但 corrections 变→标；两者都不变→不标', () => {
+    const a = seededWithDialogue();
+    confirmCallRecording(a, { keep: 1, asrText: ORIG_TEXT }, dbFile);
+    expect(getCallRecording(a, dbFile)!.note).toBeNull(); // 文本没变
+    const b = seededWithDialogue();
+    confirmCallRecording(b, { keep: 1, correctionsJson: '{}' }, dbFile);
+    // '{}' 与存量 NULL 不同 ⇒ correctionsChanged ⇒ 标（存的是「用户显式清了校对」这一事实）
+    expect(getCallRecording(b, dbFile)!.note).toContain('人工校订');
+  });
+
+  // Y-F 红线钉（修复轮）：cluster 件校订保存后，asr_text 重生成体必须是「说话人N：」，
+  // 一个字的「我方/对方」都不许出现（曾误用无条件 dialogueToText ⇒ 数据面谎报身份，
+  // 纪要/AI 下游读的就是这列）。期望串手算不借实现。
+  it('Y-F cluster 件 + corrections ⇒ asr_text 含「说话人1：」且不含我方/对方', () => {
+    // mode 恒为 'dialogue'（parseDialogue 只认 dialogue/mono）：cluster/channel 之分
+    // 在**段级 rawSpeaker 标记**，不在 mode——这正是 segmentsToAsrText 按段判定的理由
+    const clusterJson = JSON.stringify({
+      mode: 'dialogue',
+      segments: [
+        { ch: 0, startSec: 0, endSec: 1, text: '甲', rawSpeaker: '1' },
+        { ch: 1, startSec: 1, endSec: 2, text: '乙', rawSpeaker: '2' },
+      ],
+    });
+    const id = seedFinalized();
+    updateAsr(id, { asr_status: 'done', asr_text: '说话人1：甲\n说话人2：乙', asr_dialogue_json: clusterJson }, dbFile);
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.asr_text).toBe('说话人1：甲改\n说话人2：乙');
+    expect(row.asr_text).not.toContain('我方');
+    expect(row.asr_text).not.toContain('对方');
+    expect(row.note).toContain('人工校订');
+  });
+
+  // Y-F channel 字节钉：重生成体逐字节等于旧 dialogueToText 口径（上方常量即旧口径手抄，
+  // 本用例锁「收编到 segmentsToAsrText 后 channel 分支零变更」）
+  it('Y-F channel 件 + corrections ⇒ 逐字节等于旧 dialogueToText 常量口径', () => {
+    const id = seededWithDialogue();
+    confirmCallRecording(id, { keep: 1, correctionsJson: corrJson('甲改') }, dbFile);
+    expect(getCallRecording(id, dbFile)!.asr_text).toBe('我方：甲改\n对方（对端）：乙');
+  });
+});
+
+describe('D7-3A 重新识别清空单点：updateAsr 写 asr_dialogue_json ⇒ 同一 UPDATE 清 corrections_json', () => {
+  const dialogueJson = JSON.stringify({ mode: 'dialogue', segments: [{ ch: 0, startSec: 0, endSec: 1, text: '甲' }] });
+
+  function withCorrections() {
+    const id = seedFinalized();
+    updateAsr(id, { asr_status: 'done', asr_text: '我方：甲', asr_dialogue_json: dialogueJson }, dbFile);
+    confirmCallRecording(id, { keep: 1, correctionsJson: JSON.stringify({ '0@0.00-1.00': { t: '甲改' } }) }, dbFile);
+    return id;
+  }
+
+  it('重写 asr_dialogue_json（重新识别）⇒ corrections_json 变 NULL', () => {
+    const id = withCorrections();
+    expect(getCallRecording(id, dbFile)!.corrections_json).not.toBeNull();
+    updateAsr(id, { asr_status: 'running', asr_dialogue_json: JSON.stringify({ mode: 'mono', reason: '', segments: [] }) }, dbFile);
+    expect(getCallRecording(id, dbFile)!.corrections_json).toBeNull();
+  });
+
+  it('显式清空（asr_dialogue_json: null）同样清 corrections——写入语义含“置空”', () => {
+    const id = withCorrections();
+    updateAsr(id, { asr_dialogue_json: null }, dbFile);
+    expect(getCallRecording(id, dbFile)!.corrections_json).toBeNull();
+  });
+
+  it('未提供 asr_dialogue_json 的局部更新（如只写 asr_status/asr_text）⇒ 校订原样保留', () => {
+    const id = withCorrections();
+    updateAsr(id, { asr_status: 'done', asr_text: '我方：甲改', integrity: { dialogueSegments: 1 } }, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.corrections_json).toContain('甲改');
+    expect(row.integrity_json).toContain('dialogueSegments');
   });
 });

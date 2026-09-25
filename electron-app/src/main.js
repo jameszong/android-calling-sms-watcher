@@ -64,6 +64,7 @@ import {
   callAudioWriteSettings, callAudioOpen, callAudioTestCapture,
   callAudioMirrorStart, callAudioMirrorStop, callAudioUntrackDevice,
   callAudioSetDeviceEnabled,
+  callAudioSaveTranscript, callAudioRetrySummary, callAudioRefineSummary,
 } from './callAudio/bootstrap';
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
@@ -751,6 +752,28 @@ ipcMain.handle('callAudio:testCapture', async (_e, args) => { try { return { ok:
 // 投影模式（单实例镜像）：开/收。镜像状态本身随 callAudio:getState 一起返回，不另开轮询。
 ipcMain.handle('callAudio:mirrorStart', async (_e, serial) => { try { return { ok: true, ...(await callAudioMirrorStart(String(serial ?? ''), callAudioHost)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:mirrorStop', async () => { try { return { ok: true, ...(await callAudioMirrorStop()) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+// D7-4A：第二参 format 白名单归一（'srt' 之外任何值静默落 'txt'，不抛错；契约见 bootstrap JSDoc）
+ipcMain.handle('callAudio:saveTranscript', (_e, id, format) => {
+  const fmt = format === 'srt' ? 'srt' : 'txt';
+  try { return callAudioSaveTranscript(Number(id), fmt); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+ipcMain.handle('callAudio:retrySummary', (_e, id) => {
+  try { return callAudioRetrySummary(Number(id)); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+// D9-1：纪要手动编辑（不经 LLM，纯持久化写）。服务实现唯一出处
+// src/db/callRecordingService.ts 的 updateSummaryText（自带 {ok,error} 信封，同
+// callAudio:confirm 先例：此处只注册通道与参数归一，不做二次包装、零业务逻辑）。
+ipcMain.handle('summary:update', async (_e, id, text) => {
+  const { updateSummaryText } = await import('./db/callRecordingService');
+  return updateSummaryText(Number(id), text);
+});
+// D9-2：纪要按指令调整（一次 LLM 校订，人工触发）。服务实现唯一出处
+// src/callAudio/summaryQueue.ts 的 refineSummary（信封由服务侧给出 ⇒ 此处只注册通道与
+// 参数归一，不做二次包装、零业务逻辑；同 summary:update / callAudio:confirm 先例）。
+// 契约：前置不满足/请求失败 ⇒ {ok:false,error}；未配 AI key ⇒ 行落 skipped 并回 {ok:true}
+//（一次请求都没发生，不是失败）；LLM 请求结束后才 resolve（调用方在途态覆盖整个窗口）。
+ipcMain.handle('summary:refine', async (_e, id, instruction) =>
+  callAudioRefineSummary(Number(id), String(instruction ?? '')));
 
 // ⑩-0A（R4）：每设备录音开关。canonicalId 进、**在本边界解析为 active serial**
 //（与监测开关 startMonitoringInternal/stopMonitoringInternal 同一先例：优先监控实例
