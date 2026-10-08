@@ -33,7 +33,7 @@ const dbFile = path.join(tmpDir, 'android_monitor.db');
 const dbMod: { initDb: () => void } = await import('../../src/database.js');
 
 const cd = await import('../../src/db/caseDomain');
-import { upsertCaseFromCaseNumber } from '../../src/db/caseService';
+import { upsertCaseFromCaseNumber, toEpochMs, fromEpochMsCst } from '../../src/db/caseService';
 import type { DomainError, SuggestionRow, TodoRow, WorkbenchTodoListResult } from '../../src/db/caseDomain';
 
 type SqliteDb = InstanceType<typeof Database>;
@@ -573,4 +573,89 @@ describe('性能冒烟（legacy 数据规模，计时打印不硬断言——超
     },
     60_000,
   );
+});
+
+/* ==================== ⑧ fee_payment_due 服务装配（2026-10-08 交费通知书→待办） ==================== */
+
+describe('fee_payment_due 快照装配（doc_type/fee_* 列 + LEFT JOIN sms 时间）', () => {
+  it('已归案 fee_notice + 期限金额已落账 → 产行，dueAt=期限原串', () => {
+    const ca = upsertCaseFromCaseNumber('（2026）青6666民初66号', {}, dbFile);
+    const docId = insert(
+      `INSERT INTO court_documents (document_name, case_number, case_id, download_time, doc_type, fee_deadline, fee_amount)
+       VALUES ('交纳诉讼费用通知书-66.pdf', ?, ?, ?, 'fee_notice', '2026-10-15', '520元')`,
+      '（2026）青6666民初66号', ca.id, recentIso(),
+    );
+    const t = byKey(list().todos, `fee_payment:${docId}`);
+    expect(t).toBeDefined();
+    expect(t).toMatchObject({ kind: 'fee_payment_due', refKind: 'document', refId: docId, caseId: ca.id, source: 'derived' });
+    expect(t!.title).toBe('缴费待处理：交纳诉讼费用通知书-66.pdf（520元）');
+    expect(t!.detail).toBe('案号：（2026）青6666民初66号');
+    expect(t!.dueAt).toBe('2026-10-15');
+  });
+
+  it('期限未提取 → 兜底 sms.time+7d（JOIN 取源短信时间，东八区归一）', () => {
+    const ca = upsertCaseFromCaseNumber('（2026）青6667民初67号', {}, dbFile);
+    const smsId = insert(
+      `INSERT INTO sms (time, direction, number, content) VALUES ('2026-10-01 10:00:00', 'received', '12368', '请缴费')`,
+    );
+    const docId = insert(
+      `INSERT INTO court_documents (document_name, case_number, case_id, sms_id, download_time, doc_type)
+       VALUES ('费用通知-67.pdf', ?, ?, ?, ?, 'fee_notice')`,
+      '（2026）青6667民初67号', ca.id, smsId, recentIso(),
+    );
+    const t = byKey(list().todos, `fee_payment:${docId}`);
+    expect(t).toBeDefined();
+    expect(t!.dueAt).toBe('2026-10-08 10:00:00');
+  });
+
+  it('无 sms 源 → download_time+7d；非 fee_notice 行带 fee_* 也不产（docType 过滤在规则）', () => {
+    const ca = upsertCaseFromCaseNumber('（2026）青6668民初68号', {}, dbFile);
+    const dl = recentIso(24);
+    const d1 = insert(
+      `INSERT INTO court_documents (document_name, case_number, case_id, download_time, doc_type)
+       VALUES ('费用通知-68.pdf', ?, ?, ?, 'fee_notice')`,
+      '（2026）青6668民初68号', ca.id, dl,
+    );
+    const d2 = insert(
+      `INSERT INTO court_documents (document_name, case_number, case_id, download_time, doc_type, fee_deadline)
+       VALUES ('判决-68.pdf', ?, ?, ?, 'judgment', '2026-12-01')`,
+      '（2026）青6668民初68号', ca.id, recentIso(),
+    );
+    const rows = list().todos;
+    const t = byKey(rows, `fee_payment:${d1}`);
+    expect(t).toBeDefined();
+    expect(t!.dueAt).toBe(fromEpochMsCst(toEpochMs(dl)! + 7 * DAY));
+    expect(byKey(rows, `fee_payment:${d2}`), 'doc_type≠fee_notice 不产').toBeUndefined();
+  });
+
+  it('fee_* 空串哨兵（扫描过未提取到）按 null 处理 → 走兜底而非空 dueAt', () => {
+    const ca = upsertCaseFromCaseNumber('（2026）青6669民初69号', {}, dbFile);
+    const dl = recentIso(24);
+    const docId = insert(
+      `INSERT INTO court_documents (document_name, case_number, case_id, download_time, doc_type, fee_deadline, fee_amount)
+       VALUES ('费用通知-69.pdf', ?, ?, ?, 'fee_notice', '', '')`,
+      '（2026）青6669民初69号', ca.id, dl,
+    );
+    const t = byKey(list().todos, `fee_payment:${docId}`);
+    expect(t).toBeDefined();
+    expect(t!.dueAt, "'' 哨兵读侧归一 null ⇒ 兜底生效，title 无括注").toBe(fromEpochMsCst(toEpochMs(dl)! + 7 * DAY));
+    expect(t!.title).toBe('缴费待处理：费用通知-69.pdf');
+  });
+
+  it('修复轮 P1-3：窗外（30 天前）fee_notice 仍产待办——到达窗对期限类文书豁免', () => {
+    const ca = upsertCaseFromCaseNumber('（2026）青6670民初70号', {}, dbFile);
+    const docId = insert(
+      `INSERT INTO court_documents (document_name, case_number, case_id, download_time, doc_type, fee_deadline, fee_amount)
+       VALUES ('费用通知-70.pdf', ?, ?, ?, 'fee_notice', '2026-12-31', '1234元')`,
+      '（2026）青6670民初70号', ca.id, oldIso(30),
+    );
+    const t = byKey(list().todos, `fee_payment:${docId}`);
+    expect(t, 'SQL 粗筛与 JS 精判同步豁免：download_time 30 天前（超默认 7 天窗）仍产行').toBeDefined();
+    expect(t!.dueAt).toBe('2026-12-31');
+    expect(t!.title).toBe('缴费待处理：费用通知-70.pdf（1234元）');
+    // 窗豁免仅限 fee_notice：非期限类文书窗外仍被过滤（③ 窗口既有钉反向印证，此处补一形状钉）
+    const d2 = addDoc('old-70.pdf', { case_number: '（2026）青6670民初70号', download_time: oldIso(30) });
+    expect(byKey(list().todos, `doc_unlinked:${d2}`), 'doc_type NULL 窗外仍过滤').toBeUndefined();
+    expect(byKey(list(0).todos, `doc_unlinked:${d2}`), 'windowDays=0 可见（窗口语义未全局失效）').toBeDefined();
+  });
 });

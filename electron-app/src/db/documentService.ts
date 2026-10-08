@@ -25,7 +25,11 @@ import {
   DOC_TYPE_TITLES,
   type DocType,
 } from '../classifier/rules';
-import { upsertCaseOnDb } from './caseService';
+import { toEpochMs, upsertCaseOnDb } from './caseService';
+// 交费通知书要素提取（fee_notice → court_documents.fee_deadline/fee_amount，fire-and-forget 队列）
+import { extractFeeInfoFromPdf } from '../fees/feeExtractor';
+// LLM 回退用的视觉模型配置形状（type-only，值本体在 worker 内动态 import settingsService 取）
+import type { VisionApiConfig } from '../aiPdf';
 // 卡⑧（裁决 E）：存量回填与管道继承（courtPdfDownloader）共用同一抽取口径，
 // 单一出处在 batchCaseNumber（其内部即 database.js:1512 的 extractCaseNumber + normalizeCaseNumber）。
 import { extractFileCaseNumber, extractSmsBodyCaseNumber } from './batchCaseNumber';
@@ -648,7 +652,7 @@ export function deleteArchiveRule(id: number, dbPath?: string): { deleted: boole
     db.prepare('DELETE FROM archive_rules WHERE id = ?').run(id);
     // 删规则后，曾被该规则影响的非人工行必须重算，否则错判会留在库里
     // （UI 文案“删除规则即回退到内置规则”依赖这一步）。
-    const recomputed = recomputeNonManualDocs(db);
+    const recomputed = recomputeNonManualDocs(db, dbPath);
     return { deleted: true, recomputedDocs: recomputed };
   } finally {
     db.close();
@@ -659,7 +663,7 @@ export function deleteArchiveRule(id: number, dbPath?: string): { deleted: boole
  * 重算所有非人工改判的文书分类（classifier_src IN ('builtin','learned') 或空）。
  * 人工改判行永不触碰，保持 manual > learned > builtin 的优先级契约。
  */
-function recomputeNonManualDocs(db: DB): number {
+function recomputeNonManualDocs(db: DB, dbPath?: string): number {
   const rows = db
     .prepare(
       `SELECT id, document_name, file_path, case_id FROM court_documents
@@ -692,6 +696,7 @@ function recomputeNonManualDocs(db: DB): number {
     );
     if (result) {
       ins.run(result.itemCode, result.docType, result.source, doc.id);
+      if (result.docType === 'fee_notice' && doc.file_path) scheduleFeeExtraction(doc.id, doc.file_path, dbPath);
     }
     changed += 1;
   }
@@ -743,6 +748,9 @@ export function reclassifyAndLearn(docId: number, itemCode: string, dbPath?: str
              doc_title = CASE WHEN doc_title IS NULL OR doc_title = '' THEN ? ELSE doc_title END
        WHERE id = ?`,
     ).run(itemCode, title, docId);
+    // 本函数不改 doc_type（manual 保护口径），但行现为 fee_notice 且账本未开（如入库时
+    // 文件缺失未提取）→ 借用户触碰改判的时机补排提取；已扫描行由 worker 幂等跳过。
+    if (doc.doc_type === 'fee_notice' && doc.file_path) scheduleFeeExtraction(docId, doc.file_path, dbPath);
   } finally {
     db.close();
   }
@@ -814,6 +822,10 @@ export function enrichDocumentOnInsert(db: DB, input: InsertEnrichInput): Insert
         `UPDATE court_documents SET archive_item = ?, doc_type = ?, doc_title = ?, classifier_src = ? WHERE id = ?`,
       ).run(result.itemCode, result.docType, result.docTitle, result.source, docId);
       out.classified = true;
+      // 交费通知书 → 缴费期限/金额异步提取（不阻塞写入热路径；失败静默、启动 backfill 自愈）。
+      // dbPath 此处不可得：openDb() 无参解析与 database.js addCourtDocument 尾部的
+      // scheduleDocumentHash(id) 同一先例（生产=userData 默认库，测试=setTestDbPath）。
+      if (result.docType === 'fee_notice' && filePath) scheduleFeeExtraction(docId, filePath);
     }
   }
 
@@ -893,6 +905,98 @@ export function scheduleDocumentHash(docId: number, dbPath?: string): void {
 /** 仅供测试/退出前等待队列排空 */
 export function flushDocumentHashQueue(): Promise<unknown> {
   return hashQueue.catch(() => undefined);
+}
+
+/* --------------------------- 交费通知书要素提取（fee_notice） --------------------------- */
+
+/**
+ * 交费通知书缴费期限/金额提取（fire-and-forget 串行队列）。
+ *
+ * 为什么异步：extractFeeInfoFromPdf 走 mupdf WASM 文本提取，单份 PDF 数百毫秒级
+ * IO+CPU，不得进写入热路径（D8-0 主进程冻结教训）。与 hashQueue 同型**串行**：
+ * 批量下载几十上百件并发写同一 WAL 库触发 SQLITE_BUSY 是哈希队列已踩过的坑。
+ *
+ * 收敛哨兵：扫描完成后两列**必写**（提取不到的值写 '' 哨兵，与 content_hash
+ * 死数据哨兵同型）——''=扫描过未提取到、NULL=从未扫描；启动 backfill/recompute
+ * 循环据此不再重复起提取。文件缺失同样封 ''（路径修复归启动 verify 链，不为坏文件复扫）。
+ *
+ * 幂等护栏双检：入队消费时行仍须 doc_type='fee_notice' 且账本未开（两列皆 NULL）；
+ * 写回 UPDATE 同条件兜底（提取期间被改判/并发扫描不覆写）。提取失败不抛进任何主流程。
+ *
+ * LLM 回退（2026-10-08 一体功能）：正则 miss 且用户在设置配了 AI key 时，
+ * extractFeeInfoFromPdf 内改走视觉模型补全。本 worker 只负责把 settings 里的
+ * config 递进去——未配 key（或 settingsService 取数异常）一律传 null＝纯正则，
+ * 账本口径与哨兵语义零变化。AI 调用只发生在 miss 行上，串行队列天然限速。
+ */
+let feeQueue: Promise<unknown> = Promise.resolve();
+
+export function scheduleFeeExtraction(docId: number, filePath: string, dbPath?: string): void {
+  if (!docId || !filePath) return;
+  feeQueue = feeQueue
+    .catch(() => undefined)
+    .then(() => runFeeExtraction(docId, filePath, dbPath))
+    .catch((e) => {
+      console.error(`[DB] 文书 #${docId} 交费要素异步提取失败:`, e && e.message ? e.message : e);
+    });
+}
+
+/** 仅供测试/退出前等待队列排空 */
+export function flushFeeExtractionQueue(): Promise<unknown> {
+  return feeQueue.catch(() => undefined);
+}
+
+async function runFeeExtraction(docId: number, filePath: string, dbPath?: string): Promise<void> {
+  const pre = openDb(dbPath);
+  let referenceMs: number | undefined;
+  try {
+    const row = pre
+      .prepare(
+        `SELECT cd.doc_type, cd.fee_deadline, cd.fee_amount, cd.download_time, s.time AS sms_time
+           FROM court_documents cd
+           LEFT JOIN sms s ON s.id = cd.sms_id
+          WHERE cd.id = ?`,
+      )
+      .get(docId) as
+      | {
+          doc_type: string | null;
+          fee_deadline: string | null;
+          fee_amount: string | null;
+          download_time: string | null;
+          sms_time: string | null;
+        }
+      | undefined;
+    if (!row) return;
+    if (row.doc_type !== 'fee_notice') return; // 排队期间已改判 → 跳过
+    if (row.fee_deadline != null || row.fee_amount != null) return; // 已扫描（含 '' 哨兵）
+    // 修复轮 P1-2：期限提取的回退基准＝文书到达时刻（源短信时间优先，其次下载时间，
+    // 与快照兜底 due_at 同一取数序）；关键词锚定命中时该基准不参与，仅过滤无锚多日期场景。
+    const ref = toEpochMs(row.sms_time) ?? toEpochMs(row.download_time);
+    if (ref != null) referenceMs = ref;
+  } finally {
+    pre.close();
+  }
+  // LLM 回退配置：取数唯一出处 settingsService（动态 import，不扩静态依赖面）；
+  // 空 key（未配置）视同无 config——省掉渲染与出站两道白工，extractFeeInfoByAI 内另有同款自检。
+  // 加载/接线失败只关回退、不碰正则提取。
+  let aiConfig: VisionApiConfig | null = null;
+  try {
+    const { loadVisionApiConfig } = await import('../settingsService');
+    const cfg = loadVisionApiConfig();
+    if (cfg.apiKey) aiConfig = cfg;
+  } catch {
+    /* settingsService 未接线/读取异常：按未配置处理 */
+  }
+  const info = await extractFeeInfoFromPdf(filePath, referenceMs, aiConfig);
+  const db = openDb(dbPath);
+  try {
+    db.prepare(
+      `UPDATE court_documents
+          SET fee_deadline = ?, fee_amount = ?
+        WHERE id = ? AND doc_type = 'fee_notice' AND fee_deadline IS NULL AND fee_amount IS NULL`,
+    ).run(info.deadline ?? '', info.amount ?? '', docId);
+  } finally {
+    db.close();
+  }
 }
 
 /* --------------------------- 批量回填 --------------------------- */
@@ -982,6 +1086,7 @@ export async function backfillDocumentHashesAndClassification(
           doc.id,
         );
         classified += 1;
+        if (result.docType === 'fee_notice' && doc.file_path) scheduleFeeExtraction(doc.id, doc.file_path, dbPath);
       }
     }
 
@@ -1021,6 +1126,9 @@ export async function backfillDocumentHashesAndClassification(
         const nextType = result?.docType ?? '';
         const curItem = doc.archive_item ?? '';
         const curType = doc.doc_type ?? '';
+        // 存量自愈：本功能上线前已判为 fee_notice 的行不会因「判词未变」被跳过补账——
+        // 排队后由 worker 预检（已扫描/改判即返）保证每启动仅一次轻量 SELECT，收敛有哨兵。
+        if (nextType === 'fee_notice' && doc.file_path) scheduleFeeExtraction(doc.id, doc.file_path, dbPath);
         if (nextItem !== curItem || nextType !== curType) {
           if (result) {
             updRe.run(result.itemCode, result.docType, result.docTitle, result.source, doc.id);

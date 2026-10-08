@@ -10,6 +10,7 @@ import {
   sortTodoRows,
   HEARING_SOON_DAYS,
   NEW_NUMBER_MIN_COMMS,
+  TODO_KINDS,
   TODO_KIND_PRIORITY,
   type DerivedTodoItem,
   type TodoRulesInput,
@@ -46,16 +47,26 @@ function doc(over: Partial<TodoRulesInput['docs'][number]> = {}): TodoRulesInput
     caseNumberId: null,
     sourceSms: false,
     isSubpoena: false,
+    docType: null,
+    feeDeadline: null,
+    feeAmount: null,
+    fallbackDueAt: null,
     ...over,
   };
 }
 
 const ALL_ITEMS = ['p01', 'p02', 'p03', 'p04', 'p05', 'p06', 'p07', 'p08', 'p09', 'p10'];
 
-describe('computeDerivedTodos：九类口径（§4.3）', () => {
+describe('computeDerivedTodos：派生类口径（§4.3 + 2026-10-08 fee_payment_due 扩类）', () => {
   it('常量钉死：N=3、K=3（§2 裁决表）', () => {
     expect(HEARING_SOON_DAYS).toBe(3);
     expect(NEW_NUMBER_MIN_COMMS).toBe(3);
+  });
+
+  it('fee_payment_due 注册位：紧随 hearing_soon、先于 summons（TODO_KINDS/PRIORITY 单一出处）', () => {
+    expect(TODO_KINDS.indexOf('fee_payment_due')).toBe(TODO_KINDS.indexOf('hearing_soon') + 1);
+    expect(TODO_KIND_PRIORITY.indexOf('fee_payment_due')).toBe(TODO_KIND_PRIORITY.indexOf('hearing_soon') + 1);
+    expect(TODO_KIND_PRIORITY.indexOf('fee_payment_due')).toBeLessThan(TODO_KIND_PRIORITY.indexOf('summons_unscheduled'));
   });
 
   describe('doc_unlinked', () => {
@@ -257,6 +268,60 @@ describe('computeDerivedTodos：九类口径（§4.3）', () => {
         { nowMs: NOW_MS },
       );
       expect(out.some((i) => i.kind === 'hearing_soon')).toBe(false);
+    });
+  });
+
+  describe('fee_payment_due（2026-10-08 交费通知书→待办）', () => {
+    const feeDoc = (over = {}) =>
+      doc({
+        id: 41,
+        documentName: '交纳诉讼费用通知书.pdf',
+        caseId: 3,
+        caseNumber: '（2026）青1234民初41号',
+        docType: 'fee_notice',
+        ...over,
+      });
+    const table: Array<{ name: string; d: ReturnType<typeof doc>; in: boolean }> = [
+      { name: '已归案+期限已提取 → 产，dueAt=期限', d: feeDoc({ feeDeadline: '2026-10-15', feeAmount: '520元' }), in: true },
+      { name: '无期限+有兜底 → dueAt=fallbackDueAt', d: feeDoc({ feeAmount: null, fallbackDueAt: '2026-10-01 08:00:00' }), in: true },
+      { name: '期限兜底皆无 → 仍产（dueAt=null，不静默吞）', d: feeDoc({ feeDeadline: null, feeAmount: null, fallbackDueAt: null }), in: true },
+      { name: '未归案 → 本类不产（doc_unlinked 承载，一因一行）', d: feeDoc({ caseId: null, feeDeadline: '2026-10-15' }), in: false },
+      { name: '非 fee_notice → 不产', d: feeDoc({ docType: 'judgment', feeDeadline: '2026-10-15' }), in: false },
+    ];
+    it.each(table)('$name', ({ d, in: expected }) => {
+      const out = computeDerivedTodos(baseInput({ docs: [d] }), { nowMs: NOW_MS });
+      const items = out.filter((i) => i.kind === 'fee_payment_due');
+      expect(items.length).toBe(expected ? 1 : 0);
+      if (expected) {
+        expect(items[0].todoKey).toBe(`fee_payment:${d.id}`);
+        expect(items[0].refKind).toBe('document');
+        expect(items[0].refId).toBe(d.id);
+        expect(items[0].caseId).toBe(d.caseId);
+        expect(items[0].dueAt).toBe(d.feeDeadline ?? d.fallbackDueAt);
+      }
+    });
+    it('标题口径：金额带括注、无金额不括、docTitle 优先文件名；detail=案号', () => {
+      const out = computeDerivedTodos(
+        baseInput({
+          docs: [
+            feeDoc({ id: 41, docTitle: '交费通知书', feeDeadline: '2026-10-15', feeAmount: '520元' }),
+            feeDoc({ id: 42, feeDeadline: '2026-10-15', feeAmount: null }),
+          ],
+        }),
+        { nowMs: NOW_MS },
+      ).filter((i) => i.kind === 'fee_payment_due');
+      expect(out.map((i) => i.title)).toEqual([
+        '缴费待处理：交费通知书（520元）',
+        '缴费待处理：交纳诉讼费用通知书.pdf',
+      ]);
+      expect(out[0].detail).toBe('案号：（2026）青1234民初41号');
+    });
+    it('未归案交费通知书仅产 doc_unlinked（fee 不重复产）', () => {
+      const out = computeDerivedTodos(
+        baseInput({ docs: [feeDoc({ caseId: null, caseNumber: null, feeDeadline: '2026-10-15' })] }),
+        { nowMs: NOW_MS },
+      );
+      expect(out.map((i) => i.kind)).toEqual(['doc_unlinked']);
     });
   });
 
