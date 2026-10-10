@@ -25,6 +25,8 @@ import {
   type Transition,
 } from '../src/callAudio/callAudioService.js';
 import { encodeWav, parseWav } from '../src/callAudio/wavUtil.js';
+// S23：伴生件命名断言与实现同口径（micPathOf 单一出处，不在测试里另抄 `_我方MIC.wav` 字面量）
+import { micPathOf } from '../src/callAudio/paths.js';
 import { autoAsrDecision } from '../src/callAudio/callAudioService.js';
 import type { CallState } from '../src/callAudio/callAudioService.js';
 import type { CaptureSession } from '../src/callAudio/scrcpyRunner.js';
@@ -953,6 +955,153 @@ describe('CallAudioService P2 号码回填后改名', () => {
     f.rows.get(id)!.call_id = null;
     await new CallAudioService(f.deps).linkCall(id, { serial: "A", number: "10086", timeLike: "2026/9/11 23:30:00" });
     expect(String(f.rows.get(id)!.master_path)).toBe(afterFirst);
+  });
+});
+
+/* ==================== S23：号码回填时 MIC 伴生件随主档改名 ====================
+ * 缺陷（S23 调研 bug 2）：applyNumberRename 只改主档+raw，`_我方MIC.wav`（含我方人声）
+ * 名滞后、integrity.micFilePath 指向已不存在的路径。修复纪律：
+ *  旧路径＝账本优先、派生名（micPathOf 单一出处）兜底；目标被占绝不覆盖；
+ *  伴生件失败不拖垮主档改名（账本保持原值＝文件与账本仍一致）。
+ */
+describe('CallAudioService S23 MIC 伴生件随主档改名', () => {
+  const T = new Date('2026/9/12 10:00:00').getTime();
+
+  async function captureWithMic(): Promise<ReturnType<typeof makeFake> & { id: number; oldMaster: string }> {
+    const f = makeFake({
+      settings: { uplinkMode: 'mic-fallback' },
+      calls: [{ id: 811, time: '2026/9/12 10:00:00', number: '02112368', duration: '25', direction: 'out' }],
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const id = Number(svc['lastFinalized'].get('A'));
+    const row = f.rows.get(id)!;
+    row.call_start_ms = T;
+    row.direction = 'out';
+    return Object.assign(f, { id, oldMaster: String(row.master_path) });
+  }
+
+  function naturalTargetOf(f: ReturnType<typeof makeFake>, id: number): string {
+    const m = String(f.rows.get(id)!.master_path);
+    const sep = m.includes(String.fromCharCode(92)) ? String.fromCharCode(92) : '/';
+    return m.slice(0, m.lastIndexOf(sep) + 1) + '100000_02112368_out.wav';
+  }
+
+  async function rename(f: ReturnType<typeof makeFake>, id: number): Promise<void> {
+    await new CallAudioService(f.deps).linkCall(id, {
+      serial: 'A',
+      number: '02112368',
+      timeLike: '2026/9/12 10:00:00',
+    });
+  }
+
+  it('封存账本无 integrity_json 键（旧行/修复行形状）：按主档名反推伴生件，名随主档走、账本回填', async () => {
+    const f = await captureWithMic();
+    const oldMic = micPathOf(f.oldMaster);
+    expect(oldMic).toContain('未知号码');
+    expect(f.files.has(oldMic)).toBe(true);
+    const micBytes = f.files.get(oldMic)!;
+    // 假 db 的 finalizeRecording 把 integrity 存在 patch 键上，row.integrity_json 本就是
+    // undefined——正等于生产的「账本缺 micFilePath」形态，派生名兜底被自然走到。
+
+    await rename(f, f.id);
+
+    const after = f.rows.get(f.id)!;
+    const newMaster = String(after.master_path);
+    expect(newMaster).toContain('02112368');
+    const newMic = micPathOf(newMaster);
+    expect(f.files.has(newMic)).toBe(true);
+    expect(f.files.get(newMic)).toEqual(micBytes); // 字节随迁，未重编码
+    expect(f.files.has(oldMic)).toBe(false);       // 旧伴生名零残留
+    const ig = after.integrity_json as unknown as { micFilePath?: string; renamedFrom?: string };
+    expect(ig.micFilePath).toBe(newMic);
+    expect(ig.renamedFrom).toBe(f.oldMaster);
+  });
+
+  it('账本 micFilePath 指向滞后旧名（历史改名残局）：以账本为权威路径，文件与账本一起归位', async () => {
+    const f = await captureWithMic();
+    const staleMic = micPathOf(f.oldMaster.replace('未知号码', '旧号'));
+    f.files.set(staleMic, f.files.get(micPathOf(f.oldMaster))!);
+    f.files.delete(micPathOf(f.oldMaster));
+    f.rows.get(f.id)!.integrity_json = JSON.stringify({ micFilePath: staleMic });
+
+    await rename(f, f.id);
+
+    const after = f.rows.get(f.id)!;
+    const newMic = micPathOf(String(after.master_path));
+    expect(f.files.has(staleMic)).toBe(false);
+    expect(f.files.has(newMic)).toBe(true);
+    expect((after.integrity_json as unknown as { micFilePath?: string }).micFilePath).toBe(newMic);
+  });
+
+  it('目标伴生名已被他人占用：绝不覆盖，主档照改，伴生件保持旧名旧指针（账本与文件仍一致）', async () => {
+    const f = await captureWithMic();
+    const oldMic = micPathOf(f.oldMaster);
+    // 生产行的账本形状：封存时 micFilePath 已写进 integrity_json（假 db 把它存在 patch.integrity
+    // 上，这里手动落成行上的字符串，让「账本原指针保持」这一步有真值可断言）
+    f.rows.get(f.id)!.integrity_json = JSON.stringify({ micFilePath: oldMic });
+    const clashMic = micPathOf(naturalTargetOf(f, f.id));
+    const neighbor = Buffer.from('邻居的含声文件');
+    f.files.set(clashMic, neighbor);
+
+    await rename(f, f.id);
+
+    const after = f.rows.get(f.id)!;
+    expect(f.files.get(clashMic)).toEqual(neighbor); // 邻居分毫未动
+    expect(f.files.has(oldMic)).toBe(true);          // 我方伴生件留在原名上
+    expect(String(after.master_path)).toContain('02112368');
+    const ig = after.integrity_json as unknown as { micFilePath?: string; renamedFrom?: string };
+    expect(ig.micFilePath).toBe(oldMic);
+    expect(ig.renamedFrom).toBe(f.oldMaster);        // 主档改名不因此回退
+  });
+
+  it('D7-6 拼接行整体跳过改名（既有守卫）：伴生件与账本同样一步不动', async () => {
+    const f = await captureWithMic();
+    const oldMic = micPathOf(f.oldMaster);
+    const raw1 = String(f.rows.get(f.id)!.raw_path);
+    f.rows.get(f.id)!.integrity_json = JSON.stringify({
+      splice: true,
+      gapSec: 3,
+      micFilePath: oldMic,
+      segments: [
+        { index: 1, rawPath: raw1, wallSec: 1, packetSec: 1, endReason: 'device-lost' },
+        { index: 2, rawPath: raw1.replace('.raw.wav', '.seg2.raw.wav'), wallSec: 1, packetSec: 1, endReason: 'call-end' },
+      ],
+    });
+
+    await rename(f, f.id);
+
+    const after = f.rows.get(f.id)!;
+    expect(String(after.master_path)).toBe(f.oldMaster); // 未改名（段账本为路径唯一真值）
+    expect(f.files.has(oldMic)).toBe(true);
+    expect(String(after.integrity_json)).toContain('我方MIC');
+  });
+
+  it('未开 mic 兜底的普通行：改名行为与修复前逐键一致（不新增 micFilePath 键、伴生名零误动）', async () => {
+    const f = makeFake({
+      calls: [{ id: 812, time: '2026/9/12 10:00:00', number: '02112368', duration: '25', direction: 'out' }],
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    const id = Number(svc['lastFinalized'].get('A'));
+    const row = f.rows.get(id)!;
+    row.call_start_ms = T;
+    row.direction = 'out';
+    const oldMaster = String(row.master_path);
+
+    await rename(f, id);
+
+    const after = f.rows.get(id)!;
+    const ig = after.integrity_json as unknown as Record<string, unknown>;
+    expect(ig.micFilePath).toBeUndefined(); // 空 micPatch＝键根本不出现（merge 保留原账本）
+    expect(ig.renamedFrom).toBe(oldMaster);
+    expect(f.files.has(micPathOf(oldMaster))).toBe(false); // 没有伴生件就没有任何「疑似伴生」被搬动
   });
 });
 

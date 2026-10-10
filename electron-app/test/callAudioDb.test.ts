@@ -478,16 +478,85 @@ describe('启动恢复与原始件清理', () => {
     expect(getCallRecording(id, dbFile)!.raw_path).toBeNull();
   });
 
-  it('deleteCallRecording 同时删 raw/主档/会话日志三个文件并移除记录', () => {
+  it('deleteCallRecording 删 raw/主档/MIC 派生名/会话日志并移除记录（S23：派生名无条件尝试=空删纪律同日志）', () => {
     const id = seedFinalized();
     const removed: string[] = [];
     const r = deleteCallRecording(id, (p) => removed.push(p), dbFile);
     expect(removed).toEqual([
       path.join(tmpDir, `${id}.raw.wav`),
       path.join(tmpDir, `${id}.wav`),
+      path.join(tmpDir, `${id}_我方MIC.wav`),
       path.join(tmpDir, sessionLogFileName(id)),
     ]);
     expect(r.masterPath).toBeTruthy();
+    expect(getCallRecording(id, dbFile)).toBeNull();
+  });
+
+  // ---------- S23：物理删除必须带走 MIC 伴生件（含我方人声，「丢弃」后不得留盘） ----------
+  const s23Cases: Array<{
+    name: string;
+    /** 写入 integrity.micFilePath 的账本值（undefined/脏值＝不走账本，靠派生名兜底） */
+    ledger: (id: number) => unknown;
+    /** 期望的 MIC 删除序列（排在主档之后、日志之前） */
+    wantMics: (id: number) => string[];
+  }> = [
+    {
+      name: '账本 micFilePath＝派生名：只删一次（Set 去重，不双发 rm）',
+      ledger: (id) => path.join(tmpDir, `${id}_我方MIC.wav`),
+      wantMics: (id) => [path.join(tmpDir, `${id}_我方MIC.wav`)],
+    },
+    {
+      name: '账本指向别处（历史改名滞后）：账本路径与派生路径一并删',
+      ledger: (id) => path.join(tmpDir, `${id}_10086_in_我方MIC.wav`),
+      wantMics: (id) => [
+        path.join(tmpDir, `${id}_10086_in_我方MIC.wav`),
+        path.join(tmpDir, `${id}_我方MIC.wav`),
+      ],
+    },
+    {
+      name: '账本缺键（从未开 mic 兜底的多数行）：派生名空删尝试，rm 幂等无副作用',
+      ledger: () => undefined,
+      wantMics: (id) => [path.join(tmpDir, `${id}_我方MIC.wav`)],
+    },
+    {
+      name: 'micFilePath 被脏账写成非串：只认派生名，不拿脏值去删',
+      ledger: () => ({ nested: true }),
+      wantMics: (id) => [path.join(tmpDir, `${id}_我方MIC.wav`)],
+    },
+  ];
+  it.each(s23Cases)('S23 delete：$name', ({ ledger, wantMics }) => {
+    const id = seedFinalized();
+    const mic = ledger(id);
+    finalizeRecording(
+      id,
+      // 脏值经类型绕行直写 JSON（生产里就是这种脏行要兜住）
+      { integrity: typeof mic === 'string' ? { micFilePath: mic } : ({ micFilePath: mic } as never) },
+      dbFile,
+    );
+    const removed: string[] = [];
+    deleteCallRecording(id, (p) => removed.push(p), dbFile);
+    expect(removed).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, `${id}.wav`),
+      ...wantMics(id),
+      path.join(tmpDir, sessionLogFileName(id)),
+    ]);
+    expect(getCallRecording(id, dbFile)).toBeNull();
+  });
+
+  it('S23 delete：integrity_json 坏（账本不可解析）时仍按主档名删 MIC（隐私 fail-open 只朝多删）', () => {
+    const id = seedFinalized();
+    const db = new Database(dbFile);
+    db.prepare("UPDATE call_recordings SET integrity_json = '{坏掉的json' WHERE id = ?").run(id);
+    db.close();
+    const removed: string[] = [];
+    deleteCallRecording(id, (p) => removed.push(p), dbFile);
+    expect(removed).toEqual([
+      path.join(tmpDir, `${id}.raw.wav`),
+      path.join(tmpDir, `${id}.wav`),
+      path.join(tmpDir, `${id}_我方MIC.wav`),
+      path.join(tmpDir, sessionLogFileName(id)),
+    ]);
     expect(getCallRecording(id, dbFile)).toBeNull();
   });
 
@@ -548,13 +617,15 @@ describe('启动恢复与原始件清理', () => {
     expect(getCallRecording(id, dbFile)!.raw_path).toBeNull();
   });
 
-  it('D7-6 delete：拼接行物理删除连段文件一起（raw/master/日志/段2）', () => {
+  it('D7-6 delete：拼接行物理删除连段文件一起（raw/master/MIC 派生名/日志/段2）', () => {
     const id = seedSpliced();
     const removed: string[] = [];
     deleteCallRecording(id, (p) => removed.push(p), dbFile);
     expect(removed).toEqual([
       path.join(tmpDir, `${id}.raw.wav`),
       path.join(tmpDir, `${id}.wav`),
+      // S23：拼接行同样带 MIC 派生名尝试（seedSpliced 账本无 micFilePath＝空删纪律）
+      path.join(tmpDir, `${id}_我方MIC.wav`),
       path.join(tmpDir, sessionLogFileName(id)),
       path.join(tmpDir, `${id}.seg2.raw.wav`),
     ]);

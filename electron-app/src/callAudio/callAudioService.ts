@@ -33,6 +33,7 @@ import {
   buildRecordingPaths,
   baseFileName,
   masterPathOfPiece,
+  micPathOf,
   segmentRawPath,
   segmentTmpPath,
   type RecordingPaths,
@@ -1606,7 +1607,8 @@ export class CallAudioService {
       // 绝不混音、绝不声称同轴双轨）。混音路径已删除：拿墙钟差补包序号轴是错的。
       let micFilePath: string | undefined;
       if (micBuf !== null && cfg.uplinkMode === 'mic-fallback' && cfg.source !== 'mic') {
-        micFilePath = a.paths.masterPath.replace(/(_仅对端|_双方混音未验证|_仅对端或我方)?\.wav$/, '_我方MIC.wav');
+        // S23：命名式收编为 paths.micPathOf（单一出处），与改名/物理删除点同一条式
+        micFilePath = micPathOf(a.paths.masterPath);
         this.deps.fs.writeFile(micFilePath, toMasterWav(micBuf).buffer);
       } else if (micBuf !== null) {
         try {
@@ -1939,14 +1941,18 @@ export class CallAudioService {
     // D7-6：拼接行**不改名**——段文件们各带自己的 `.segN.raw.wav` 路径，且 integrity.segments
     // 是清理/诊断的权威真值；改一个主档名会让其余段名与账本集体脱钩（漏删 + 诊断指向错路径）。
     // 号码仍写进 call_recordings.number 列（setNumber 已单独落库），只是文件名保留「未知号码」基名。
+    let micLedger: string | null = null;
     try {
-      const ig = JSON.parse(row.integrity_json ?? 'null') as { splice?: boolean; segments?: unknown } | null;
+      const ig = JSON.parse(row.integrity_json ?? 'null') as
+        { splice?: boolean; segments?: unknown; micFilePath?: unknown } | null;
       if (ig?.splice === true || (Array.isArray(ig?.segments) && ig.segments.length >= 2)) {
         this.deps.log(`拼接录音 #${id} 跳过改名（段账本为路径唯一真值）：${number}`);
         return;
       }
+      // S23：MIC 伴生件的权威路径（账本与主档同事务落库）
+      if (typeof ig?.micFilePath === 'string' && ig.micFilePath) micLedger = ig.micFilePath;
     } catch {
-      /* 解析不了 integrity 就按普通行走改名（既有行为） */
+      /* 解析不了 integrity 就按普通行走改名（既有行为）；MIC 走下面的按名反推兜底 */
     }
     const dir = path.dirname(row.master_path);
     // 改名不能把覆盖范围标弄丢（它只存在于文件名里）
@@ -1967,7 +1973,32 @@ export class CallAudioService {
         this.deps.fs.rename(oldRaw, newRaw);
         rawPath = newRaw;
       }
-      this.deps.db.renameRecording(id, { master_path: target, raw_path: rawPath }, { renamedFrom: row.master_path });
+      // S23：MIC 伴生件（`_我方MIC.wav`）随主档一起改名并更新账本 micFilePath——只改主档
+      // 会让伴生件名滞后、integrity.micFilePath 指向已不存在的路径（谎指针）。
+      // 旧路径优先账本值，缺失/账本坏时按主档名反推（micPathOf＝与封存点同一条式，单一出处）。
+      // 失败只记日志、不拖垮主档改名：micFilePath 保持原值＝账本与文件仍一致，仅名滞后。
+      let micPatch: { micFilePath?: string } = {};
+      const oldMic =
+        [micLedger, micPathOf(row.master_path)].find((p): p is string => !!p && this.deps.fs.exists(p)) ?? null;
+      if (oldMic) {
+        const newMic = micPathOf(target);
+        try {
+          // 目标名已被占用 ⇒ 那是别人的文件，绝不覆盖（宁名滞后不毁他人含声件）
+          if (newMic !== oldMic && !this.deps.fs.exists(newMic)) {
+            this.deps.fs.rename(oldMic, newMic);
+            micPatch = { micFilePath: newMic };
+          }
+        } catch (e) {
+          this.deps.log(
+            `MIC 伴生件改名失败 #${id}（账本保持原指针）：${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+      }
+      this.deps.db.renameRecording(
+        id,
+        { master_path: target, raw_path: rawPath },
+        { renamedFrom: row.master_path, ...micPatch },
+      );
       this.deps.log(`已按真号改名 #${id}：${path.basename(target)}`);
     } catch (e) {
       // 改名失败不影响录音本身：路径字段保持原值，内容仍完整可听

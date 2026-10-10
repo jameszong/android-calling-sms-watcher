@@ -8,7 +8,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { encodeWav, parseWav, concatWavPcm, WavFormatError } from '../src/callAudio/wavUtil.js';
-import { segmentTmpPath, segmentRawPath, masterPathOfPiece } from '../src/callAudio/paths.js';
+import { segmentTmpPath, segmentRawPath, masterPathOfPiece, micPathOf } from '../src/callAudio/paths.js';
 import {
   planCollectorWatch,
   computeSpliceLedger,
@@ -105,6 +105,19 @@ describe('分段命名（段 1 占既有基名＝未重启录音零变化）', (
     ['主档自身（幂等）', 'D:/r/1430_x_in.wav', 'D:/r/1430_x_in.wav'],
   ])('masterPathOfPiece %s', (_n, piece, want) => {
     expect(masterPathOfPiece(piece)).toBe(want);
+  });
+
+  // S23：MIC 伴生件命名单一出处。封存/改名/删除三处共用一条式，
+  // 这张表钉的就是封存点（D7 前在 callAudioService 内联）的逐字行为。
+  it.each([
+    ['普通主档名（只剥覆盖标、不剥方向词——封存原式逐字）', 'D:/r/1430_未知号码_out.wav', 'D:/r/1430_未知号码_out_我方MIC.wav'],
+    ['剥旧覆盖标 仅对端', 'D:/r/1430_x_out_仅对端.wav', 'D:/r/1430_x_out_我方MIC.wav'],
+    ['剥旧覆盖标 双方混音未验证', 'D:/r/1430_x_out_双方混音未验证.wav', 'D:/r/1430_x_out_我方MIC.wav'],
+    ['剥旧覆盖标 仅对端或我方', 'D:/r/1430_x_out_仅对端或我方.wav', 'D:/r/1430_x_out_我方MIC.wav'],
+    ['重名避让 _2 保留在基名里', 'D:/r/1430_x_out_2.wav', 'D:/r/1430_x_out_2_我方MIC.wav'],
+    ['_2 挡住尾缀剥离时不剥标（封存原样，别自作聪明）', 'D:/r/x_仅对端_2.wav', 'D:/r/x_仅对端_2_我方MIC.wav'],
+  ])('micPathOf %s', (_n, master, want) => {
+    expect(micPathOf(master)).toBe(want);
   });
 });
 
