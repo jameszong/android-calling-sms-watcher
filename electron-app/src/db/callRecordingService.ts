@@ -27,6 +27,9 @@ import { evaluateAsrSettingsGate, looksLikeDoubaoKey } from '../callAudio/asrPro
 // D7-5：采集会话日志路径推导的单一出处（sessionLog.ts 零 IO 纯函数，不构成循环）——
 // 日志与到期原始件**同批清理**，命名/位置判定不在本层另写第二遍字面量。
 import { sessionLogPathNear } from '../callAudio/sessionLog';
+// S23：MIC 伴生件命名推导的单一出处（paths.ts 零 IO 纯函数，不构成循环）——
+// 封存/改名/删除三处共用一条式，本层不得再抄 `_我方MIC.wav` 字面量。
+import { micPathOf } from '../callAudio/paths';
 import type {
   AsrStatus,
   CallAudioSettings,
@@ -866,7 +869,7 @@ export function hasDeferredAsr(dbPath?: string): boolean {
   );
 }
 
-/** 物理删除一条记录及其两个文件路径（保留 sha256 于返回值，便于日志/审计） */
+/** 物理删除一条记录及其文件族（raw/主档/MIC 伴生件/会话日志/拼接段；保留 sha256 于返回值，便于日志/审计） */
 export function deleteCallRecording(
   id: number,
   removeFile?: (p: string) => void,
@@ -886,8 +889,14 @@ export function deleteCallRecording(
       : null;
     // D7-6：拼接行的全部段文件（枚举真值＝integrity.segments 账本，与 purge 同一纪律）
     const segFiles: string[] = [];
+    // S23：MIC 兜底伴生件（`_我方MIC.wav`，**含我方人声**——用户点「丢弃」后不得留盘）。
+    // 权威路径＝integrity.micFilePath（封存事务与文件同写）；账本坏/缺键时回退按主档名
+    // 推导（micPathOf＝与封存点同一条式，单一出处）。派生名**无条件尝试**：rm 幂等，
+    // 从未开过 mic 兜底的行＝空删（与上面 logPath 同一纪律）。隐私缺陷 fail-open 方向
+    // 只能朝「多删」，不能朝「少删」。
+    let micLedger: string | null = null;
     try {
-      const ig = JSON.parse(row.integrity_json ?? 'null') as { segments?: unknown } | null;
+      const ig = JSON.parse(row.integrity_json ?? 'null') as { segments?: unknown; micFilePath?: unknown } | null;
       if (ig && Array.isArray(ig.segments)) {
         for (const s of ig.segments as Array<{ rawPath?: string | null }>) {
           if (s && typeof s.rawPath === 'string' && s.rawPath && s.rawPath !== row.raw_path) {
@@ -895,10 +904,18 @@ export function deleteCallRecording(
           }
         }
       }
+      if (typeof ig?.micFilePath === 'string' && ig.micFilePath) micLedger = ig.micFilePath;
     } catch {
-      /* 账本坏：按普通行删，不猜路径 */
+      /* 账本坏：段文件按普通行删不猜；MIC 走下面的派生名兜底 */
     }
-    for (const p of [row.raw_path, row.master_path, logPath, ...segFiles]) {
+    const micFiles = [
+      ...new Set(
+        [micLedger, row.master_path ? micPathOf(row.master_path) : null].filter(
+          (p): p is string => typeof p === 'string' && !!p,
+        ),
+      ),
+    ];
+    for (const p of [row.raw_path, row.master_path, ...micFiles, logPath, ...segFiles]) {
       if (p) {
         try {
           rm(p);

@@ -182,3 +182,16 @@ export function masterPathOfPiece(piecePath: string): string {
   const noInfix = piecePath.replace(/\.seg\d+(?=\.(?:capturing|raw)\.wav$)/, '');
   return noInfix.replace(/\.(?:capturing|raw)\.wav$/, '.wav');
 }
+
+/**
+ * MIC 兜底伴生件路径：`uplinkMode='mic-fallback'` 时封存产出的独立我方声文件
+ * （`<主档基名（剥旧覆盖标）>_我方MIC.wav`，命名规则与 S23 之前封存点逐字一致）。
+ *
+ * **单一出处**（CLAUDE.md 硬要求）：封存写盘点、号码回填改名点、物理删除点三处共用
+ * 这一条式，不得在别处再抄字面量。改名/删除在账本（integrity.micFilePath）之外
+ * 需要按主档名反推伴生名时，必须走本函数——旧主档名可能带覆盖标尾缀，
+ * 直接用 `\.wav$` 替换会推出不存在的 `..._仅对端_我方MIC.wav`，等于没删。
+ */
+export function micPathOf(masterPath: string): string {
+  return masterPath.replace(/(_仅对端|_双方混音未验证|_仅对端或我方)?\.wav$/, '_我方MIC.wav');
+}
