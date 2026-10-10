@@ -15,21 +15,11 @@ import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { getAdbPathSync } from '../adbPath';
 
-/** 采集源白名单（与 scrcpy ≥3.3 的 --audio-source 取值一致） */
-export const AUDIO_SOURCES = [
-  'voice-call',
-  'voice-call-uplink',
-  'voice-call-downlink',
-  'voice-performance',
-  'output',
-  'playback',
-  'mic',
-] as const;
-export type AudioSource = (typeof AUDIO_SOURCES)[number];
-
-export function isAudioSource(v: unknown): v is AudioSource {
-  return typeof v === 'string' && (AUDIO_SOURCES as readonly string[]).includes(v);
-}
+// 采集源白名单的单一出处已迁至 deviceProfile.ts（P1 设备自适应：profile/决策层要与渲染层
+// 共用同一白名单，而本模块带 node 依赖链，渲染层不可 import）。此处同名 re-export：
+// 既有 import 路径、buildScrcpyArgs 末位闸行为与 AUDIO_SOURCES 内容零变更（caseNumber.ts 收编先例）。
+import { AUDIO_SOURCES, isAudioSource, type AudioSource } from './deviceProfile';
+export { AUDIO_SOURCES, isAudioSource, type AudioSource };
 
 export interface ScrcpyArgsInput {
   serial: string;
@@ -138,6 +128,28 @@ const defaultRunner: ProcRunner = (cmd, args) =>
     child.on('error', (e: Error) => resolve({ code: -1, stdout, stderr: e.message }));
     child.on('close', (code: number | null) => resolve({ code: code ?? -1, stdout, stderr }));
   });
+
+/**
+ * scrcpy 版本探测（P3 静态探针）：`scrcpy --version` 首行形如 `scrcpy 4.1 …`。
+ * 解析出 `v<major>.<minor>[.<patch>]`；解析失败/进程炸/无版本 = null（**咨询性**，
+ * 绝不当硬门禁——设计文档 §2.1「版本解析失败不阻断」）。识别 <3.2 旧版在 A16 上的假性静音
+ * 只是报告线索，采不采由逐文件实测说了算。
+ */
+export async function probeScrcpyVersion(
+  exe: string,
+  runner: ProcRunner = defaultRunner,
+): Promise<string | null> {
+  if (!exe) return null;
+  try {
+    const { code, stdout, stderr } = await runner(exe, ['--version']);
+    // scrcpy --version 在个别构建把 banner 打到 stderr；两路都嗅，任一路命中版本即算成功
+    const text = (code === 0 ? stdout : '') || stdout || stderr || '';
+    const m = /scrcpy\s+v?(\d+\.\d+(?:\.\d+)?)/i.exec(text);
+    return m ? `v${m[1]}` : null;
+  } catch {
+    return null;
+  }
+}
 
 /** 手机侧 scrcpy 相关进程（Server / CleanUp）及其 cmdline */
 export interface DeviceScrcpyProc {

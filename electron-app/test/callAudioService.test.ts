@@ -30,6 +30,7 @@ import { micPathOf } from '../src/callAudio/paths.js';
 import { autoAsrDecision } from '../src/callAudio/callAudioService.js';
 import type { CallState } from '../src/callAudio/callAudioService.js';
 import type { CaptureSession } from '../src/callAudio/scrcpyRunner.js';
+import type { DeviceRecordingProfile } from '../src/callAudio/deviceProfile.js';
 import type { CallAudioSettings, CallRecordingRow } from '../src/db/types.js';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -187,6 +188,11 @@ interface Options {
    * 走 deps.readDeviceEnabledOverride 端口，与生产 bootstrap 同一形状。
    */
   deviceEnabled?: Record<string, boolean | null>;
+  /**
+   * P1 设备自适应：模拟每设备录音档案（serial → 档案；未列/null = 未校准 ⇒ 全局兜底）。
+   * 走 deps.readDeviceProfileOverride 端口，与生产 bootstrap 同一形状（边界解析归接线层，服务零 DB）。
+   */
+  deviceProfile?: Record<string, DeviceRecordingProfile | null>;
 }
 
 type SettingsLike = Partial<CallAudioSettings>;
@@ -324,6 +330,8 @@ function makeFake(opts: Options = {}) {
     readCallState: async () => -1,
     // ⑩-0A：每设备显式键端口（未列的 serial = 无键 → null → 回落旧全局键）
     readDeviceEnabledOverride: (serial) => opts.deviceEnabled?.[serial] ?? null,
+    // P1 设备自适应：每设备档案端口（未列/null = 未校准 → 回落全局配置；与生产 bootstrap 同形态）
+    readDeviceProfileOverride: (serial) => opts.deviceProfile?.[serial] ?? null,
     deviceInfo: (serial) => ({ name: serial === 'A' ? '手机A' : '手机B', ownNumber: '13800000000', simSlot: 0 }),
     resolveExe: () => ({ exe: 'D:/scrcpy/scrcpy.exe', source: 'repo', tried: ['D:/scrcpy/scrcpy.exe'] }),
     startCapture: async (input) => {
@@ -1637,5 +1645,186 @@ describe('D7-5 会话日志：正常通话全周期', () => {
     await svc.onCallState('A', CALL_STATE.IDLE);
     const fin = f.patches.find((p) => p.patch.status === 'finalized');
     expect(fin).toBeTruthy(); // 日志全灭，封存管线毫发无损
+  });
+});
+
+/* ============================ P1 设备自适应（档案消费点） ============================ */
+
+/** 造一份归一后的合法档案（与 deviceProfile.normalizeDeviceProfile 输出同形） */
+function prof(over: Partial<DeviceRecordingProfile> = {}): DeviceRecordingProfile {
+  return {
+    version: 1,
+    canonicalId: 'canon-A',
+    audioSource: 'voice-call-downlink',
+    micFallback: false,
+    confidence: 'calibrated',
+    ...over,
+  };
+}
+
+describe('P1 设备自适应：起录/自检消费「档案 ?? 全局」', () => {
+  it('档案换源：起录行账与主路都用档案源（全局源此时只是兜底位）', async () => {
+    const f = makeFake({ settings: { source: 'voice-call' }, deviceProfile: { A: prof() } });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    expect((f.inserted[0] as { audio_source: string }).audio_source).toBe('voice-call-downlink');
+    expect(f.sessions[0].source).toBe('voice-call-downlink');
+    expect(f.micSessions).toHaveLength(0); // 档案 micFallback=false ⇒ 不起第二路
+  });
+
+  it('档案 MIC 伴生开：主路按档案源、第二路起 mic、封存档出伴生件（全局 uplinkMode=off 被档案覆盖）', async () => {
+    const f = makeFake({
+      settings: { source: 'voice-call', uplinkMode: 'off' },
+      deviceProfile: { A: prof({ audioSource: 'voice-call', micFallback: true }) },
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    expect(f.sessions[0].source).toBe('voice-call');
+    expect(f.micSessions).toHaveLength(1);
+    const last = f.patches.at(-1)!;
+    const ig = last.patch.integrity as { micFilePath?: string };
+    expect(String(ig.micFilePath)).toContain('我方MIC');
+  });
+
+  it('守卫折叠：档案 audioSource=mic 且 micFallback=true ⇒ 不另起 mic 路（自己录自己不合法）', async () => {
+    const f = makeFake({ deviceProfile: { A: prof({ audioSource: 'mic', micFallback: true }) } });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    expect(f.sessions[0].source).toBe('mic');
+    expect(f.micSessions).toHaveLength(0);
+    // 封存侧同源口径：假件为单音 duplicated ⇒ mono 布局 + 实际源 mic ⇒ streamMode 如实标 mono-mic
+    const ig = f.patches.at(-1)!.patch.integrity as { streamMode?: string };
+    expect(ig.streamMode).toBe('mono-mic');
+  });
+
+  it('无档案设备逐字节回落全局：A 吃档案、B 吃全局（多设备互不串号延伸到档案维）', async () => {
+    const f = makeFake({
+      settings: { source: 'voice-call', uplinkMode: 'mic-fallback' },
+      deviceProfile: { A: prof({ micFallback: false }) }, // A 有档案且伴生关
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    svc.trackDevice('B');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('B', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    await svc.onCallState('B', CALL_STATE.IDLE);
+    const ins = f.inserted as Array<{ device_serial: string; audio_source: string }>;
+    const rowA = ins.find((r) => r.device_serial === 'A')!;
+    const rowB = ins.find((r) => r.device_serial === 'B')!;
+    expect(rowA.audio_source).toBe('voice-call-downlink'); // 档案源
+    expect(rowB.audio_source).toBe('voice-call');          // 全局源（现行读法原样）
+    // B 按全局 mic-fallback 起伴生；A 按档案 micFallback=false 不起 ⇒ 第二路只有一根
+    expect(f.micSessions).toHaveLength(1);
+    expect(f.micSessions[0].serial).toBe('B');
+  });
+
+  it('档案端口抛错（KV 炸读）⇒ 回落全局照常起录，并记一行失败日志', async () => {
+    const f = makeFake({ settings: { source: 'voice-call' } });
+    const logs: string[] = [];
+    f.deps.log = (m) => void logs.push(m);
+    f.deps.readDeviceProfileOverride = () => {
+      throw new Error('SQLITE_CORRUPT');
+    };
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    expect(f.sessions[0].source).toBe('voice-call'); // 全局兜底，采集不受端口故障拖累
+    expect(logs.some((m) => m.includes('回落全局配置') && m.includes('SQLITE_CORRUPT'))).toBe(true);
+  });
+
+  it('自检缺省源同读「档案 ?? 全局」；显式 source 仍最优先（人选哪个测哪个不变）', async () => {
+    const f = makeFake({ settings: { source: 'voice-call' }, deviceProfile: { A: prof() } });
+    const svc = new CallAudioService(f.deps);
+    // 不 boot/track：避开轮询定时器，泵里只有自检自己那枚
+    const p = svc.testCapture({ serial: 'A', seconds: 1 });
+    for (let i = 0; i < 50 && f.timers.length === 0; i++) await Promise.resolve();
+    expect(f.timers.length).toBeGreaterThan(0);
+    f.timers.at(-1)!.run();
+    const res = await p;
+    expect(res.ok).toBe(true);
+    expect(res.source).toBe('voice-call-downlink');
+    expect(f.sessions.at(-1)!.source).toBe('voice-call-downlink');
+
+    const p2 = svc.testCapture({ serial: 'A', seconds: 1, source: 'mic' });
+    for (let i = 0; i < 50 && f.timers.length < 2; i++) await Promise.resolve();
+    f.timers.at(-1)!.run();
+    const res2 = await p2;
+    expect(res2.source).toBe('mic'); // 显式选择压过档案（旧语义零变更）
+  });
+
+  it('零回归钉：档案端口整个缺席（旧注入形态）⇒ 行为与 P1 之前一致', async () => {
+    const f = makeFake({ settings: { source: 'voice-call', uplinkMode: 'mic-fallback' } });
+    delete f.deps.readDeviceProfileOverride;
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.OFFHOOK);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    expect((f.inserted[0] as { audio_source: string }).audio_source).toBe('voice-call');
+    expect(f.micSessions).toHaveLength(1); // 全局 mic-fallback 照常生效
+    const ig = f.patches.at(-1)!.patch.integrity as { micFilePath?: string };
+    expect(String(ig.micFilePath)).toContain('我方MIC');
+  });
+});
+
+describe('CallAudioService P3 校准 arm 暂停（内存态、只挡起录、不打断在途）', () => {
+  it('pauseArm 后响铃不起录、不落 capturing 行；resumeArm 后恢复', async () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    svc.pauseArm('A');
+    await svc.onCallState('A', CALL_STATE.RINGING);
+    // 暂停期一行 capturing 都不该落（否则校准电话留假正式录音行）
+    expect(f.sessions).toHaveLength(0);
+    expect(f.inserted).toHaveLength(0);
+    expect(svc.getState().active).toHaveLength(0);
+    // 回到空闲（无活动，noop），解除暂停后再次响铃应正常起录
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    svc.resumeArm('A');
+    await svc.onCallState('A', CALL_STATE.RINGING);
+    expect(f.sessions).toHaveLength(1);
+    expect(f.inserted).toHaveLength(1);
+  });
+
+  it('pauseArm/resumeArm 幂等 + isArmPaused 只反映该 serial（不跨设备串）', () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    svc.pauseArm('A');
+    svc.pauseArm('A');
+    expect(svc.isArmPaused('A')).toBe(true);
+    expect(svc.isArmPaused('B')).toBe(false);
+    svc.resumeArm('A');
+    svc.resumeArm('A');
+    expect(svc.isArmPaused('A')).toBe(false);
+  });
+
+  it('空 serial 入参不污染暂停集', () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    svc.pauseArm('');
+    expect(svc.isArmPaused('')).toBe(false);
+  });
+
+  it('shutdown 清空暂停集（临时态不泄漏到重启后的采集）', async () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.pauseArm('A');
+    await svc.shutdown();
+    expect(svc.isArmPaused('A')).toBe(false);
   });
 });

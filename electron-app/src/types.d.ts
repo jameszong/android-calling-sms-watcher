@@ -20,6 +20,13 @@ import type {
   CallAudioSettingsView as DbCallAudioSettingsView,
 } from './db/types';
 import type { CaseNumberParts as DbCaseNumberParts } from './db/caseNumber';
+// P3 设备自适应探针形状：唯一事实源＝src/callAudio/deviceProbe.ts / deviceProfile.ts，
+// 这里只做别名转发（不手抄，防漂移；渲染层也可直接 import 这些模块类型——deviceProbe 零 runtime node 依赖，Vite 图安全）。
+import type {
+  StaticProbeResult as _StaticProbeResult,
+  DryRunProbeResult as _DryRunProbeResult,
+  CallProbeResult as _CallProbeResult,
+} from './callAudio/deviceProbe';
 // ④a 通信组形状（第五红线同口径）：唯一事实源＝src/db/types.ts，
 // 这里只做别名转发进全局，渲染层不得 import ../db/*。
 import type {
@@ -558,6 +565,28 @@ interface ElectronAPI {
    * （收口 D2：声明与实返对齐，同邻 callAudioMirrorStart 的可缺字段先例）；消费方 falsy 兜底。
    */
   callAudioSetDeviceEnabled: (input: { canonicalId: string; enabled: boolean }) => Promise<{ ok: boolean; error: string | null; persisted?: boolean; polling?: boolean }>;
+  /**
+   * P1 设备自适应：读单设备录音档案（canonicalId 进，与首页设备行同维）。
+   * 无键/脏形状 ⇒ `{ok:true, profile:null}` = 未校准（采集走全局兜底）；
+   * canonicalId 非法（空/非串）⇒ `{ok:false, error}`。回显走 callAudioGetState().deviceProfiles。
+   */
+  callAudioGetDeviceProfile: (canonicalId: string) => Promise<{ ok: boolean; error: string | null; profile: DeviceRecordingProfile | null }>;
+  /**
+   * 写单档案（整对象单键写）。主进程先过 normalizeDeviceProfile 闸（与读侧同一函数）：
+   * 形状不合法 ⇒ `{ok:false, error}` 且**零触库**；成功回显**归一后的落库形**（可能与入参
+   * 不同形：未知字段/脏 probe 被剥掉，后续以此为准）。
+   */
+  callAudioSetDeviceProfile: (profile: DeviceRecordingProfile) => Promise<{ ok: boolean; error: string | null; profile: DeviceRecordingProfile | null }>;
+  /** 列全部档案（UI 概览/审计面；脏行已在主进程读侧逐条丢弃） */
+  callAudioListDeviceProfiles: () => Promise<{ ok: boolean; error: string | null; profiles: DeviceRecordingProfile[] }>;
+  // P3 设备自适应：校准探针 + arm 暂停 + 收口落库（探针复用 callAudio:testCapture 的同一测量入口）
+  callAudioPauseArm: (serial: string) => Promise<{ ok: boolean; error: string | null }>;
+  callAudioResumeArm: (serial: string) => Promise<{ ok: boolean; error: string | null }>;
+  callAudioRunStaticProbe: (input: { canonicalId: string; serial: string }) => Promise<{ ok: boolean; error: string | null; result: _StaticProbeResult | null }>;
+  callAudioRunDryRunProbe: (input: { canonicalId: string; serial: string; source: CallAudioDeviceSource }) => Promise<{ ok: boolean; error: string | null; result: _DryRunProbeResult | null }>;
+  callAudioRunCallProbe: (input: { canonicalId: string; serial: string; source: CallAudioDeviceSource }) => Promise<{ ok: boolean; error: string | null; result: _CallProbeResult | null }>;
+  callAudioFinishCalibration: (input: { canonicalId: string; chosen?: { audioSource: CallAudioDeviceSource; micFallback: boolean } }) => Promise<{ ok: boolean; error: string | null; profile: DeviceRecordingProfile | null }>;
+  callAudioCancelCalibration: (canonicalId: string) => Promise<{ ok: boolean; error: string | null }>;
   onCallRecordingEvent: (callback: (ev: CallRecordingEvent) => void) => () => void;
 
   // ===== T4 设备身份归一（物理设备折叠视图；⑤ parity 后旧 getDevices 已删，本块为设备读唯一出口）=====
@@ -683,6 +712,48 @@ interface CallAudioActiveInfo {
   giveUp: boolean;
 }
 
+/**
+ * P1 设备自适应：采集源白名单镜像（权威出处 = src/callAudio/deviceProfile.ts 的 AUDIO_SOURCES，
+ * 漂移由 test/callAudio/deviceProfile.test.ts 的接线守卫钉死——两处必须逐字同集）。
+ */
+type CallAudioDeviceSource =
+  | 'voice-call'
+  | 'voice-call-uplink'
+  | 'voice-call-downlink'
+  | 'voice-performance'
+  | 'output'
+  | 'playback'
+  | 'mic';
+
+/**
+ * P1 设备自适应：每设备录音档案（settings KV `callAudio.profile.<canonicalId>` 的归一后形状；
+ * 与 src/callAudio/deviceProfile.ts 的 DeviceRecordingProfile 对齐）。
+ * 语义分层（设计文档 §6.1）：档案只决定「下一次采集用哪个源/MIC 伴生开不开」，
+ * 每条录音的 coverage/verdict 永远按当次文件实测，档案绝不参与口径判定。
+ */
+interface DeviceRecordingProfile {
+  /** JSON 版本；主进程读侧对未知版本一律按「无档案」回落全局 */
+  version: 1;
+  canonicalId: string;
+  deviceModel?: string;
+  audioSource: CallAudioDeviceSource;
+  /** MIC 伴生（= 现行全局 uplinkMode 的每设备版；audioSource='mic' 时主进程决策侧强制 false） */
+  micFallback: boolean;
+  /** 校准落库时间（ISO；P2 校准向导写入） */
+  calibratedAt?: string;
+  /** builtin=仅内置先验（不影响采集）/ calibrated=校准产物 / observed=被动观察（三期）/ manual=用户手动指定 */
+  confidence: 'builtin' | 'calibrated' | 'observed' | 'manual';
+  /** 校准探针证据摘要（数字与字符串摘要，**不含音频、不含号码**；P2/P3 写入）。
+   *  recommended/score **可选**=对齐 deviceProfile.ts P1 决策 2（dispatch 形状有、
+   *  设计文档 §4.1 富形状无——存在即校验、缺席不强迫）；P2 起 store 按模块类型直接
+   *  传参编译，镜像必填/可选不一致会即红（漂移钉见 deviceProfileDisplay.test.ts）。 */
+  probe?: {
+    perSource: Array<{ source: CallAudioDeviceSource; verdict: string; coverage: string; voicedSec: number }>;
+    recommended?: CallAudioDeviceSource;
+    score?: number;
+  };
+}
+
 interface CallAudioState {
   enabled: boolean;
   unavailable: string | null;
@@ -699,6 +770,12 @@ interface CallAudioState {
    * 值 = R1 生效读法（每设备键 `callAudio.enabled.<canonicalId>` ?? 旧全局键 ?? false）。
    */
   deviceEnabled: Record<string, boolean>;
+  /**
+   * P1 设备自适应：每设备录音档案回显，**键 = canonicalId**（与 deviceEnabled 同维）。
+   * 与 deviceEnabled 的有意差异：不铺全设备表——只含**已落库**的档案；
+   * 无键 = 未校准 = 采集走全局兜底（渲染层徽标据此区分，判定纯函数 deviceProfile.ts 两端共用）。
+   */
+  deviceProfiles: Record<string, DeviceRecordingProfile>;
 }
 
 /** 与 src/callAudio/mirrorService.ts 的 MirrorState 对齐 */
@@ -738,6 +815,8 @@ interface CallAudioTestResult {
   selfBleedSuspected?: boolean;
   clustersHz: number[];
   separation: number;
+  /** P3 声道归属：analyzeChannels 逐声道基频中位数（null=该声道无浊音帧） */
+  f0MediansHz: (number | null)[];
 }
 
 type CallRecordingEvent =

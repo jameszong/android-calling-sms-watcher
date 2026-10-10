@@ -27,6 +27,9 @@ import {
   type SessionLeg,
   type SessionLogWriter,
 } from './sessionLog';
+// P1 设备自适应：采集决策的纯函数唯一出处（resolveCaptureConfig）。服务读 profile 只走注入端口
+// （零 DB 依赖纪律与 ⑩-0A readDeviceEnabledOverride 同款），本文件不 import KV。
+import { resolveCaptureConfig, type AudioSource, type DeviceRecordingProfile, type ResolvedCaptureConfig } from './deviceProfile';
 import { repairWav, toMasterWav, wavDurationSec, parseWav, describeCoverage, concatWavPcm, analyzeWavBuffer, type MasterResult } from './wavUtil';
 import path from 'node:path';
 import {
@@ -446,6 +449,13 @@ export interface CallAudioDeps {
    * 未提供该端口时等价于「所有设备都无显式键」（纯旧全局兜底读法，行为与 ⑩-0 之前一致）。
    */
   readDeviceEnabledOverride?(serial: string): boolean | null;
+  /**
+   * P1 设备自适应（服务侧读端口，⑩-0A readDeviceEnabledOverride 同形态）：按 serial 读
+   * **每设备录音档案**（`callAudio.profile.<canonicalId>`，serial→canonicalId 边界解析在
+   * 接线层端口实现内完成）。null/无键/查无 canonical = 未校准 ⇒ 该设备回落全局配置。
+   * 未提供该端口时等价于「所有设备未校准」（纯全局读法，行为与 P1 之前逐字节一致）。
+   */
+  readDeviceProfileOverride?(serial: string): DeviceRecordingProfile | null;
   /** 设备是否处于 dialing/未接通拨号态（去电预启动用；未提供则不启用） */
   readDialingState?(serial: string): Promise<boolean>;
   /** 同一份 telephony dump 里数出的各态数量（用于双卡第二路来电/呼叫等待） */
@@ -572,6 +582,12 @@ export class CallAudioService {
   private active = new Map<string, ActiveState>();
   /** 正在起录的设备：占位必须在任何 await 之前落位，防并发起两路采集 */
   private arming = new Set<string>();
+  /**
+   * P3 校准期暂停集（**内存态，不落库、重启即消失**，设计文档 §3.0 纪律 4）：
+   * 校准向导跑真通话探针时，该设备的自动 arm 必须停手——否则校准电话同时触发正常采集，
+   * 两路 scrcpy 并发＝自己静音自己 + conflictSuspect 污染。`armLocked` 首闸查此集。
+   */
+  private pausedSerials = new Set<string>();
   /** 已停止：shutdown 后不得再复活轮询、不得再起新采集 */
   private disposed = false;
   /** 每设备最后一次成功封存的 id，用于话单迟到时补关联 */
@@ -622,6 +638,37 @@ export class CallAudioService {
     } catch (e) {
       this.deps.log(`读每设备录音开关失败（${serial}），本设备回落旧全局键：${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+
+  /* ---------- 设备自适应采集决策（P1） ---------- */
+
+  /**
+   * 按 serial 收口「每设备档案 ?? 全局 ?? 默认」的采集决策；决策本体在纯函数
+   * `deviceProfile.resolveCaptureConfig`（唯一出处，本层零判定）。
+   *  - 档案经端口读（服务零 DB 依赖）；读失败 = 无档案，记一行日志回落全局（与 seedDeviceEnabled 同守卫）；
+   *  - profile=null 时与现行全局读法逐字节等价（P1 守卫测试钉死：源缺省 voice-call、
+   *    MIC 伴生 = uplinkMode 收敛值、主路 mic 不另开 mic 路）；
+   *  - 逐事件现读（起录/重启/封存/自检各读一次）＝现行 `cfg = this.settings()` 的既有语义，
+   *    不新增缓存维；「通话中途不换源」红线（设计文档 §6.2#2）由封存侧一律以行账
+   *    audio_source/当路 session.source 为准的既有纪律兜住，本函数只影响**下一次起**的那一路。
+   */
+  private resolveCapture(serial: string, cfg?: CallAudioSettings): ResolvedCaptureConfig {
+    const c = cfg ?? this.settings();
+    let profile: DeviceRecordingProfile | null = null;
+    const read = this.deps.readDeviceProfileOverride;
+    if (read) {
+      try {
+        profile = read(serial) ?? null;
+      } catch (e) {
+        this.deps.log(`读每设备录音档案失败（${serial}），本设备回落全局配置：${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    // cfg.source 是 KV 串（类型上是 string，可能带脏值）：原样传入、不二次闸——
+    // 现行语义就是脏串穿透到 scrcpyRunner 白名单末位闸，这里加闸反而破「无档案⇒等价现状」守卫钉。
+    return resolveCaptureConfig(
+      { audioSource: c.source as AudioSource, micFallback: c.uplinkMode === 'mic-fallback' },
+      profile,
+    );
   }
 
   /* ---------- 生命周期 ---------- */
@@ -677,6 +724,9 @@ export class CallAudioService {
     }
     this.stopPolling();
     this.deps.asr.stop();
+    // P3：临时暂停态随手清（内存态不落库；shutdown 是同一进程内的最彻底复位点，
+    // 一次被中断的校准不得让某设备在重启采集后仍被永久挡在门外）
+    this.pausedSerials.clear();
   }
 
   /**
@@ -1107,6 +1157,12 @@ export class CallAudioService {
       // ④ 起新一路（同 startLeg 管线：产字节确认 + 失败自回收；retries:0——额度在**外层**记，
       //    一次尝试＝一次机会，内层再试会让 max-attempts 语义说谎）
       const cfg = this.settings();
+      // P1 设备自适应：重启的新段**沿用本通话起录时的源**（session 行账 = 实际采集通路），
+      // 不再现读决策——否则「档案/全局中途被改」会让下一段换源起跑，拼出「一条主档两种
+      // 通路」的假连续（红线：通话中途不换源，设计文档 §6.2#2）。静态配置下与改前逐字节等价
+      // （现行代码此处用现读 cfg.source，本改动顺带收敛「中途改全局源→重启段跟新源」的既有账偏，
+      // 修复路径 repairRow* 早已按 row.audio_source 为真值口径，本路向该纪律对齐）。
+      const restartSource = a.session.source;
       const res = this.deps.resolveExe(cfg);
       const nextIdx = a.segments.length + 1;
       const fail = (error: string): void => {
@@ -1126,7 +1182,7 @@ export class CallAudioService {
         return;
       }
       const newTmp = segmentTmpPath(a.paths.tmpPath, nextIdx);
-      const r = await this.startLeg(res.exe, serial, newTmp, cfg.source, {
+      const r = await this.startLeg(res.exe, serial, newTmp, restartSource, {
         retries: 0,
         waitMs: LEG_PRODUCE_WAIT_MS,
         onLog: (m) => a.sessionLog.line({ type: 'runner-line', leg: 'far', line: sanitizeRunnerLine(m) }),
@@ -1281,7 +1337,16 @@ export class CallAudioService {
   }
 
   private async armLocked(serial: string, preArm: boolean, dialing?: boolean): Promise<void> {
+    // P3 校准暂停闸：设备在校准中就完全不进采集状态机。
+    // 放在最前（早于 resolveExe/insertCapturing）——暂停期一行 capturing 都不该落库，
+    // 否则探针电话会留下一条假的正式录音行。arm() 的 arming 占位仍在，此 return 后由 finally 释放。
+    if (this.pausedSerials.has(serial)) {
+      this.deps.log(`[arm] ${serial} 已暂停（校准期），跳过`);
+      return;
+    }
     const cfg = this.settings();
+    // P1 设备自适应：本路采集的源与 MIC 伴生由「档案 ?? 全局」决定（无档案=现行全局读法逐字节不变）
+    const cap = this.resolveCapture(serial, cfg);
     const res = this.deps.resolveExe(cfg);
     if (!res.exe) {
       this.unavailable = `未找到 scrcpy（已尝试：${res.tried.join('；')}）`;
@@ -1309,7 +1374,9 @@ export class CallAudioService {
       call_start_ms: startMs,
       // 起录时就知道的方向（来电会在 RINGING 预启动）；号码要等挂断才有，见 finalize
       direction: preArm ? 'in' : 'out',
-      audio_source: cfg.source,
+      // 行账记**本次起录实际用的源**（P1 起可能是设备档案的源）：审计链逐行如实，
+      // 修复路径（repairRow/Spliced）已按 row.audio_source 出口径，天然跟着走
+      audio_source: cap.source,
       raw_path: paths.rawPath,
       tmp_path: paths.tmpPath,
       integrity: { conflictSuspect: false, ...(dialing ? { dialingPreArm: true } : {}) },
@@ -1338,7 +1405,7 @@ export class CallAudioService {
       });
     };
     // 下行路（对方）：失败重试一次；上行路（我方 MIC）：错开启动、尽力而为。
-    const far = await this.startLeg(res.exe, serial, paths.tmpPath, cfg.source, {
+    const far = await this.startLeg(res.exe, serial, paths.tmpPath, cap.source, {
       retries: 1,
       waitMs: LEG_PRODUCE_WAIT_MS,
       onLog: sink('far'),
@@ -1361,10 +1428,11 @@ export class CallAudioService {
     // 默认 off：不再无条件开第二路。实测两路各自都有声音，但时间基准不同
     // （MIC 连续产包、下行静音期不产包：left=106.07s / right=51.88s）且两路都削顶，
     // 混在一起只会得到时间错位的假双轨。需混音或另存文件都要用户显式选择。
-    if (cfg.uplinkMode !== 'mic-fallback') {
-      micErr = 'uplinkMode=off（默认不采我方：HAL 已在单条流内分好左右声道）';
-    } else if (cfg.source === 'mic') {
-      micErr = '主路已选 MIC，不另开上行路';
+    // P1 设备自适应：判定改吃 cap.micFallback——resolveCaptureConfig 已折叠现行
+    // 「主路已选 mic ⇒ 不另开第二路 mic」守卫（原 else-if 分支并进闸门，profile=null 时决策逐字节不变；
+    // 两条 micErr 文本在本函数尾部即被丢弃，属死文案不构成行为面）。
+    if (!cap.micFallback) {
+      micErr = cap.source === 'mic' ? '主路已选 MIC，不另开上行路' : 'uplinkMode=off（默认不采我方：HAL 已在单条流内分好左右声道）';
     } else {
       const r = await this.startLeg(res.exe, serial, micTmpPath, 'mic', {
         retries: 0,
@@ -1596,27 +1664,31 @@ export class CallAudioService {
       const master: MasterResult = toMasterWav(rawBuf);
       const an = master.analysis;
       // 决策 C：coverage 只说管线口径，“里面是不是还有第二个人”另存 selfBleedSuspected。
+      // P1 设备自适应：source 口径吃**本通实际源**（session 行账；起录时 resolveCapture 定、
+      // 重启路同续，见上）而非现读设置——口径描述的是**这个文件**，档案/全局中途被改不得倒写事实
+      // （repairRow* 早已按 row.audio_source 出口径，同纪律；静态配置下与改前逐字节等价）。
       const cov = describeCoverage({
         analysis: an,
-        source: cfg.source,
+        source: a.session.source,
         layout: master.layout,
         bleed: master.bleed,
       });
       this.deps.fs.writeFile(a.paths.masterPath, master.buffer);
       // 只有用户显式选"MIC 兜底"时才把我方另存为**独立文件**（各自时间基准，
       // 绝不混音、绝不声称同轴双轨）。混音路径已删除：拿墙钟差补包序号轴是错的。
+      // P1 设备自适应：判据从「现读设置」换成「micBuf 存在」——服务**只会在起录时
+      // cap.micFallback=true 才起 mic 路**（armLocked 同一道闸），所以伴生件在场本身就是
+      // 当时意愿的证明；中途改档案/全局不得销毁已采证据（静态配置下 micBuf 非 null
+      // ⇔ 现行条件成立，逐字节等价；差异仅在通话中途改配置的边缘，语义向"证据完整"修正）。
       let micFilePath: string | undefined;
-      if (micBuf !== null && cfg.uplinkMode === 'mic-fallback' && cfg.source !== 'mic') {
+      if (micBuf !== null) {
         // S23：命名式收编为 paths.micPathOf（单一出处），与改名/物理删除点同一条式
         micFilePath = micPathOf(a.paths.masterPath);
         this.deps.fs.writeFile(micFilePath, toMasterWav(micBuf).buffer);
-      } else if (micBuf !== null) {
-        try {
-          this.deps.fs.rm(a.liveMicTmpPath);
-        } catch {
-          /* 第二路产物不需要时清掉，避免垃圾 */
-        }
       }
+      // （原「micBuf 在场但判据不满足→丢弃伴生件」的 else 分支随判据换源一并出局：
+      //  伴生件在场即起录时的意愿证明，不存在「在场又该丢」的组合；
+      //  tmp 的物理清理统一由下方 micPresent 收尾块负责，行为不变。）
       // 单段删采集 tmp；多段的 tmp 已在 seal 时被消费式 rename 出局，无需再删
       if (!segLedger.length) {
         try {
@@ -1652,7 +1724,8 @@ export class CallAudioService {
           || (segLedger.length ? true : undefined) || undefined,
         repaired: rawWasRepaired,
         lostSec: loss.lostSec || undefined,
-        streamMode: master.layout === 'stereo' ? 'stereo-self-peer' : (cfg.source === 'mic' ? 'mono-mic' : 'mono-far'),
+        // P1：与上方 coverage 同源——本通实际源（session 行账）说了算，静态配置下与改前逐字节等价
+        streamMode: master.layout === 'stereo' ? 'stereo-self-peer' : (a.session.source === 'mic' ? 'mono-mic' : 'mono-far'),
         coverage: cov.coverage,
         // 串音实测：只在“仅对端通道”口径下才报，且只当旗标不当结论
         selfBleedSuspected: cov.selfBleedSuspected,
@@ -2191,6 +2264,28 @@ export class CallAudioService {
     }
   }
 
+  /**
+   * P3 校准暂停：暂停指定设备的自动 arm（真通话探针期间该设备不进采集状态机）。幂等——
+   * 重复暂停同一 serial 无副作用。**内存态，不落库、进程重启即清空**（设计文档 §3.0 纪律 4）。
+   * 若该设备此刻正在采集，本方法**不打断在途采集**（只挡后续 arm 起新录）——
+   * 与在途通话抢一路会撕断证据；向导的 busy 守卫（activeList）已在此之前挡住「采集未结束就校准」。
+   */
+  pauseArm(serial: string): void {
+    if (!serial) return;
+    this.pausedSerials.add(serial);
+  }
+
+  /** 恢复指定设备的自动 arm（校准完成/取消）。幂等——未暂停过就是空操作。 */
+  resumeArm(serial: string): void {
+    if (!serial) return;
+    this.pausedSerials.delete(serial);
+  }
+
+  /** 该设备当前是否被暂停 arm（getState 投影与自检用；纯读无副作用） */
+  isArmPaused(serial: string): boolean {
+    return this.pausedSerials.has(serial);
+  }
+
   /** 可用性自检：录 N 秒并回报**实测**的声道形态与覆盖口径。 */
   async testCapture(args: { serial: string; seconds?: number; source?: string }): Promise<{
     ok: boolean;
@@ -2209,12 +2304,20 @@ export class CallAudioService {
     selfBleedSuspected?: boolean;
     clustersHz: number[];
     separation: number;
+    /**
+     * P3 声道归属（§3.4）：analyzeChannels **逐声道**的基频中位数（null=该声道无浊音帧）。
+     * 与 clustersHz 的区别：clustersHz 单声道下是串音簇（可能两个都是对方里的簇），
+     * 拿不到「哪一路是我方」的干净答案；f0MediansHz 按声道下标定，probe 层据此取 self/peer。
+     */
+    f0MediansHz: (number | null)[];
   }> {
     const cfg = this.settings();
-    const source = args.source || cfg.source;
+    // P1 设备自适应：缺省源与正式采集同读法（「档案 ?? 全局 ?? 默认」，显式 args.source 优先——
+    // 自检里「人选了哪个源就测哪个」的语义不变）。测量与采集同源 ⇒ 自检结果表对该档案诚实。
+    const source = args.source || this.resolveCapture(args.serial, cfg).source;
     const empty = {
       bytes: 0, durationSec: 0, channels: 0, peak: 0, rms: 0, voicedSec: 0,
-      verdict: 'unknown', coverage: 'unknown', clustersHz: [], separation: 0,
+      verdict: 'unknown', coverage: 'unknown', clustersHz: [], separation: 0, f0MediansHz: [],
     };
     const res = this.deps.resolveExe(cfg);
     if (!res.exe) {
@@ -2253,6 +2356,8 @@ export class CallAudioService {
         selfBleedSuspected: cov.selfBleedSuspected,
         clustersHz: m.bleed?.clusters.map((c) => c.centerHz) ?? m.analysis.channels.map((c) => c.f0MedianHz ?? 0),
         separation: m.bleed?.separation ?? 0,
+        // P3：逐声道 f0 中位数（null 原样保留=该声道无浊音，probe 层据此做声道归属）
+        f0MediansHz: m.analysis.channels.map((c) => c.f0MedianHz),
         error: null,
       };
     } catch (e) {

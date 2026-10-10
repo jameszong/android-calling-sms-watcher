@@ -23,7 +23,7 @@ import { MirrorManager, MIRROR_OFF, type MirrorActionResult, type MirrorState } 
 import { AsrQueue, createDefaultAsrPorts, type AsrQueueDeps } from './asrQueue';
 import { SummaryQueue, createDefaultSummaryDeps, type SummaryRefineResult } from './summaryQueue';
 import { resolveScrcpy, type ScrcpyResolution } from './paths';
-import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren } from './scrcpyRunner';
+import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren, probeScrcpyVersion } from './scrcpyRunner';
 import type { AsrParsed } from './mimoAsr';
 import { loadVisionApiConfig } from '../settingsService';
 import { applyCorrections, correctionsAuditNote, parseDialogue } from './dialogue';
@@ -50,9 +50,13 @@ import {
   markAbortedOnBoot,
   pendingAsrIds,
   purgeExpiredRaw,
+  listDeviceProfiles,
   readCallAudioSettings,
+  readDeviceProfileMap,
   readDeviceRecordingEnabledMap,
   readDeviceRecordingEnabledOverride,
+  readDeviceProfile,
+  writeDeviceProfile,
   requeueStaleAsr,
   statsCallRecordings,
   storageStats,
@@ -68,6 +72,10 @@ import {
 // 同一 SQLite 文件，不构成对 .js 的反向 import）。
 import { getCanonicalByTransport, listDevices } from '../deviceIdentity/deviceRepository';
 import type { CallAudioSettings, CallAudioSettingsView, CallRecordingListOptions } from '../db/types';
+// P1 设备自适应：profile 形状归一（写侧门禁与读侧回落共用同一纯函数）与类型（ getState 投影/IPC 信封）。
+import { isAudioSource, normalizeDeviceProfile, type AudioSource, type DeviceRecordingProfile } from './deviceProfile';
+import { CalibrationService } from './calibrationService';
+import type { CallProbeResult, DryRunProbeResult, StaticProbeResult } from './deviceProbe';
 
 /** main.js 注入的一行式适配器（纯转发，不含逻辑） */
 export interface HostAdapters {
@@ -289,6 +297,15 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
       const hit = getCanonicalByTransport(serial);
       return hit ? readDeviceRecordingEnabledOverride(hit.canonicalId) : null;
     },
+    /**
+     * P1 设备自适应（与上方 ⑩-0A 开关端口同形态）：serial → canonicalId（transport 表反查）
+     * → `callAudio.profile.<canonicalId>` 单键读。查无 canonical / 查无键 / 脏形状一律
+     * 返回 null ⇒ 服务回落全局配置（fail-safe，与 normalizeDeviceProfile 读侧语义一致）。
+     */
+    readDeviceProfileOverride(serial: string): DeviceRecordingProfile | null {
+      const hit = getCanonicalByTransport(serial);
+      return hit ? readDeviceProfile(hit.canonicalId) : null;
+    },
     async readCallState(serial: string): Promise<CallState> {
       return parseCallStateMax(await dumpTelephony(serial));
     },
@@ -474,6 +491,13 @@ export interface CallAudioStateView {
    * （未监测设备的开关也须可见其保存值——UI 禁用态是 R3 的事）。
    */
   deviceEnabled: Record<string, boolean>;
+  /**
+   * P1 设备自适应：每设备录音档案回显，**键 = canonicalId**（与 deviceEnabled 同维同形）。
+   * 有意差异：不铺全设备表——只回**已落库**的档案（校准/手动设定过才有键）；
+   * 无键 = 未校准 = 采集走全局兜底（UI 徽标据此区分形态，resolveCaptureConfig 的
+   * provenance 语义在渲染层同函数重算，口径不分叉）。
+   */
+  deviceProfiles: Record<string, DeviceRecordingProfile>;
 }
 
 export function callAudioState(host: HostAdapters = {}): CallAudioStateView {
@@ -482,6 +506,7 @@ export function callAudioState(host: HostAdapters = {}): CallAudioStateView {
   return {
     ...svc.getState(),
     deviceEnabled: readDeviceRecordingEnabledMap(listDevices().map((d) => d.canonical_id)),
+    deviceProfiles: readDeviceProfileMap(),
     settings: toSettingsView(cfg),
     root: cfg.dir,
     mirror: getMirror(host).status(),
@@ -513,6 +538,236 @@ export async function callAudioSetDeviceEnabled(
     return { ok: true, error: null, persisted, polling: false };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e), persisted, polling: false };
+  }
+}
+
+/* ---------- P1 设备自适应 · 设备录音档案 IPC 薄封装 ---------- */
+
+/**
+ * 单档案读（canonicalId 进、回显出）。无键/脏形状 = null（调用方按「未校准走全局」呈现）。
+ * 参数归一：非字符串/纯空白 ⇒ 视为非法入参回 ok:false（读面「查无此设备档案」仍走正常 null 分支，
+ * 与「canonicalId 都不给」区分开——后者是调用方 bug，信封如实说）。
+ */
+export function callAudioGetDeviceProfile(canonicalId: unknown): { ok: boolean; error: string | null; profile: DeviceRecordingProfile | null } {
+  if (typeof canonicalId !== 'string' || !canonicalId.trim()) {
+    return { ok: false, error: 'canonicalId 不能为空', profile: null };
+  }
+  try {
+    return { ok: true, error: null, profile: readDeviceProfile(canonicalId.trim()) };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), profile: null };
+  }
+}
+
+/**
+ * 单档案写（整对象单键写，⑩-0A enabled 族同纪律）。
+ * 写侧门禁 = normalizeDeviceProfile（与读侧回落共用**同一纯函数**，判定零分叉）：
+ * 未知版本/缺 canonicalId/源不在白名单/confidence 非法 ⇒ 拒存 `{ok:false}`、**失败路径零触库**
+ * （同 writeCallAudioSettingsGuarded 的先例形态）。成功回显**归一后的落库形**——调用方后续
+ * 以此为准，不假设「写进去的和存下来的」同形（归一会剥掉未知字段/脏 probe）。
+ */
+export function callAudioSetDeviceProfile(input: unknown): { ok: boolean; error: string | null; profile: DeviceRecordingProfile | null } {
+  const normalized = normalizeDeviceProfile(input);
+  if (!normalized) {
+    return { ok: false, error: '档案形状不合法：需要 version=1、非空 canonicalId、白名单内的 audioSource、合法 confidence', profile: null };
+  }
+  try {
+    const saved = writeDeviceProfile(normalized);
+    return saved
+      ? { ok: true, error: null, profile: normalized }
+      : { ok: false, error: '档案未能落库', profile: null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), profile: null };
+  }
+}
+
+/** 全列读（UI 概览/审计面；脏行由 KV 层逐条丢弃不连坐，见 listDeviceProfiles） */
+export function callAudioListDeviceProfiles(): { ok: boolean; error: string | null; profiles: DeviceRecordingProfile[] } {
+  try {
+    return { ok: true, error: null, profiles: listDeviceProfiles() };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), profiles: [] };
+  }
+}
+
+/* ---------- P3 设备自适应 · 探针 / 校准会话 / arm 暂停 IPC 薄封装 ---------- */
+
+/**
+ * 校准会话单例（与录音服务同生命周期）。它把探针原语 + 打分纯函数 + 建档纯函数**编排**起来，
+ * 自己不产测量、不产判定、不落库（落库走 {@link callAudioFinishCalibration} → normalize 闸）。
+ */
+let calibration: CalibrationService | null = null;
+
+/** adbShell 绑定某 serial → deviceProbe 的 RunAdb（{ok, output}，命令失败/超时 ok:false） */
+function makeProbeRunAdb(serial: string): (args: string[], timeoutSec?: number) => Promise<{ ok: boolean; output: string }> {
+  return async (args, timeoutSec) => {
+    const { code, stdout } = await adbShell(serial, args, (timeoutSec ?? 6) * 1000);
+    return { ok: code === 0, output: stdout };
+  };
+}
+
+/** scrcpy --version 探测（用当前设置的解析结果；解析不到 exe = null，advisory 不阻断） */
+function probeScrcpyVersionCurrent(): Promise<string | null> {
+  const cfg = loadSettingsResolved();
+  const res = resolveScrcpy({
+    configuredPath: cfg.scrcpyPath,
+    resourcesPath: process.resourcesPath,
+    appRoot: app.getAppPath(),
+    exists: (p) => fs.existsSync(p),
+  });
+  if (!res.exe) return Promise.resolve(null);
+  return probeScrcpyVersion(res.exe);
+}
+
+function getCalibration(host: HostAdapters = {}): CalibrationService {
+  if (!calibration) {
+    calibration = new CalibrationService({
+      capture: { testCapture: (a) => getCallAudio(host).testCapture(a) },
+      makeRunAdb: (serial) => makeProbeRunAdb(serial),
+      runScrcpyVersion: () => probeScrcpyVersionCurrent(),
+      // 逐源间隔用 unref 定时器：校准期间不得独自吊住事件循环（采集/关机优先）
+      sleep: (ms) => new Promise<void>((r) => {
+        const t = setTimeout(() => r(), ms);
+        t.unref?.();
+      }),
+      nowIso: () => new Date().toISOString(),
+      log: (m) => console.log(`[Calibration] ${m}`),
+    });
+  }
+  return calibration;
+}
+
+/** 校验 {canonicalId, serial} 双非空串（探针按 serial 跑、会话按 canonicalId 存，两个都得有） */
+function readCalibTarget(input: unknown): { canonicalId: string; serial: string } | null {
+  if (!input || typeof input !== 'object') return null;
+  const o = input as Record<string, unknown>;
+  const canonicalId = typeof o.canonicalId === 'string' ? o.canonicalId.trim() : '';
+  const serial = typeof o.serial === 'string' ? o.serial.trim() : '';
+  if (!canonicalId || !serial) return null;
+  return { canonicalId, serial };
+}
+
+/** 暂停/恢复某设备自动 arm（校准期专用；内存态，经 CallAudioService.pausedSerials） */
+export function callAudioPauseArm(serial: unknown): { ok: boolean; error: string | null } {
+  if (typeof serial !== 'string' || !serial.trim()) return { ok: false, error: 'serial 不能为空' };
+  try {
+    getCallAudio().pauseArm(serial.trim());
+    return { ok: true, error: null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+export function callAudioResumeArm(serial: unknown): { ok: boolean; error: string | null } {
+  if (typeof serial !== 'string' || !serial.trim()) return { ok: false, error: 'serial 不能为空' };
+  try {
+    getCallAudio().resumeArm(serial.trim());
+    return { ok: true, error: null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * 静态探针（阶段 1，无通话）。**总是重开会话**（重校准＝从头来，清掉上一轮残留证据），
+ * 再跑静态。返回 StaticProbeResult。
+ */
+export async function callAudioRunStaticProbe(
+  input: unknown,
+  host: HostAdapters = {},
+): Promise<{ ok: boolean; error: string | null; result: StaticProbeResult | null }> {
+  const t = readCalibTarget(input);
+  if (!t) return { ok: false, error: 'canonicalId 与 serial 均不能为空', result: null };
+  try {
+    const svc = getCalibration(host);
+    svc.startCalibration(t.canonicalId, t.serial);
+    const result = await svc.runStaticPhase(t.canonicalId);
+    return { ok: true, error: null, result };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), result: null };
+  }
+}
+
+/** 干跑单源探针（阶段 2，向导逐源点，串行由上层节奏保证）。会话缺省自动补开。 */
+export async function callAudioRunDryRunProbe(
+  input: { canonicalId?: string; serial?: string; source?: string },
+  host: HostAdapters = {},
+): Promise<{ ok: boolean; error: string | null; result: DryRunProbeResult | null }> {
+  const t = readCalibTarget(input);
+  if (!t) return { ok: false, error: 'canonicalId 与 serial 均不能为空', result: null };
+  if (!isAudioSource(input.source)) return { ok: false, error: `未知采集源：${String(input.source)}`, result: null };
+  try {
+    const svc = getCalibration(host);
+    if (!svc.get(t.canonicalId)) svc.startCalibration(t.canonicalId, t.serial);
+    const [result] = await svc.runDryRunPhase(t.canonicalId, [input.source as AudioSource]);
+    return { ok: true, error: null, result: result ?? null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), result: null };
+  }
+}
+
+/** 真通话单源探针（阶段 3，用户拨 IVR 后逐源串行）。会话缺省自动补开。 */
+export async function callAudioRunCallProbe(
+  input: { canonicalId?: string; serial?: string; source?: string },
+  host: HostAdapters = {},
+): Promise<{ ok: boolean; error: string | null; result: CallProbeResult | null }> {
+  const t = readCalibTarget(input);
+  if (!t) return { ok: false, error: 'canonicalId 与 serial 均不能为空', result: null };
+  if (!isAudioSource(input.source)) return { ok: false, error: `未知采集源：${String(input.source)}`, result: null };
+  try {
+    const svc = getCalibration(host);
+    if (!svc.get(t.canonicalId)) svc.startCalibration(t.canonicalId, t.serial);
+    const [result] = await svc.runCallPhase(t.canonicalId, [input.source as AudioSource]);
+    return { ok: true, error: null, result: result ?? null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), result: null };
+  }
+}
+
+/**
+ * 收口并落库（阶段 5 保存）：finishCalibration 产档案 → normalize 闸（与手动写侧同一函数）
+ * → writeDeviceProfile 单键写。用户改选走 chosen（confidence 落 manual）；未改选 = calibrated。
+ * 落库失败零污染（与 callAudioSetDeviceProfile 同纪律）。
+ */
+export function callAudioFinishCalibration(
+  input: { canonicalId?: string; chosen?: { audioSource?: string; micFallback?: boolean } },
+  host: HostAdapters = {},
+): { ok: boolean; error: string | null; profile: DeviceRecordingProfile | null } {
+  const canonicalId = typeof input?.canonicalId === 'string' ? input.canonicalId.trim() : '';
+  if (!canonicalId) return { ok: false, error: 'canonicalId 不能为空', profile: null };
+  try {
+    const svc = getCalibration(host);
+    const rawChosen = input?.chosen;
+    const chosen =
+      rawChosen && typeof rawChosen.audioSource === 'string'
+        ? { audioSource: rawChosen.audioSource as AudioSource, micFallback: rawChosen.micFallback === true }
+        : undefined;
+    const built = svc.finishCalibration(canonicalId, chosen);
+    const normalized = normalizeDeviceProfile(built);
+    if (!normalized) return { ok: false, error: '档案形状不合法（源/置信度/证据未过归一闸）', profile: null };
+    const saved = writeDeviceProfile(normalized);
+    // 会话使命完成即清（arm 暂停由向导的 resumeArm 独立解除，二者不同闸，互不牵连）
+    svc.cancelCalibration(canonicalId);
+    return saved
+      ? { ok: true, error: null, profile: normalized }
+      : { ok: false, error: '档案未能落库', profile: null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), profile: null };
+  }
+}
+
+/** 取消校准：只丢会话（内存），不动已落库档案，也不替向导解 arm（向导 close 路径自己 resumeArm） */
+export function callAudioCancelCalibration(
+  input: { canonicalId?: string },
+  host: HostAdapters = {},
+): { ok: boolean; error: string | null } {
+  const canonicalId = typeof input?.canonicalId === 'string' ? input.canonicalId.trim() : '';
+  if (!canonicalId) return { ok: false, error: 'canonicalId 不能为空' };
+  try {
+    getCalibration(host).cancelCalibration(canonicalId);
+    return { ok: true, error: null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
 }
 

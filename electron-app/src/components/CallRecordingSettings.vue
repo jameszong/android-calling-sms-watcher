@@ -93,6 +93,76 @@
       </el-form>
     </el-card>
 
+    <!-- ================= 设备自适应录音（P2：每设备档案卡片 + 校准入口） ================= -->
+    <el-card shadow="never" class="crs-card">
+      <template #header><span class="crs-h">设备录音配置（按设备自适应）</span></template>
+      <el-alert
+        type="info"
+        show-icon
+        :closable="false"
+        class="crs-alert"
+        title="每台设备可用独立档案决定「下一次采集用哪个源 / MIC 兜底开不开」；没有档案的设备按上方全局设置采集。"
+        description="校准向导的真实探针（静态/干跑/真通话三段实测）在 P3 接入；本期可完整走一遍向导框架并按手动语义保存配置，也可在此直接手动指定。内置先验只做提示与预填，不改变任何设备的实际采集行为。"
+      />
+      <div v-if="profileCards.length === 0" class="crs-sub">
+        当前没有已连接设备（也没有历史落库档案）。连接手机后即可在此为设备单独配置或校准。
+      </div>
+      <div v-for="c in profileCards" :key="c.canonicalId" class="crs-pcard">
+        <div class="crs-pcard-head">
+          <span class="crs-pcard-label">{{ c.label }}</span>
+          <el-tag v-if="!c.online" size="small" type="info" effect="plain">离线</el-tag>
+          <el-tag size="small" :type="c.badge.type" effect="plain">{{ c.badge.text }}</el-tag>
+          <span class="crs-pcard-model">{{ c.model || '型号未记录（P3 静态探针补写）' }}</span>
+          <code class="crs-pcard-canonical">{{ c.canonicalId }}</code>
+        </div>
+        <div class="crs-pcard-line">
+          生效采集源：<b>{{ audioSourceLabel(c.resolved.source) }}</b>
+          <el-divider direction="vertical" />
+          MIC 兜底：<b>{{ c.resolved.micFallback ? '开' : '关' }}</b>
+        </div>
+        <div class="crs-sub">{{ c.badge.note }}</div>
+        <div class="crs-pcard-actions">
+          <el-button size="small" type="primary" plain @click="openWizard(c.canonicalId)">
+            {{ c.profile ? '重新校准' : '开始校准' }}
+          </el-button>
+          <el-button size="small" @click="toggleManual(c)">
+            {{ manualOpen[c.canonicalId] ? '收起手动配置' : '手动配置' }}
+          </el-button>
+        </div>
+        <div v-if="manualOpen[c.canonicalId]" class="crs-manual">
+          <span class="crs-manual-item">
+            采集源
+            <el-select v-model="manualDraft[c.canonicalId].source" size="small" style="width: 260px">
+              <el-option v-for="s in AUDIO_SOURCES" :key="s" :label="audioSourceLabel(s)" :value="s" />
+            </el-select>
+          </span>
+          <span class="crs-manual-item">
+            MIC 兜底
+            <el-switch
+              v-model="manualDraft[c.canonicalId].micFallback"
+              size="small"
+              :disabled="manualDraft[c.canonicalId].source === 'mic'"
+            />
+          </span>
+          <span v-if="micDisabledReason(manualDraft[c.canonicalId].source)" class="crs-tip">
+            {{ micDisabledReason(manualDraft[c.canonicalId].source) }}
+          </span>
+          <span class="crs-manual-item">
+            <el-button
+              size="small"
+              type="primary"
+              :loading="profileSaving[c.canonicalId] === true"
+              @click="saveManual(c)"
+            >保存档案</el-button>
+            <el-button size="small" @click="manualOpen[c.canonicalId] = false">取消</el-button>
+          </span>
+        </div>
+      </div>
+    </el-card>
+
+    <!-- 校准向导（D10-2） -->
+    <CallRecordingCalibrationDialog v-model="wizardOpen" :device="wizardTarget" />
+
     <!-- ================= 转写 ================= -->
     <el-card shadow="never" class="crs-card">
       <template #header><span class="crs-h">云端转写（{{ providerDisplayName }}）</span></template>
@@ -317,6 +387,27 @@ import { ElMessage } from 'element-plus';
 import { useCallRecordingsStore, type TestCaptureEnvelope } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import { coverageDisplay } from '../callAudio/coverageDisplay';
+// P2 设备自适应：决策/先验纯函数与展示单源（后端加枚举值时 Record/union 标注编译即红）
+import {
+  AUDIO_SOURCES,
+  matchBuiltinProfile,
+  resolveCaptureConfig,
+  type AudioSource,
+  type DeviceRecordingProfile,
+  type GlobalCaptureConfig,
+  type ResolvedCaptureConfig,
+} from '../callAudio/deviceProfile';
+import {
+  audioSourceLabel,
+  buildManualProfile,
+  CALIBRATION_BUSY_GUARD,
+  globalConfigFromSettings,
+  micDisabledReason,
+  profileSourceBadge,
+  type CalibrationTarget,
+  type ProfileSourceBadge,
+} from '../callAudio/deviceProfileDisplay';
+import CallRecordingCalibrationDialog from './CallRecordingCalibrationDialog.vue';
 // T15c：mb 收编进 rendererUtil/format（与 CallRecordingsPage 曾是守卫不一致的两份）
 import { formatMb } from '../rendererUtil/format';
 import type { CallAudioSettingsView } from '../db/types';
@@ -389,6 +480,122 @@ const testing = ref(false);
 const testRows = ref<TestRow[]>([]);
 
 const SOURCES = ['voice-call', 'voice-call-downlink', 'voice-call-uplink', 'voice-performance'];
+
+/* ================= P2 设备自适应：档案卡片 / 校准入口 / 手动建档 ================= */
+
+/**
+ * 每设备卡片视图（在线设备 ∪ 已落库档案的离线设备——拔线期间配置不得隐身；
+ * 生效判定走 resolveCaptureConfig（与主进程采集决策同一纯函数，provenance/徽标口径零分叉）。
+ */
+interface ProfileCardView {
+  canonicalId: string;
+  serial: string | null;
+  label: string;
+  model: string | null;
+  online: boolean;
+  profile: DeviceRecordingProfile | null;
+  resolved: ResolvedCaptureConfig;
+  badge: ProfileSourceBadge;
+}
+
+/** getState 未就绪时全局层的缺省形（与 resolveCaptureConfig 的 default 分支同语义，不新造判定） */
+const GLOBAL_FALLBACK_CFG: GlobalCaptureConfig = { audioSource: 'voice-call', micFallback: false };
+
+const profileCards = computed<ProfileCardView[]>(() => {
+  const settings = store.state?.settings;
+  const globalCfg = settings
+    ? globalConfigFromSettings({ source: settings.source, uplinkMode: settings.uplinkMode })
+    : GLOBAL_FALLBACK_CFG;
+  const profiles = store.deviceProfileMap;
+  const out: ProfileCardView[] = [];
+  for (const d of devicesStore.devices) {
+    const profile = profiles[d.canonicalId] ?? null;
+    if (!d.online && !profile) continue;
+    const label = devicesStore.labelFor(d.canonicalId);
+    // 型号权威 = 档案冗余（P3 静态探针写入）；先验匹配兜底用展示名（未设别名时含型号串）
+    const model = profile?.deviceModel ?? null;
+    const resolved = resolveCaptureConfig(globalCfg, profile);
+    const builtinHint = profile === null && matchBuiltinProfile(model ?? label) !== null;
+    out.push({
+      canonicalId: d.canonicalId,
+      serial: d.activeTransportSerial,
+      label,
+      model,
+      online: d.online,
+      profile,
+      resolved,
+      badge: profileSourceBadge({ profile, provenance: resolved.provenance, builtinHint, online: d.online }),
+    });
+  }
+  return out;
+});
+
+/* ---------- 校准向导 ---------- */
+
+const wizardOpen = ref(false);
+const wizardCanonical = ref('');
+/** 目标设备视图（对话框 props；卡片重算后自动跟随档案/在线态变化） */
+const wizardTarget = computed<CalibrationTarget | null>(() => {
+  const c = profileCards.value.find((x) => x.canonicalId === wizardCanonical.value);
+  if (!c) return null;
+  return { canonicalId: c.canonicalId, serial: c.serial, label: c.label, model: c.model };
+});
+
+function openWizard(canonicalId: string): void {
+  // 就地拦截与向导阶段 0 的守卫同源（activeList 判据）：正在采集的设备不该进校准
+  if (store.activeList.some((a) => a.serial === devicesStore.devices.find((d) => d.canonicalId === canonicalId)?.activeTransportSerial)) {
+    ElMessage.warning(CALIBRATION_BUSY_GUARD);
+    return;
+  }
+  wizardCanonical.value = canonicalId;
+  wizardOpen.value = true;
+}
+
+/* ---------- 手动建档（与向导阶段 5 共用 buildManualProfile 单点） ---------- */
+
+const manualOpen = reactive<Record<string, boolean>>({});
+const manualDraft = reactive<Record<string, { source: string; micFallback: boolean }>>({});
+const profileSaving = reactive<Record<string, boolean>>({});
+
+function toggleManual(c: ProfileCardView): void {
+  const key = c.canonicalId;
+  if (manualOpen[key]) {
+    manualOpen[key] = false;
+    return;
+  }
+  // 草稿基线：有档案按档案、无档案按当前生效值预填（所见即所改）
+  const base = c.profile;
+  manualDraft[key] = {
+    source: base ? base.audioSource : c.resolved.source,
+    micFallback: base ? base.micFallback : c.resolved.micFallback,
+  };
+  manualOpen[key] = true;
+}
+
+async function saveManual(c: ProfileCardView): Promise<void> {
+  const draft = manualDraft[c.canonicalId];
+  if (!draft) return;
+  profileSaving[c.canonicalId] = true;
+  try {
+    const res = await store.setDeviceProfile(
+      buildManualProfile({
+        canonicalId: c.canonicalId,
+        deviceModel: c.model,
+        audioSource: draft.source as AudioSource,
+        micFallback: draft.micFallback,
+      }),
+    );
+    if (res.ok) {
+      ElMessage.success(`已保存「${c.label}」的录音档案（手动指定）`);
+      manualOpen[c.canonicalId] = false;
+    } else {
+      // 失败不关编辑器、不乐观回显：store.setDeviceProfile 已写后回读，卡片显示的是库值
+      ElMessage.error(res.error || '档案未能落库');
+    }
+  } finally {
+    profileSaving[c.canonicalId] = false;
+  }
+}
 
 /** 会写回服务端的字段（asrConsentAt 单独处理；两把明文 key 各走各的输入框，见 save 的 patch）。
  *  ⑩-0B：'enabled' 已移出——录音总开关不再是用户入口（每设备开关在首页写
@@ -590,6 +797,9 @@ watch(
 
 onMounted(async () => {
   await store.loadState();
+  // P2：档案卡片按「在线设备 ∪ 有档案的离线设备」渲染，需要物理设备视图；
+  // 本页不拥有 devices store 的生命周期（init/release 归设备面板），只做一次只读刷新。
+  void devicesStore.refreshList();
   if (!testSerial.value && store.deviceOptions.length > 0) testSerial.value = store.deviceOptions[0].serial;
   await reload();
 });
@@ -633,6 +843,58 @@ onMounted(async () => {
 }
 .crs-table {
   margin-top: 6px;
+}
+.crs-pcard {
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.crs-pcard-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.crs-pcard-label {
+  font-weight: 600;
+  font-size: 13px;
+}
+.crs-pcard-model {
+  color: #909399;
+  font-size: 12px;
+}
+.crs-pcard-canonical {
+  color: #909399;
+  font-size: 11px;
+  background: #f5f7fa;
+  padding: 1px 6px;
+  border-radius: 3px;
+}
+.crs-pcard-line {
+  font-size: 13px;
+}
+.crs-pcard-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.crs-manual {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #e4e7ed;
+}
+.crs-manual-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #606266;
 }
 .crs-store {
   font-size: 13px;
