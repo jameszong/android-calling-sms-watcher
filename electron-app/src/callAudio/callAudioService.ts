@@ -582,6 +582,12 @@ export class CallAudioService {
   private active = new Map<string, ActiveState>();
   /** 正在起录的设备：占位必须在任何 await 之前落位，防并发起两路采集 */
   private arming = new Set<string>();
+  /**
+   * P3 校准期暂停集（**内存态，不落库、重启即消失**，设计文档 §3.0 纪律 4）：
+   * 校准向导跑真通话探针时，该设备的自动 arm 必须停手——否则校准电话同时触发正常采集，
+   * 两路 scrcpy 并发＝自己静音自己 + conflictSuspect 污染。`armLocked` 首闸查此集。
+   */
+  private pausedSerials = new Set<string>();
   /** 已停止：shutdown 后不得再复活轮询、不得再起新采集 */
   private disposed = false;
   /** 每设备最后一次成功封存的 id，用于话单迟到时补关联 */
@@ -718,6 +724,9 @@ export class CallAudioService {
     }
     this.stopPolling();
     this.deps.asr.stop();
+    // P3：临时暂停态随手清（内存态不落库；shutdown 是同一进程内的最彻底复位点，
+    // 一次被中断的校准不得让某设备在重启采集后仍被永久挡在门外）
+    this.pausedSerials.clear();
   }
 
   /**
@@ -1328,6 +1337,13 @@ export class CallAudioService {
   }
 
   private async armLocked(serial: string, preArm: boolean, dialing?: boolean): Promise<void> {
+    // P3 校准暂停闸：设备在校准中就完全不进采集状态机。
+    // 放在最前（早于 resolveExe/insertCapturing）——暂停期一行 capturing 都不该落库，
+    // 否则探针电话会留下一条假的正式录音行。arm() 的 arming 占位仍在，此 return 后由 finally 释放。
+    if (this.pausedSerials.has(serial)) {
+      this.deps.log(`[arm] ${serial} 已暂停（校准期），跳过`);
+      return;
+    }
     const cfg = this.settings();
     // P1 设备自适应：本路采集的源与 MIC 伴生由「档案 ?? 全局」决定（无档案=现行全局读法逐字节不变）
     const cap = this.resolveCapture(serial, cfg);
@@ -2248,6 +2264,28 @@ export class CallAudioService {
     }
   }
 
+  /**
+   * P3 校准暂停：暂停指定设备的自动 arm（真通话探针期间该设备不进采集状态机）。幂等——
+   * 重复暂停同一 serial 无副作用。**内存态，不落库、进程重启即清空**（设计文档 §3.0 纪律 4）。
+   * 若该设备此刻正在采集，本方法**不打断在途采集**（只挡后续 arm 起新录）——
+   * 与在途通话抢一路会撕断证据；向导的 busy 守卫（activeList）已在此之前挡住「采集未结束就校准」。
+   */
+  pauseArm(serial: string): void {
+    if (!serial) return;
+    this.pausedSerials.add(serial);
+  }
+
+  /** 恢复指定设备的自动 arm（校准完成/取消）。幂等——未暂停过就是空操作。 */
+  resumeArm(serial: string): void {
+    if (!serial) return;
+    this.pausedSerials.delete(serial);
+  }
+
+  /** 该设备当前是否被暂停 arm（getState 投影与自检用；纯读无副作用） */
+  isArmPaused(serial: string): boolean {
+    return this.pausedSerials.has(serial);
+  }
+
   /** 可用性自检：录 N 秒并回报**实测**的声道形态与覆盖口径。 */
   async testCapture(args: { serial: string; seconds?: number; source?: string }): Promise<{
     ok: boolean;
@@ -2266,6 +2304,12 @@ export class CallAudioService {
     selfBleedSuspected?: boolean;
     clustersHz: number[];
     separation: number;
+    /**
+     * P3 声道归属（§3.4）：analyzeChannels **逐声道**的基频中位数（null=该声道无浊音帧）。
+     * 与 clustersHz 的区别：clustersHz 单声道下是串音簇（可能两个都是对方里的簇），
+     * 拿不到「哪一路是我方」的干净答案；f0MediansHz 按声道下标定，probe 层据此取 self/peer。
+     */
+    f0MediansHz: (number | null)[];
   }> {
     const cfg = this.settings();
     // P1 设备自适应：缺省源与正式采集同读法（「档案 ?? 全局 ?? 默认」，显式 args.source 优先——
@@ -2273,7 +2317,7 @@ export class CallAudioService {
     const source = args.source || this.resolveCapture(args.serial, cfg).source;
     const empty = {
       bytes: 0, durationSec: 0, channels: 0, peak: 0, rms: 0, voicedSec: 0,
-      verdict: 'unknown', coverage: 'unknown', clustersHz: [], separation: 0,
+      verdict: 'unknown', coverage: 'unknown', clustersHz: [], separation: 0, f0MediansHz: [],
     };
     const res = this.deps.resolveExe(cfg);
     if (!res.exe) {
@@ -2312,6 +2356,8 @@ export class CallAudioService {
         selfBleedSuspected: cov.selfBleedSuspected,
         clustersHz: m.bleed?.clusters.map((c) => c.centerHz) ?? m.analysis.channels.map((c) => c.f0MedianHz ?? 0),
         separation: m.bleed?.separation ?? 0,
+        // P3：逐声道 f0 中位数（null 原样保留=该声道无浊音，probe 层据此做声道归属）
+        f0MediansHz: m.analysis.channels.map((c) => c.f0MedianHz),
         error: null,
       };
     } catch (e) {

@@ -342,6 +342,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   callAudioGetDeviceProfile: (canonicalId) => ipcRenderer.invoke('callAudio:getDeviceProfile', { canonicalId }),
   callAudioSetDeviceProfile: (profile) => ipcRenderer.invoke('callAudio:setDeviceProfile', profile),
   callAudioListDeviceProfiles: () => ipcRenderer.invoke('callAudio:listDeviceProfiles'),
+  // P3 设备自适应：校准探针（复用 testCapture 测量）+ arm 暂停（内存态）+ 收口落库
+  callAudioPauseArm: (serial) => ipcRenderer.invoke('callAudio:pauseArm', serial),
+  callAudioResumeArm: (serial) => ipcRenderer.invoke('callAudio:resumeArm', serial),
+  callAudioRunStaticProbe: (input) => ipcRenderer.invoke('callAudio:runStaticProbe', input),
+  callAudioRunDryRunProbe: (input) => ipcRenderer.invoke('callAudio:runDryRunProbe', input),
+  callAudioRunCallProbe: (input) => ipcRenderer.invoke('callAudio:runCallProbe', input),
+  callAudioFinishCalibration: (input) => ipcRenderer.invoke('callAudio:finishCalibration', input),
+  callAudioCancelCalibration: (canonicalId) => ipcRenderer.invoke('callAudio:cancelCalibration', { canonicalId }),
   // 录制中 / 已封存 / 转写进度 / 失败 都走这一条事件；返回反订阅函数避免监听器堆积
   onCallRecordingEvent: (callback) => {
     const listener = (_event, data) => callback(data);

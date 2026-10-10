@@ -1779,3 +1779,52 @@ describe('P1 设备自适应：起录/自检消费「档案 ?? 全局」', () =>
     expect(String(ig.micFilePath)).toContain('我方MIC');
   });
 });
+
+describe('CallAudioService P3 校准 arm 暂停（内存态、只挡起录、不打断在途）', () => {
+  it('pauseArm 后响铃不起录、不落 capturing 行；resumeArm 后恢复', async () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    svc.pauseArm('A');
+    await svc.onCallState('A', CALL_STATE.RINGING);
+    // 暂停期一行 capturing 都不该落（否则校准电话留假正式录音行）
+    expect(f.sessions).toHaveLength(0);
+    expect(f.inserted).toHaveLength(0);
+    expect(svc.getState().active).toHaveLength(0);
+    // 回到空闲（无活动，noop），解除暂停后再次响铃应正常起录
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    svc.resumeArm('A');
+    await svc.onCallState('A', CALL_STATE.RINGING);
+    expect(f.sessions).toHaveLength(1);
+    expect(f.inserted).toHaveLength(1);
+  });
+
+  it('pauseArm/resumeArm 幂等 + isArmPaused 只反映该 serial（不跨设备串）', () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    svc.pauseArm('A');
+    svc.pauseArm('A');
+    expect(svc.isArmPaused('A')).toBe(true);
+    expect(svc.isArmPaused('B')).toBe(false);
+    svc.resumeArm('A');
+    svc.resumeArm('A');
+    expect(svc.isArmPaused('A')).toBe(false);
+  });
+
+  it('空 serial 入参不污染暂停集', () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    svc.pauseArm('');
+    expect(svc.isArmPaused('')).toBe(false);
+  });
+
+  it('shutdown 清空暂停集（临时态不泄漏到重启后的采集）', async () => {
+    const f = makeFake();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.pauseArm('A');
+    await svc.shutdown();
+    expect(svc.isArmPaused('A')).toBe(false);
+  });
+});

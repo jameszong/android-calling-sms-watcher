@@ -20,6 +20,13 @@ import type {
   CallAudioSettingsView as DbCallAudioSettingsView,
 } from './db/types';
 import type { CaseNumberParts as DbCaseNumberParts } from './db/caseNumber';
+// P3 设备自适应探针形状：唯一事实源＝src/callAudio/deviceProbe.ts / deviceProfile.ts，
+// 这里只做别名转发（不手抄，防漂移；渲染层也可直接 import 这些模块类型——deviceProbe 零 runtime node 依赖，Vite 图安全）。
+import type {
+  StaticProbeResult as _StaticProbeResult,
+  DryRunProbeResult as _DryRunProbeResult,
+  CallProbeResult as _CallProbeResult,
+} from './callAudio/deviceProbe';
 // ④a 通信组形状（第五红线同口径）：唯一事实源＝src/db/types.ts，
 // 这里只做别名转发进全局，渲染层不得 import ../db/*。
 import type {
@@ -572,6 +579,14 @@ interface ElectronAPI {
   callAudioSetDeviceProfile: (profile: DeviceRecordingProfile) => Promise<{ ok: boolean; error: string | null; profile: DeviceRecordingProfile | null }>;
   /** 列全部档案（UI 概览/审计面；脏行已在主进程读侧逐条丢弃） */
   callAudioListDeviceProfiles: () => Promise<{ ok: boolean; error: string | null; profiles: DeviceRecordingProfile[] }>;
+  // P3 设备自适应：校准探针 + arm 暂停 + 收口落库（探针复用 callAudio:testCapture 的同一测量入口）
+  callAudioPauseArm: (serial: string) => Promise<{ ok: boolean; error: string | null }>;
+  callAudioResumeArm: (serial: string) => Promise<{ ok: boolean; error: string | null }>;
+  callAudioRunStaticProbe: (input: { canonicalId: string; serial: string }) => Promise<{ ok: boolean; error: string | null; result: _StaticProbeResult | null }>;
+  callAudioRunDryRunProbe: (input: { canonicalId: string; serial: string; source: CallAudioDeviceSource }) => Promise<{ ok: boolean; error: string | null; result: _DryRunProbeResult | null }>;
+  callAudioRunCallProbe: (input: { canonicalId: string; serial: string; source: CallAudioDeviceSource }) => Promise<{ ok: boolean; error: string | null; result: _CallProbeResult | null }>;
+  callAudioFinishCalibration: (input: { canonicalId: string; chosen?: { audioSource: CallAudioDeviceSource; micFallback: boolean } }) => Promise<{ ok: boolean; error: string | null; profile: DeviceRecordingProfile | null }>;
+  callAudioCancelCalibration: (canonicalId: string) => Promise<{ ok: boolean; error: string | null }>;
   onCallRecordingEvent: (callback: (ev: CallRecordingEvent) => void) => () => void;
 
   // ===== T4 设备身份归一（物理设备折叠视图；⑤ parity 后旧 getDevices 已删，本块为设备读唯一出口）=====
@@ -800,6 +815,8 @@ interface CallAudioTestResult {
   selfBleedSuspected?: boolean;
   clustersHz: number[];
   separation: number;
+  /** P3 声道归属：analyzeChannels 逐声道基频中位数（null=该声道无浊音帧） */
+  f0MediansHz: (number | null)[];
 }
 
 type CallRecordingEvent =

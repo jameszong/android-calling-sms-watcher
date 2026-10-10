@@ -19,6 +19,10 @@
  * re-export 同名符号，既有 import 路径与行为零变更（caseNumber.ts 收编先例）。
  */
 
+// P3 打分推荐所需的探针结果形状：type-only 引入（编译期擦除，本模块仍零 runtime node 依赖，
+// 渲染层可安全 import——设计文档 §5「打分/归一是共享纯模块，渲染层直接 import 零 IPC」）。
+import type { CallProbeResult, DryRunProbeResult, StaticProbeResult } from './deviceProbe';
+
 /* ============================ 采集源白名单（单一出处） ============================ */
 
 /** 采集源白名单（与 scrcpy ≥3.3 的 --audio-source 取值一致） */
@@ -246,4 +250,248 @@ export function matchBuiltinProfile(deviceModel: string | null | undefined): Dev
   if (!deviceModel) return null;
   const upper = deviceModel.toUpperCase();
   return BUILTIN_PROFILES.find((p) => p.deviceModel && upper.includes(p.deviceModel.toUpperCase())) ?? null;
+}
+
+/* ============================ P3 打分推荐（纯函数，主进+渲染层共用） ============================ */
+/**
+ * 打分矩阵常量（设计文档 §3.2，全部进纯函数便于表驱动单测与「一件事一个出处」）：
+ * 每个分值只在此处出现一次，UI/服务一律经 {@link scoreAndRecommend} 取，不得就地再拼一份阈值。
+ */
+export const SCORE = {
+  /** 两声道确属两个说话人（separable / stereo-self-peer）——证据完整、对话式转写可用 */
+  separable: 100,
+  /** duplicated/both-mixed 且实测两说话人（双方同轨实证） */
+  dupWithBleed: 70,
+  /** duplicated/both-mixed 但串音无结论（帧不足或同性别盲区）——大概率混音，内容未实证 */
+  dupNoConclusion: 55,
+  /** 仅对端 + 疑似我方串音 */
+  peerWithBleed: 50,
+  /** 纯对端（干净）——需配 MIC 伴生补我方 */
+  peerClean: 40,
+  /** 仅我方（self-only / one-sided ch0）——几乎无用 */
+  selfOnly: 10,
+  /** 有声但样本不足以硬判（voicedSec < 门槛且非静默非报错）——「测到了但不敢下结论」，降档 */
+  inconclusive: 5,
+  /** 打开但零声 */
+  silent: 0,
+  /** 打不开 / 采集报错——从候选剔除 */
+  openFailed: -1,
+} as const;
+
+/** 有声时长门槛（秒）：低于此不参与内容形态硬判（IVR+说话应远超；不足按 inconclusive 降档）。设计 §3.2 */
+export const VALIDITY_MIN_VOICED_SEC = 3;
+
+/** 单源打分结果（写进 profile.probe.perSource 的证据行） */
+export interface SourceScore {
+  source: AudioSource;
+  score: number;
+  verdict: string;
+  coverage: string;
+  voicedSec: number;
+  outcome: 'voiced' | 'silent' | 'open-failed' | 'not-probed' | 'inconclusive';
+  /** 串音三态（仅内容形态判定有意义时非空；profile 透传字段） */
+  selfBleedSuspected?: boolean;
+  /** 我方声纹（mic 源证据行带上；其余 null） */
+  selfF0Hz?: number | null;
+}
+
+/** {@link scoreAndRecommend} 输出（推荐 + 证据 + 降级旗标，单一出口） */
+export interface Recommendation {
+  recommended: AudioSource;
+  micFallback: boolean;
+  score: number;
+  reason: string;
+  /** 全部候选 ≤0 分（该设备经此通路采不到）——UI 据此走「全静音建议清单」（设计 §3.2 规则 3） */
+  allSilent: boolean;
+  perSource: SourceScore[];
+}
+
+/**
+ * 内容形态 → 分（设计 §3.2 矩阵，coverage 为主键、verdict/selfBleed 三态为副键）。
+ *
+ * 为什么键在 coverage 而不是 verdict：describeCoverage 是管线口径唯一出口，
+ * `duplicated` 的 voice-call 在口径里报的是 **peer-only**（单条对端通路降单声道）——
+ * 「到底是不是双方同轨」只能靠 verdict=duplicated + 串音三态区分（peer-only+dup+bleed=true 才是 70 档，
+ * peer-only+dup+无结论是 55 档，纯对端干净才是 40 档）。三态 undefined 绝不塌成 false（评审 P1-1 同族）。
+ */
+function formScoreOf(coverage: string, verdict: string, selfBleed: boolean | undefined): number {
+  if (coverage === 'silent' || verdict === 'silent') return SCORE.silent;
+  // 100 必须是**真分轨**（stereo-self-peer）；separable 但被降成单声道 = both-mixed（内容完整、无法逐轨转写）→ 70 档
+  if (coverage === 'stereo-self-peer') return SCORE.separable;
+  if (coverage === 'both-mixed') return SCORE.dupWithBleed;
+  if (coverage === 'self-only') return SCORE.selfOnly;
+  if (coverage === 'peer-only') {
+    // duplicated：两声道同一内容，「是不是双方」只能靠串音三态；其余 one-sided/mixed = 单侧
+    if (verdict === 'duplicated') return selfBleed === true ? SCORE.dupWithBleed : SCORE.dupNoConclusion;
+    return selfBleed === true ? SCORE.peerWithBleed : SCORE.peerClean;
+  }
+  // coverage 不认识的串（'unknown' 已在 error 分支处理，这里兜未归类内容）：按 verdict 保守
+  if (verdict === 'separable-speakers') return SCORE.separable;
+  if (verdict === 'duplicated') return selfBleed === true ? SCORE.dupWithBleed : SCORE.dupNoConclusion;
+  if (verdict === 'mixed-in-both') return SCORE.dupNoConclusion;
+  return SCORE.peerClean;
+}
+
+/**
+ * 单条真通话探针 → 打分（含有效性门槛与 open-failed/silent 归类）。纯函数、可单测。
+ * 门槛顺序即优先级：先剔除「打不开」（error）与「零声」（silent），再看有声时长够不够硬判，
+ * 最后才按内容形态给分——避免把零字节误当「打开成功但静音」。
+ */
+export function scoreCallProbe(p: CallProbeResult): SourceScore {
+  const base: SourceScore = {
+    source: p.source,
+    score: 0,
+    verdict: p.verdict,
+    coverage: p.coverage,
+    voicedSec: p.voicedSec,
+    outcome: 'not-probed',
+    selfF0Hz: p.selfF0Hz ?? null,
+  };
+  if (p.error) return { ...base, score: SCORE.openFailed, outcome: 'open-failed' };
+  if (p.coverage === 'silent' || p.verdict === 'silent') return { ...base, score: SCORE.silent, outcome: 'silent' };
+  if (p.voicedSec < VALIDITY_MIN_VOICED_SEC) {
+    return { ...base, score: SCORE.inconclusive, outcome: 'inconclusive', ...(p.selfBleedSuspected !== undefined ? { selfBleedSuspected: p.selfBleedSuspected } : {}) };
+  }
+  const score = formScoreOf(p.coverage, p.verdict, p.selfBleedSuspected);
+  return {
+    ...base,
+    score,
+    outcome: 'voiced',
+    ...(p.selfBleedSuspected !== undefined ? { selfBleedSuspected: p.selfBleedSuspected } : {}),
+  };
+}
+
+/** scrcpy 版本串（'v4.1' / '4.1' / 'scrcpy 4.1 …'）→ [major, minor]；解析失败 null */
+function parseScrcpyVersion(v: string | null): [number, number] | null {
+  if (!v) return null;
+  const m = /v?(\d+)\.(\d+)/.exec(v);
+  if (!m) return null;
+  return [Number.parseInt(m[1], 10), Number.parseInt(m[2], 10)];
+}
+
+/**
+ * scrcpy 版本是否 ≥ [major, minor]（**版本比较唯一出处**：打分 reason 的 A16 提示与阶段 1 表格都用它）。
+ * 版本串解析不了 ⇒ 返回 null（**不武断判新旧**，交由 UI 显「未取到」）；比较按 [major,minor] 字典序。
+ */
+export function scrcpyVersionAtLeast(version: string | null, min: [number, number]): boolean | null {
+  const got = parseScrcpyVersion(version);
+  if (!got) return null;
+  if (got[0] !== min[0]) return got[0] > min[0];
+  return got[1] >= min[1];
+}
+
+/**
+ * 打分推荐主函数（设计 §3.2 推荐规则，**唯一出处**，UI/finishCalibration 只转发）。零 IO。
+ *
+ * 优先级：真通话证据（callProbes）是金标准，recommended 取其最高分源；
+ * 干跑证据（dryRunProbes）供 micFallback 判定（mic 有声 = 伴生可行）；静态证据（staticProbe）
+ * 只进 reason（版本门槛/通路裁剪等 advisory 提示），**不改分数**（三层永不互顶，§6.1）。
+ */
+export function scoreAndRecommend(
+  staticProbe: StaticProbeResult | null,
+  dryRunProbes: DryRunProbeResult[],
+  callProbes: CallProbeResult[],
+): Recommendation {
+  // 1) 各真通话源打分
+  const scored: SourceScore[] = callProbes.map(scoreCallProbe);
+
+  // 2) 推荐 = 最高分源；同分按源稳定优先（voice-call 家族 > 其它），再按探针出现顺序兜底
+  const best = pickBest(scored);
+
+  // 3) 全静音判定：所有候选分 ≤ 0（openFailed/silent/inconclusive 里除 inconclusive 外）→ allSilent
+  //    注意 inconclusive(5) 表示「采到但样本不足」，不算全静音；只要有 >0 源即非 allSilent。
+  const usable = scored.filter((s) => s.score > 0);
+  const allSilent = scored.length > 0 && usable.length === 0;
+
+  // 4) micFallback：推荐是「纯对端/不含我方」（peer-only 且 verdict 非 duplicated 的正牌单侧，
+  //    或分 ≤ peerWithBleed 档）且 mic 干跑有声。mic 并发静音的 G9880 型精修不在本次入参内（见下方 reason）。
+  const micProbe = dryRunProbes.find((d) => d.source === 'mic') ?? null;
+  const recommendedScore = best ? best.score : 0;
+  const recommendedCoverage = best ? best.coverage : '';
+  const needsOurVoice =
+    !!best &&
+    best.source !== 'mic' &&
+    (recommendedCoverage === 'peer-only' || recommendedScore <= SCORE.peerWithBleed);
+  const micWorks = !!micProbe && micProbe.success && micProbe.voicedSec > 0;
+  let micFallback = needsOurVoice && micWorks;
+
+  // 5) 无真通话证据 ⇒ 降级：沿用现行默认采集源（voice-call），不出假推荐
+  const recommended: AudioSource = best && best.score > 0 ? best.source : 'voice-call';
+  const scoreOut = best ? best.score : 0;
+  if (!best || best.score <= 0) micFallback = false;
+
+  // 6) reason（人话，单一出处在此，UI 只转发）
+  const reasons: string[] = [];
+  if (best && best.score > 0) {
+    reasons.push(`实测最高分：${sourceScorePhrase(best)}`);
+  } else if (allSilent) {
+    reasons.push('所有通话源均采不到内容（全静音/打不开）：该设备经 VOICE_CALL 通路可能无法采集通话音频。');
+  } else {
+    reasons.push('无真通话探针证据，未产生实测推荐（沿用默认 voice-call，下次校准请完成真通话阶段）。');
+  }
+  if (micFallback) reasons.push('推荐附带 MIC 伴生补我方声音。');
+  else if (needsOurVoice && !micWorks) reasons.push('推荐源不含我方声音，但 mic 干跑未采到声（伴生不开——请确认已对手机说话且 mic 未被占用）。');
+  // 静态层只加提示、不改判
+  if (staticProbe) {
+    const adv = staticAdvisory(staticProbe);
+    if (adv) reasons.push(adv);
+  }
+
+  return {
+    recommended,
+    micFallback,
+    score: recommendedScore > 0 && best && best.source === recommended ? scoreOut : recommendedScore,
+    reason: reasons.join('；'),
+    allSilent,
+    perSource: scored,
+  };
+}
+
+/** 同分取更稳的（voice-call 家族优先），再按探针顺序（先测的先赢）——设计 §3.2 规则 1 */
+const SOURCE_STABILITY_RANK: AudioSource[] = ['voice-call', 'voice-call-downlink', 'voice-performance', 'voice-call-uplink', 'mic', 'output', 'playback'];
+function pickBest(scored: SourceScore[]): SourceScore | null {
+  if (!scored.length) return null;
+  let best = scored[0];
+  const rank = (s: SourceScore): number => SOURCE_STABILITY_RANK.indexOf(s.source);
+  for (const s of scored) {
+    if (s.score > best.score) {
+      best = s;
+    } else if (s.score === best.score && rank(s) >= 0 && (rank(best) < 0 || rank(s) < rank(best))) {
+      best = s;
+    }
+  }
+  return best;
+}
+
+/** 单源得分的人话（reason 用；与 audioSourceLabel 不同层——这里带分值语义） */
+function sourceScorePhrase(s: SourceScore): string {
+  return `${s.source}（verdict=${s.verdict} / coverage=${s.coverage}，${s.score} 分）`;
+}
+
+/** 静态探针 → advisory 提示句（版本门槛/通路裁剪），无提示返回 '' */
+function staticAdvisory(staticProbe: StaticProbeResult): string {
+  const parts: string[] = [];
+  if (staticProbe.sdkVersion != null && staticProbe.sdkVersion < 30) {
+    parts.push(`Android SDK ${staticProbe.sdkVersion} < 30（A11 以下），scrcpy 通话音频不可用`);
+  }
+  if (scrcpyVersionAtLeast(staticProbe.scrcpyVersion, [3, 2]) === false
+    && staticProbe.sdkVersion != null && staticProbe.sdkVersion >= 36) {
+    parts.push('scrcpy 版本 <3.2 而设备为 A16+，可能假性全静音（#5698 已在新版修复）');
+  }
+  return parts.join('；');
+}
+
+/** 推荐结果 → profile.probe 证据形状（**唯一映射点**，finishCalibration 与 UI 展示共用） */
+export function recommendationToProbe(r: Recommendation): DeviceRecordingProbe {
+  return {
+    perSource: r.perSource.map((s) => {
+      const row: DeviceRecordingProbeSource = { source: s.source, verdict: s.verdict, coverage: s.coverage, voicedSec: s.voicedSec };
+      row.outcome = s.outcome;
+      if (s.selfBleedSuspected !== undefined) row.selfBleedSuspected = s.selfBleedSuspected;
+      if (s.selfF0Hz != null) row.selfF0Hz = s.selfF0Hz;
+      return row;
+    }),
+    recommended: r.recommended,
+    score: r.score,
+  };
 }

@@ -65,6 +65,9 @@ import {
   callAudioMirrorStart, callAudioMirrorStop, callAudioUntrackDevice,
   callAudioSetDeviceEnabled,
   callAudioGetDeviceProfile, callAudioSetDeviceProfile, callAudioListDeviceProfiles,
+  callAudioPauseArm, callAudioResumeArm,
+  callAudioRunStaticProbe, callAudioRunDryRunProbe, callAudioRunCallProbe,
+  callAudioFinishCalibration, callAudioCancelCalibration,
   callAudioSaveTranscript, callAudioRetrySummary, callAudioRefineSummary,
 } from './callAudio/bootstrap';
 
@@ -812,6 +815,17 @@ ipcMain.handle('callAudio:setDeviceEnabled', async (_e, input) => { try { return
 ipcMain.handle('callAudio:getDeviceProfile', async (_e, input) => { try { return callAudioGetDeviceProfile(input && input.canonicalId); } catch (e) { return { ok: false, error: String((e && e.message) || e), profile: null }; } });
 ipcMain.handle('callAudio:setDeviceProfile', async (_e, profile) => { try { return callAudioSetDeviceProfile(profile); } catch (e) { return { ok: false, error: String((e && e.message) || e), profile: null }; } });
 ipcMain.handle('callAudio:listDeviceProfiles', async () => { try { return callAudioListDeviceProfiles(); } catch (e) { return { ok: false, error: String((e && e.message) || e), profiles: [] }; } });
+
+// P3 设备自适应：校准探针 + arm 暂停。测量复用 callAudio:testCapture（与真录音同一入口），
+// 打分/建档走 deviceProfile 纯函数（渲染层可直接 import，故 recommend 也保留 IPC 供审计一致性）。
+// 信封均由 bootstrap 薄封装给出，本注册点一行转发零逻辑。
+ipcMain.handle('callAudio:pauseArm', async (_e, serial) => { try { return callAudioPauseArm(serial); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:resumeArm', async (_e, serial) => { try { return callAudioResumeArm(serial); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:runStaticProbe', async (_e, input) => { try { return await callAudioRunStaticProbe(input, callAudioHost); } catch (e) { return { ok: false, error: String((e && e.message) || e), result: null }; } });
+ipcMain.handle('callAudio:runDryRunProbe', async (_e, input) => { try { return await callAudioRunDryRunProbe(input, callAudioHost); } catch (e) { return { ok: false, error: String((e && e.message) || e), result: null }; } });
+ipcMain.handle('callAudio:runCallProbe', async (_e, input) => { try { return await callAudioRunCallProbe(input, callAudioHost); } catch (e) { return { ok: false, error: String((e && e.message) || e), result: null }; } });
+ipcMain.handle('callAudio:finishCalibration', async (_e, input) => { try { return callAudioFinishCalibration(input, callAudioHost); } catch (e) { return { ok: false, error: String((e && e.message) || e), profile: null }; } });
+ipcMain.handle('callAudio:cancelCalibration', async (_e, input) => { try { return callAudioCancelCalibration(input, callAudioHost); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 
 // 通话态 → 采集状态机。独立监听，不动既有 callStateChanged 处理（通知/已读/入库照旧）。
 monitorManager.on('callStateChanged', (state, serial, callData) => {

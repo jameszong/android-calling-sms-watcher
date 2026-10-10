@@ -13,10 +13,14 @@
  */
 import type {
   AudioSource,
+  DeviceRecordingProbe,
   DeviceRecordingProfile,
   GlobalCaptureConfig,
+  ProfileConfidence,
   ResolvedCaptureConfig,
 } from './deviceProfile';
+import { scrcpyVersionAtLeast } from './deviceProfile';
+import type { CallProbeResult, DryRunProbeResult, StaticProbeResult } from './deviceProbe';
 
 /* ============================ 向导阶段与前置清单（单一出处） ============================ */
 
@@ -226,6 +230,59 @@ export function buildManualProfile(input: ProfileDraftInput): DeviceRecordingPro
   return out;
 }
 
+/** P3 校准档案入参（探针证据已由 scoreAndRecommend→recommendationToProbe 备好，本函数只组装落库形状） */
+export interface CalibratedProfileInput {
+  canonicalId: string;
+  deviceModel: string | null | undefined;
+  /** 最终采集源（= 推荐值；用户改了就是改后值） */
+  audioSource: AudioSource;
+  /** 最终 MIC 伴生 */
+  micFallback: boolean;
+  /** 校准证据摘要（recommendationToProbe 的产物；不含音频/号码） */
+  probe: DeviceRecordingProbe;
+  /** 落库时间 ISO（由调用方注入 now，纯函数不取时钟以便单测） */
+  calibratedAt: string;
+  /** calibrated=全程采用推荐；manual=用户在推荐后改选了源/伴生（证据仍留，徽标如实区分） */
+  confidence: ProfileConfidence;
+}
+
+/**
+ * 校准档案构造**单点**（finishCalibration 与手动改选共用，形状漂移编译即红）：
+ *  - confidence='calibrated' 才写 calibratedAt（有实测证据才允许「已校准」——P2 诚实态的兑现）；
+ *  - 'manual'（用户改选）同样带 calibratedAt + probe（改的是选择、证据是真的）；
+ *  - deviceModel 只收非空串（脏/空 ⇒ 字段不落，与 buildManualProfile 同规则）。
+ * ⚠ 与 buildManualProfile 的分工：本函数是「跑过真探针」的出口，manual 版是「没跑探针/纯手填」的出口，
+ *    两者互斥使用（向导据是否产出 recommendation 选其一），杜绝「没实测却记已校准」的假档案。
+ */
+export function buildCalibratedProfile(input: CalibratedProfileInput): DeviceRecordingProfile {
+  const out: DeviceRecordingProfile = {
+    version: 1,
+    canonicalId: input.canonicalId,
+    audioSource: input.audioSource,
+    micFallback: input.micFallback,
+    confidence: input.confidence,
+    calibratedAt: input.calibratedAt,
+    probe: input.probe,
+  };
+  if (typeof input.deviceModel === 'string' && input.deviceModel.trim()) out.deviceModel = input.deviceModel.trim();
+  return out;
+}
+
+/**
+ * 用户改选判定（向导阶段 5 唯一出处）：改后的源/伴生只要与推荐任一项不同 ⇒ 'manual'，否则 'calibrated'。
+ * 单一谓词避免「向导一处算、后端另一处算」漂移（mic 主路强制关由 normalize/resolve 末端兜底，此处不重复折叠）。
+ */
+export function calibrationConfidenceOf(args: {
+  recommended: AudioSource;
+  recommendedMicFallback: boolean;
+  chosen: AudioSource;
+  chosenMicFallback: boolean;
+}): ProfileConfidence {
+  return args.chosen === args.recommended && args.chosenMicFallback === args.recommendedMicFallback
+    ? 'calibrated'
+    : 'manual';
+}
+
 /**
  * 向导占位态的保存说明（单一出处）：说清「探针未跑、按手动生效、P3 才产校准档案」。
  * basis = 预填来源的徽标词，供句子复用。
@@ -255,4 +312,76 @@ export interface CalibrationTarget {
   label: string;
   /** 型号（档案冗余或指纹视图；未知 null——先验匹配按此串做包含匹配） */
   model: string | null;
+}
+
+/* ============================ P3 探针结果的呈现文案（单一出处） ============================
+ * 诚实态：探针没跑/未取到一律 null → 界面显占位，绝不用假值填满表格（P2「不出假实测」纪律的延续）。
+ * 版本比较口径归 deviceProfile.scrcpyVersionAtLeast（不在这里再造一份 parse）。 */
+
+/** 阶段 1 静态探针表格行（key 稳定供 v-for；value=null ⇒ UI 显「未取到」占位） */
+export interface StaticProbeRow {
+  key: string;
+  label: string;
+  /** 人话值；null=该项未取到（命令失败/未提供） */
+  value: string | null;
+}
+
+/** audio_policy dump 里 Voice Call 输入设备的宽松检测（存在=正向先验；缺失/不可读都只咨询，不当硬门禁） */
+function voiceCallInputHint(dump: string): string {
+  // 「Voice Call Mic」devicePort 或 AUDIO_DEVICE_IN_VOICE_CALL 任一命中即算「dump 里见得到」
+  return /VOICE_CALL|Voice Call Mic|voice_call/i.test(dump)
+    ? 'dump 中见 Voice Call 输入设备（通路存在的正向先验）'
+    : 'dump 未见 Voice Call 输入设备（仅咨询——dumpsys 不可读 ≠ 真没有，以真通话实测为准）';
+}
+
+/**
+ * 静态探针 → 阶段 1 表格四行（顺序对齐向导 STATIC_ROWS；残留行不给假「已清」——
+ * arm 暂停已避免工具自占，外部他开的 scrcpy 窗口只能提示用户自查，静态探针本期不扫设备进程）。
+ */
+export function buildStaticProbeRows(sp: StaticProbeResult | null): StaticProbeRow[] {
+  const scrcpy = sp?.scrcpyVersion ?? null;
+  const ok33 = scrcpyVersionAtLeast(scrcpy, [3, 3]);
+  const scrcpyValue = scrcpy == null
+    ? null
+    : `${scrcpy}（${ok33 === false ? '低于 3.3，通话源可能不可用' : '满足 ≥3.3 通话音频采集'}）`;
+  const sdk = sp?.sdkVersion ?? null;
+  const sdkValue = sdk == null
+    ? null
+    : `SDK ${sdk} / Android ${sp?.androidVersion ?? '?'}（${sdk >= 31 ? '达标' : '低于 31，通话音频 API 可能不可用'}）`;
+  const halValue = sp?.audioPolicyDump != null ? voiceCallInputHint(sp.audioPolicyDump) : null;
+  return [
+    { key: 'scrcpy', label: 'scrcpy 版本（需 ≥3.3 音频采集）', value: scrcpyValue },
+    { key: 'android', label: 'Android 版本门槛（API ≥31 才有通话音频 API）', value: sdkValue },
+    { key: 'hal', label: 'HAL 通话通路存在性（dumpsys 可读性）', value: halValue },
+    {
+      key: 'residual',
+      label: '残留外部采集进程',
+      value: '校准已暂停本工具自动 arm（不会自占通路）；若你另开过 scrcpy 窗口请自行关闭',
+    },
+  ];
+}
+
+/** 干跑单源 → open 状态人话（设计 §2.2：通话源无通话零字节属正常，别当失败） */
+export function dryRunOpenLabel(res: DryRunProbeResult | null): string {
+  if (!res) return '—（未跑）';
+  if (!res.success) return `打不开：${res.error || '未知错误'}`;
+  if (res.source === 'mic') return res.voicedSec > 0 ? `可打开，采到 ${res.voicedSec.toFixed(1)}s 声` : '可打开，但未采到声（请对手机说话后重跑）';
+  return res.voicedSec > 0
+    ? `可打开，采到 ${res.voicedSec.toFixed(1)}s（通话外有内容是异常，留意并发占用）`
+    : '可打开（通话外零字节属正常，仅验证通路）';
+}
+
+/** 真通话单源 → 结果人话（verdict/coverage/有声秒；三态串音如实带出，不塌布尔） */
+export function callProbeOutcomeLabel(res: CallProbeResult | null): string {
+  if (!res) return '—（未跑）';
+  if (res.error) return `打不开：${res.error}`;
+  const bleed = res.selfBleedSuspected === true ? '，疑似含我方' : res.selfBleedSuspected === false ? '' : '，串音无结论';
+  return `${res.verdict} / ${res.coverage}，有声 ${res.voicedSec.toFixed(1)}s${bleed}`;
+}
+
+/** 校准保存说明（跑过探针后的阶段 5 note，替代 P2 占位句；reason 由后端/纯函数给，UI 只转发） */
+export function calibratedSaveNote(reason: string): string {
+  const r = reason.trim();
+  return '本次已按实测证据建档（coverage/verdict 仍逐文件实测，档案只决定下一起采集的源与 MIC 伴生）。'
+    + (r ? `推荐依据：${r}。` : '');
 }
