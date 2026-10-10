@@ -398,6 +398,10 @@ export function todoNavTarget(t: TodoRow): WorkbenchNav | null {
       return { tab: 'call-recordings', preset: 'pending' };
     case 'rec_asr_failed':
       return { tab: 'call-recordings' };
+    // 交费通知书待办（要求已归案）：「去处理」= 开案件工作区查看详情/确认是否已缴费；
+    // 无 caseId 理论上不该发生（派生侧保证），防御性兜底退回文书库，不隐藏按钮。
+    case 'fee_payment_due':
+      return t.caseId != null ? openCase(t.caseId) : { tab: 'court-docs' };
     case 'new_number_claim': {
       // ⑩c-1 态 2（设计 §5.3「死链接→预填对话框」）：号码可从 todoKey 提取 → 认领深链；
       // 提取不到（畸形 key 防御）退回旧行为（有案开案 / 无案切短信 tab）。

@@ -336,6 +336,8 @@ function initDb() {
     "sort_order INTEGER NOT NULL DEFAULT 0",
     "classifier_src TEXT NOT NULL DEFAULT 'builtin'",
     'case_id INTEGER',
+    'fee_deadline TEXT',
+    'fee_amount TEXT',
   ];
   for (const colDef of newDocColumns) {
     try {

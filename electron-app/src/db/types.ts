@@ -111,6 +111,14 @@ export interface DocumentRow {
   case_id: number | null;
   /** 文书载明日期（YYYY-MM-DD），用于时间线排序；可空 */
   /** 文书载明日期（原预留列，已撤除；如需再引入必须同时给出写入方） */
+
+  // —— 2026-10 新增列（交费通知书要素，写入方=documentService 提取队列，唯一出口）。
+  // 可选声明：SELECT * 行必带，但渲染层镜像类型（types.d.ts CourtDocumentRow，Mary 辖区）
+  // 尚无此二列——必选会让 store 的跨层赋值红；列进入 types.d.ts 时随之收紧为必选。
+  /** 缴费截止日 YYYY-MM-DD；'' = 扫描过未提取到（收敛哨兵），NULL = 未扫描 */
+  fee_deadline?: string | null;
+  /** 缴费金额含单位串（如 `520元`）；'' / NULL 语义同上 */
+  fee_amount?: string | null;
 }
 
 export interface ClassificationPatch {

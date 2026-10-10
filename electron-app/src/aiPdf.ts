@@ -1,7 +1,10 @@
 /**
  * AI PDF Extractor（TypeScript 版，2026-09 替代旧 aiPdfExtractor.js）
  *
- * 用视觉大模型从法院文书（传票等）PDF 首页提取开庭信息 / 案号。
+ * 用视觉大模型从法院文书（传票等）PDF 首页提取开庭信息 / 案号 / 交费通知书期限金额。
+ *
+ * HTTP 与 JSON 容错解析唯一在 requestVisionJson（2026-10-08 收编），
+ * callVisionAPI（开庭四要素归一）与 extractFeeInfoByAI（交费字段归一）共消费该管线。
  *
  * 与旧版唯一的能力差异：PDF 首页渲染不再 spawn 外部 `python + PyMuPDF`，
  * 改为纯 JS/WASM 的 pdfKit（mupdf），彻底消除本机 Python 运行时依赖（见 CLAUDE.md 架构宪法）。
@@ -10,6 +13,9 @@
  */
 import fs from 'node:fs';
 import { renderPdfFirstPageBase64 } from './pdfKit';
+// 交费提取结果形状（type-only：编译期擦除，与本文件的运行时依赖图无环；
+// 字段形状单一出处在 fees/feeExtractor 的 FeeExtraction，禁再造第二份同名接口）。
+import type { FeeExtraction } from './fees/feeExtractor';
 
 /** 视觉模型配置（全部来自 settings，由调用方 main.js 组装） */
 export interface VisionApiConfig {
@@ -71,16 +77,20 @@ export function buildCaseNumberPrompt(): string {
 }
 
 /**
- * 调用 OpenAI 兼容的视觉模型接口（火山引擎豆包视觉等）。
+ * 视觉模型调用核心（2026-10-08 交费 LLM 回退时自 callVisionAPI 收编）：
+ * 组装 OpenAI 兼容请求体 → POST（60s 超时）→ 解析模型返回的 JSON
+ * （含 markdown 代码块 / 裸文本内嵌 JSON 兼容），**不做任何字段归一**，失败抛错。
+ * callVisionAPI（开庭四要素）与 extractFeeInfoByAI（交费期限/金额）共用本管线——
+ * HTTP 与解析规则单一出处（CLAUDE.md「一件事只允许一个出处」），不得再造第二份拷贝。
  * @param base64Image PDF 首页 PNG（base64，无前缀）
  * @param config 用户自配的 API 配置
- * @param promptText 自定义 prompt；缺省用开庭四要素 prompt
+ * @param promptText prompt 正文（缺省文本由调用方解析后传入，本函数不做 || 兜底）
  */
-export async function callVisionAPI(
+export async function requestVisionJson(
   base64Image: string,
   config: VisionApiConfig,
-  promptText: string | null = null,
-): Promise<HearingExtraction> {
+  promptText: string,
+): Promise<Record<string, string>> {
   const { apiUrl, apiKey, model } = config;
 
   const requestBody = {
@@ -98,7 +108,7 @@ export async function callVisionAPI(
           },
           {
             type: 'text',
-            text: promptText || buildExtractionPrompt(),
+            text: promptText,
           },
         ],
       },
@@ -135,39 +145,53 @@ export async function callVisionAPI(
       throw new Error('Empty response from Vision API');
     }
 
-    let result: Record<string, string>;
     try {
-      result = JSON.parse(content) as Record<string, string>;
+      return JSON.parse(content) as Record<string, string>;
     } catch {
       // 兼容模型返回 markdown 代码块或前后带说明文字的情况
       const jsonMatch = content.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
       if (jsonMatch) {
-        result = JSON.parse(jsonMatch[1].trim()) as Record<string, string>;
-      } else {
-        const braceMatch = content.match(/\{[\s\S]*\}/);
-        if (braceMatch) {
-          result = JSON.parse(braceMatch[0]) as Record<string, string>;
-        } else {
-          throw new Error(`Could not parse JSON from response: ${content.substring(0, 200)}`);
-        }
+        return JSON.parse(jsonMatch[1].trim()) as Record<string, string>;
       }
+      const braceMatch = content.match(/\{[\s\S]*\}/);
+      if (braceMatch) {
+        return JSON.parse(braceMatch[0]) as Record<string, string>;
+      }
+      throw new Error(`Could not parse JSON from response: ${content.substring(0, 200)}`);
     }
-
-    // 规范化开庭时间为 YYYY-MM-DD HH:mm:ss
-    let hearingTime = (result.hearing_time || '').replace('T', ' ');
-    if (hearingTime && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(hearingTime)) {
-      hearingTime += ':00';
-    }
-
-    return {
-      court_name: result.court_name || '',
-      case_number: result.case_number || '',
-      hearing_time: hearingTime,
-      hearing_location: result.hearing_location || '',
-    };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/**
+ * 调用 OpenAI 兼容的视觉模型接口（火山引擎豆包视觉等）。
+ * 行为与 requestVisionJson 收编前逐字一致：HTTP/解析走共享核心，
+ * 本函数只保留开庭四要素归一（其余字段在归一中被丢弃——交费字段不得走本函数，
+ * 请直接消费 requestVisionJson，见 extractFeeInfoByAI）。
+ * @param base64Image PDF 首页 PNG（base64，无前缀）
+ * @param config 用户自配的 API 配置
+ * @param promptText 自定义 prompt；缺省用开庭四要素 prompt
+ */
+export async function callVisionAPI(
+  base64Image: string,
+  config: VisionApiConfig,
+  promptText: string | null = null,
+): Promise<HearingExtraction> {
+  const result = await requestVisionJson(base64Image, config, promptText || buildExtractionPrompt());
+
+  // 规范化开庭时间为 YYYY-MM-DD HH:mm:ss
+  let hearingTime = (result.hearing_time || '').replace('T', ' ');
+  if (hearingTime && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(hearingTime)) {
+    hearingTime += ':00';
+  }
+
+  return {
+    court_name: result.court_name || '',
+    case_number: result.case_number || '',
+    hearing_time: hearingTime,
+    hearing_location: result.hearing_location || '',
+  };
 }
 
 /**
@@ -246,5 +270,66 @@ export async function extractHearingFromPdf(
   } catch (e) {
     console.error('[AI Extract] Error:', (e as Error).message);
     return { success: false, error: `AI 提取失败: ${(e as Error).message}` };
+  }
+}
+
+/* ==================== 交费通知书 LLM 回退（2026-10-08 一体功能） ==================== */
+
+/** 交费通知书提取 prompt（返回形状 = FeeExtraction，字段定义见 fees/feeExtractor） */
+export function buildFeeExtractionPrompt(): string {
+  return `你是一个法院交费通知书信息提取助手。请从这张图片中精确提取缴费信息，以严格的JSON格式返回。
+
+返回格式（不要添加markdown代码块标记，只返回纯JSON）：
+{"deadline":"YYYY-MM-DD","amount":"金额元"}
+
+字段提取规则：
+- deadline: 缴费截止日期，转换为YYYY-MM-DD格式。通常在"请于...前缴纳"或"缴费期限"等文字附近。中文数字需转换。
+- amount: 缴费金额，包含"元"字后缀。如"520元"、"1234.56元"。
+
+如果某个字段在图片中找不到，该字段值设为null。`;
+}
+
+/** 字段值 → 判定用文本：字符串 trim；有限数转字符串；其余（null/对象/布尔）视为空 */
+function feeFieldToText(v: unknown): string {
+  if (typeof v === 'string') return v.trim();
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return '';
+}
+
+/** AI 返回 JSON → FeeExtraction（防御性归一，纯函数可表驱动单测）：
+ *  - deadline 只认 YYYY-MM-DD，其余形态（缺失/错格式/类型不符）一律 null（宁缺勿错，
+ *    与正则侧 2020–2099 合法域之外的严格形态口径一致）；
+ *  - amount 必须含数字，去千分位逗号（与正则侧修复轮 P1-1 归一口径一致——落库契约
+ *    「千分位逗号已去除」对 AI 来源同样生效），缺「元」后缀补上；纯文字（无数字）null。 */
+export function normalizeFeeExtraction(data: Record<string, unknown>): FeeExtraction {
+  const deadline = feeFieldToText(data.deadline);
+  const amount = feeFieldToText(data.amount).replace(/,/g, '');
+  return {
+    deadline: /^\d{4}-\d{2}-\d{2}$/.test(deadline) ? deadline : null,
+    amount: /\d/.test(amount) ? (amount.endsWith('元') ? amount : `${amount}元`) : null,
+  };
+}
+
+/**
+ * 从交费通知书 PDF 提取缴费信息（视觉模型）——fees/feeExtractor 正则 miss 时的回退补全端。
+ * 合同（与 extractFeeInfoFromPdf 的「失败返回空账本」同型）：未配 key / 渲染失败 /
+ * 网络失败 / 模型输出不可解析，一律 resolve 为 { deadline: null, amount: null }，**永不抛**——
+ * worker 靠此合同写 '' 哨兵，任何 AI 异常不得进提取队列。
+ * 未配 key 在渲染**之前**拦截（不出站、也不白耗一次首页渲染；宪法①：未配置即不调用）。
+ */
+export async function extractFeeInfoByAI(
+  pdfPath: string,
+  apiConfig: VisionApiConfig,
+): Promise<FeeExtraction> {
+  if (!apiConfig.apiKey) {
+    return { deadline: null, amount: null };
+  }
+  try {
+    const base64 = await pdfPageToBase64(pdfPath, 150);
+    const data = await requestVisionJson(base64, apiConfig, buildFeeExtractionPrompt());
+    return normalizeFeeExtraction(data);
+  } catch (e) {
+    console.warn(`[AI Fee] 交费提取失败（回退空账本，不抛）: ${(e as Error).message}`);
+    return { deadline: null, amount: null };
   }
 }

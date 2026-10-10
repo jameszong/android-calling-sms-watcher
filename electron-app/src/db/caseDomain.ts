@@ -2840,7 +2840,7 @@ export function getCaseHearings(
 /**
  * 装配纪律（§3.3）：service 只做「SQL 取快照 → todoRules 纯函数 → 覆盖读写」。
  * D6：todo 物化表只承载派生行的 dismissed/deferred 覆盖 + 手动实体；
- * 派生八类每次 list 实时计算，无缓存、无双写。
+ * 派生九类每次 list 实时计算，无缓存、无双写（2026-10-08 起含 fee_payment_due）。
  */
 
 /** 待办行（§4.2 TodoRow 形状；可空字段显式给 null 而非省略，②b 渲染口径更稳） */
@@ -2939,6 +2939,18 @@ interface WorkbenchSnapshot {
  * （不静默藏旧数据；见回报实现选择）。windowDays：undefined=7、0/null=不限
  * （②b「全部」档，卡文只钉默认 7，见回报偏差）。
  */
+/**
+ * fee_payment_due 兜底 due_at（快照装配唯一计算点）：优先 sms.time + 7d，
+ * 其次 download_time + 7d；两者皆无或解析失败返回 null（规则层据此产无期行）。
+ */
+function computeFallbackDueAt(smsTime: string | null, downloadTime: string | null): string | null {
+  const base = smsTime || downloadTime;
+  if (!base) return null;
+  const ms = toEpochMs(base);
+  if (ms == null) return null;
+  return fromEpochMsCst(ms + 7 * M4_DAY_MS);
+}
+
 function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined, nowMs: number): WorkbenchSnapshot {
   const wd = windowDays === undefined ? 7 : Number(windowDays) || 0;
   const cutoffMs = wd > 0 ? nowMs - wd * M4_DAY_MS : null;
@@ -2985,11 +2997,16 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
     if (k && !caseIdByLegacyCanon.has(k)) caseIdByLegacyCanon.set(k, c.id);
   }
 
-  // —— 文书（到达类，窗口）——
+  // —— 文书（到达类，窗口；LEFT JOIN sms 取源短信时间供 fee 兜底 due_at）——
+  // 修复轮 P1-3：fee_notice 豁免到达窗（SQL 粗筛与下方 JS 精判同步放行，两处口径一致）。
+  // 理由：缴费期限待办自带 due_at（提取值或到达+7d 兜底），7 天到达窗会把到期待办在
+  // 恰该看见时过滤掉；期限类文书的时间约束由 due_at 承担，不重复吃到达窗。
   const docRowsRaw = db
     .prepare(
-      `SELECT id, document_name, doc_title, case_number, case_id, case_number_id, sms_id, download_time
-         FROM court_documents${coarseLower ? ' WHERE download_time IS NULL OR download_time >= ?' : ''}`,
+      `SELECT cd.id, cd.document_name, cd.doc_title, cd.case_number, cd.case_id, cd.case_number_id,
+              cd.sms_id, cd.download_time, cd.doc_type, cd.fee_deadline, cd.fee_amount, s.time AS sms_time
+         FROM court_documents cd
+         LEFT JOIN sms s ON s.id = cd.sms_id${coarseLower ? " WHERE cd.download_time IS NULL OR cd.download_time >= ? OR cd.doc_type = 'fee_notice'" : ''}`,
     )
     .all(...(coarseLower ? [coarseLower] : [])) as Array<{
     id: number;
@@ -3000,12 +3017,17 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
     case_number_id: number | null;
     sms_id: number | null;
     download_time: string | null;
+    doc_type: string | null;
+    fee_deadline: string | null;
+    fee_amount: string | null;
+    sms_time: string | null;
   }>;
   const docs: RuleDocRow[] = [];
   const docTitleById = new Map<number, string | null>();
   for (const r of docRowsRaw) {
     docTitleById.set(r.id, r.doc_title || r.document_name || null);
-    if (!inWindow(r.download_time)) continue;
+    // 修复轮 P1-3：fee_notice 豁免到达窗（与上方 SQL 粗筛同一口径，期限待办自带 due_at）
+    if (!inWindow(r.download_time) && r.doc_type !== 'fee_notice') continue;
     docs.push({
       id: r.id,
       documentName: r.document_name,
@@ -3016,6 +3038,11 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
       // 卡⑧裁决 C：短信源旗标（sms_id 非空）→「未识别案号」待办豁免
       sourceSms: r.sms_id != null,
       isSubpoena: isSubpoenaFile(r.document_name),
+      docType: r.doc_type ?? null,
+      // '' 收敛哨兵（扫描过未提取到，出处 documentService.runFeeExtraction）→ 读侧归一 null
+      feeDeadline: r.fee_deadline || null,
+      feeAmount: r.fee_amount || null,
+      fallbackDueAt: computeFallbackDueAt(r.sms_time, r.download_time),
     });
   }
 

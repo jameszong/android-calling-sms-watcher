@@ -2,7 +2,8 @@
  * M4 待办规则纯函数（五切片②a 后端契约卡，2026-09-18，任务书 §3.3/§4.3/§4.4）。
  *
  * 职责（全部零 IO、可表驱动单测；SQL 取快照与覆盖读写在 caseDomain）：
- *  - computeDerivedTodos：九类待办中派生八类的实时计算（D6：派生不入库）；
+ *  - computeDerivedTodos：十类待办中派生九类的实时计算（D6：派生不入库；
+ *    2026-10-08 起含 fee_payment_due 交费通知书缴费待办）；
  *  - computeSuggestions：A 层规则建议两族（文书归案多候选/无案、代字法院缺失），
  *    engine='rule'、零网络；幂等由调用方以 suppressedSubjects 传入抑制窗口主题（open+dismissed；
  *    三态契约唯一出处 = caseDomain.persistRuleSuggestions JSDoc）；
@@ -34,6 +35,7 @@ export const TODO_KINDS = [
   'rec_asr_failed',
   'checklist_missing',
   'hearing_soon',
+  'fee_payment_due',
   'summons_unscheduled',
   'court_pending',
   'new_number_claim',
@@ -43,10 +45,11 @@ export type TodoKind = (typeof TODO_KINDS)[number];
 
 /**
  * 无 due_at 行的 kind 排列优先级（§4.2 排序：due_at 非空升序在前，其余按 kind 优先级、created_at）。
- * 口径：时效动作（开庭/传票）＞ 新到未归案 ＞ 录音待办 ＞ 归属待办 ＞ 清单齐备 ＞ 手动。
+ * 口径：时效动作（开庭/缴费/传票）＞ 新到未归案 ＞ 录音待办 ＞ 归属待办 ＞ 清单齐备 ＞ 手动。
  */
 export const TODO_KIND_PRIORITY: readonly TodoKind[] = [
   'hearing_soon',
+  'fee_payment_due',
   'summons_unscheduled',
   'doc_unlinked',
   'rec_pending',
@@ -78,6 +81,14 @@ export interface RuleDocRow {
   sourceSms: boolean;
   /** 传票检测旗标：服务侧用 courtPdfDownloader.isSubpoenaFile 实测（检测口径唯一出处） */
   isSubpoena: boolean;
+  /** 文书种类列（court_documents.doc_type）；'fee_notice' 驱动 fee_payment_due */
+  docType: string | null;
+  /** 缴费截止日 `YYYY-MM-DD`（装配侧把 '' 哨兵归一为 null：''=扫描过未提取到，NULL=未扫描） */
+  feeDeadline: string | null;
+  /** 缴费金额含单位串（如 `520元`；'' 哨兵同上归一为 null） */
+  feeAmount: string | null;
+  /** 预计算兜底 due_at：sms.time + 7d，其次 download_time + 7d；两者皆无/解析失败 = null */
+  fallbackDueAt: string | null;
 }
 
 export interface RuleRecordingRow {
@@ -172,7 +183,7 @@ export interface DerivedTodoItem {
   refId: number | null;
   title: string;
   detail: string | null;
-  /** 东八区 `YYYY-MM-DD HH:mm:ss`（仅 hearing_soon 有；手动行由 manual:<id> 路径另管） */
+  /** 东八区 `YYYY-MM-DD HH:mm:ss`（hearing_soon 与 fee_payment_due 有——后者 feeDeadline 可为 date-only `YYYY-MM-DD` 原串透传；手动行由 manual:<id> 路径另管） */
   dueAt: string | null;
 }
 
@@ -303,6 +314,26 @@ export function computeDerivedTodos(
       title: `${soonDays} 日内开庭且材料不齐：${c?.title || `案件#${h.caseId}`}`,
       detail: null,
       dueAt: fromEpochMsCst(ms),
+    });
+  }
+
+  // 6.5) fee_payment_due：已归案的交费通知书（doc_type='fee_notice'）。
+  //    due_at = 提取到的缴费截止日，缺失则兜底（快照装配预计算：sms.time+7d 优先，
+  //    其次 download_time+7d）；未归案由 doc_unlinked 承载（一因一行，不重复产）。
+  for (const d of input.docs) {
+    if (d.docType !== 'fee_notice') continue;
+    if (d.caseId == null) continue;
+    const dueAt = d.feeDeadline ?? d.fallbackDueAt;
+    const amountPart = d.feeAmount ? `（${d.feeAmount}）` : '';
+    out.push({
+      todoKey: `fee_payment:${d.id}`,
+      kind: 'fee_payment_due',
+      caseId: d.caseId,
+      refKind: 'document',
+      refId: d.id,
+      title: `缴费待处理：${docDisplayName(d)}${amountPart}`,
+      detail: d.caseNumber ? `案号：${d.caseNumber}` : null,
+      dueAt,
     });
   }
 
