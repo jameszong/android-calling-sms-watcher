@@ -728,11 +728,14 @@ interface DeviceRecordingProfile {
   calibratedAt?: string;
   /** builtin=仅内置先验（不影响采集）/ calibrated=校准产物 / observed=被动观察（三期）/ manual=用户手动指定 */
   confidence: 'builtin' | 'calibrated' | 'observed' | 'manual';
-  /** 校准探针证据摘要（数字与字符串摘要，**不含音频、不含号码**；P2/P3 写入） */
+  /** 校准探针证据摘要（数字与字符串摘要，**不含音频、不含号码**；P2/P3 写入）。
+   *  recommended/score **可选**=对齐 deviceProfile.ts P1 决策 2（dispatch 形状有、
+   *  设计文档 §4.1 富形状无——存在即校验、缺席不强迫）；P2 起 store 按模块类型直接
+   *  传参编译，镜像必填/可选不一致会即红（漂移钉见 deviceProfileDisplay.test.ts）。 */
   probe?: {
     perSource: Array<{ source: CallAudioDeviceSource; verdict: string; coverage: string; voicedSec: number }>;
-    recommended: CallAudioDeviceSource;
-    score: number;
+    recommended?: CallAudioDeviceSource;
+    score?: number;
   };
 }
 

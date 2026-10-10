@@ -13,6 +13,9 @@
 import { defineStore } from 'pinia';
 import { ref, reactive, computed } from 'vue';
 import { useDevicesStore } from './devices';
+// P1/P2 设备自适应：档案类型走权威出处（零 IO 纯函数层，渲染层可直接 import；
+// 不在本文件复述形状——types.d.ts 的镜像由 deviceProfile.test.ts 的漂移钉看着）
+import type { DeviceRecordingProfile } from '../callAudio/deviceProfile';
 import { coverageDisplay, type CoverageDisplay, type CoverageTone } from '../callAudio/coverageDisplay';
 import { billGapWarns, billGapSentence } from '../callAudio/wavUtil';
 // D7-6 在采侧（盲区/续录/重启结局）的规则与文案唯一出处（零依赖纯函数，本层只转发）
@@ -79,6 +82,12 @@ export interface CallAudioState {
   /** ⑩-0A：每设备录音开关回显，键 = canonicalId（值 = R1 生效读法：每设备键 ?? 旧全局键 ?? false）。
    *  首页设备行开关的唯一来源（⑩-0B：组件不另立第二状态源）。 */
   deviceEnabled?: Record<string, boolean>;
+  /**
+   * P1 设备自适应：每设备录音档案回显，键 = canonicalId（getState 投影，deviceEnabled 同维）。
+   * 与 deviceEnabled 的有意差异：只含**已落库**档案——无键 = 未校准 = 采集走全局兜底
+   * （判定纯函数 resolveCaptureConfig 两端共用，徽标口径不分叉）。形状对齐 types.d.ts。
+   */
+  deviceProfiles?: Record<string, DeviceRecordingProfile>;
   unavailable: string | null;
   devices: string[];
   active: CallAudioActiveInfo[];
@@ -229,6 +238,8 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   const enabled = computed(() => state.value?.enabled === true);
   /** ⑩-0B：每设备开关回显视图（state 未取到给恒定空对象，UI 不用到处判空） */
   const deviceEnabledMap = computed<Record<string, boolean>>(() => state.value?.deviceEnabled ?? {});
+  /** P2 设备自适应：每设备档案回显视图（同上：只含已落库档案，无键=未校准走全局） */
+  const deviceProfileMap = computed<Record<string, DeviceRecordingProfile>>(() => state.value?.deviceProfiles ?? {});
   const unavailable = computed(() => state.value?.unavailable ?? null);
 
   /**
@@ -697,6 +708,33 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     };
   }
 
+  /**
+   * P2 设备自适应：读单设备档案（canonicalId 维）。getState 投影已含全量已落库档案，
+   * 本方法是派单契约要求的显式读口（组件常态消费 deviceProfileMap，这里兜异常场景）。
+   * 无键/脏形状 ⇒ profile:null = 未校准（采集走全局兜底），**不是失败**。
+   */
+  async function getDeviceProfile(
+    canonicalId: string,
+  ): Promise<{ ok: boolean; error?: string; profile: DeviceRecordingProfile | null }> {
+    const res = await window.electronAPI.callAudioGetDeviceProfile(canonicalId);
+    return { ok: res?.ok === true, error: res?.error ?? undefined, profile: res?.profile ?? null };
+  }
+
+  /**
+   * P2 设备自适应：档案写的**唯一出口**（组件不直调 IPC，setDeviceEnabled 同纪律）。
+   * 契约（单一出处 = types.d.ts 的 callAudioSetDeviceProfile 声明）：
+   *  - 主进程先过 normalizeDeviceProfile 闸（与读侧同一函数），脏形状 ⇒ {ok:false} 零触库；
+   *  - 成功回显**归一后的落库形**（可能与入参不同形）——本层把它原样上浮，调用方以回显为准；
+   *  - 无论成败都回读 getState：写未生效时让界面弹回库值，不做乐观回显（setDeviceEnabled 先例）。
+   */
+  async function setDeviceProfile(
+    profile: DeviceRecordingProfile,
+  ): Promise<{ ok: boolean; error?: string; profile: DeviceRecordingProfile | null }> {
+    const res = await window.electronAPI.callAudioSetDeviceProfile(profile);
+    await loadState();
+    return { ok: res?.ok === true, error: res?.error ?? undefined, profile: res?.profile ?? null };
+  }
+
   /** 采集自检薄转发（含失败原因；调用方逐源串行使用）。归口后组件不再直调。 */
   async function testCapture(
     serial: string,
@@ -890,7 +928,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     current, currentPlayable, detailLoading, reviewVisible, reviewId, busyIds,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
-    deviceEnabledMap, liveBlind, liveRestart, activeLiveHint, restartLine, restartFailed,
+    deviceEnabledMap, deviceProfileMap, liveBlind, liveRestart, activeLiveHint, restartLine, restartFailed,
     deviceOptions, mismatchSec, integrityHints, parseIntegrity, coverageLabel, coverageNote, asrStateText,
     mirror, mirrorBusy,
     // actions
@@ -898,7 +936,8 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     openReviewWorkspace, closeReviewWorkspace,
     openDetail, closeDetail, confirm, assignCase, transcribe, relink, setNumber, openFile,
     saveTranscript, retrySummary, updateSummaryText, refineSummary,
-    getSettings, updateSettings, setDeviceEnabled, testCapture, mirrorStart, mirrorStop,
+    getSettings, updateSettings, setDeviceEnabled, getDeviceProfile, setDeviceProfile,
+    testCapture, mirrorStart, mirrorStop,
     batchTranscribe, batchAssign, batchKeep,
     attach, detach, clearNotice,
   };
