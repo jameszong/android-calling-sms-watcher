@@ -50,9 +50,13 @@ import {
   markAbortedOnBoot,
   pendingAsrIds,
   purgeExpiredRaw,
+  listDeviceProfiles,
   readCallAudioSettings,
+  readDeviceProfileMap,
   readDeviceRecordingEnabledMap,
   readDeviceRecordingEnabledOverride,
+  readDeviceProfile,
+  writeDeviceProfile,
   requeueStaleAsr,
   statsCallRecordings,
   storageStats,
@@ -68,6 +72,8 @@ import {
 // 同一 SQLite 文件，不构成对 .js 的反向 import）。
 import { getCanonicalByTransport, listDevices } from '../deviceIdentity/deviceRepository';
 import type { CallAudioSettings, CallAudioSettingsView, CallRecordingListOptions } from '../db/types';
+// P1 设备自适应：profile 形状归一（写侧门禁与读侧回落共用同一纯函数）与类型（ getState 投影/IPC 信封）。
+import { normalizeDeviceProfile, type DeviceRecordingProfile } from './deviceProfile';
 
 /** main.js 注入的一行式适配器（纯转发，不含逻辑） */
 export interface HostAdapters {
@@ -289,6 +295,15 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
       const hit = getCanonicalByTransport(serial);
       return hit ? readDeviceRecordingEnabledOverride(hit.canonicalId) : null;
     },
+    /**
+     * P1 设备自适应（与上方 ⑩-0A 开关端口同形态）：serial → canonicalId（transport 表反查）
+     * → `callAudio.profile.<canonicalId>` 单键读。查无 canonical / 查无键 / 脏形状一律
+     * 返回 null ⇒ 服务回落全局配置（fail-safe，与 normalizeDeviceProfile 读侧语义一致）。
+     */
+    readDeviceProfileOverride(serial: string): DeviceRecordingProfile | null {
+      const hit = getCanonicalByTransport(serial);
+      return hit ? readDeviceProfile(hit.canonicalId) : null;
+    },
     async readCallState(serial: string): Promise<CallState> {
       return parseCallStateMax(await dumpTelephony(serial));
     },
@@ -474,6 +489,13 @@ export interface CallAudioStateView {
    * （未监测设备的开关也须可见其保存值——UI 禁用态是 R3 的事）。
    */
   deviceEnabled: Record<string, boolean>;
+  /**
+   * P1 设备自适应：每设备录音档案回显，**键 = canonicalId**（与 deviceEnabled 同维同形）。
+   * 有意差异：不铺全设备表——只回**已落库**的档案（校准/手动设定过才有键）；
+   * 无键 = 未校准 = 采集走全局兜底（UI 徽标据此区分形态，resolveCaptureConfig 的
+   * provenance 语义在渲染层同函数重算，口径不分叉）。
+   */
+  deviceProfiles: Record<string, DeviceRecordingProfile>;
 }
 
 export function callAudioState(host: HostAdapters = {}): CallAudioStateView {
@@ -482,6 +504,7 @@ export function callAudioState(host: HostAdapters = {}): CallAudioStateView {
   return {
     ...svc.getState(),
     deviceEnabled: readDeviceRecordingEnabledMap(listDevices().map((d) => d.canonical_id)),
+    deviceProfiles: readDeviceProfileMap(),
     settings: toSettingsView(cfg),
     root: cfg.dir,
     mirror: getMirror(host).status(),
@@ -513,6 +536,55 @@ export async function callAudioSetDeviceEnabled(
     return { ok: true, error: null, persisted, polling: false };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e), persisted, polling: false };
+  }
+}
+
+/* ---------- P1 设备自适应 · 设备录音档案 IPC 薄封装 ---------- */
+
+/**
+ * 单档案读（canonicalId 进、回显出）。无键/脏形状 = null（调用方按「未校准走全局」呈现）。
+ * 参数归一：非字符串/纯空白 ⇒ 视为非法入参回 ok:false（读面「查无此设备档案」仍走正常 null 分支，
+ * 与「canonicalId 都不给」区分开——后者是调用方 bug，信封如实说）。
+ */
+export function callAudioGetDeviceProfile(canonicalId: unknown): { ok: boolean; error: string | null; profile: DeviceRecordingProfile | null } {
+  if (typeof canonicalId !== 'string' || !canonicalId.trim()) {
+    return { ok: false, error: 'canonicalId 不能为空', profile: null };
+  }
+  try {
+    return { ok: true, error: null, profile: readDeviceProfile(canonicalId.trim()) };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), profile: null };
+  }
+}
+
+/**
+ * 单档案写（整对象单键写，⑩-0A enabled 族同纪律）。
+ * 写侧门禁 = normalizeDeviceProfile（与读侧回落共用**同一纯函数**，判定零分叉）：
+ * 未知版本/缺 canonicalId/源不在白名单/confidence 非法 ⇒ 拒存 `{ok:false}`、**失败路径零触库**
+ * （同 writeCallAudioSettingsGuarded 的先例形态）。成功回显**归一后的落库形**——调用方后续
+ * 以此为准，不假设「写进去的和存下来的」同形（归一会剥掉未知字段/脏 probe）。
+ */
+export function callAudioSetDeviceProfile(input: unknown): { ok: boolean; error: string | null; profile: DeviceRecordingProfile | null } {
+  const normalized = normalizeDeviceProfile(input);
+  if (!normalized) {
+    return { ok: false, error: '档案形状不合法：需要 version=1、非空 canonicalId、白名单内的 audioSource、合法 confidence', profile: null };
+  }
+  try {
+    const saved = writeDeviceProfile(normalized);
+    return saved
+      ? { ok: true, error: null, profile: normalized }
+      : { ok: false, error: '档案未能落库', profile: null };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), profile: null };
+  }
+}
+
+/** 全列读（UI 概览/审计面；脏行由 KV 层逐条丢弃不连坐，见 listDeviceProfiles） */
+export function callAudioListDeviceProfiles(): { ok: boolean; error: string | null; profiles: DeviceRecordingProfile[] } {
+  try {
+    return { ok: true, error: null, profiles: listDeviceProfiles() };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), profiles: [] };
   }
 }
 

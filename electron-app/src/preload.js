@@ -338,6 +338,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   refineSummary: (id, instruction) => ipcRenderer.invoke('summary:refine', id, instruction),
   // ⑩-0A：每设备录音开关（canonicalId 入，active serial 由主进程边界解析；R4）
   callAudioSetDeviceEnabled: (input) => ipcRenderer.invoke('callAudio:setDeviceEnabled', input),
+  // P1 设备自适应：每设备录音档案（canonicalId 维；写侧主进程过归一闸，脏形状拒存）
+  callAudioGetDeviceProfile: (canonicalId) => ipcRenderer.invoke('callAudio:getDeviceProfile', { canonicalId }),
+  callAudioSetDeviceProfile: (profile) => ipcRenderer.invoke('callAudio:setDeviceProfile', profile),
+  callAudioListDeviceProfiles: () => ipcRenderer.invoke('callAudio:listDeviceProfiles'),
   // 录制中 / 已封存 / 转写进度 / 失败 都走这一条事件；返回反订阅函数避免监听器堆积
   onCallRecordingEvent: (callback) => {
     const listener = (_event, data) => callback(data);

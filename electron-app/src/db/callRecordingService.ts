@@ -30,6 +30,9 @@ import { sessionLogPathNear } from '../callAudio/sessionLog';
 // S23：MIC 伴生件命名推导的单一出处（paths.ts 零 IO 纯函数，不构成循环）——
 // 封存/改名/删除三处共用一条式，本层不得再抄 `_我方MIC.wav` 字面量。
 import { micPathOf } from '../callAudio/paths';
+// P1 设备自适应：profile 形状归一与脏值收敛的单一出处（deviceProfile.ts 零 IO 纯函数，不构成循环）。
+// 读写两侧共用同一道闸——本层不得另写第二套形状判定。
+import { normalizeDeviceProfile, type DeviceRecordingProfile } from '../callAudio/deviceProfile';
 import type {
   AsrStatus,
   CallAudioSettings,
@@ -1502,6 +1505,80 @@ export function readDeviceRecordingEnabledMap(
     // 回落段走 R1 内核（与单读同一出处，收口 T-2）
     for (const id of canonicalIds) out[id] = resolveDeviceRecordingEnabled(explicit.get(id), g);
   }, dbPath);
+  return out;
+}
+
+/* ============ 每设备录音档案 KV（P1 设备自适应；⑩-0A 同族纪律：专用读写，不进通用白名单） ============ */
+
+/**
+ * 键形态 `callAudio.profile.<canonicalId>`（每设备一条 JSON 单键写，⑩-0A enabled 族同款）。
+ * **不进 readCallAudioSettings 白名单**（R1 同款纪律）：通用读对 `profile.<id>` 后缀键一律丢弃，
+ * 每设备档案读写**必须**走本组专用函数。
+ * 形状判定单一出处 = deviceProfile.normalizeDeviceProfile（读写两侧同一道闸）：
+ *  - 写侧先归一（脏形状拒之，返回 false，**失败路径零触库**），落库值=归一后对象；
+ *  - 读侧再归一（防任何其他路径写入的脏行；坏 JSON/未知版本→null），语义=fail-safe 回落全局配置。
+ */
+export function deviceProfileKey(canonicalId: string): string {
+  return `${SETTINGS_PREFIX}profile.${canonicalId}`;
+}
+
+/** profile 值读内核：空值/坏 JSON/脏形状 → null（失败语义单点） */
+function parseDeviceProfileValue(value: string | null | undefined): DeviceRecordingProfile | null {
+  if (!value) return null;
+  try {
+    return normalizeDeviceProfile(JSON.parse(value));
+  } catch {
+    return null;
+  }
+}
+
+/** 单键读：键不存在/读失败一律 null = 无档案（调用方回落全局；与 readDeviceRecordingEnabledOverride 同形态） */
+export function readDeviceProfile(canonicalId: string, dbPath?: string): DeviceRecordingProfile | null {
+  if (!canonicalId) return null;
+  return withDb((db) => {
+    const row = db
+      .prepare('SELECT value FROM settings WHERE key = ?')
+      .get(deviceProfileKey(canonicalId)) as { value: string | null } | undefined;
+    return parseDeviceProfileValue(row?.value);
+  }, dbPath) ?? null;
+}
+
+/** 单键写（过归一闸；脏形状返回 false 且不触库）。落库值 = 归一后对象的 JSON（键序稳定，重写幂等） */
+export function writeDeviceProfile(profile: DeviceRecordingProfile, dbPath?: string): boolean {
+  const normalized = normalizeDeviceProfile(profile);
+  if (!normalized) return false;
+  withDb((db) => {
+    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(
+      deviceProfileKey(normalized.canonicalId),
+      JSON.stringify(normalized),
+    );
+  }, dbPath);
+  return true;
+}
+
+/** 全列读（回显/概览用）：脏行逐条丢弃不连坐；LIKE 命中后再做 JS 严格前缀复筛（T-8 双保险同款） */
+export function listDeviceProfiles(dbPath?: string): DeviceRecordingProfile[] {
+  const prefix = `${SETTINGS_PREFIX}profile.`;
+  const rows = withDb((db) => db
+    .prepare('SELECT key, value FROM settings WHERE key LIKE ?')
+    .all(`${prefix}%`) as Array<{ key: string; value: string | null }>, dbPath);
+  const out: DeviceRecordingProfile[] = [];
+  for (const r of rows ?? []) {
+    if (!r.key.startsWith(prefix)) continue;
+    const p = parseDeviceProfileValue(r.value);
+    if (p) out.push(p);
+  }
+  return out;
+}
+
+/**
+ * 投影读（`callAudio:getState` 的 `deviceProfiles` 回显专用，单连接）：键 = canonicalId。
+ * 与 deviceEnabled 投影的**有意差异**：不铺全设备表——档案只在已校准/手动设定的设备存在，
+ * 无键 = 未校准 = 回落全局（UI 徽标据此区分「未校准」与「已校准」形态）。
+ */
+export function readDeviceProfileMap(dbPath?: string): Record<string, DeviceRecordingProfile> {
+  const out: Record<string, DeviceRecordingProfile> = {};
+  for (const p of listDeviceProfiles(dbPath)) out[p.canonicalId] = p;
   return out;
 }
 

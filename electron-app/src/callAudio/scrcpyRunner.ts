@@ -15,21 +15,11 @@ import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { getAdbPathSync } from '../adbPath';
 
-/** 采集源白名单（与 scrcpy ≥3.3 的 --audio-source 取值一致） */
-export const AUDIO_SOURCES = [
-  'voice-call',
-  'voice-call-uplink',
-  'voice-call-downlink',
-  'voice-performance',
-  'output',
-  'playback',
-  'mic',
-] as const;
-export type AudioSource = (typeof AUDIO_SOURCES)[number];
-
-export function isAudioSource(v: unknown): v is AudioSource {
-  return typeof v === 'string' && (AUDIO_SOURCES as readonly string[]).includes(v);
-}
+// 采集源白名单的单一出处已迁至 deviceProfile.ts（P1 设备自适应：profile/决策层要与渲染层
+// 共用同一白名单，而本模块带 node 依赖链，渲染层不可 import）。此处同名 re-export：
+// 既有 import 路径、buildScrcpyArgs 末位闸行为与 AUDIO_SOURCES 内容零变更（caseNumber.ts 收编先例）。
+import { AUDIO_SOURCES, isAudioSource, type AudioSource } from './deviceProfile';
+export { AUDIO_SOURCES, isAudioSource, type AudioSource };
 
 export interface ScrcpyArgsInput {
   serial: string;
