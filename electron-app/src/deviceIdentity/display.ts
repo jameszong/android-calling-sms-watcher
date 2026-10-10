@@ -263,7 +263,7 @@ export type AdbDiagnosticReason =
 export function adbFailureReasonLabel(reason: AdbDiagnosticReason | string): string {
   switch (reason) {
     case 'no-adb':
-      return '未找到 adb 命令（请安装 Android platform-tools 并加入 PATH）';
+      return '未找到 adb 命令（已尝试自带 ADB，请确认 resources/platform-tools/ 完整或手动安装 Android platform-tools）';
     case 'timeout':
       return 'ADB 服务响应超时';
     case 'exec-failed':

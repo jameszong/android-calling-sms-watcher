@@ -4,7 +4,8 @@
  * adb.js 是历史 .js 模块（不在 tsconfig.include 内，不被 tsc 直接检查）。
  * 本文件声明以下**已核对存在的导出**形状（见 adb.js 模块导出对象）：
  *  - runAdbCommand：deviceIdentity/adbDiscovery.ts 复用（spawn + 超时 kill，
- *    adb 走系统 PATH 解析，禁止再硬编码 adb 路径/新写 spawn）；
+ *    adb 可执行文件路径由 src/adbPath.ts 唯一解析——系统优先、随包
+ *    resources/platform-tools 兜底；禁止再硬编码 'adb' 字面量/新写裸 spawn）；
  *  - runAdbExecOut：deviceMonitor.js / syncManager.js 两个历史 .js 调用方
  *    仍在使用（返回 Buffer 的 exec 通道）。TS 侧当前无调用方，但声明保留，
  *    避免收编这两个 .js 模块时再回头补形状。
@@ -29,7 +30,7 @@ export interface RunAdbCommandResult {
 }
 
 /**
- * 以 spawn('adb', ...) 执行 adb 子命令（windowsHide，超时 kill，
+ * 以 spawn(adbPath.getAdbPathSync(), ...) 执行 adb 子命令（windowsHide，超时 kill，
  * 进程不存在/失败均 resolve 而非 throw）。cmdArgs 不含 `adb` 前缀与 -s。
  */
 export function runAdbCommand(

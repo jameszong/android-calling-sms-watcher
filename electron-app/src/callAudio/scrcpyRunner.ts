@@ -13,6 +13,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import { getAdbPathSync } from '../adbPath';
 
 /** 采集源白名单（与 scrcpy ≥3.3 的 --audio-source 取值一致） */
 export const AUDIO_SOURCES = [
@@ -175,7 +176,7 @@ export async function listScrcpyProcsOnDevice(
   const script =
     'for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = "$$" ] && continue; ' +
     'c=$(< "$d/cmdline"); case "$c" in *scrcpy*) printf "%s|" "$p"; tr "\\0" " " < "$d/cmdline"; printf "\\n";; esac; done 2>/dev/null';
-  const { code, stdout, stderr } = await runner('adb', ['-s', serial, 'shell', script]);
+  const { code, stdout, stderr } = await runner(getAdbPathSync(), ['-s', serial, 'shell', script]);
   if (code !== 0) {
     onDiag?.(`设备侧 scrcpy 扫描失败（adb code=${code}）：${(stderr || '').slice(0, 160) || '无 stderr'}——` +
       '本轮按“无外部会话”处理，冲突探测与 scid 学习会失准');
@@ -204,7 +205,7 @@ export async function listDeviceAppProcessPids(
   serial: string,
   runner: ProcRunner = defaultRunner,
 ): Promise<number[]> {
-  const { code, stdout } = await runner('adb', ['-s', serial, 'shell', 'ps', '-A', '-o', 'PID,NAME']);
+  const { code, stdout } = await runner(getAdbPathSync(), ['-s', serial, 'shell', 'ps', '-A', '-o', 'PID,NAME']);
   if (code !== 0) return [];
   const pids: number[] = [];
   for (const line of stdout.split('\n')) {
@@ -394,7 +395,15 @@ async function spawnSession(input: SpawnSessionInput): Promise<CaptureSession> {
     );
   }
 
-  const child = spawn(exe, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  // scrcpy 自己也要用 adb（查询设备/推送 server）。裸机 PATH 无 adb 时，解析到自带
+  // adb.exe 的话必须经 **ADB 环境变量**传给 scrcpy（官方支持的覆盖方式），否则我们
+  // 这边的路径兜底对 scrcpy 内部不生效，起录照样失败。系统形态（'adb'）不注入 = 行为与改动前一致。
+  const adbBin = getAdbPathSync();
+  const child = spawn(exe, args, {
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: adbBin === 'adb' ? process.env : { ...process.env, ADB: adbBin },
+  });
   child.stderr?.on('data', (d: Buffer | string) => {
     const line = String(d).replace(/\s+$/, '');
     if (line) prefixed(line.slice(0, 400));
@@ -609,7 +618,7 @@ export async function stopCapture(
   const untouched = procs.filter((p) => !targets.includes(p)).map((p) => p.pid);
   const killedDevicePids: number[] = [];
   for (const p of targets) {
-    const r = await runner('adb', ['-s', session.serial, 'shell', 'kill', '-9', String(p.pid)]);
+    const r = await runner(getAdbPathSync(), ['-s', session.serial, 'shell', 'kill', '-9', String(p.pid)]);
     if (r.code === 0) killedDevicePids.push(p.pid);
     else log(`设备侧 PID ${p.pid} 回收失败：${r.stderr.slice(0, 120)}`);
   }

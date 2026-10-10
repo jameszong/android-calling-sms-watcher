@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { app, BrowserWindow, shell } from 'electron';
+import { getAdbPathSync } from '../adbPath';
 
 import { CallAudioService, parseDialingActive, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
 import { MirrorManager, MIRROR_OFF, type MirrorActionResult, type MirrorState } from './mirrorService';
@@ -99,7 +100,7 @@ function adbShell(serial: string, args: string[], timeoutMs = 6000): Promise<{ c
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn('adb', ['-s', serial, ...args], { windowsHide: true });
+      child = spawn(getAdbPathSync(), ['-s', serial, ...args], { windowsHide: true });
     } catch {
       resolve({ code: -1, stdout: '' });
       return;
