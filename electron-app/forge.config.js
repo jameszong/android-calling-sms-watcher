@@ -59,7 +59,7 @@ module.exports = {
   packagerConfig: {
     asar: false,
     icon: './app-icon',
-    extraResource: ['./app-icon.ico', './resources/scrcpy'],
+    extraResource: ['./app-icon.ico', './resources/scrcpy', './resources/platform-tools'],
   },
   rebuildConfig: {
     force: true,

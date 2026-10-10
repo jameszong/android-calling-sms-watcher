@@ -4,6 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { app } from 'electron';
 import { runAdbCommand, runAdbExecOut, pingAdbDevice } from './adb.js';
+import { adbCommandHead } from './adbPath';
 import { EventEmitter } from 'events';
 import { addCall, addSms, addMms, addMmsAttachment, updateMmsAttachmentFilepath, addCourtDocument, getSetting, setSetting } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendTelegramDocument, sendWecomWebhook } from './pusher.js';
@@ -188,7 +189,9 @@ class DeviceMonitor extends EventEmitter {
     const tail = extra ? ` ${extra}` : '';
     const projectionPart = projection ? ` --projection ${projection}` : '';
     const inner = `content query --uri ${uri}${projectionPart}${tail}`;
-    return serial ? `adb -s ${serial} shell "${inner}"` : `adb shell "${inner}"`;
+    // adb 前缀唯一出处 = adbPath.adbCommandHead()（系统优先/自带兜底，含空格自动加引号）
+    const head = adbCommandHead();
+    return serial ? `${head} -s ${serial} shell "${inner}"` : `${head} shell "${inner}"`;
   }
 
   /**

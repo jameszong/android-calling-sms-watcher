@@ -15,6 +15,7 @@ import { processSmsCourtLinks } from './courtPdfDownloader.js';
 import { forwardSmsViaRules } from './pusher.js';
 import { planSmsIncrementTasks, planMmsIncrementTasks, dispatchIncrementTasks } from './syncIncrement';
 import { runAdbExecOut } from './adb.js';
+import { adbCommandHead } from './adbPath';
 import { isCanonicalId } from './deviceIdentity/identity';
 import { SYNC_DATA_TYPES, SYNC_CURSOR_OVERLAP_MS } from './deviceIdentity/syncWatermark';
 
@@ -178,7 +179,8 @@ class SyncManager extends EventEmitter {
     const tail = extra ? ` ${extra}` : '';
     const projectionPart = projection ? ` --projection ${projection}` : '';
     const inner = `content query --uri ${uri}${projectionPart}${tail}`;
-    return `adb -s ${serial} shell "${inner}"`;
+    // adb 前缀唯一出处 = adbPath.adbCommandHead()（系统优先/自带兜底，含空格自动加引号）
+    return `${adbCommandHead()} -s ${serial} shell "${inner}"`;
   }
 
   /**

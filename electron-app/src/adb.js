@@ -1,8 +1,18 @@
 import { spawn, exec, execFile } from 'child_process';
 import { promisify } from 'util';
+import { getAdbPathSync, initAdbPath } from './adbPath';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
+
+// ADB 路径（系统优先/自带兜底，解析唯一出处 src/adbPath.ts）：模块加载即异步预热，
+// 不阻塞启动；所有 spawn 点用 getAdbPathSync() 同步读缓存。
+// 仅 Electron 主进程预热（process.resourcesPath 是 Electron 运行期标记）——单测里
+// 真实 adb.js 被加载时零真实子进程，且缓存恒为 null ⇒ getAdbPathSync() 恒 'adb'，
+// 既有按 `'adb -s …'` 钉命令串的测试不随环境漂移。
+if (typeof process.resourcesPath === 'string') {
+  initAdbPath().catch(() => {});
+}
 
 /**
  * Execute `adb exec-out` command and return raw binary Buffer.
@@ -23,7 +33,7 @@ async function runAdbExecOut(serial, cmdArgs, options = {}) {
     }
     args.push('exec-out', ...cmdArgs);
 
-    const child = spawn('adb', args, {
+    const child = spawn(getAdbPathSync(), args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -79,13 +89,7 @@ async function runAdbCommand(cmdArgs, options = {}) {
   const { serial, timeout = 3, input } = options;
   
   return new Promise((resolve) => {
-    const fullCmd = ['adb'];
-    if (serial) {
-      fullCmd.push('-s', serial);
-    }
-    fullCmd.push(...cmdArgs);
-
-    const child = spawn('adb', serial ? ['-s', serial, ...cmdArgs] : cmdArgs, {
+    const child = spawn(getAdbPathSync(), serial ? ['-s', serial, ...cmdArgs] : cmdArgs, {
       windowsHide: true,
       encoding: 'utf8',
     });

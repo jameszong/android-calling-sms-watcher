@@ -345,7 +345,7 @@ describe('T9b 四类兜底整合表（建表+反查两段）', () => {
 
 describe('adbFailureReasonLabel 表驱动', () => {
   const cases: Array<[string, string]> = [
-    ['no-adb', '未找到 adb 命令（请安装 Android platform-tools 并加入 PATH）'],
+    ['no-adb', '未找到 adb 命令（已尝试自带 ADB，请确认 resources/platform-tools/ 完整或手动安装 Android platform-tools）'],
     ['timeout', 'ADB 服务响应超时'],
     ['exec-failed', 'ADB 命令执行失败'],
     ['not-ready', 'ADB 服务尚未就绪'],
