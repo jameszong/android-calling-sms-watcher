@@ -795,8 +795,9 @@ class SyncManager extends EventEmitter {
     void dispatchIncrementTasks(tasks, {
       serial,
       forwardSmsViaRules: async (s, number, body) => forwardSmsViaRules(s, number, body),
-      processSmsCourtLinks: async (smsId, content, deviceId, onArrived) =>
-        processSmsCourtLinks(smsId, content, deviceId, onArrived),
+      // P1-1（修复轮 2）：透传第 5 参 opts（notify/smsTime 门控由 syncIncrement 组装）
+      processSmsCourtLinks: async (smsId, content, deviceId, onArrived, opts) =>
+        processSmsCourtLinks(smsId, content, deviceId, onArrived, opts),
       onCourtDocsArrived: (evt) => {
         this.emit('courtDocsArrived', evt);
         if (onDocsArrived) onDocsArrived(evt);

@@ -21,11 +21,13 @@
  * （deps 参数），本模块零 import，单测不碰设备/网络/DB。
  */
 
-/** addSmsBatch.newRecords 的增量行（database.js 已扩展为携带 number，供转发规则匹配） */
+/** addSmsBatch.newRecords 的增量行（database.js 已扩展为携带 number，供转发规则匹配；
+ *  P1-1 修复轮 2 再携带 time=短信时间原样透传，供文书任务按短信时效门控失败占位） */
 export interface SmsIncrementRow {
   id: number | string;
   number?: string | null;
   content?: string | null;
+  time?: string | null;
 }
 
 /** fetchAndUpdateMmsDetails 回填后的 MMS 增量明细（number 为空 ⇒ 与实时一致不转发） */
@@ -43,10 +45,20 @@ export interface SmsForwardTask {
   body: string;
 }
 
+/** processSmsCourtLinks 第 5 参（P1-1 门控；与 courtPdfDownloader.js 的 opts 形状一致） */
+export interface SmsCourtPipelineOpts {
+  /** 本地通知开关（缺省开）；批量路径（同步增量）传 false */
+  notify?: boolean;
+  /** 短信时间原样透传（不归一）；缺省/不可解析 = 管线内视为新鲜 fail-open */
+  smsTime?: string | null;
+}
+
 export interface SmsCourtTask {
   kind: 'sms-court';
   smsId: number | string;
   body: string;
+  /** 短信时间（row.time 透传；database.js newRecords 起携带）——失败占位时效门控入参 */
+  smsTime?: string | null;
 }
 
 export interface MmsForwardTask {
@@ -88,6 +100,7 @@ export interface IncrementTaskDeps {
     smsContent: string,
     deviceId: string,
     onCourtDocsArrived: (evt: CourtDocsEvent) => void,
+    opts?: SmsCourtPipelineOpts,
   ): Promise<unknown>;
   /** 文书到达事件转发口（实时链同款；不传 = 只静默跑下载/入库） */
   onCourtDocsArrived?(evt: CourtDocsEvent): void;
@@ -131,7 +144,8 @@ export function planSmsIncrementTasks(rows: readonly SmsIncrementRow[]): Increme
     seen.add(key);
     const body = rowText(row.content);
     tasks.push({ kind: 'sms-forward', smsId: row.id, number: rowText(row.number), body });
-    tasks.push({ kind: 'sms-court', smsId: row.id, body });
+    // P1-1：短信时间透传（原样、不归一）——管线内按时效门控失败占位/通知
+    tasks.push({ kind: 'sms-court', smsId: row.id, body, smsTime: row.time ?? null });
   }
   return tasks;
 }
@@ -195,11 +209,15 @@ async function runOneTask(task: IncrementTask, deps: IncrementTaskDeps): Promise
       }
       return firstFailure;
     }
+    // P1-1（修复轮 2）：同步增量＝批量路径——notify:false（本地通知仅实时路径）+
+    // smsTime 透传（陈年死链接不落占位行/待办，静默回落旧行为=仅 console log；
+    // 先例 syncManager.js:407「历史批量必然刷屏」当年跳过 pushNotification）
     await deps.processSmsCourtLinks(
       task.smsId,
       task.body,
       deps.serial,
       (evt) => deps.onCourtDocsArrived?.(evt),
+      { notify: false, smsTime: task.smsTime ?? null },
     );
     return null;
   } catch (e) {

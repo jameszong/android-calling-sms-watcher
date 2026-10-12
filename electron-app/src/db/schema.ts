@@ -449,7 +449,7 @@ export const CREATE_TODO_TABLE = `
 CREATE TABLE IF NOT EXISTS todo (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   todo_key TEXT NOT NULL UNIQUE,
-  kind TEXT NOT NULL,            -- doc_unlinked|rec_pending|rec_asr_failed|checklist_missing|hearing_soon|fee_payment_due|summons_unscheduled|court_pending|new_number_claim|manual（无 CHECK 约束，新增 kind 只改 todoRules.TODO_KINDS 单一出处）
+  kind TEXT NOT NULL,            -- doc_unlinked|doc_download_failed|rec_pending|rec_asr_failed|checklist_missing|hearing_soon|fee_payment_due|summons_unscheduled|court_pending|new_number_claim|manual（无 CHECK 约束，新增 kind 只改 todoRules.TODO_KINDS 单一出处）
   case_id INTEGER,               -- 可空（new_number_claim 无案）
   ref_kind TEXT, ref_id INTEGER, -- 源对象：document|recording|hearing|case_number|number|case（checklist_missing 源对象是案件本体）
   title TEXT NOT NULL,

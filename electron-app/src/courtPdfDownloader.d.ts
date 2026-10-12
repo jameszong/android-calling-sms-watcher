@@ -17,3 +17,62 @@ export function extractCaseNumber(text: string | null | undefined): string | nul
 export function findSubpoenaFiles(
   files: Array<{ name: string; filePath: string }>,
 ): Array<{ name: string; filePath: string }>;
+
+/**
+ * 解析 dxqm（短信签名/签字确认）SPA 链接：hash 路由命中
+ * `pagesOther/pc/dxqm/index?id=<hex>` 且 id 非空 → `{ id }`，否则 null。
+ * 2026-10-12 卡新增（TS 消费方 = test/courtPdfDownloader.dxqm.test.ts）。
+ */
+export function extractDxqmParams(url: string): { id: string } | null;
+
+/** dxqm 单文件两步取件（只读 GET getDxqmData → downloadDxqmPdf）；取不到返回空数组（失败占位由调用方兜底） */
+export function processDxqmLink(
+  url: string,
+  downloadDir: string,
+  caseNumber?: string | null,
+  smsId?: number | null,
+  id?: string,
+): Promise<Array<{ name: string; filePath: string; fileSize: number; originalUrl: string }>>;
+
+/** 单条法院链接全链路（dxqm 命中走专用实现，否则走 sdbh/qdbh/sdsin 列表链路） */
+export function processCourtLink(
+  url: string,
+  downloadDir: string,
+  caseNumber?: string | null,
+  smsId?: number | null,
+): Promise<Array<{ name: string; filePath: string; fileSize: number; originalUrl: string }>>;
+
+/** processSmsCourtLinks 第 5 参（P1-1 门控；形状与 src/syncIncrement.ts SmsCourtPipelineOpts 一致） */
+export interface SmsCourtLinkOpts {
+  /** 本地通知开关（缺省开）；批量路径（同步增量/iOS 导入）传 false */
+  notify?: boolean;
+  /** 短信时间原样透传（不归一）；缺省/不可解析 = 管线内视为新鲜 fail-open */
+  smsTime?: string | null;
+}
+
+/**
+ * 法院链接后处理共享管线（Android 实时/iOS 导入/同步增量四路统一入口）。
+ * 2026-10-12 修复轮 2（P1-1）：增第 5 参 opts——失败占位行按短信时效门控
+ * （shouldTrackDownloadFailure），本地通知额外要 notify !== false。
+ * TS 消费方 = test/courtPdfDownloader.dxqm.test.ts（门控接线钉）。
+ */
+export function processSmsCourtLinks(
+  smsId: number,
+  smsContent: string,
+  deviceId: string,
+  onCourtDocsArrived?: ((event: object) => void) | null,
+  opts?: SmsCourtLinkOpts,
+): Promise<void>;
+
+/** 下载失败占位/待办/通知的短信时效上限（天）；与工作台待办到达窗默认 7 天同参（P1-1） */
+export const FAILURE_TRACK_MAX_AGE_DAYS: number;
+
+/**
+ * 该短信的下载失败是否值得落占位行/派生待办/弹通知（纯函数，表驱动单测）。
+ * 时效内（≤ FAILURE_TRACK_MAX_AGE_DAYS 天）true；时间缺失/不可解析 **fail-open 视为新鲜**。
+ * 解析复用 caseService.toEpochMs（单一出处）；nowMs 注入仅供测试。
+ */
+export function shouldTrackDownloadFailure(
+  smsTime: string | null | undefined,
+  nowMs?: number,
+): boolean;

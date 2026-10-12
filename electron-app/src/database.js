@@ -1648,6 +1648,44 @@ function addCourtDocument(docData) {
 }
 
 /**
+ * 法院链接下载失败占位行（2026-10-12 12368 dxqm 兼容卡）。
+ * 链接取不到 PDF（过期/72h 签字窗口关闭/端点变更）时留一条可见痕迹：
+ * 文书库该行带红 tag、下载/卷宗取料跳过、工作台派生待办 doc_download_failed。
+ * 幂等：同 (sms_id, original_url) 且 status='failed' 命中既有行即返回其 id，
+ * 重复同步（同一条短信被再次处理/重扫）不重复占位。
+ * sms_id 用 `IS ?`（SQLite null 安全比较）：无 sms 源时 NULL 哨兵同样命中，
+ * 否则幂等在这些行上恒失效。
+ * 建案由 addCourtDocument → enrichDocumentOnInsert 的既有链承担（案号非空即建档关联），
+ * 与 processSmsCourtLinks 的显式建案互为冗余保险。
+ * @param {{ sms_id?: number|null, original_url: string, case_number?: string|null, document_name?: string }} docData
+ * @returns {number} 占位行 id（既有或新建）
+ */
+function addFailedCourtDocument(docData) {
+  const smsId = docData.sms_id != null ? docData.sms_id : null;
+  const originalUrl = docData.original_url || '';
+  const db = getDb();
+  try {
+    const existing = db
+      .prepare(`SELECT id FROM court_documents WHERE sms_id IS ? AND original_url = ? AND status = 'failed'`)
+      .get(smsId, originalUrl);
+    if (existing) return existing.id;
+  } finally {
+    db.close();
+  }
+  return addCourtDocument({
+    sms_id: smsId,
+    original_url: originalUrl,
+    // file_path='' 让 addCourtDocument 的哈希去重分支（以 file_path 为门）自然跳过
+    document_name: docData.document_name || '下载失败（法院链接）',
+    file_path: '',
+    file_size: 0,
+    download_time: new Date().toISOString(),
+    status: 'failed',
+    case_number: docData.case_number || null,
+  });
+}
+
+/**
  * Update court document fields. Only the provided fields are modified.
  * Used by the manual-upload page to let users edit document_name / case_number after upload.
  * @param {number} id
@@ -1881,6 +1919,13 @@ function verifyAndRepairCourtDocumentPaths() {
  * re-paired with the freshly downloaded file (which lands under the *new*
  * download directory) by running `verifyAndRepairCourtDocumentPaths`
  * afterwards.
+ *
+ * status='failed' 占位行**不在射程**（2026-10-12 修复轮 R1）：占位行从未下载到
+ * 文件（file_path 恒空串 ⇒ 无过滤会被恒判「缺失」），且维修的 findCandidate 按
+ * document_name（合成串「下载失败（法院链接）」）永远匹配不上 ⇒ 每轮维修白重试
+ * 并报失败，永久噪音。口径：维修只针对「曾下载、文件后来丢失/搬移」的语义。
+ * （status 列 DEFAULT 'completed'，全仓唯一写入点 addCourtDocument 以
+ * `status || 'completed'` 归一，NULL 不可达，`!=` 比较安全。）
  */
 function getMissingCourtDocuments() {
   const db = getDb();
@@ -1898,6 +1943,7 @@ function getMissingCourtDocuments() {
       s.number   AS sms_number
     FROM court_documents d
     LEFT JOIN sms s ON s.id = d.sms_id
+    WHERE d.status != 'failed'
   `).all();
   db.close();
   return rows.filter(r => !r.file_path || !fs.existsSync(r.file_path));
@@ -2203,7 +2249,7 @@ function addCallsBatch(callsArray) {
  * Batch insert SMS records with dedup.
  * Uses a single transaction for performance.
  * @param {Array} smsArray - Array of SMS record objects
- * @returns {{ inserted: number, skipped: number, newRecords: Array<{id: number, content: string, number: string}> }}
+ * @returns {{ inserted: number, skipped: number, newRecords: Array<{id: number, content: string, number: string, time: string | null}> }}
  */
 function addSmsBatch(smsArray) {
   if (!smsArray || smsArray.length === 0) return { inserted: 0, skipped: 0, newRecords: [] };
@@ -2238,7 +2284,9 @@ function addSmsBatch(smsArray) {
           // T5-sync-relax：newRecords 携带 number，供同步增量转发（与实时路径
           // forwardSmsViaRules(serial, number, body) 同源）；既有消费方只解构
           // {id, content}，多一个字段无影响。
-          newRecords.push({ id: result.lastInsertRowid, content: sms.content || '', number: sms.number || '' });
+          // P1-1（修复轮 2）：再携带 time（短信时间原样透传，不归一），供增量
+          // 文书任务按短信时效门控失败占位（syncIncrement sms-court.smsTime）。
+          newRecords.push({ id: result.lastInsertRowid, content: sms.content || '', number: sms.number || '', time: sms.time ?? null });
         } else {
           skipped++;
         }
@@ -2348,6 +2396,7 @@ export {
   upsertIosDevice,
   deleteIosDevice,
   addCourtDocument,
+  addFailedCourtDocument,
   updateCourtDocument,
   deleteCourtDocument,
   getCourtDocument,
