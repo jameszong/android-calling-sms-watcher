@@ -104,6 +104,15 @@ export class DeviceMonitor extends EventEmitter {
   getEpoch: (() => number) | null;
   running: boolean;
   transportState: TransportState;
+  /** 链上相邻两次 poll 的最小间隔（ms）；方案 D 串行化后实际节奏 = pollInterval + poll 耗时 */
+  pollInterval: number;
+  /**
+   * 连续探活失败判死阈值（方案 D，2026-10-19 无线稳定性评审）：构造默认 3（USB 档，
+   * 向后兼容），start() 时按 currentSerial 形态重设——无线（IP:port/mDNS）⇒ 5，
+   * USB/保活态（null）⇒ 3。形态判定与探活超时预算同源（adb.isWirelessSerial）；
+   * 配合 poll 串行化调度（setTimeout 链），WiFi 判死窗口 ≈ 5×(3s+探活耗时)。
+   */
+  maxFailures: number;
   /**
    * canonical 保活态启动后“上膛”的首次同步：start() 时无通道置 true，
    * null→首次恢复（ping 成功）触发一次后置 false；再 null→恢复不重复。

@@ -566,9 +566,11 @@ export interface StopResult {
  * 或 IP:port（`^\d+\.\d+\.\d+\.\d+:\d+$`，形态判定非合法性校验）⇒ true；
  * 其余（USB 序列号/空/非字符串）⇒ false。
  *
- * 与 `adb.js getHealthCheckTimeoutMs`（方案 A）的无线档**有意同规则**——两处各自
- * 消费一个面（A 定探活超时预算、C 定停止优雅关闭窗口），且跨 JS/TS 语言层不宜
- * 互相引依赖；一致性由测试对齐表钉住（test/callAudioStopWindow.test.ts），
+ * 与 `adb.js isWirelessSerial`（方案 A 的 getHealthCheckTimeoutMs 与方案 D 的
+ * deviceMonitor maxFailures 共同消费的 JS 侧谓词）**有意同规则**——两处各自
+ * 消费一个面（A 定探活超时预算、C 定停止优雅关闭窗口、D 定判死阈值档），且跨
+ * JS/TS 语言层不宜互相引依赖；一致性由测试对齐表钉住
+ * （test/callAudioStopWindow.test.ts + test/deviceIdentity/adbPing.test.ts 同源钉），
  * **改一处必同步另一处**。
  */
 export function isWirelessSerial(serial: string): boolean {

@@ -51,6 +51,13 @@ vi.mock('../../src/adb.js', () => ({
     adbState.serialsSeen.push(serial);
     return !adbState.pingFail;
   }),
+  // 方案 D（2026-10-19 无线稳定性评审）：deviceMonitor.start() 用它设判死阈值。
+  // 测试侧逐字镜像生产规则（生产行为由 test/deviceIdentity/adbPing.test.ts 的
+  // 表直接钉——谓词本体在 adb.js，改规则时两侧同步义务同 pingAdbDevice 转发注）。
+  isWirelessSerial: vi.fn((serial: string | null | undefined) => {
+    const s = typeof serial === 'string' ? serial : '';
+    return s.includes('._adb-tls-connect._tcp') || /^\d+\.\d+\.\d+\.\d+:\d+$/.test(s);
+  }),
 }));
 
 // runShellCommand = promisify(exec)。真实 child_process.exec 带 util.promisify.custom：
@@ -1463,3 +1470,263 @@ describe('T11-D 推送"设备"字段走别名', () => {
     expect(labelSpy.resolveDeviceLabel).toHaveBeenCalledTimes(3);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 方案 D（2026-10-19 无线稳定性评审）：poll 串行化调度（setTimeout 链）+
+// 按 transport 形态差异化判死阈值（USB 3／WiFi 5，谓词单一出处 adb.isWirelessSerial，
+// 与方案 A 探活超时预算同档）。根因：setInterval 不等待 async poll 完成，WiFi
+// 3s 间隔 + 最长 3s 探活超时会在一个抖动窗口里连续凑齐 3 次失败（≈9 秒误判死亡，
+// 而实测 WiFi 抖动经常持续 10–15s）。
+// ---------------------------------------------------------------------------
+describe('方案 D：串行化 poll + 差异化 maxFailures', () => {
+  const MDNS = 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp';
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 可控 poll 替身：每次调用登记一个 resolve 句柄，由用例决定「上一次何时完成」 */
+  function controllablePoll(monitor: InstanceType<typeof DeviceMonitor>) {
+    const calls: number[] = [];
+    const pend: Array<() => void> = [];
+    monitor.poll = () => {
+      calls.push(1);
+      return new Promise<void>((resolve) => {
+        pend.push(() => resolve());
+      });
+    };
+    return { calls, pend };
+  }
+
+  // ---- 阈值按形态设定（表驱动）----
+  const thresholdCases: Array<{ name: string; serial: string; want: number }> = [
+    { name: 'USB serial ⇒ 3（向后兼容，行为零变更）', serial: USB, want: 3 },
+    { name: 'WiFi IP:port ⇒ 5（容忍 10–15s 抖动窗口）', serial: WIFI, want: 5 },
+    { name: 'WiFi mDNS 服务名 ⇒ 5', serial: MDNS, want: 5 },
+    { name: 'mDNS DNS 根点 FQDN ⇒ 5（子串判定不误伤）', serial: `${MDNS}.`, want: 5 },
+    { name: '主机名:端口 ⇒ 3（非四段纯数字，与探活预算同档）', serial: 'phone.local:5555', want: 3 },
+  ];
+  for (const c of thresholdCases) {
+    it(`start() 按 currentSerial 形态设定 maxFailures：${c.name}`, () => {
+      vi.useFakeTimers();
+      const monitor = new DeviceMonitor(c.serial);
+      expect(monitor.maxFailures).toBe(3); // 构造默认 USB 档
+      monitor.start();
+      expect(monitor.maxFailures).toBe(c.want);
+      monitor.stop();
+    });
+  }
+
+  it('保活态启动（canonical 无通道）：阈值落默认 USB 档 3（保活分支不计数，阈值只在「通道在但 ping 不通」时消费）', () => {
+    vi.useFakeTimers();
+    const ctx = makeCanonicalMonitor({
+      initialTransportSerial: null,
+      getActiveTransportSerial: () => null,
+    });
+    ctx.monitor.start();
+    expect(ctx.monitor.maxFailures).toBe(3);
+    expect(ctx.monitor._autoSyncArmed).toBe(true);
+    ctx.monitor.stop();
+  });
+
+  // ---- 判死行为随形态（阈值不是死数字，得钉到 emit 时机上）----
+  const deathCases = [
+    { name: 'USB：第 3 次连续 ping 失败才 emit（旧逻辑逐字不变）', serial: USB, wantFailures: 3 },
+    { name: 'WiFi IP:port：第 5 次才 emit（9 秒判死 → ≈5×(3s+探活) ）', serial: WIFI, wantFailures: 5 },
+    { name: 'WiFi mDNS：第 5 次才 emit', serial: MDNS, wantFailures: 5 },
+  ];
+  for (const c of deathCases) {
+    it(`ping 连续失败判死：${c.name}`, async () => {
+      vi.useFakeTimers();
+      const monitor = new DeviceMonitor(c.serial);
+      const errors: Error[] = [];
+      monitor.on('error', (e: Error) => errors.push(e));
+      // 先健康走完 start() 首轮（阈值由 start() 按形态设定；链定时器不推进不掺和计数）
+      monitor.start();
+      await vi.advanceTimersByTimeAsync(0); // 排空初始 poll 的微任务链
+      expect(adbState.serialsSeen).toContain(c.serial); // 初始 poll 确实做了探活
+      expect(monitor.maxFailures).toBe(c.wantFailures);
+      expect(errors).toHaveLength(0);
+
+      adbState.pingFail = true;
+      for (let i = 1; i < c.wantFailures; i += 1) {
+        await monitor.poll();
+        expect(errors).toHaveLength(0); // 差一钉：第 want-1 次不得报死
+      }
+      await monitor.poll();
+      expect(errors).toHaveLength(1); // 恰好第 want 次
+      expect(errors[0].message).toBe('Device unresponsive');
+      monitor.stop();
+    });
+  }
+
+  // ---- 串行化调度 ----
+  it('串行化：链上上一次 poll 未完成前不再排第二次；完成后隔整 pollInterval 才发起', async () => {
+    vi.useFakeTimers();
+    const monitor = new DeviceMonitor(USB);
+    const { calls, pend } = controllablePoll(monitor);
+    monitor.start(); // 初始 poll（独立 fire-and-forget，不挂链）
+    expect(calls).toHaveLength(1);
+    pend[0]();
+    await vi.advanceTimersByTimeAsync(0); // 初始 poll 收尾；链第一跳定时器已排
+
+    await vi.advanceTimersByTimeAsync(monitor.pollInterval); // 链 hop 1 → poll#2 在途
+    expect(calls).toHaveLength(2);
+
+    // 关键钉：poll#2 在途（模拟慢探活）期间再推进 2 个间隔——旧 setInterval 会继续
+    // 排到第 3、4 跳（「9 秒凑 3 次失败」的正根），串行化后一跳都不许多。
+    await vi.advanceTimersByTimeAsync(monitor.pollInterval * 2);
+    expect(calls).toHaveLength(2);
+
+    pend[1](); // poll#2 完成 ⇒ 从完成瞬间起算再隔 pollInterval
+    await vi.advanceTimersByTimeAsync(monitor.pollInterval - 1);
+    expect(calls).toHaveLength(2); // 差一拍钉：完成 +2999ms 不发起
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toHaveLength(3); // 恰好 pollInterval 后发起
+
+    pend[2]();
+    monitor.stop();
+  });
+
+  it('stop() 掐断在途链：finally 不得复活排期（无僵尸链；重新 start 只有一条链）', async () => {
+    vi.useFakeTimers();
+    const monitor = new DeviceMonitor(USB);
+    const { calls, pend } = controllablePoll(monitor);
+    monitor.start();
+    pend[0]();
+    await vi.advanceTimersByTimeAsync(0);
+
+    await vi.advanceTimersByTimeAsync(monitor.pollInterval); // 链 hop 1 → poll#2 在途
+    expect(calls).toHaveLength(2);
+
+    // stop 恰落在 poll 在途窗口：定时器句柄已触发，clearTimeout 是空操作，
+    // 全靠 scheduleNext 的 running 守卫拦住 finally 的复活。
+    monitor.stop();
+    pend[1]();
+    await vi.advanceTimersByTimeAsync(monitor.pollInterval * 3);
+    expect(calls).toHaveLength(2); // 僵尸链被守卫拦下（无守卫时这里会变 3+）
+
+    monitor.start(); // 重新上膛
+    expect(calls).toHaveLength(3); // start 的初始 poll（链还没走第一跳）
+    pend[2]();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(monitor.pollInterval);
+    expect(calls).toHaveLength(4); // 单链 ⇒ 只 +1；若僵尸链残存会 ≥5（双链同跳）
+    monitor.stop();
+  });
+
+  // ---- 方案 D P1-1（Tom 评审必修）：stop→start 竞态不复活旧链（链世代令牌）----
+  // 与上方「stop() 掐断在途链」的区别：那里在途 poll **先** resolve（running=false，
+  // finally 被 !running 拦下）；这里是 stop→**start**（running 复真）**后**旧在途 poll
+  // 才完成——只靠 running 守卫此刻会放行旧链 finally 续排 ⇒ 新旧双链并行。世代令牌断链。
+  it('P1-1 stop→start→旧 poll 完成：旧链 finally 不得因 running 复真而复活（只有一条链）', async () => {
+    vi.useFakeTimers();
+    const monitor = new DeviceMonitor(USB);
+    const { calls, pend } = controllablePoll(monitor);
+
+    monitor.start(); // 旧链 gen=1：初始 poll calls#1 + 排 hop1
+    await vi.advanceTimersByTimeAsync(monitor.pollInterval); // hop1 → poll#2 在途
+    expect(calls).toHaveLength(2);
+
+    // 竞态窗口：旧 poll#2 尚未 resolve 时 stop 再 start（running 复真、_chainGen 递增）
+    monitor.stop();
+    monitor.start(); // 新链 gen=2：新初始 poll calls#3 + 排新 hop1
+    expect(calls).toHaveLength(3);
+    expect(monitor.running).toBe(true);
+
+    pend[1](); // 旧链 poll#2 此刻才完成 → finally(旧 scheduleNext，捕获 gen=1)
+    await vi.advanceTimersByTimeAsync(monitor.pollInterval); // 只有新链 hop1 触发 → poll#4
+    expect(calls).toHaveLength(4); // 旧链复活的话：新 hop1 + 旧 hop2 同跳 → 5
+
+    // 再钉一跳仍是单链节奏（每跳 +1；双链会 +2）
+    pend[3](); // 新链 poll#4 完成 → finally(新 scheduleNext，gen=2 === _chainGen) → 排 hop2
+    await vi.advanceTimersByTimeAsync(monitor.pollInterval); // hop2 → poll#5
+    expect(calls).toHaveLength(5);
+
+    pend[4]();
+    monitor.stop();
+  });
+
+  // ---- 方案 D P1-2（Tom 评审必修）：poll 每轮按当前 serial 现取 maxFailures ----
+  // canonical 实例随通道切换**不重建**，阈值只在 start() 快照会冻死在起步形态；
+  // 每轮现取（与探活超时预算同源 adb.isWirelessSerial）+ 档位翻转清连续计数（防跨档混算）。
+  const dynamicThresholdCases = [
+    { name: 'USB 起步→运行中切 WiFi：阈值 3→5、翻转清计数', initial: USB, flip: WIFI, wantMax: 5 },
+    { name: 'WiFi 起步→运行中切 USB：阈值 5→3、翻转清计数', initial: WIFI, flip: USB, wantMax: 3 },
+    { name: 'WiFi 起步→运行中切 mDNS：同为无线档 5、不翻转不清计数', initial: WIFI, flip: MDNS, wantMax: 5 },
+    { name: 'USB 全程不变：阈值保持 3、计数不被动清零（无伪翻转）', initial: USB, flip: USB, wantMax: 3 },
+  ];
+  it.each(dynamicThresholdCases)(
+    'P1-2 poll 每轮现取 maxFailures：$name',
+    async ({ initial, flip, wantMax }) => {
+      let active = initial;
+      const monitor = new DeviceMonitor({
+        canonicalId: CANON,
+        initialTransportSerial: initial,
+        getActiveTransportSerial: () => active,
+        getEpoch: () => 1,
+      });
+      monitor.running = true;
+      adbState.pingFail = true; // 走 ping 失败累计路径（阈值与计数都在本轮可见）
+
+      await monitor.poll(); // 第一轮按 initial 形态现取阈值
+      expect(monitor.maxFailures).toBe(isWirelessMirror(initial) ? 5 : 3);
+
+      // 预置连续失败计数（避开先触发判死），钉「档位翻转清 0 再 +1」vs「同档纯累加」
+      (monitor as any).consecutiveFailures = 1;
+      active = flip;
+      await monitor.poll(); // 第二轮按 flip 形态现取
+      expect(monitor.maxFailures).toBe(wantMax);
+      // 翻转 ⇒ 清 0 后本轮 +1 = 1；同档 ⇒ 不清，本轮 1+1 = 2
+      expect((monitor as any).consecutiveFailures).toBe(
+        tierOf(initial) === tierOf(flip) ? 2 : 1,
+      );
+    },
+  );
+
+  it('P1-2 判死时机：USB 起步后运行中切 WiFi 按 5 档判死（第 4 次不报死、第 5 次才报；阈值冻在 3 会提前误杀）', async () => {
+    let active = USB;
+    const monitor = new DeviceMonitor({
+      canonicalId: CANON,
+      initialTransportSerial: USB,
+      getActiveTransportSerial: () => active,
+      getEpoch: () => 1,
+    });
+    monitor.running = true;
+    const errors: Error[] = [];
+    monitor.on('error', (e: Error) => errors.push(e));
+    adbState.pingFail = true;
+
+    // USB 档攒 2 次失败（<3 不报死）
+    await monitor.poll();
+    await monitor.poll();
+    expect(errors).toHaveLength(0);
+    expect((monitor as any).consecutiveFailures).toBe(2);
+    expect(monitor.maxFailures).toBe(3);
+
+    // 运行中切 WiFi：阈值 3→5、跨档清 0。若沿用冻结的 3，这次失败会让计数到 3 → 立即误杀。
+    active = WIFI;
+    await monitor.poll();
+    expect(monitor.maxFailures).toBe(5);
+    expect((monitor as any).consecutiveFailures).toBe(1); // 清零后从本轮重新起算
+
+    await monitor.poll(); // 2
+    await monitor.poll(); // 3
+    await monitor.poll(); // 4
+    expect((monitor as any).consecutiveFailures).toBe(4);
+    expect(errors).toHaveLength(0); // 差一钉：WiFi 第 4 次不得报死
+
+    await monitor.poll(); // 5 → 恰好第 5 次报死
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toBe('Device unresponsive');
+  });
+});
+
+// P1-2 测试辅助：复刻 adb.isWirelessSerial 的档位判定（IP:port / mDNS），
+// 与 start()/poll() 生产规则同口径（谓词本体单一出处 = adb.js，规则变更由 adbPing.test.ts 钉）。
+function isWirelessMirror(serial: string) {
+  return serial.includes('._adb-tls-connect._tcp') || /^\d+\.\d+\.\d+\.\d+:\d+$/.test(serial);
+}
+function tierOf(serial: string) {
+  return isWirelessMirror(serial) ? 'wireless' : 'usb';
+}

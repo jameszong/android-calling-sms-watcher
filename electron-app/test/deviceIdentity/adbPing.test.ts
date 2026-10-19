@@ -7,7 +7,9 @@
  *  2. 超时按 transport 形态差异化（方案 A，2026-10-19 无线稳定性评审）：
  *     mDNS / IP:port → 3s（无线 RTT P95 可达 1500–2000ms，旧一刀切 1s 误判
  *     "Device unresponsive"），USB → 1s（旧预算逐字保留，向后兼容）；
- *     预算判定单一出处 = getHealthCheckTimeoutMs（表驱动直接钉）；
+ *     预算判定单一出处 = getHealthCheckTimeoutMs（表驱动直接钉）；形态判定谓词
+ *     adb.isWirelessSerial（方案 D：deviceMonitor 判死阈值与预算共用的档口谓词，
+ *     文末专节直接钉 + 与预算逐样本同源对齐）；
  *  3. 任何失败形态（非零退出 / spawn error / 超时 kill）一律 resolve false；
  *  4. 绝不 reject、也不 throw（registry 判死与轮询都不许被探活炸断）；
  *  5. 空 serial 直接 false 且不起子进程。
@@ -73,9 +75,10 @@ vi.mock('child_process', () => {
   };
 });
 
-const { pingAdbDevice, getHealthCheckTimeoutMs } = await import('../../src/adb.js');
+const { pingAdbDevice, getHealthCheckTimeoutMs, isWirelessSerial } = await import('../../src/adb.js');
 const ping = pingAdbDevice as (serial: string | null | undefined) => Promise<boolean>;
 const budgetOf = getHealthCheckTimeoutMs as (serial: string | null | undefined) => number;
+const wirelessOf = isWirelessSerial as (serial: string | null | undefined) => boolean;
 
 afterEach(() => {
   state.spawns.length = 0;
