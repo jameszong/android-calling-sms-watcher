@@ -539,7 +539,8 @@ export class TransportRegistry {
 
     // 步骤 f+g：选路 / health 判死 / 冻结（仅对本 tick 在线的 canonical）。
     // 一台设备选路失败不影响其他设备（P1-1）。
-    // T6：health 接线后每设备每 tick 至多 1 次 echo ping（1s 预算），串行 await
+    // T6：health 接线后每设备每 tick 至多 1 次 echo ping（预算按传输形态差异化，
+    // USB 1s / WiFi 3s，单一出处 `adb.js#getHealthCheckTimeoutMs`），串行 await
     // 会让多设备常态 tick 追加 N×ping（>2s）⇒ 同一 tick 内跨设备并行；
     // 每台设备的判死/换路/冻结记账仍在其 selectActive 内完成，语义不变。
     // 安全性：selectActive 的首个 await 之前已完成 rank（含 currentGroups 读取），

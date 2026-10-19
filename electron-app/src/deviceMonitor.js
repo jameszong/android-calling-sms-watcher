@@ -3,7 +3,7 @@ import { promisify } from 'util';
 import path from 'node:path';
 import fs from 'node:fs';
 import { app } from 'electron';
-import { runAdbCommand, runAdbExecOut, pingAdbDevice } from './adb.js';
+import { runAdbCommand, runAdbExecOut, pingAdbDevice, isWirelessSerial } from './adb.js';
 import { adbCommandHead } from './adbPath';
 import { EventEmitter } from 'events';
 import { addCall, addSms, addMms, addMmsAttachment, updateMmsAttachmentFilepath, addCourtDocument, getSetting, setSetting } from './database.js';
@@ -88,7 +88,19 @@ class DeviceMonitor extends EventEmitter {
     this.pollInterval = 3000; // 3 seconds
     this.intervalId = null;
     this.consecutiveFailures = 0;
+    // 方案 D（2026-10-19 无线稳定性评审）：连续探活失败判死阈值按传输形态差异化。
+    // 构造默认 3（USB 档，向后兼容）；start() 按启动瞬间形态设一次，poll() **每轮**再按
+    // 当前 serial 形态现取重设（P1-2：canonical 实例随通道切换不重建，只在 start 快照
+    // 会把 USB→WiFi 的阈值冻死在 3；无线 IP:port/mDNS ⇒ 5，谓词单一出处 = adb.isWirelessSerial）。
     this.maxFailures = 3;
+    /**
+     * 方案 D P1-1（2026-10-19 Tom 评审必修）：poll 链世代令牌。
+     * start() 每调用一次递增一次；链上 finally 续排前比对「创建本 scheduleNext 闭包
+     * 时的世代」=== 当前世代，不等即不续排。堵死竞态：stop→start 落在 poll 在途窗口时，
+     * 在途旧 poll 完成时 running 已复真 ⇒ 旧闭包的 !running 守卫放行、合法续排 ⇒ 新旧两条
+     * 链并行（僵尸链常驻）。世代令牌让「旧闭包」在新 start 递增后自认过期、主动断链。
+     */
+    this._chainGen = 0;
     this.syncManager = null; // For historical sync
     /**
      * T5c-1：device_sync_state 读端口（canonical 实例的水位唯一来源）。
@@ -203,11 +215,38 @@ class DeviceMonitor extends EventEmitter {
     this.running = true;
     console.log(`[${this.serial}] Starting device monitor...`);
 
+    // 方案 D（2026-10-19 无线稳定性评审）：判死阈值按传输形态设定，与探活超时预算
+    // 同源（adb.isWirelessSerial）。USB 3 次（行为逐字不变）；WiFi 5 次——配合下方
+    // 串行化调度，判死窗口 ≈ 5×(3s+探活耗时)，可覆盖实测 10–15s 的 WiFi 抖动，
+    // 不再「9 秒凑 3 次」误判。读**启动瞬间**的 currentSerial：canonical 保活态
+    // （provider 返回 null/getter 异常已保守归 null）落 USB 档 3，该档此时并不计数
+    // （保活分支直接 return），阈值只在「通道在但 ping 不通」时被消费。
+    this.maxFailures = isWirelessSerial(this.currentSerial) ? 5 : 3;
+
+    // 方案 D P1-1：本次 start 的链世代号——链上 scheduleNext 闭包捕获此刻的 gen，
+    // 下次 start 递增后旧闭包比对失配即自断（详见构造函数 _chainGen 注释）。
+    this._chainGen++;
+    const gen = this._chainGen;
+
     // T5c-0b 复审 P2-7：poll 内部的意外异常不得变成 unhandledRejection
-    //（interval 回调不 await，无 .catch 时 Node 默认告警并可能终止进程）。
-    this.intervalId = setInterval(() => {
-      this.poll().catch(e => console.error(`[${this.label}] poll failed:`, e && e.message));
-    }, this.pollInterval);
+    //（调度回调不 await，无 .catch 时 Node 默认告警并可能终止进程）——串行化后照旧兜住。
+    // 方案 D：setInterval 不等待 async poll 完成，WiFi 设备 3s 间隔 + 最长 3s 探活
+    // 超时会在一个抖动窗口里连续压进 3 次失败。改为 setTimeout 递归：上一次**链上**
+    // poll 完成（成功/失败都算）后隔 pollInterval 再排下一次，实际节奏
+    // = pollInterval + poll 耗时，链上永不重叠。
+    // 守卫一（running）：stop() 恰落在 poll 在途窗口时 clearTimeout 对已触发句柄是空操
+    // 作，靠 !running 拦住 finally 的续排。守卫二（世代 P1-1）：若 stop→start 竞态让
+    // running 复真，光看 running 会放行旧链续排 ⇒ 新旧双链并行；gen !== this._chainGen
+    // 让旧闭包自认过期断链（否则僵尸链常驻、stop→start 叠加双链）。
+    const scheduleNext = () => {
+      if (!this.running || gen !== this._chainGen) return;
+      this.intervalId = setTimeout(() => {
+        this.poll()
+          .catch(e => console.error(`[${this.label}] poll failed:`, e && e.message))
+          .finally(scheduleNext);
+      }, this.pollInterval);
+    };
+    scheduleNext();
 
     // Initial poll
     this.poll().catch(e => console.error(`[${this.label}] initial poll failed:`, e && e.message));
@@ -238,7 +277,10 @@ class DeviceMonitor extends EventEmitter {
     console.log(`[${this.serial}] Stopping device monitor...`);
     
     if (this.intervalId) {
-      clearInterval(this.intervalId);
+      // 方案 D：排期已改为 setTimeout 链；Node 中 clearTimeout/clearInterval 等价，
+      // 这里用与排期手段一致的 clearTimeout。句柄若已触发（stop 恰在 poll 在途窗口）
+      // 则是空操作——在途 poll 的 finally 续排由 scheduleNext 的 running 守卫拦截。
+      clearTimeout(this.intervalId);
       this.intervalId = null;
     }
   }
@@ -263,13 +305,25 @@ class DeviceMonitor extends EventEmitter {
       return;
     }
 
+    // 方案 D P1-2（2026-10-19 Tom 评审必修）：阈值按**本轮当前 serial** 形态现取，
+    // 而非只在 start() 快照一次——canonical 实例随通道切换不重建，冻结快照会把
+    // USB 起步后切 WiFi 的判死阈值一直留在 3（抖动窗口里过早误杀）。与探活超时预算
+    // 同源（adb.isWirelessSerial，每轮现取）。档位翻转时清连续计数：防「旧档已攒的
+    // 失败数带进新档」跨档混算（如 USB 攒 2 次 + 首见 WiFi 即凑满旧档、误在 WiFi 第 1 次报死）。
+    const newMaxFailures = isWirelessSerial(serial) ? 5 : 3;
+    if (newMaxFailures !== this.maxFailures) {
+      this.consecutiveFailures = 0;
+      this.maxFailures = newMaxFailures;
+    }
+
     try {
       // Health check
       const healthSuccess = await this.healthCheck(serial);
       if (!healthSuccess) {
-        // 通道在但 ping 不通（设备卡死/adb 抖动）：这才是真异常，保留旧
-        // maxFailures=3 逻辑。注意：处于保活态时 active 突然非 null 但 ping
-        // 仍失败，也按真异常处理（通道未真正恢复，不发 transport-restored）。
+        // 通道在但 ping 不通（设备卡死/adb 抖动）：这才是真异常，走 maxFailures
+        // 判死（方案 D：阈值每轮由 poll 按当前 serial 现取设定——USB 3／WiFi 5，P1-2；
+        // 配合串行化调度后 WiFi 判死窗口 ≈25s+）。注意：处于保活态时 active 突然非 null 但
+        // ping 仍失败，也按真异常处理（通道未真正恢复，不发 transport-restored）。
         this.consecutiveFailures++;
         if (this.consecutiveFailures >= this.maxFailures) {
           console.log(`[${this.label}] Device appears unresponsive, pausing monitoring...`);
@@ -325,8 +379,10 @@ class DeviceMonitor extends EventEmitter {
   /**
    * Quick health check. serial 由调用方在本轮执行瞬间传入（poll 已解析一次，
    * 避免同轮两次 provider 取值跨通道）。
-   * T6：口径收编到 adb.pingAdbDevice（同命令同 1s 超时，行为不变），
-   * 与 TransportRegistry 的 health 判死共用唯一出处，两侧判定必然一致。
+   * T6：口径收编到 adb.pingAdbDevice（同命令、超时预算同一出处），与 TransportRegistry
+   * 的 health 判死共用唯一出处，两侧判定必然一致。
+   * 方案 A（2026-10-19 无线稳定性评审）：超时按 transport 形态差异化
+   * （无线 IP:port/mDNS 3s／USB 1s，见 adb.getHealthCheckTimeoutMs），USB 行为不变。
    */
   async healthCheck(serial = this.currentSerial) {
     return await pingAdbDevice(serial);

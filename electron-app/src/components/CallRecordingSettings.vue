@@ -770,7 +770,6 @@ async function runSelfTest(): Promise<void> {
           selfBleedSuspected: false,
           clustersHz: [],
           separation: 0,
-          // f0MediansHz 为 CallAudioTestResult 必填（P3 声道基频中位数）；失败分支无音频 → 空形态（与 clustersHz 同）
           f0MediansHz: [],
           ...judge({
             ok: false, bytes: 0, durationSec: 0, peak: 0, rms: 0, voicedSec: 0, silent: true,

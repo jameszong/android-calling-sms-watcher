@@ -38,6 +38,12 @@ vi.mock('../../src/adb.js', () => ({
   runAdbCommand: vi.fn(async () => ({ success: true, output: '' })),
   runAdbExecOut: vi.fn(async () => ({ success: false, data: null })),
   pingAdbDevice: vi.fn(async () => true),
+  // 方案 D：deviceMonitor.js 新增 import（start() 判死阈值形态档）。本文件主测
+  // syncAllHistory 游标，但该模块被装载 ⇒ 导出必须齐位，缺失只在调用点现形。
+  isWirelessSerial: vi.fn((serial: string | null | undefined) => {
+    const s = typeof serial === 'string' ? serial : '';
+    return s.includes('._adb-tls-connect._tcp') || /^\d+\.\d+\.\d+\.\d+:\d+$/.test(s);
+  }),
 }));
 
 vi.mock('../../src/pusher.js', () => ({

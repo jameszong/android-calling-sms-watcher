@@ -45,7 +45,27 @@ export function runAdbExecOut(
 ): Promise<{ success: boolean; data: Buffer | null }>;
 
 /**
- * T6：transport 探活唯一口径（`shell echo ping`，1s 预算）。
+ * serial 是否无线 transport 形态（纯函数零 IO）。方案 A（探活超时预算）与方案 D
+ * （deviceMonitor 连续失败判死阈值，2026-10-19 无线稳定性评审）共用的形态判定
+ * 单一出处：mDNS（含 `._adb-tls-connect._tcp`，兼容 DNS 根点 FQDN 形态）或严格
+ * IP:port（`^\d+\.\d+\.\d+\.\d+:\d+$`）⇒ true；其余（USB 形态/空/非字符串）⇒ false。
+ * 与 `scrcpyRunner.isWirelessSerial`（方案 C）同规则，跨 JS/TS 语言层不互相 import，
+ * 一致性由测试对齐表钉住（test/callAudioStopWindow.test.ts），改一处必同步另一处。
+ */
+export function isWirelessSerial(serial: string | null | undefined): boolean;
+
+/**
+ * 方案 A（2026-10-19 无线稳定性评审）：探活超时预算的单一出处，按 serial 形态
+ * 差异化（**毫秒**；runAdbCommand 的 timeout 单位是秒，调用方换算）——
+ * 无线形态 → 3000；其余（USB 形态/空/非字符串）→ 1000（旧固定预算逐字保留，
+ * 向后兼容）。形态判定消费 `isWirelessSerial` 谓词（方案 D 的 maxFailures 走
+ * 同一谓词，预算档与阈值档必然同源）。
+ */
+export function getHealthCheckTimeoutMs(serial: string | null | undefined): number;
+
+/**
+ * T6：transport 探活唯一口径（`shell echo ping`，超时预算差异化——方案 A：
+ * 无线 IP:port/mDNS 3s，USB 1s，见 getHealthCheckTimeoutMs）。
  * deviceMonitor.healthCheck 与 TransportRegistry 的 health 依赖共用，
  * 保证「设备响不响应」在实时错误判定与选路判死两处完全一致。
  * 空 serial 直接 false；任何失败/超时/异常都 resolve false，绝不 reject。

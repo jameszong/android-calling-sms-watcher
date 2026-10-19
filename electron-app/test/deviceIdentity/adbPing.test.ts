@@ -1,12 +1,18 @@
 /**
  * T6：adb.pingAdbDevice 探活唯一口径的表驱动单测（零真机：child_process 全 mock）。
  *
- * 钉住四件事：
- *  1. 命令口径 = `adb -s <serial> shell echo ping`，超时 1s（与旧
- *     deviceMonitor.healthCheck 逐字等价，两侧共用单一出处）；
- *  2. 任何失败形态（非零退出 / spawn error / 超时 kill）一律 resolve false；
- *  3. 绝不 reject、也不 throw（registry 判死与轮询都不许被探活炸断）；
- *  4. 空 serial 直接 false 且不起子进程。
+ * 钉住五件事：
+ *  1. 命令口径 = `adb -s <serial> shell echo ping`（deviceMonitor 与 registry 两侧
+ *     共用单一出处）；
+ *  2. 超时按 transport 形态差异化（方案 A，2026-10-19 无线稳定性评审）：
+ *     mDNS / IP:port → 3s（无线 RTT P95 可达 1500–2000ms，旧一刀切 1s 误判
+ *     "Device unresponsive"），USB → 1s（旧预算逐字保留，向后兼容）；
+ *     预算判定单一出处 = getHealthCheckTimeoutMs（表驱动直接钉）；形态判定谓词
+ *     adb.isWirelessSerial（方案 D：deviceMonitor 判死阈值与预算共用的档口谓词，
+ *     文末专节直接钉 + 与预算逐样本同源对齐）；
+ *  3. 任何失败形态（非零退出 / spawn error / 超时 kill）一律 resolve false；
+ *  4. 绝不 reject、也不 throw（registry 判死与轮询都不许被探活炸断）；
+ *  5. 空 serial 直接 false 且不起子进程。
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
@@ -69,8 +75,10 @@ vi.mock('child_process', () => {
   };
 });
 
-const { pingAdbDevice } = await import('../../src/adb.js');
+const { pingAdbDevice, getHealthCheckTimeoutMs, isWirelessSerial } = await import('../../src/adb.js');
 const ping = pingAdbDevice as (serial: string | null | undefined) => Promise<boolean>;
+const budgetOf = getHealthCheckTimeoutMs as (serial: string | null | undefined) => number;
+const wirelessOf = isWirelessSerial as (serial: string | null | undefined) => boolean;
 
 afterEach(() => {
   state.spawns.length = 0;
@@ -132,20 +140,59 @@ describe('T6 pingAdbDevice（探活唯一口径）', () => {
     });
   }
 
-  it('超时 1s ⇒ kill 子进程并 resolve false（预算与旧 healthCheck 相同）', async () => {
-    vi.useFakeTimers();
-    const p = ping('R5CN90784DH');
-    await vi.advanceTimersByTimeAsync(999);
-    expect(state.spawns[0].child as FakeChild).toMatchObject({ killed: false });
-    await vi.advanceTimersByTimeAsync(1);
-    await expect(p).resolves.toBe(false);
-    expect(state.spawns[0].child as FakeChild).toMatchObject({ killed: true });
-  });
+  // 方案 A：kill 落点 = 预算边界（差一钉：budget−1 不 kill，+1 才 kill），表驱动三种 transport 形态。
+  const budgets: Array<{ name: string; serial: string; killAtMs: number }> = [
+    { name: 'USB serial 仍用 1s（旧预算逐字保留）', serial: 'R5CN90784DH', killAtMs: 1000 },
+    { name: 'IP:port 无线放宽到 3s（旧一刀切 1s 在弱信号下必误判）', serial: '192.168.100.175:43013', killAtMs: 3000 },
+    { name: 'mDNS 无线同样 3s', serial: 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp', killAtMs: 3000 },
+  ];
+  for (const b of budgets) {
+    it(`超时 ${b.killAtMs}ms ⇒ kill 子进程并 resolve false：${b.name}`, async () => {
+      vi.useFakeTimers();
+      const p = ping(b.serial);
+      await vi.advanceTimersByTimeAsync(b.killAtMs - 1);
+      expect(state.spawns[0].child as FakeChild).toMatchObject({ killed: false });
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(p).resolves.toBe(false);
+      expect(state.spawns[0].child as FakeChild).toMatchObject({ killed: true });
+    });
+  }
 
   it('空/缺省 serial ⇒ 直接 false，不起子进程（旧 healthCheck 的 !serial 早返回）', async () => {
     await expect(ping('')).resolves.toBe(false);
     await expect(ping(null)).resolves.toBe(false);
     await expect(ping(undefined)).resolves.toBe(false);
     expect(state.spawns).toHaveLength(0);
+  });
+});
+
+/* ==================== 方案 A：getHealthCheckTimeoutMs（预算形态判定，纯函数） ==================== */
+
+describe('方案 A getHealthCheckTimeoutMs（探活超时预算单一出处）', () => {
+  const cases: Array<{ name: string; serial: string | null | undefined; wantMs: number }> = [
+    { name: 'USB 序列号 ⇒ 1000（向后兼容，行为零变更）', serial: 'R5CN90784DH', wantMs: 1000 },
+    { name: 'emulator 形态（带冒号非 IP）⇒ 1000', serial: 'emulator-5554', wantMs: 1000 },
+    { name: 'IP:port ⇒ 3000', serial: '192.168.100.175:43013', wantMs: 3000 },
+    { name: 'mDNS 服务名 ⇒ 3000', serial: 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp', wantMs: 3000 },
+    {
+      name: 'mDNS 带 DNS 根点 FQDN（T11-A 实测形态）⇒ 3000（子串判定不误伤）',
+      serial: 'adb-R5CN90784DH-9vHkWu._adb-tls-connect._tcp.',
+      wantMs: 3000,
+    },
+    { name: '裸 IP 无端口 ⇒ 1000（不够 IP:port 形态）', serial: '192.168.100.175', wantMs: 1000 },
+    { name: '主机名:端口 ⇒ 1000（正则只认四段纯数字）', serial: 'phone.local:5555', wantMs: 1000 },
+    { name: '端口非数字 ⇒ 1000', serial: '192.168.100.175:http', wantMs: 1000 },
+    { name: '四段超 255 仍按形态放宽（形态判定非合法性校验）', serial: '999.999.999.999:99999', wantMs: 3000 },
+    { name: '空串 ⇒ 1000（防御：未知形态不放大预算；ping 本身更早短路）', serial: '', wantMs: 1000 },
+    { name: 'null/undefined ⇒ 1000（非字符串防御）', serial: null, wantMs: 1000 },
+  ];
+  for (const c of cases) {
+    it(c.name, () => {
+      expect(budgetOf(c.serial)).toBe(c.wantMs);
+    });
+  }
+
+  it('undefined serial ⇒ 1000（同 null 防御分支，不抛）', () => {
+    expect(budgetOf(undefined)).toBe(1000);
   });
 });
