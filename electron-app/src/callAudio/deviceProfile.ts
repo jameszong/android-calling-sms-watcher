@@ -293,6 +293,8 @@ export interface SourceScore {
   selfBleedSuspected?: boolean;
   /** 我方声纹（mic 源证据行带上；其余 null） */
   selfF0Hz?: number | null;
+  /** 卡②（2026-10-19 取证）：并发采集/活跃通话污染旗标 */
+  conflictSuspected?: boolean;
 }
 
 /** {@link scoreAndRecommend} 输出（推荐 + 证据 + 降级旗标，单一出口） */
@@ -304,6 +306,8 @@ export interface Recommendation {
   /** 全部候选 ≤0 分（该设备经此通路采不到）——UI 据此走「全静音建议清单」（设计 §3.2 规则 3） */
   allSilent: boolean;
   perSource: SourceScore[];
+  /** 卡④（2026-10-19）：干跑探针原始数据（进档案用，不参与打分） */
+  dryRunRows?: DryRunProbeResult[];
 }
 
 /**
@@ -350,14 +354,20 @@ export function scoreCallProbe(p: CallProbeResult): SourceScore {
   if (p.error) return { ...base, score: SCORE.openFailed, outcome: 'open-failed' };
   if (p.coverage === 'silent' || p.verdict === 'silent') return { ...base, score: SCORE.silent, outcome: 'silent' };
   if (p.voicedSec < VALIDITY_MIN_VOICED_SEC) {
-    return { ...base, score: SCORE.inconclusive, outcome: 'inconclusive', ...(p.selfBleedSuspected !== undefined ? { selfBleedSuspected: p.selfBleedSuspected } : {}) };
+    const extras: Record<string, unknown> = {};
+    if (p.selfBleedSuspected !== undefined) extras.selfBleedSuspected = p.selfBleedSuspected;
+    if (p.conflictSuspected !== undefined) extras.conflictSuspected = p.conflictSuspected;
+    return { ...base, score: SCORE.inconclusive, outcome: 'inconclusive', ...extras };
   }
   const score = formScoreOf(p.coverage, p.verdict, p.selfBleedSuspected);
+  const extras: Record<string, unknown> = {};
+  if (p.selfBleedSuspected !== undefined) extras.selfBleedSuspected = p.selfBleedSuspected;
+  if (p.conflictSuspected !== undefined) extras.conflictSuspected = p.conflictSuspected;
   return {
     ...base,
     score,
     outcome: 'voiced',
-    ...(p.selfBleedSuspected !== undefined ? { selfBleedSuspected: p.selfBleedSuspected } : {}),
+    ...extras,
   };
 }
 
@@ -437,6 +447,9 @@ export function scoreAndRecommend(
     if (adv) reasons.push(adv);
   }
 
+  // 卡④（2026-10-19）：干跑探针原始数据带出（进档案用，标注 phase='dryrun'）
+  const dryRunRows = dryRunProbes;
+
   return {
     recommended,
     micFallback,
@@ -444,6 +457,7 @@ export function scoreAndRecommend(
     reason: reasons.join('；'),
     allSilent,
     perSource: scored,
+    dryRunRows,
   };
 }
 
@@ -481,16 +495,34 @@ function staticAdvisory(staticProbe: StaticProbeResult): string {
   return parts.join('；');
 }
 
+/** 干跑探针 → 证据行（卡④ 2026-10-19：干跑数据进档案，标注 phase='dryrun'） */
+function dryRunToSourceRow(d: DryRunProbeResult): DeviceRecordingProbeSource {
+  const row: DeviceRecordingProbeSource = {
+    source: d.source,
+    verdict: d.success ? 'open' : 'open-failed',
+    coverage: d.success ? 'present' : 'absent',
+    voicedSec: d.voicedSec,
+    phase: 'dryrun',
+  };
+  row.outcome = d.success ? (d.voicedSec > 0 ? 'voiced' : 'silent') : 'open-failed';
+  if (d.f0MedianHz != null) row.selfF0Hz = d.f0MedianHz;
+  if (d.conflictSuspected !== undefined) row.conflictSuspected = d.conflictSuspected;
+  return row;
+}
+
 /** 推荐结果 → profile.probe 证据形状（**唯一映射点**，finishCalibration 与 UI 展示共用） */
 export function recommendationToProbe(r: Recommendation): DeviceRecordingProbe {
+  // 卡④（2026-10-19）：真通话探针（phase='call'）+ 干跑探针（phase='dryrun'）合并进 perSource
+  const callRows = r.perSource.map((s) => {
+    const row: DeviceRecordingProbeSource = { source: s.source, verdict: s.verdict, coverage: s.coverage, voicedSec: s.voicedSec, phase: 'call' };
+    row.outcome = s.outcome;
+    if (s.selfBleedSuspected !== undefined) row.selfBleedSuspected = s.selfBleedSuspected;
+    if (s.selfF0Hz != null) row.selfF0Hz = s.selfF0Hz;
+    if (s.conflictSuspected !== undefined) row.conflictSuspected = s.conflictSuspected;
+    return row;
+  });
   return {
-    perSource: r.perSource.map((s) => {
-      const row: DeviceRecordingProbeSource = { source: s.source, verdict: s.verdict, coverage: s.coverage, voicedSec: s.voicedSec };
-      row.outcome = s.outcome;
-      if (s.selfBleedSuspected !== undefined) row.selfBleedSuspected = s.selfBleedSuspected;
-      if (s.selfF0Hz != null) row.selfF0Hz = s.selfF0Hz;
-      return row;
-    }),
+    perSource: [...callRows, ...(r.dryRunRows?.map(dryRunToSourceRow) ?? [])],
     recommended: r.recommended,
     score: r.score,
   };

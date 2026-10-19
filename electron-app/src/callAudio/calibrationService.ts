@@ -172,10 +172,9 @@ export class CalibrationService {
     canonicalId: string,
     chosen?: { audioSource: AudioSource; micFallback: boolean },
   ): DeviceRecordingProfile {
+    // mustGet 先验会话存在（缺失即抛，交薄封装包 ok:false）；打分走 recommend()（同一读法，判定零分叉）
     const s = this.mustGet(canonicalId);
-    // 走 recommend()（与阶段 4 展示同一读法，判定零分叉；recommend 因此有生产调用点，非悬空 API）
     const rec = this.recommend(canonicalId);
-    void s; // 会话存在性已由 mustGet 保证
     const finalSource = chosen?.audioSource ?? rec.recommended;
     const finalMic = chosen?.micFallback ?? rec.micFallback;
     const confidence = calibrationConfidenceOf({

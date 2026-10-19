@@ -49,6 +49,8 @@ export interface ProbeCaptureResult {
   verdict: string;
   coverage: string;
   selfBleedSuspected?: boolean;
+  /** 卡②（2026-10-19 取证）：并发 scrcpy 或活跃通话污染旗标——testCapture 返回，探针层透传 */
+  conflictSuspected?: boolean;
   clustersHz: number[];
   f0MediansHz: (number | null)[];
 }
@@ -87,6 +89,10 @@ export interface DryRunProbeResult {
    * 非 mic 源 / mic 无声 = null（不伪造）。
    */
   f0MedianHz: number | null;
+  /** 卡（2026-10-19 取证）：并发采集/活跃通话污染旗标（透传自 testCapture） */
+  conflictSuspected?: boolean;
+  /** 卡③（2026-10-19 取证）：通话源干跑不应有声——>2s 时警告（活跃通话/并发采集污染） */
+  dryRunUnexpectedVoice?: string;
 }
 
 /** 真通话探针结果（金标准：内容形态只有真通话才表现） */
@@ -103,6 +109,8 @@ export interface CallProbeResult {
   peerF0Hz: number | null;
   /** 串音实测旗标：true=检出两说话人 / false=测了没检出 / undefined=样本不足无结论（三态，勿塌成布尔） */
   selfBleedSuspected?: boolean;
+  /** 卡②（2026-10-19 取证）：并发采集污染旗标（透传自 testCapture） */
+  conflictSuspected?: boolean;
   error: string | null;
 }
 
@@ -183,12 +191,26 @@ export async function runStaticProbe(
 
 /* ============================ 干跑探针（§2.2，无通话，复用 testCapture） ============================ */
 
+/** 干跑阶段「应无声」的源集合（mic 除外——mic 干跑要采声纹） */
+const DRYRUN_SILENT_SOURCES: ReadonlySet<AudioSource> = new Set([
+  'voice-call',
+  'voice-call-downlink',
+  'voice-call-uplink',
+  'voice-performance',
+]);
+
+/** 通话源干跑有声阈值（秒）——超过此值视为活跃通话/并发污染，应警告用户 */
+const DRYRUN_UNEXPECTED_VOICE_THRESHOLD_SEC = 2;
+
 /**
  * 干跑探针：对指定音频源做 testCapture（默认 5s）。mic 源额外采声纹 f0（§3.4 声道归属基准）。
  *
  * 诚实态（设计文档 §2.2）：通话源在**无通话**时零字节是结构性的（静音期不产包），
  * `success` 只表示通路能打开并产出容器，不代表通话中能采到内容——内容形态交真通话探针（§2.3）。
  * mic 无声（用户没对着说话）⇒ f0MedianHz=null，交由上层提示重录，本层不硬造。
+ *
+ * 卡③（2026-10-19 取证）：通话源干跑有声 >2s 时标记 `dryRunUnexpectedVoice` 警告——
+ * 疑似活跃通话或并发 scrcpy 污染，上层应提示用户挂断后重试。
  */
 export async function runDryRunProbe(
   port: ProbeCapturePort,
@@ -204,7 +226,7 @@ export async function runDryRunProbe(
   }
   // mic 声纹只取我方声道（单声道主档 = ch0）；非 mic 不报声纹（通话源在干跑里没有可归属的我方样本）
   const micF0 = source === 'mic' && r.ok && r.voicedSec > 0 ? r.f0MediansHz[0] ?? null : null;
-  return {
+  const result: DryRunProbeResult = {
     source,
     success: r.ok,
     duration: r.durationSec,
@@ -212,6 +234,13 @@ export async function runDryRunProbe(
     error: r.error,
     f0MedianHz: micF0,
   };
+  // 卡②（2026-10-19 取证）：并发污染旗标透传（三态纪律同 selfBleedSuspected：undefined 不塌布尔）
+  if (r.conflictSuspected !== undefined) result.conflictSuspected = r.conflictSuspected;
+  // 卡③（2026-10-19 取证）：通话源干跑不应有声——超过阈值时警告（活跃通话/并发采集污染）
+  if (DRYRUN_SILENT_SOURCES.has(source) && r.voicedSec > DRYRUN_UNEXPECTED_VOICE_THRESHOLD_SEC) {
+    result.dryRunUnexpectedVoice = `干跑阶段通话源 ${source} 采到 ${r.voicedSec.toFixed(1)}s 有声内容（阈值 ${DRYRUN_UNEXPECTED_VOICE_THRESHOLD_SEC}s），疑似活跃通话或并发 scrcpy 污染，请挂断后重试`;
+  }
+  return result;
 }
 
 /* ============================ 真通话探针（§2.3 金标准，复用 testCapture 全链测量） ============================ */
@@ -258,5 +287,7 @@ export async function runCallProbe(
   };
   // 三态旗标：undefined 必须原样传下去（"没测出来" ≠ "没检出"），不得用 ?? false 塌成布尔（评审 P1-1 同族）
   if (r.selfBleedSuspected !== undefined) result.selfBleedSuspected = r.selfBleedSuspected;
+  // 卡②（2026-10-19 取证）：并发污染旗标透传（与 selfBleedSuspected 同三态纪律）
+  if (r.conflictSuspected !== undefined) result.conflictSuspected = r.conflictSuspected;
   return result;
 }
