@@ -134,11 +134,34 @@ async function runAdbCommand(cmdArgs, options = {}) {
 }
 
 /**
- * T6：transport 探活唯一口径（echo ping，1s 预算）。
+ * 方案 A（2026-10-19 无线稳定性评审）：探活超时预算的**单一出处**（纯函数、零 IO）。
+ *
+ * 旧固定 1s 预算对 USB（本地总线，RTT≈0）成立，但 WiFi 设备在弱信号/信道拥塞下
+ * RTT P95 可达 1500–2000ms，`echo ping` 合法地回不来 ⇒ 误判「Device unresponsive」
+ * （deviceMonitor 轮询与 TransportRegistry 判死共用同一口径，会一起误伤）。
+ * 按 serial 形态差异化：无线（IP:port、mDNS 服务名）放宽到 3000ms，
+ * USB 维持 1000ms（向后兼容，行为零变更）。
+ *
+ * @param {string} serial - transport serial（USB 序列号 / ip:port / mDNS 名）
+ * @returns {number} 探活超时预算（**毫秒**；runAdbCommand 的 timeout 单位是秒，调用方换算）
+ */
+function getHealthCheckTimeoutMs(serial) {
+  const s = typeof serial === 'string' ? serial : '';
+  // mDNS 服务名按「含子串」认定（不锚定全名）：兼容 DNS 根点 FQDN 形态
+  // `adb-…_adb-tls-connect._tcp.`（T11-A 实测形态，normalizeTransportSerial 的同族形状）
+  if (s.includes('._adb-tls-connect._tcp')) return 3000;
+  // 严格「四段纯数字 IP + 端口」形态；主机名:端口/裸 IP 一律按 USB 档默认
+  if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(s)) return 3000;
+  return 1000;
+}
+
+/**
+ * T6：transport 探活唯一口径（echo ping，超时预算差异化——方案 A）。
  *
  * deviceMonitor.healthCheck（实时轮询的错误判定）与 TransportRegistry 的
  * health 依赖（选路判死）共用同一实现，保证两侧对「这条 transport 到底响不响」
- * 的判定完全一致：同命令、同超时、任何失败/超时/异常一律 resolve false，
+ * 的判定完全一致：同命令、同超时口径（getHealthCheckTimeoutMs 单一出处：
+ * 无线 IP:port/mDNS 3s，USB 1s）、任何失败/超时/异常一律 resolve false，
  * **绝不 reject**（轮询与判死都不允许被探活炸断）。
  *
  * @param {string} serial - transport serial（USB 序列号 / ip:port / mDNS 名均可）
@@ -149,7 +172,9 @@ async function pingAdbDevice(serial) {
   try {
     const { success } = await runAdbCommand(['shell', 'echo', 'ping'], {
       serial,
-      timeout: 1,
+      // runAdbCommand 的 timeout 单位是秒（内部 ×1000），预算源是毫秒 ⇒ 此处换算。
+      // 若照抄评审草案 `timeout: getHealthCheckTimeoutMs(serial)` 会变成 1000 秒/3000 秒。
+      timeout: getHealthCheckTimeoutMs(serial) / 1000,
     });
     return success;
   } catch {
@@ -286,6 +311,7 @@ export {
   runAdbCommand,
   runAdbExecOut,
   pingAdbDevice,
+  getHealthCheckTimeoutMs,
   getAdbDevices,
   pairDevice,
   connectDevice,

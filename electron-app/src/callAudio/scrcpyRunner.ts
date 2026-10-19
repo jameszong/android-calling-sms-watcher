@@ -561,6 +561,23 @@ export interface StopResult {
 }
 
 /**
+ * serial 是否无线 transport 形态（方案 C 判定，纯函数零 IO）：
+ * mDNS 服务名（含子串 `._adb-tls-connect._tcp`，兼容 DNS 根点 FQDN 形态）
+ * 或 IP:port（`^\d+\.\d+\.\d+\.\d+:\d+$`，形态判定非合法性校验）⇒ true；
+ * 其余（USB 序列号/空/非字符串）⇒ false。
+ *
+ * 与 `adb.js getHealthCheckTimeoutMs`（方案 A）的无线档**有意同规则**——两处各自
+ * 消费一个面（A 定探活超时预算、C 定停止优雅关闭窗口），且跨 JS/TS 语言层不宜
+ * 互相引依赖；一致性由测试对齐表钉住（test/callAudioStopWindow.test.ts），
+ * **改一处必同步另一处**。
+ */
+export function isWirelessSerial(serial: string): boolean {
+  if (typeof serial !== 'string' || serial === '') return false;
+  if (serial.includes('._adb-tls-connect._tcp')) return true;
+  return /^\d+\.\d+\.\d+\.\d+:\d+$/.test(serial);
+}
+
+/**
  * 停止一路采集并精确回收资源。
  * 只杀：① 本 session 的 PC 侧 PID；② 手机侧「启动后新增」的 app_process PID。
  * 手机侧基线内的 PID 一律视为别人的（例如用户自己的镜像或本项目轮询），绝不触碰。
@@ -571,7 +588,14 @@ export async function stopCapture(
 ): Promise<StopResult> {
   const runner = opts.runner ?? defaultRunner;
   const log = opts.log ?? (() => undefined);
-  const gracefulMs = opts.gracefulMs ?? 1500;
+  // 方案 C（2026-10-19 无线稳定性评审）：优雅关闭窗口按 transport 形态差异化。
+  // 无线链路上 scrcpy 的优雅收尾（stdin 'q' / taskkill WM_CLOSE → ffmpeg 回填
+  // WAV 尾长度字段）要走 TCP 往返、RTT P95 可达 1500–2000ms，固定 1500ms 窗口
+  // 常在回填完成前就走到强杀分支 ⇒ header 未回填（真机 ENOENT/坏件面）。
+  // 无线放宽到 3000ms；USB 维持 1500ms 零变更（向后兼容）；
+  // 调用方显式 opts.gracefulMs 永远优先于形态默认。
+  const defaultGracefulMs = isWirelessSerial(session.serial) ? 3000 : 1500;
+  const gracefulMs = opts.gracefulMs ?? defaultGracefulMs;
   // 叫停前先看一眼：进程已经没了 = 采集器半路死了，不是“优雅退出”（评审 P2-9）
   const exitedEarly = !findLiveChild(session.pid);
 

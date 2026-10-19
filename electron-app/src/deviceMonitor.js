@@ -325,8 +325,10 @@ class DeviceMonitor extends EventEmitter {
   /**
    * Quick health check. serial 由调用方在本轮执行瞬间传入（poll 已解析一次，
    * 避免同轮两次 provider 取值跨通道）。
-   * T6：口径收编到 adb.pingAdbDevice（同命令同 1s 超时，行为不变），
-   * 与 TransportRegistry 的 health 判死共用唯一出处，两侧判定必然一致。
+   * T6：口径收编到 adb.pingAdbDevice（同命令、超时预算同一出处），与 TransportRegistry
+   * 的 health 判死共用唯一出处，两侧判定必然一致。
+   * 方案 A（2026-10-19 无线稳定性评审）：超时按 transport 形态差异化
+   * （无线 IP:port/mDNS 3s／USB 1s，见 adb.getHealthCheckTimeoutMs），USB 行为不变。
    */
   async healthCheck(serial = this.currentSerial) {
     return await pingAdbDevice(serial);

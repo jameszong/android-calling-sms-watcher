@@ -770,10 +770,11 @@ async function runSelfTest(): Promise<void> {
           selfBleedSuspected: false,
           clustersHz: [],
           separation: 0,
+          f0MediansHz: [],
           ...judge({
             ok: false, bytes: 0, durationSec: 0, peak: 0, rms: 0, voicedSec: 0, silent: true,
             error: res?.error || '自检调用失败', source: src, channels: 0, coverage: '', verdict: '',
-            selfBleedSuspected: false, clustersHz: [], separation: 0,
+            selfBleedSuspected: false, clustersHz: [], separation: 0, f0MediansHz: [],
           } as BridgeTest),
         });
         continue;
