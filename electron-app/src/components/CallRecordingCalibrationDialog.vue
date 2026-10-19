@@ -82,17 +82,37 @@
           description="逐源试采：mic 8 秒（请对手机连续说话，采我方声纹作声道归属基准）、voice-call / voice-call-downlink 各 5 秒（无通话时预期零字节，只验证通路能打开）。逐源串行、间隔 ≥3 秒（并发采集红线）。"
         />
         <div v-if="probing && bigHint" class="cwd-hint cwd-big">{{ bigHint }}</div>
-        <el-table :data="dryrunRows" size="small" class="cwd-table">
+        <el-table :data="dryrunRows" size="small" class="cwd-table" row-class-name="dryrun-row">
           <el-table-column label="采集源" min-width="200">
-            <template #default="{ row }">{{ row.label }}</template>
+            <template #default="{ row }">
+              <span :class="{ 'cwd-probing': row.probing }">{{ row.label }}<el-tag v-if="row.probing" size="small" type="warning" class="cwd-probing-tag">探测中</el-tag></span>
+            </template>
           </el-table-column>
           <el-table-column prop="plan" label="计划" min-width="220" />
-          <el-table-column label="open 状态" min-width="220">
+          <el-table-column label="open 状态" min-width="200">
             <template #default="{ row }">
               <span :class="row.open.startsWith('打不开') ? 'cwd-danger' : ''">{{ row.open }}</span>
             </template>
           </el-table-column>
+          <el-table-column label="警告" min-width="180">
+            <template #default="{ row }">
+              <el-tag v-if="row.conflict" size="small" type="danger" effect="plain">并发污染</el-tag>
+              <el-tag v-if="row.warning" size="small" type="warning" effect="plain" class="cwd-warn-tag">{{ row.warning?.slice(0, 20) }}…</el-tag>
+              <span v-if="!row.conflict && !row.warning" class="cwd-ok">—</span>
+            </template>
+          </el-table-column>
         </el-table>
+        <!-- 卡③（2026-10-19 取证）：干跑警告详情 -->
+        <el-alert
+          v-for="row in dryrunRows.filter((r) => r.warning)"
+          :key="row.source"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="cwd-warn-alert"
+          :title="`干跑异常：${row.label}`"
+          :description="row.warning"
+        />
         <div class="cwd-foot">
           <el-button @click="enterStage(1)" :disabled="probing">重跑静态+干跑</el-button>
           <el-button size="small" :disabled="probing" @click="enterStage(4)">跳过真通话，直接打分</el-button>
@@ -112,12 +132,20 @@
         <div v-if="probing && bigHint" class="cwd-hint cwd-big">{{ bigHint }}</div>
         <el-table :data="callRows" size="small" class="cwd-table">
           <el-table-column label="采集源" min-width="220">
-            <template #default="{ row }">{{ row.label }}</template>
+            <template #default="{ row }">
+              <span :class="{ 'cwd-probing': row.probing }">{{ row.label }}<el-tag v-if="row.probing" size="small" type="warning" class="cwd-probing-tag">探测中</el-tag></span>
+            </template>
           </el-table-column>
           <el-table-column prop="hint" label="通话中的动作" min-width="220" />
-          <el-table-column label="结果" min-width="240">
+          <el-table-column label="结果" min-width="200">
             <template #default="{ row }">
               <span :class="row.outcome.startsWith('打不开') ? 'cwd-danger' : ''">{{ row.outcome }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="并发" width="80" align="center">
+            <template #default="{ row }">
+              <el-tag v-if="row.conflict" size="small" type="danger" effect="plain">污染</el-tag>
+              <span v-else class="cwd-ok">—</span>
             </template>
           </el-table-column>
         </el-table>
@@ -323,27 +351,48 @@ const saveNote = computed(() =>
 
 const staticRows = computed(() => buildStaticProbeRows(staticProbe.value));
 
+/** 当前正在探测的源（UI 进度指示用） */
+const currentProbingSource = ref<AudioSource | null>(null);
+
 const dryrunRows = computed(() =>
-  DRYRUN_SOURCES.map((s) => ({
-    source: s,
-    label: audioSourceLabel(s),
-    plan: s === 'mic' ? '8s，请对手机连续说话（采我方声纹基准）' : '5s，无通话时预期零字节（只验证 open）',
-    open: dryRunOpenLabel(dryRunBySource[s] ?? null),
-  })),
+  DRYRUN_SOURCES.map((s) => {
+    const res = dryRunBySource[s] ?? null;
+    const row: { source: AudioSource; label: string; plan: string; open: string; warning?: string; conflict?: boolean; probing?: boolean } = {
+      source: s,
+      label: audioSourceLabel(s),
+      plan: s === 'mic' ? '8s，请对手机连续说话（采我方声纹基准）' : '5s，无通话时预期零字节（只验证 open）',
+      open: dryRunOpenLabel(res),
+    };
+    // 卡③（2026-10-19 取证）：干跑「应无声」校验警告
+    if (res?.dryRunUnexpectedVoice) row.warning = res.dryRunUnexpectedVoice;
+    // 卡②（2026-10-19 取证）：并发污染旗标
+    if (res?.conflictSuspected) row.conflict = true;
+    // 子步骤进度指示
+    if (probing.value && currentProbingSource.value === s) row.probing = true;
+    return row;
+  }),
 );
 
 const callRows = computed(() =>
-  CALL_SOURCES.map((s) => ({
-    source: s,
-    label: audioSourceLabel(s),
-    hint:
-      s === 'voice-call-uplink'
-        ? '本段请持续说话（采我方上行）'
-        : s === 'voice-performance'
-          ? '保持 IVR 语音播放（该源可跳过）'
-          : '保持通话，不时说几句话',
-    outcome: callProbeOutcomeLabel(callBySource[s] ?? null),
-  })),
+  CALL_SOURCES.map((s) => {
+    const res = callBySource[s] ?? null;
+    const row: { source: AudioSource; label: string; hint: string; outcome: string; conflict?: boolean; probing?: boolean } = {
+      source: s,
+      label: audioSourceLabel(s),
+      hint:
+        s === 'voice-call-uplink'
+          ? '本段请持续说话（采我方上行）'
+          : s === 'voice-performance'
+            ? '保持 IVR 语音播放（该源可跳过）'
+            : '保持通话，不时说几句话',
+      outcome: callProbeOutcomeLabel(res),
+    };
+    // 卡②（2026-10-19 取证）：并发污染旗标
+    if (res?.conflictSuspected) row.conflict = true;
+    // 子步骤进度指示
+    if (probing.value && currentProbingSource.value === s) row.probing = true;
+    return row;
+  }),
 );
 
 const scoreRows = computed(() => {
@@ -379,14 +428,20 @@ async function runDryRunPhase(): Promise<void> {
   probing.value = true;
   try {
     for (const s of DRYRUN_SOURCES) {
+      currentProbingSource.value = s;
       bigHint.value = s === 'mic' ? '请对着手机连续说话（采我方声纹作声道归属基准）…' : `正在干跑 ${audioSourceLabel(s)}（无通话时零字节属正常）…`;
       const res = await store.runDryRunProbe(d.canonicalId, d.serial, s);
       dryRunBySource[s] = res.result;
       if (!res.ok) dryRunBySource[s] = null;
+      // 卡③（2026-10-19 取证）：干跑「应无声」校验——警告用户
+      if (res.result?.dryRunUnexpectedVoice) {
+        ElMessage.warning({ message: res.result.dryRunUnexpectedVoice, duration: 8000 });
+      }
     }
   } finally {
     bigHint.value = '';
     probing.value = false;
+    currentProbingSource.value = null;
   }
 }
 
@@ -396,6 +451,7 @@ async function runCallPhase(): Promise<void> {
   probing.value = true;
   try {
     for (const s of CALL_SOURCES) {
+      currentProbingSource.value = s;
       bigHint.value = `真通话探针：${audioSourceLabel(s)}（20 秒）——保持通话、不时说话`;
       const res = await store.runCallProbe(d.canonicalId, d.serial, s);
       callBySource[s] = res.result;
@@ -404,6 +460,7 @@ async function runCallPhase(): Promise<void> {
   } finally {
     bigHint.value = '';
     probing.value = false;
+    currentProbingSource.value = null;
   }
 }
 
@@ -675,6 +732,25 @@ onBeforeUnmount(() => {
 }
 .cwd-probing {
   color: #e6a23c;
+  font-weight: 600;
+}
+.cwd-probing-tag {
+  margin-left: 6px;
+  animation: cwd-pulse 1.5s ease-in-out infinite;
+}
+@keyframes cwd-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+.cwd-warn-tag {
+  margin-left: 4px;
+}
+.cwd-warn-alert {
+  margin-top: 8px;
+}
+.cwd-ok {
+  color: #67c23a;
+  font-size: 12px;
 }
 /* 探针大字引导（干跑 mic「请说话」/ 真通话逐源）——需要比正文更显眼 */
 .cwd-big {
