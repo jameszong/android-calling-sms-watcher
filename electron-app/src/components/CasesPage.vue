@@ -102,6 +102,25 @@
         <el-table-column label="案件 / 程序案号" min-width="260">
           <template #default="{ row }">
             <b class="case-title" @click="store.openWorkspace(row.id)">{{ row.title || '未命名案件' }}</b>
+            <!-- D12-4：别名（案件名下方灰色小字） -->
+            <div class="alias-row">
+              <template v-if="editingAliasId === row.id">
+                <el-input
+                  v-model="aliasDraft"
+                  size="small"
+                  style="width: 200px"
+                  placeholder="输入别名"
+                  @keyup.enter="saveAlias(row.id)"
+                />
+                <el-button size="small" :icon="Check" type="success" link @click="saveAlias(row.id)" />
+                <el-button size="small" :icon="Close" type="danger" link @click="editingAliasId = null" />
+              </template>
+              <template v-else>
+                <span v-if="row.alias" class="alias-text">{{ row.alias }}</span>
+                <el-button v-if="row.alias" size="small" :icon="EditPen" link @click.stop="startAliasEdit(row)" title="编辑别名" />
+                <el-button v-else size="small" link @click.stop="startAliasEdit(row)" class="alias-add">+ 别名</el-button>
+              </template>
+            </div>
             <div class="mini num-line">
               <span class="muted">程序案号：</span>
               <el-tag
@@ -206,7 +225,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, onBeforeUnmount } from 'vue';
 import { ElMessage } from 'element-plus';
-import { Search } from '@element-plus/icons-vue';
+import { Search, EditPen, Check, Close } from '@element-plus/icons-vue';
 import { useCasesStore } from '../stores/cases';
 // CaseListRowV2 / CaseNumberBrief 为全局形状别名（types.d.ts 声明，第五红线：组件零 ../db/* import）
 import {
@@ -222,6 +241,20 @@ import CaseWorkspace from './CaseWorkspace.vue';
 import ArchiveDialog from './ArchiveDialog.vue';
 
 const store = useCasesStore();
+
+/* D12-4: 列表页别名内联编辑 */
+const editingAliasId = ref<number | null>(null);
+const aliasDraft = ref('');
+function startAliasEdit(row: { id: number; alias: string | null }): void {
+  editingAliasId.value = row.id;
+  aliasDraft.value = row.alias ?? '';
+}
+async function saveAlias(caseId: number): Promise<void> {
+  const val = aliasDraft.value.trim() || null;
+  await store.updateAliasDirect(caseId, val);
+  editingAliasId.value = null;
+}
+
 const showCreate = ref(false);
 const classifying = ref(false);
 const creating = ref(false);
@@ -400,6 +433,30 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .case-title:hover {
+  color: var(--el-color-primary);
+}
+/* D12-4: 别名行 */
+.alias-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 2px;
+  min-height: 20px;
+}
+.alias-text {
+  font-size: 12px;
+  color: #909399;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+.alias-add {
+  font-size: 12px;
+  color: #c0c4cc;
+  padding: 0;
+}
+.alias-add:hover {
   color: var(--el-color-primary);
 }
 .num-line {

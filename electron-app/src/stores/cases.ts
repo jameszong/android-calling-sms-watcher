@@ -334,7 +334,7 @@ export const useCasesStore = defineStore('cases', () => {
 
   /** 工作区内联编辑（白名单：title + M2 新列；旧 4 列已随 §6.2 收回） */
   async function updateFields(
-    patch: Partial<Pick<CaseWorkspaceDetail['case'], 'title' | 'our_role' | 'cause' | 'subject_amount' | 'current_stage'>>,
+    patch: Partial<Pick<CaseWorkspaceDetail['case'], 'title' | 'our_role' | 'cause' | 'subject_amount' | 'current_stage' | 'alias'>>,
   ): Promise<OpResult> {
     const caseUpdate = need('caseUpdate');
     if (currentCaseId.value == null) return { ok: false, error: '未选择案件' };
@@ -342,6 +342,15 @@ export const useCasesStore = defineStore('cases', () => {
     const r = await refreshWorkspace();
     await loadList();
     return r;
+  }
+
+  /** D12-4：列表页直接编辑别名（不依赖工作区打开） */
+  async function updateAliasDirect(caseId: number, alias: string | null): Promise<OpResult> {
+    const caseUpdate = need('caseUpdate');
+    await caseUpdate.call(window.electronAPI, caseId, { alias });
+    if (currentCaseId.value === caseId) await refreshWorkspace();
+    await loadList();
+    return { ok: true };
   }
 
   async function closeWithMethod(method: string | null): Promise<OpResult> {
@@ -729,7 +738,7 @@ export const useCasesStore = defineStore('cases', () => {
     comms, commsLoading, hearings, hearingsLoading, groups, groupsLoading,
     loadTimeline, setTimelineKind, setTimelineNumber, loadComms, loadHearings, loadGroups,
     // 案件写
-    createCase, updateFields, closeWithMethod, reopen,
+    createCase, updateFields, updateAliasDirect, closeWithMethod, reopen,
     // 案号
     addNumber, setPrimary, reassignNumber, searchCasesForReassign, parseNumberPreview,
     // 选案薄转发（⑩a）

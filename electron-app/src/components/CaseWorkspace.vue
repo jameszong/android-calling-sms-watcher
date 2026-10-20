@@ -48,6 +48,19 @@
           <el-tag size="small" type="primary" effect="plain">{{ stageLabel(store.workspace.case.current_stage) }}</el-tag>
         </div>
 
+        <!-- 别名（D12-4：案件名下方灰色小字，可编辑） -->
+        <div class="alias-line">
+          <template v-if="editingField === 'alias'">
+            <el-input v-model="form.alias" size="small" style="flex:1;max-width:300px" placeholder="输入别名" @keyup.enter="saveEdit('alias')" />
+            <el-button size="small" :icon="Check" type="success" link @click="saveEdit('alias')" />
+            <el-button size="small" :icon="Close" type="danger" link @click="cancelEdit" />
+          </template>
+          <template v-else>
+            <span v-if="form.alias" class="alias-text">{{ form.alias }}</span>
+            <el-button size="small" :icon="EditPen" link @click="startEdit('alias')" :title="form.alias ? '编辑别名' : '添加别名'" />
+          </template>
+        </div>
+
         <!-- 程序案号区 -->
         <div class="hdr-line">
           <span class="lbl">程序案号：</span>
@@ -780,12 +793,13 @@ type NumberRow = NonNullable<typeof ws.value>['case_numbers'][number];
 
 /* ==================== 头部内联编辑（D5 阶段覆盖等；保存一律走 store.updateFields→refreshWorkspace） ==================== */
 
-const form = reactive({ title: '', cause: '', ourRole: '', subjectAmount: null as number | null, stage: '' });
+const form = reactive({ title: '', alias: '', cause: '', ourRole: '', subjectAmount: null as number | null, stage: '' });
 
 function syncForm(): void {
   const c = ws.value?.case;
   if (!c) return;
   form.title = c.title ?? '';
+  form.alias = c.alias ?? '';
   form.cause = c.cause ?? '';
   form.ourRole = c.our_role ?? '';
   form.subjectAmount = c.subject_amount ?? null;
@@ -824,6 +838,7 @@ function cancelEdit(): void {
 async function saveEdit(field: string): Promise<void> {
   const fieldMap: Record<string, { key: string; label: string }> = {
     title: { key: 'title', label: '案件名已保存' },
+    alias: { key: 'alias', label: '别名已保存' },
     cause: { key: 'cause', label: '案由已保存' },
     ourRole: { key: 'our_role', label: '已保存' },
     subjectAmount: { key: 'subject_amount', label: '标的额已保存' },
@@ -835,6 +850,7 @@ async function saveEdit(field: string): Promise<void> {
   let value: string | number | null;
   switch (field) {
     case 'title': value = form.title.trim() || null; break;
+    case 'alias': value = form.alias.trim() || null; break;
     case 'cause': value = form.cause.trim() || null; break;
     case 'ourRole': value = form.ourRole.trim() || null; break;
     case 'subjectAmount': value = typeof form.subjectAmount === 'number' ? form.subjectAmount : null; break;
@@ -1334,6 +1350,22 @@ function onTabChange(t: string | number): void {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* D12-4: 别名（案件名下方灰色小字） */
+.alias-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  margin-bottom: 4px;
+}
+.alias-text {
+  font-size: 12px;
+  color: #909399;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 400px;
 }
 .field-val {
   font-size: 13px;

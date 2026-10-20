@@ -184,6 +184,7 @@ const UPDATABLE_FIELDS = [
   'subject_amount',
   'current_stage',
   'close_method',
+  'alias',
 ] as const;
 // ①b 白名单收回（卡 §6.2）：court_name/case_type/stage/parties_json 四列退出人工写面——
 // court_name 自 §3.1 起是双写缓存列（唯一同步口 caseDomain.syncLegacyCachesOnDb）；
