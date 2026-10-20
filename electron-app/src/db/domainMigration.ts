@@ -316,6 +316,8 @@ export interface DomainMigrationSummary {
   currentStageBackfilled: number;
   /** 无主案号但按 case_type 兜底给默认阶段的行数 */
   currentStageFallback: number;
+  /** cases 表新增 alias 列是否成功 */
+  aliasColumnAdded: boolean;
   skipped: number;
   failed: number;
   /** 单行失败明细（最多留 50 条），boot 层 console.warn */
@@ -335,6 +337,7 @@ function emptySummary(): DomainMigrationSummary {
     hearingBackfilled: 0,
     currentStageBackfilled: 0,
     currentStageFallback: 0,
+    aliasColumnAdded: false,
     skipped: 0,
     failed: 0,
     errors: [],
@@ -608,6 +611,15 @@ function migrateOnDb(db: DB, s: DomainMigrationSummary): void {
     )
     .run();
   s.currentStageFallback = fallbackResult.changes;
+
+  // —— 6) cases 表新增 alias 列（D12-1：案件别名）——
+  // 幂等：列已存在时 ALTER 抛错，catch 跳过。
+  try {
+    db.exec('ALTER TABLE cases ADD COLUMN alias TEXT');
+    s.aliasColumnAdded = true;
+  } catch {
+    // 列已存在 → 幂等跳过
+  }
 }
 
 /* ========================= merge_log 最小写函数（M2 起用） ========================= */
