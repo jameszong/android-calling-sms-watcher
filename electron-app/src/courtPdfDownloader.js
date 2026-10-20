@@ -7,6 +7,8 @@
 import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
+import { matchBuiltin } from './classifier/rules.ts';
+import { getArchiveItemFolder } from './classifier/checklist.ts';
 
 // API Endpoint for fetching document list
 const API_ENDPOINT_URL = 'https://zxfw.court.gov.cn/yzw/yzw-zxfw-sdfw/api/v1/sdfw/getWsListBySdbhNew';
@@ -361,19 +363,22 @@ async function processCourtLink(url, downloadDir, caseNumber = null, smsId = nul
     return [];
   }
 
-  // If case number is provided, save files in a subfolder named after the case number
-  const targetDir = caseNumber
-    ? path.join(downloadDir, caseNumber)
-    : downloadDir;
-
   // Use smsId as filename suffix to prevent collisions when multiple SMS
   // share the same case number (Bug fix: duplicate case number → file overwrite)
   const fileSuffix = smsId != null ? String(smsId) : null;
-  console.log(`[CourtPDF] Downloading to: ${targetDir}${caseNumber ? ' (case: ' + caseNumber + ')' : ''}${fileSuffix ? ' (suffix: ' + fileSuffix + ')' : ''}`);
 
   const downloadedFiles = [];
   for (const doc of documents) {
-    const filepath = await downloadPdf(doc.url, doc.name, targetDir, fileSuffix);
+    // D11-5: 按归档分类建子目录。先做轻量分类（内置规则，无 DB），确定归档项。
+    const builtinMatch = matchBuiltin(doc.name);
+    const archiveItem = builtinMatch?.itemCode ?? 'p10'; // 未命中归入"其他材料"
+    const baseDir = caseNumber
+      ? path.join(downloadDir, caseNumber, getArchiveItemFolder(archiveItem))
+      : path.join(downloadDir, getArchiveItemFolder(archiveItem));
+
+    console.log(`[CourtPDF] Downloading to: ${baseDir}${caseNumber ? ' (case: ' + caseNumber + ')' : ''}${fileSuffix ? ' (suffix: ' + fileSuffix + ')' : ''} (archive: ${archiveItem})`);
+
+    const filepath = await downloadPdf(doc.url, doc.name, baseDir, fileSuffix);
     if (filepath) {
       try {
         const fileSize = fs.statSync(filepath).size;
