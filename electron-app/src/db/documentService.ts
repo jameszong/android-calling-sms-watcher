@@ -967,7 +967,11 @@ async function runFeeExtraction(docId: number, filePath: string, dbPath?: string
       | undefined;
     if (!row) return;
     if (row.doc_type !== 'fee_notice') return; // 排队期间已改判 → 跳过
-    if (row.fee_deadline != null || row.fee_amount != null) return; // 已扫描（含 '' 哨兵）
+    // 已扫描护栏：null=未扫描（需提取）；''=扫描过但未提取到（完成标记，不重扫）；
+    // '0元'=旧正则 bug 的错误提取（2026-10-20 修复：最左匹配命中「其他诉讼费0元」而非「合计244元」），
+    // 视为无效哨兵，允许重新提取。存量数据由 database.js 幂等迁移批量置 NULL，
+    // 此处兜底防漏网之鱼。
+    if (row.fee_deadline != null || (row.fee_amount != null && row.fee_amount !== '0元')) return;
     // 修复轮 P1-2：期限提取的回退基准＝文书到达时刻（源短信时间优先，其次下载时间，
     // 与快照兜底 due_at 同一取数序）；关键词锚定命中时该基准不参与，仅过滤无锚多日期场景。
     const ref = toEpochMs(row.sms_time) ?? toEpochMs(row.download_time);
@@ -992,7 +996,9 @@ async function runFeeExtraction(docId: number, filePath: string, dbPath?: string
     db.prepare(
       `UPDATE court_documents
           SET fee_deadline = ?, fee_amount = ?
-        WHERE id = ? AND doc_type = 'fee_notice' AND fee_deadline IS NULL AND fee_amount IS NULL`,
+        WHERE id = ? AND doc_type = 'fee_notice'
+          AND (fee_deadline IS NULL OR fee_deadline = '')
+          AND (fee_amount IS NULL OR fee_amount = '' OR fee_amount = '0元')`,
     ).run(info.deadline ?? '', info.amount ?? '', docId);
   } finally {
     db.close();

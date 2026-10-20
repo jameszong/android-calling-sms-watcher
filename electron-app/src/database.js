@@ -361,6 +361,16 @@ function initDb() {
     }
   }
 
+  // 2b) 2026-10-20 缴费金额修复：旧正则最左匹配命中「其他诉讼费0元」而非「合计244元」，
+  // 存量 fee_amount='0元' 记录是错误提取。置 NULL 让 scheduleFeeExtraction 重新提取。
+  // 幂等：无匹配行时 UPDATE 是 no-op。
+  try {
+    db.exec("UPDATE court_documents SET fee_deadline = NULL, fee_amount = NULL WHERE fee_amount = '0元'");
+  } catch (e) {
+    // 迁移失败不阻断启动（court_documents 表可能因其他原因不可用，但不应阻止应用加载）
+    console.error('[DB] fee_amount=0元 reset migration failed:', e && e.message);
+  }
+
   // 3) 通话录音（2026-09-11）：建表 + 索引。DDL 由 src/db/schema.ts 单一提供，本文件不再
   //    重复一份建表语句，避免两处结构漂移。失败直接抛：宁可走已有的“启动失败”弹窗，
   //    也不让录音功能静默半失效（表不存在时所有查询都会报错）。
