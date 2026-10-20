@@ -29,6 +29,8 @@ import { getArchiveItemFolder } from '../classifier/checklist';
 import { toEpochMs, upsertCaseOnDb } from './caseService';
 // 交费通知书要素提取（fee_notice → court_documents.fee_deadline/fee_amount，fire-and-forget 队列）
 import { extractFeeInfoFromPdf } from '../fees/feeExtractor';
+import { extractPartiesFromDocument } from '../partyExtractor';
+import { generateCaseName, isTitleUnnamed } from '../caseNaming';
 import path from 'node:path';
 import fs from 'node:fs';
 // LLM 回退用的视觉模型配置形状（type-only，值本体在 worker 内动态 import settingsService 取）
@@ -844,6 +846,33 @@ export function enrichDocumentOnInsert(db: DB, input: InsertEnrichInput): Insert
       db.prepare('UPDATE court_documents SET case_id = ? WHERE id = ?').run(caseRow.id, docId);
     } catch {
       // 案号异常不阻断写入主流程
+    }
+  }
+
+  // D12-3: 自动命名——如果案件 title 为空，尝试从文书名提取原被告并生成案件名。
+  // 每案只识别一次：检查 party_membership 是否已有记录，有则跳过。
+  if (out.caseId) {
+    try {
+      const caseRow = db
+        .prepare('SELECT title, cause FROM cases WHERE id = ?')
+        .get(out.caseId) as { title: string | null; cause: string | null } | undefined;
+      if (caseRow && isTitleUnnamed(caseRow.title)) {
+        // 检查是否已有当事人记录（已识别过 → 跳过）
+        const hasParties = db
+          .prepare('SELECT 1 AS x FROM party_membership WHERE case_id = ? LIMIT 1')
+          .get(out.caseId) as { x: number } | undefined;
+        if (!hasParties) {
+          const parties = extractPartiesFromDocument('', documentName ?? '');
+          if (parties.plaintiff || parties.defendant) {
+            const name = generateCaseName(parties.plaintiff, parties.defendant, caseRow.cause);
+            if (name) {
+              db.prepare('UPDATE cases SET title = ?, updated_at = datetime(\'now\') WHERE id = ?').run(name, out.caseId);
+            }
+          }
+        }
+      }
+    } catch {
+      // 自动命名失败不阻断主流程
     }
   }
 

@@ -50,6 +50,8 @@ const WHITELIST = new Set([
   // 卡⑨（2026-09-20）：scope 交集谓词/两 Map 构建/UPDATE case_number.court_id
   // 均需域表 SQL；case_court/court_name 写面复用 caseDomain export 三连（不单设第二套）。
   path.join('db', 'courtBackfill.ts'),
+  // D12-3：documentService 在文书入库时检查 party_membership 判断案件是否已识别当事人（每案只识别一次的幂等守卫）
+  path.join('db', 'documentService.ts'),
 ]);
 
 function walk(dir: string): string[] {

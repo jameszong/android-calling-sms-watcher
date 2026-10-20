@@ -107,7 +107,7 @@ describe('清单常量', () => {
     expect((mod as Record<string, unknown>).NON_LITIGATION_CHECKLIST).toBeUndefined();
     expect((mod as Record<string, unknown>).REVIEW_CHECKLISTS).toBeUndefined();
     expect(Object.keys(mod).sort()).toEqual(
-      ['PRACTICAL_CHECKLIST', 'getChecklist', 'getChecklistItemName', 'isGeneratedItem'],
+      ['PRACTICAL_CHECKLIST', 'getArchiveItemFolder', 'getChecklist', 'getChecklistItemName', 'isGeneratedItem'],
     );
   });
 
