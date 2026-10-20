@@ -4,21 +4,31 @@
     <div v-show="!store.workspaceVisible">
       <div class="page-header">
         <h2>📁 案件</h2>
+        <!-- 状态 Tab（D11-2：原 el-radio-group 升级为 el-tabs，带数量角标） -->
+        <el-tabs v-model="store.statusFilter" @tab-change="store.loadList()" class="status-tabs">
+          <el-tab-pane name="">
+            <template #label>全部 <span class="tab-count">{{ store.total }}</span></template>
+          </el-tab-pane>
+          <el-tab-pane name="active">
+            <template #label>在办 <span class="tab-count">{{ store.activeCount }}</span></template>
+          </el-tab-pane>
+          <el-tab-pane name="closed">
+            <template #label>已结 <span class="tab-count">{{ store.closedCount }}</span></template>
+          </el-tab-pane>
+        </el-tabs>
         <div class="cases-toolbar">
-          <el-input
-            v-model="store.keyword"
-            placeholder="搜索案号 / 案件名 / 法院"
-            size="small"
-            style="width: 220px"
-            clearable
-            @keyup.enter="store.loadList()"
-            @clear="store.loadList()"
-          />
-          <el-radio-group v-model="store.statusFilter" size="small" @change="store.loadList()">
-            <el-radio-button value="">全部</el-radio-button>
-            <el-radio-button value="active">在办</el-radio-button>
-            <el-radio-button value="closed">已结</el-radio-button>
-          </el-radio-group>
+          <div class="search-box">
+            <el-input
+              v-model="store.keyword"
+              placeholder="搜索案号 / 案件名 / 法院"
+              size="small"
+              style="width: 220px"
+              clearable
+              @keyup.enter="store.loadList()"
+              @clear="store.loadList()"
+            />
+            <el-button size="small" :icon="Search" @click="store.loadList()" />
+          </div>
           <el-select
             v-model="store.stageFilter"
             size="small"
@@ -196,6 +206,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, onBeforeUnmount } from 'vue';
 import { ElMessage } from 'element-plus';
+import { Search } from '@element-plus/icons-vue';
 import { useCasesStore } from '../stores/cases';
 // CaseListRowV2 / CaseNumberBrief 为全局形状别名（types.d.ts 声明，第五红线：组件零 ../db/* import）
 import {
@@ -347,6 +358,25 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.status-tabs {
+  margin-bottom: 8px;
+}
+.status-tabs :deep(.el-tabs__header) {
+  margin-bottom: 0;
+}
+.tab-count {
+  margin-left: 4px;
+  font-size: 12px;
+  color: #909399;
+  background: #f4f4f5;
+  padding: 0 6px;
+  border-radius: 10px;
+}
+.search-box {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
 .cases-toolbar {
   display: flex;
   gap: 10px;

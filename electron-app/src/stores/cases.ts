@@ -91,6 +91,7 @@ export const useCasesStore = defineStore('cases', () => {
   const checklistCache = ref<Partial<Record<Template, ChecklistItem[]>>>({});
 
   const activeCount = computed(() => rows.value.filter((r) => r.status === 'active').length);
+  const closedCount = computed(() => rows.value.filter((r) => r.status === 'closed').length);
   /** 当前选号对应的规范案号串（文书分组/卷宗按案号键的旧管线仍吃串；无选号=null） */
   const currentNumberStr = computed<string | null>(() => {
     const n = workspace.value?.case_numbers.find((x) => x.id === currentNumberId.value);
@@ -715,7 +716,7 @@ export const useCasesStore = defineStore('cases', () => {
   return {
     // 列表
     rows, total, keyword, statusFilter, stageFilter, courtFilterId,
-    listLoading, listError, courts, activeCount,
+    listLoading, listError, courts, activeCount, closedCount,
     loadList, resetFilters, loadCourts,
     // 选择器全量读（收尾卡 §2-F；录音页批量归案下拉专用，独立于 rows 过滤集）
     caseSelectRows, loadCaseSelectRows,
