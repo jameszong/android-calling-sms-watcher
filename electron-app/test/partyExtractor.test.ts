@@ -132,4 +132,13 @@ describe('extractPartiesFromDocument', () => {
     const result = extractPartiesFromDocument('原告：张三，被告：李四');
     expect(result).toEqual({ plaintiff: '张三', defendant: '李四' });
   });
+  it('"诉讼"不应被误拆为"X诉Y"（D12 修复：交费通知书误匹配）', () => {
+    // 文件名含"诉讼费用"，"诉"是"诉讼"的一部分，不是"X诉Y"动作
+    const result = extractPartiesFromDocument('', '交纳诉讼费用通知书.pdf');
+    expect(result).toEqual({ plaintiff: null, defendant: null });
+  });
+  it('"诉讼"在正文中也不应误匹配', () => {
+    const result = extractPartiesFromDocument('本案诉讼费用由被告承担');
+    expect(result).toEqual({ plaintiff: null, defendant: null });
+  });
 });

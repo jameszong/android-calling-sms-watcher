@@ -100,7 +100,8 @@ export function extractPartiesFromText(text: string): ExtractedParties {
   if (!plaintiff || !defendant) {
     // 正则宽松匹配 + 后处理清理噪声
     // 后缀：纠纷/一案/案（常见） OR 文件扩展名 OR 字符串结尾（兜底）
-    const suitRe = /([^\s，。、；]{1,15}?)\s*诉\s*([^\s，。、；]{1,20}?)(?:纠纷|一案|案|\.[a-zA-Z]|$)/;
+    // 注意：诉 后不能紧跟 讼（避免「诉讼」被误拆为「X 诉 Y」）
+    const suitRe = /([^\s，。、；]{1,15}?)\s*诉\s*(?!讼)([^\s，。、；]{1,20}?)(?:纠纷|一案|案|\.[a-zA-Z]|$)/;
     const suitMatch = suitRe.exec(text);
     if (suitMatch) {
       if (!plaintiff) plaintiff = cleanSuitPlaintiff(suitMatch[1]);
