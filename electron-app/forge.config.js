@@ -146,12 +146,13 @@ module.exports = {
       }
 
       // 2. 第三方许可证声明（合规必须随包分发）
-      //    mupdf 为 AGPL-3.0-or-later，其 LICENSE 文本与源码获取方式必须随 exe 分发；
-      //    其余为 MIT/Apache-2.0。详见 docs/评审与修复记录-文书卷宗.md 第三节。
+      //    D13-1（2026-10-21）：mupdf (AGPL) 已替换为 pdfjs-dist (Apache-2.0) + @napi-rs/canvas (MIT)，
+      //    消除许可证冲突。
       const noticesDir = path.join(appDir, 'resources', 'app', 'THIRD-PARTY-NOTICES');
       fs.ensureDirSync(noticesDir);
       const licenses = [
-        ['mupdf', 'mupdf (WASM) — AGPL-3.0-or-later'],
+        ['pdfjs-dist', 'pdfjs-dist — Apache-2.0'],
+        ['@napi-rs/canvas', '@napi-rs/canvas — MIT'],
         ['pdf-lib', 'pdf-lib — MIT'],
         ['docx', 'docx — MIT'],
         ['better-sqlite3-multiple-ciphers', 'better-sqlite3-multiple-ciphers — MIT'],
@@ -160,13 +161,13 @@ module.exports = {
       for (const [mod, title] of licenses) {
         const src = path.join(__dirname, 'node_modules', mod, 'LICENSE');
         if (fs.existsSync(src)) {
-          fs.copySync(src, path.join(noticesDir, mod + '.LICENSE.txt'));
-          indexLines.push(`- **${title}** — 许可证全文见 \`${mod}.LICENSE.txt\``);
+          const safeName = mod.replace(/^@/, '').replace(/\//, '-');
+          fs.copySync(src, path.join(noticesDir, safeName + '.LICENSE.txt'));
+          indexLines.push(`- **${title}** — 许可证全文见 \`${safeName}.LICENSE.txt\``);
         } else {
           indexLines.push(`- **${title}** —（未在本机 node_modules 中找到 LICENSE 文件）`);
         }
       }
-      indexLines.push('', 'mupdf 为 AGPL-3.0 双许可组件：如以 AGPL 分发不能接受，需改用 pdfjs-dist(Apache-2.0) 渲染方案或购买 Artifex 商业许可。');
       fs.writeFileSync(path.join(noticesDir, 'README.md'), indexLines.join('\n'), 'utf8');
       console.log('[postPackage] Wrote THIRD-PARTY-NOTICES');
 
@@ -174,7 +175,8 @@ module.exports = {
       // bindings/file-uri-to-path 已于 2026-09-16 移除：better-sqlite3-multiple-ciphers
       // 的 binding.js 直接相对路径 require prebuilds/<target>.node，不走 bindings 加载器；
       // 两者已非顶层依赖，保留在清单里只会每次打包打 WARN 噪音。
-      const nativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', 'mupdf'];
+      // D13-1（2026-10-21）：mupdf 替换为 pdfjs-dist + @napi-rs/canvas
+      const nativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', '@napi-rs/canvas', 'pdfjs-dist'];
       const nodeModulesDest = path.join(appDir, 'resources', 'app', 'node_modules');
       fs.ensureDirSync(nodeModulesDest);
       for (const mod of nativeModules) {

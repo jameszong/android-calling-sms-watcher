@@ -35,6 +35,13 @@ import type { CallRecordingSegmentEndReason } from '../db/types';
 export type { CallRecordingSegmentEndReason };
 
 /**
+ * 重启上限（D7-6 / D13-6）：采集自动重启次数上限。
+ * 放在本模块（纯函数、零 Node 依赖），渲染层 store 和主进程 service 均从此处取——
+ * 避免渲染层 import callAudioService（含 node:path 等，vite 外部化后白屏）。
+ */
+export const RESTART_MAX_ATTEMPTS = 3;
+
+/**
  * 七值枚举 → 中文文案（诊断区与缺口标记共用）。
  * 表用 `Record<CallRecordingSegmentEndReason, string>` 标注 ⇒ 后端**加第 8 个值时编译期即红**
  * （旧「恰好 7 键」运行时钉只能拦误删/误加，拦不住值集漂移）；键集与后端类型的交叉钉见单测。
@@ -163,15 +170,30 @@ function gapBetween(prevEndWallMs: number | null, nextLegStartMs: number | null)
   return round1(Math.max(0, nextLegStartMs - prevEndWallMs) / 1000);
 }
 
-/** integrity_json → 顶层对象（脏值/半截 JSON 一律 null，与 dialogue.parseDialogue 同族永不抛） */
-function parseIntegrity(json: string | null | undefined): Record<string, unknown> | null {
+/**
+ * integrity_json → 顶层对象（脏值/半截 JSON 一律 null，与 dialogue.parseDialogue 同族永不抛）。
+ *
+ * 导出供 store 复用（D13-6：与 store 的 parseIntegrity 统一，消除双实现）。
+ * 带 Map 缓存：同一 JSON 串在热路径（coverageDisplayOf / integrityHints / spliceDisplayOf）
+ * 中被反复解析，缓存避免重复 JSON.parse。缓存上限 256 条（LRU 近似，超出清空重建）。
+ */
+const _integrityCache = new Map<string, Record<string, unknown> | null>();
+const INTEGRITY_CACHE_CAP = 256;
+
+export function parseIntegrity(json: string | null | undefined): Record<string, unknown> | null {
   if (!json) return null;
+  const cached = _integrityCache.get(json);
+  if (cached !== undefined) return cached;
+  let result: Record<string, unknown> | null;
   try {
     const v: unknown = JSON.parse(json);
-    return isObj(v) ? v : null;
+    result = isObj(v) ? v : null;
   } catch {
-    return null;
+    result = null;
   }
+  if (_integrityCache.size >= INTEGRITY_CACHE_CAP) _integrityCache.clear();
+  _integrityCache.set(json, result);
+  return result;
 }
 
 /**

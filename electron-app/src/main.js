@@ -274,6 +274,13 @@ app.whenReady().then(() => {
   // protocol.handle 只能在 ready 后注册（与 ready 前的 registerAppMediaScheme 配对）
   setupAppMediaProtocol();
   initDb();
+  // D11-5: 存量文件迁移——将已分类但未归入归档子目录的文件移动到正确位置。
+  // 异步 fire-and-forget，不阻塞启动。
+  import('./db/documentService.ts').then(({ migrateFilesToArchiveFolders }) => {
+    migrateFilesToArchiveFolders().then(({ moved, skipped, errors }) => {
+      if (moved > 0) console.log(`[DB] D11-5 文件归档迁移完成：${moved} 移动, ${skipped} 跳过, ${errors} 错误`);
+    }).catch((e) => console.error('[DB] D11-5 迁移失败:', e?.message));
+  }).catch(() => {}); // import 失败静默（测试环境可能无 TS loader）
   // ⑤a（J 裁决）：开庭提醒 08:30 轮询——initDb 之后启动（触发期才读 settings/开庭表）；
   // 开关默认 'false'，未配置即纯空转。before-quit 对称停止（见下方 stopHearingReminder）。
   startHearingReminder();

@@ -81,3 +81,16 @@ export function getChecklistItemName(itemCode: string): string {
 export function isGeneratedItem(itemCode: string): boolean {
   return Boolean(PRACTICAL_CHECKLIST.find((c) => c.code === itemCode && c.generated));
 }
+
+/**
+ * 归档项编码 → 物理文件夹名（D11-5：文件按归档分类存储）。
+ *
+ * 格式：`{两位数序号}-{归档项名称}`，如 `'p01'` → `'01-立案受理'`。
+ * 未识别编码返回 `'10-其他材料'`（兜底）。
+ */
+export function getArchiveItemFolder(itemCode: string): string {
+  const hit = PRACTICAL_CHECKLIST.find((c) => c.code === itemCode);
+  if (!hit) return '10-其他材料';
+  const index = itemCode.replace('p0', '').padStart(2, '0');
+  return `${index}-${hit.name}`;
+}

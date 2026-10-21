@@ -208,9 +208,13 @@ export function matchFeeDeadline(text: string, referenceDateMs?: number): string
 /**
  * 从文本匹配缴费金额。
  *
- * 匹配模式：
- *  - `人民币 XXX 元` / `金额 XXX 元` / `共计 XXX 元` / `缴纳 XXX 元`
- *  - `¥XXX` / `￥XXX`（无"元"字后缀也可匹配）
+ * 匹配模式（四档优先级）：
+ *  - **模式 0**（2026-10-20 新增）：`合计 XXX 元` / `金额 XXX 元`——缴费通知书常见
+ *    「其他诉讼费0元」出现在「合计244元」之前，此锚点规则先取合计/金额附近的金额，
+ *    避免被前置的零值子项干扰。
+ *  - 模式 1：`人民币 XXX 元` / `共计 XXX 元` / `缴纳 XXX 元` 等前缀关键词
+ *  - 模式 2：`¥XXX` / `￥XXX`（无"元"字后缀也可匹配）
+ *  - 模式 3：`XXX 元`（无前缀无符号，最低置信度）
  *  - 小数最多两位（诉讼费通常精确到分）
  *  - 千分位：`\d{1,3}(,\d{3})+` 整体捕获后**去逗号归一**（修复轮 P1-1——
  *    旧 `\d+` 在「1,234.56元」上从逗号断裂点起匹配，返回截断的「234.56元」丢高位）；
@@ -220,6 +224,14 @@ export function matchFeeDeadline(text: string, referenceDateMs?: number): string
  */
 export function matchFeeAmount(text: string): string | null {
   if (!text) return null;
+
+  // 模式 0（2026-10-20 新增）：「合计/金额」锚点优先——缴费通知书常见「其他诉讼费0元」
+  // 出现在「合计244元」之前，旧最左匹配会命中 0 元。此规则先锚定「合计」/「金额」附近的
+  // 金额，命中即采用，避免被前置的零值子项干扰。
+  const anchorRe =
+    /(?:合计|金额)[^。\n]{0,40}?[¥￥]?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)\s*元/;
+  const m0 = anchorRe.exec(text);
+  if (m0) return normalizeAmount(m0[1]);
 
   // 模式 1：前缀关键词 + 金额 + 元
   const kwRe =

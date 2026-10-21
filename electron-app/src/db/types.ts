@@ -67,6 +67,8 @@ export interface CaseRow {
   current_stage?: string | null;
   /** 结案方式（判决/调解/撤诉/终本/执结；M2 case:close method） */
   close_method?: string | null;
+  /** 案件别名（D12-1：用户自定义简短好记的名字） */
+  alias?: string | null;
 }
 
 export interface CaseListOptions {
@@ -592,6 +594,8 @@ export interface CallRecordingIntegrity {
    * ＝相邻段之间 (后段起点墙钟 − 前段终点墙钟) 之和；0/缺失＝无采集断连。
    */
   gapSec?: number;
+  /** D13-6：本通话累计自动重启次数（≥ RESTART_MAX_ATTEMPTS = 额度耗尽）。 */
+  restartAttempts?: number;
 }
 
 export interface CallRecordingListOptions {

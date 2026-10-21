@@ -312,6 +312,12 @@ export interface DomainMigrationSummary {
   caseCourtsCreated: number;
   docBackfilled: number;
   hearingBackfilled: number;
+  /** 从主案号 case_number.stage 回填 cases.current_stage 的行数 */
+  currentStageBackfilled: number;
+  /** 无主案号但按 case_type 兜底给默认阶段的行数 */
+  currentStageFallback: number;
+  /** cases 表新增 alias 列是否成功 */
+  aliasColumnAdded: boolean;
   skipped: number;
   failed: number;
   /** 单行失败明细（最多留 50 条），boot 层 console.warn */
@@ -329,6 +335,9 @@ function emptySummary(): DomainMigrationSummary {
     caseCourtsCreated: 0,
     docBackfilled: 0,
     hearingBackfilled: 0,
+    currentStageBackfilled: 0,
+    currentStageFallback: 0,
+    aliasColumnAdded: false,
     skipped: 0,
     failed: 0,
     errors: [],
@@ -569,6 +578,48 @@ function migrateOnDb(db: DB, s: DomainMigrationSummary): void {
   };
   backfill('court_documents', 'docBackfilled');
   backfill('court_hearings', 'hearingBackfilled');
+
+  // —— 5) 回填 cases.current_stage（D11 修复：阶段筛选失效根因）——
+  // 旧迁移未回填 current_stage，导致所有旧案件该字段为 NULL。
+  // 步骤 A：从主案号 case_number.stage 回填（精确来源）；幂等：只处理 IS NULL。
+  const stageResult = db
+    .prepare(
+      `UPDATE cases
+          SET current_stage = (
+            SELECT cn.stage FROM case_number cn
+            WHERE cn.case_id = cases.id AND cn.is_primary = 1 AND cn.stage IS NOT NULL
+          )
+        WHERE current_stage IS NULL
+          AND EXISTS (
+            SELECT 1 FROM case_number cn
+            WHERE cn.case_id = cases.id AND cn.is_primary = 1 AND cn.stage IS NOT NULL
+          )`,
+    )
+    .run();
+  s.currentStageBackfilled = stageResult.changes;
+
+  // 步骤 B：兜底——无主案号但有 case_type 的案件，给默认阶段。
+  // enforcement → 'enforcement'；civil/criminal → 'pre_litigation'；其余 → 'other'。
+  const fallbackResult = db
+    .prepare(
+      `UPDATE cases SET current_stage = CASE
+          WHEN case_type = 'enforcement' THEN 'enforcement'
+          WHEN case_type IN ('civil', 'criminal') THEN 'pre_litigation'
+          ELSE 'other'
+        END
+        WHERE current_stage IS NULL`,
+    )
+    .run();
+  s.currentStageFallback = fallbackResult.changes;
+
+  // —— 6) cases 表新增 alias 列（D12-1：案件别名）——
+  // 幂等：列已存在时 ALTER 抛错，catch 跳过。
+  try {
+    db.exec('ALTER TABLE cases ADD COLUMN alias TEXT');
+    s.aliasColumnAdded = true;
+  } catch {
+    // 列已存在 → 幂等跳过
+  }
 }
 
 /* ========================= merge_log 最小写函数（M2 起用） ========================= */

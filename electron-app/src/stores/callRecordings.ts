@@ -23,6 +23,8 @@ import { billGapWarns, billGapSentence } from '../callAudio/wavUtil';
 import {
   captureLiveDisplay,
   captureRestartText,
+  parseIntegrity,  // D13-6: 与 spliceDisplay 统一单源，消除 store 内重复实现
+  RESTART_MAX_ATTEMPTS,
   type CaptureLiveDisplay,
 } from '../callAudio/spliceDisplay';
 import type { MirrorState } from '../callAudio/mirrorService';
@@ -296,13 +298,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     return row.bill_duration_sec - row.captured_sec;
   }
 
-  function parseIntegrity(row: CallRecordingRow): CallRecordingIntegrity | null {
-    if (!row.integrity_json) return null;
-    try {
-      return JSON.parse(row.integrity_json) as CallRecordingIntegrity;
-    } catch {
-      return null;
-    }
+  /** D13-6: parseIntegrity 已统一从 spliceDisplay 导入（带缓存，单源） */
+  function parseIntegrityRow(row: CallRecordingRow): CallRecordingIntegrity | null {
+    return parseIntegrity(row.integrity_json) as CallRecordingIntegrity | null;
   }
 
   /**
@@ -313,7 +311,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
    * 本处只转发：store 这一层没有单测基建，规则写在这里就测不到（评审反复提过）。
    */
   function coverageDisplayOf(row: CallRecordingRow): CoverageDisplay {
-    const it = parseIntegrity(row);
+    const it = parseIntegrityRow(row);
     return coverageDisplay({
       coverage: it?.coverage ?? null,
       selfBleedSuspected: it?.selfBleedSuspected ?? null,
@@ -350,7 +348,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
 
   function integrityHints(row: CallRecordingRow): string[] {
     const out: string[] = [];
-    const it = parseIntegrity(row);
+    const it = parseIntegrityRow(row);
     if (row.truncated) out.push('录音被截断（进程异常退出或未优雅停止）');
     if (it?.ungracefulStop) out.push('非优雅停止：WAV 头由本工具回填');
     if (it?.collectorDiedEarly) out.push('采集进程在挂断前就自己退出了：后半段可能没录上（已按截断处理，勿当完整证据）');
@@ -358,6 +356,10 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     if (it?.multiCall) out.push('期间存在呼叫等待/三方，可能多路混成一档');
     if (it?.lostSec && it.lostSec > 0.5) out.push(`头部声明比实际音频多 ${it.lostSec.toFixed(1)}s`);
     if (it?.conflictSuspect) out.push('采集时检测到其它 scrcpy 会话，音频可能被并发策略静音');
+    // D13-6：重启额度耗尽并入警示分级（"多次中断未产出音频"→正式警示）
+    if (it?.restartAttempts != null && it.restartAttempts >= RESTART_MAX_ATTEMPTS) {
+      out.push(`采集多次中断（${it.restartAttempts} 次重启），部分时段可能未录到音频`);
+    }
     const d = mismatchSec(row);
     if (billGapWarns(d)) out.push(`${billGapSentence(d)}（静音期不出包属正常，差过大请试听确认）`);
     return out;

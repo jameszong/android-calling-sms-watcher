@@ -23,7 +23,8 @@ import { extractCaseNumber, isSubpoenaFile } from './courtPdfDownloader.js';
 import { resolveCourtDownloadDir } from './settingsService';
 import { sanitizePathSegment } from './pathUtil';
 import { normalizeCaseNumber } from './db/caseService';
-import { shouldSkipImport } from './classifier/rules';
+import { shouldSkipImport, matchBuiltin } from './classifier/rules';
+import { getArchiveItemFolder } from './classifier/checklist';
 import {
   addCourtDocument,
   updateCourtDocument,
@@ -147,10 +148,13 @@ async function ingestOne(sourcePath, displayName, caseNumberOverride) {
   ) || null;
 
   const downloadDir = getDownloadDir();
+  // D11-5: 按归档分类建子目录。先做轻量分类（内置规则，无 DB），确定归档项。
+  const builtinMatch = matchBuiltin(displayName || originalName);
+  const archiveItem = builtinMatch?.itemCode ?? 'p10'; // 未命中归入"其他材料"
   // 案号来自用户输入/文件名，必须过 path 消毒：含 .. : / 的串会把文件写到下载目录之外
   const targetDir = caseNumber
-    ? path.join(downloadDir, sanitizePathSegment(caseNumber))
-    : path.join(downloadDir, '未识别案号');
+    ? path.join(downloadDir, sanitizePathSegment(caseNumber), getArchiveItemFolder(archiveItem))
+    : path.join(downloadDir, '未识别案号', getArchiveItemFolder(archiveItem));
   fs.mkdirSync(targetDir, { recursive: true });
 
   // Preserve the original filename when sensible, but never blindly trust the

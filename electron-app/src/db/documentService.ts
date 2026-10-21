@@ -25,9 +25,14 @@ import {
   DOC_TYPE_TITLES,
   type DocType,
 } from '../classifier/rules';
+import { getArchiveItemFolder } from '../classifier/checklist';
 import { toEpochMs, upsertCaseOnDb } from './caseService';
 // 交费通知书要素提取（fee_notice → court_documents.fee_deadline/fee_amount，fire-and-forget 队列）
 import { extractFeeInfoFromPdf } from '../fees/feeExtractor';
+import { extractPartiesFromDocument } from '../partyExtractor';
+import { generateCaseName, isTitleUnnamed } from '../caseNaming';
+import path from 'node:path';
+import fs from 'node:fs';
 // LLM 回退用的视觉模型配置形状（type-only，值本体在 worker 内动态 import settingsService 取）
 import type { VisionApiConfig } from '../aiPdf';
 // 卡⑧（裁决 E）：存量回填与管道继承（courtPdfDownloader）共用同一抽取口径，
@@ -826,6 +831,10 @@ export function enrichDocumentOnInsert(db: DB, input: InsertEnrichInput): Insert
       // dbPath 此处不可得：openDb() 无参解析与 database.js addCourtDocument 尾部的
       // scheduleDocumentHash(id) 同一先例（生产=userData 默认库，测试=setTestDbPath）。
       if (result.docType === 'fee_notice' && filePath) scheduleFeeExtraction(docId, filePath);
+      // D11-5: 全分类结果与预分类（文件名内置规则）可能不一致。若实际归档项与文件路径中的不符，移动文件。
+      if (filePath) {
+        void moveFileToCorrectArchiveFolder(docId, filePath, result.itemCode);
+      }
     }
   }
 
@@ -837,6 +846,33 @@ export function enrichDocumentOnInsert(db: DB, input: InsertEnrichInput): Insert
       db.prepare('UPDATE court_documents SET case_id = ? WHERE id = ?').run(caseRow.id, docId);
     } catch {
       // 案号异常不阻断写入主流程
+    }
+  }
+
+  // D12-3: 自动命名——如果案件 title 为空，尝试从文书名提取原被告并生成案件名。
+  // 每案只识别一次：检查 party_membership 是否已有记录，有则跳过。
+  if (out.caseId) {
+    try {
+      const caseRow = db
+        .prepare('SELECT title, cause FROM cases WHERE id = ?')
+        .get(out.caseId) as { title: string | null; cause: string | null } | undefined;
+      if (caseRow && isTitleUnnamed(caseRow.title)) {
+        // 检查是否已有当事人记录（已识别过 → 跳过）
+        const hasParties = db
+          .prepare('SELECT 1 AS x FROM party_membership WHERE case_id = ? LIMIT 1')
+          .get(out.caseId) as { x: number } | undefined;
+        if (!hasParties) {
+          const parties = extractPartiesFromDocument('', documentName ?? '');
+          if (parties.plaintiff || parties.defendant) {
+            const name = generateCaseName(parties.plaintiff, parties.defendant, caseRow.cause);
+            if (name) {
+              db.prepare('UPDATE cases SET title = ?, updated_at = datetime(\'now\') WHERE id = ?').run(name, out.caseId);
+            }
+          }
+        }
+      }
+    } catch {
+      // 自动命名失败不阻断主流程
     }
   }
 
@@ -878,6 +914,170 @@ export async function hashDocumentAsync(docId: number, dbPath?: string): Promise
   } finally {
     db.close();
   }
+}
+
+/**
+ * D11-5: 全分类结果与预分类不一致时，将文件移动到正确的归档子目录。
+ * 异步执行，失败静默（文件留在原处不影响功能，下次启动的迁移会重试）。
+ */
+async function moveFileToCorrectArchiveFolder(
+  docId: number,
+  filePath: string,
+  correctArchiveItem: string,
+): Promise<void> {
+  try {
+    const currentDir = path.dirname(filePath);
+    const fileName = path.basename(filePath);
+    const expectedFolder = getArchiveItemFolder(correctArchiveItem);
+    const currentFolder = path.basename(currentDir);
+
+    // 已在正确目录 → 跳过
+    if (currentFolder === expectedFolder) return;
+
+    // 检查当前目录是否符合「案号/归档项」结构（父目录应为案号）
+    const caseDir = path.dirname(currentDir);
+    const caseDirName = path.basename(caseDir);
+    // 如果父目录看起来不像案号（不含"号"字），说明文件在扁平目录，跳过（交迁移处理）
+    if (!caseDirName.includes('号')) return;
+
+    const targetDir = path.join(caseDir, expectedFolder);
+    const targetPath = path.join(targetDir, fileName);
+
+    // 确保目标目录存在
+    await fs.promises.mkdir(targetDir, { recursive: true });
+
+    // 检查目标文件是否已存在（同名不同件：确保唯一性）
+    let finalPath = targetPath;
+    if (await fileExistsAsync(targetPath)) {
+      const ext = path.extname(fileName);
+      const base = path.basename(fileName, ext);
+      let counter = 2;
+      do {
+        finalPath = path.join(targetDir, `${base}_${counter}${ext}`);
+        counter++;
+      } while (await fileExistsAsync(finalPath));
+    }
+
+    // 移动文件（复制+删除，比 rename 更安全，跨盘也能工作）
+    await fs.promises.copyFile(filePath, finalPath);
+    await fs.promises.unlink(filePath);
+
+    // 清理旧目录（如果为空）
+    try {
+      const remaining = await fs.promises.readdir(currentDir);
+      if (remaining.length === 0) {
+        await fs.promises.rmdir(currentDir);
+      }
+    } catch {
+      // 清理失败不影响主流程
+    }
+
+    // 更新数据库中的 file_path
+    const db = openDb();
+    try {
+      db.prepare('UPDATE court_documents SET file_path = ? WHERE id = ?').run(finalPath, docId);
+    } finally {
+      db.close();
+    }
+  } catch (e) {
+    console.error(`[DB] moveFileToCorrectArchiveFolder #${docId} failed:`, e && (e as Error).message);
+  }
+}
+
+/** 检查文件是否存在（async 版本） */
+async function fileExistsAsync(filePath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(filePath, fs.constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * D11-5: 存量文件迁移——将已分类但未归入归档子目录的文件移动到正确位置。
+ * 幂等：已迁移的文件跳过（检查当前目录名是否匹配预期）。
+ * 应在应用启动后异步调用（不阻塞 initDb）。
+ */
+export async function migrateFilesToArchiveFolders(dbPath?: string): Promise<{ moved: number; skipped: number; errors: number }> {
+  const db = openDb(dbPath);
+  let moved = 0;
+  let skipped = 0;
+  let errors = 0;
+
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, file_path, archive_item FROM court_documents
+         WHERE file_path IS NOT NULL AND archive_item IS NOT NULL AND case_id IS NOT NULL`,
+      )
+      .all() as Array<{ id: number; file_path: string; archive_item: string }>;
+
+    for (const row of rows) {
+      try {
+        const currentDir = path.dirname(row.file_path);
+        const currentFolder = path.basename(currentDir);
+        const expectedFolder = getArchiveItemFolder(row.archive_item);
+
+        // 已在正确目录 → 跳过
+        if (currentFolder === expectedFolder) {
+          skipped++;
+          continue;
+        }
+
+        // 检查父目录是否为案号（含"号"字）
+        const caseDir = path.dirname(currentDir);
+        const caseDirName = path.basename(caseDir);
+        if (!caseDirName.includes('号')) {
+          // 文件在扁平目录，需移动
+          const targetDir = path.join(caseDir, expectedFolder);
+          const fileName = path.basename(row.file_path);
+          const targetPath = path.join(targetDir, fileName);
+
+          await fs.promises.mkdir(targetDir, { recursive: true });
+
+          // 确保唯一性
+          let finalPath = targetPath;
+          if (await fileExistsAsync(targetPath)) {
+            const ext = path.extname(fileName);
+            const base = path.basename(fileName, ext);
+            let counter = 2;
+            do {
+              finalPath = path.join(targetDir, `${base}_${counter}${ext}`);
+              counter++;
+            } while (await fileExistsAsync(finalPath));
+          }
+
+          await fs.promises.copyFile(row.file_path, finalPath);
+          await fs.promises.unlink(row.file_path);
+
+          // 清理空目录
+          try {
+            const remaining = await fs.promises.readdir(currentDir);
+            if (remaining.length === 0) {
+              await fs.promises.rmdir(currentDir);
+            }
+          } catch {
+            // 忽略
+          }
+
+          db.prepare('UPDATE court_documents SET file_path = ? WHERE id = ?').run(finalPath, row.id);
+          moved++;
+        } else {
+          // 父目录是案号，但当前子目录名不匹配（可能是预分类与全分类不一致）
+          // 这种情况由 moveFileToCorrectArchiveFolder 处理，此处跳过
+          skipped++;
+        }
+      } catch (e) {
+        console.error(`[DB] migrateFilesToArchiveFolders #${row.id} failed:`, e && (e as Error).message);
+        errors++;
+      }
+    }
+  } finally {
+    db.close();
+  }
+
+  return { moved, skipped, errors };
 }
 
 /**
@@ -967,7 +1167,11 @@ async function runFeeExtraction(docId: number, filePath: string, dbPath?: string
       | undefined;
     if (!row) return;
     if (row.doc_type !== 'fee_notice') return; // 排队期间已改判 → 跳过
-    if (row.fee_deadline != null || row.fee_amount != null) return; // 已扫描（含 '' 哨兵）
+    // 已扫描护栏：null=未扫描（需提取）；''=扫描过但未提取到（完成标记，不重扫）；
+    // '0元'=旧正则 bug 的错误提取（2026-10-20 修复：最左匹配命中「其他诉讼费0元」而非「合计244元」），
+    // 视为无效哨兵，允许重新提取。存量数据由 database.js 幂等迁移批量置 NULL，
+    // 此处兜底防漏网之鱼。
+    if (row.fee_deadline != null || (row.fee_amount != null && row.fee_amount !== '0元')) return;
     // 修复轮 P1-2：期限提取的回退基准＝文书到达时刻（源短信时间优先，其次下载时间，
     // 与快照兜底 due_at 同一取数序）；关键词锚定命中时该基准不参与，仅过滤无锚多日期场景。
     const ref = toEpochMs(row.sms_time) ?? toEpochMs(row.download_time);
@@ -992,7 +1196,9 @@ async function runFeeExtraction(docId: number, filePath: string, dbPath?: string
     db.prepare(
       `UPDATE court_documents
           SET fee_deadline = ?, fee_amount = ?
-        WHERE id = ? AND doc_type = 'fee_notice' AND fee_deadline IS NULL AND fee_amount IS NULL`,
+        WHERE id = ? AND doc_type = 'fee_notice'
+          AND (fee_deadline IS NULL OR fee_deadline = '')
+          AND (fee_amount IS NULL OR fee_amount = '' OR fee_amount = '0元')`,
     ).run(info.deadline ?? '', info.amount ?? '', docId);
   } finally {
     db.close();

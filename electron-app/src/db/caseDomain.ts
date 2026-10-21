@@ -123,6 +123,7 @@ export interface CaseListRowV2 {
   /** 统一时间线最近 2 条短标（时间 DESC，最新在前） */
   latest_events: { at: string; kind: string; text: string }[];
   folder_path: string | null;
+  alias: string | null;
 }
 
 export interface CasePartyBrief {
@@ -166,6 +167,7 @@ export interface CaseWorkspaceDetail {
     current_stage: string | null;
     folder_path: string | null;
     created_at: string;
+    alias: string | null;
   };
   case_numbers: {
     id: number;
@@ -333,7 +335,7 @@ function caseExists(db: DB, caseId: number): boolean {
  * 会在域表健在时把 cases 手动还原成 M1 裸形状；生产库 applyDomainSchema 保证五列齐。
  * 列清单缓存挂在连接上（openDb 每操作短连接，一次 PRAGMA 开销可忽略）。
  */
-const CASE_M2_EXTRA_COLS = ['our_role', 'cause', 'subject_amount', 'current_stage', 'close_method'] as const;
+const CASE_M2_EXTRA_COLS = ['our_role', 'cause', 'subject_amount', 'current_stage', 'close_method', 'alias'] as const;
 const caseColCache = new WeakMap<DB, Set<string>>();
 
 function caseColumnsPresent(db: DB): Set<string> {
@@ -944,6 +946,7 @@ function assembleListRows(
       checklist: primary ? { total: checklistTotal, done: checklistByCase.get(caseId) ?? 0 } : null,
       latest_events: events.map((e) => ({ at: e.at, kind: e.kind, text: e.text })),
       folder_path: (b.folder_path as string | null) ?? null,
+      alias: (b.alias as string | null) ?? null,
     };
   });
 }
@@ -1129,6 +1132,7 @@ export function getCaseWorkspace(
         current_stage: row.current_stage ?? null,
         folder_path: row.folder_path,
         created_at: row.created_at,
+        alias: row.alias ?? null,
       },
       case_numbers: numbers,
       parties: groups,

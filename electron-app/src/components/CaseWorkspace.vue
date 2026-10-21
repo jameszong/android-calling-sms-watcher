@@ -31,12 +31,34 @@
       <!-- ==================== 头部卡（屏 3 注 1：案件与案号分离，三组编辑） ==================== -->
       <el-card shadow="never" class="ws-hdr">
         <div class="hdr-line">
-          <el-input v-model="form.title" size="small" class="hdr-title" @change="saveTitle" />
+          <!-- 案件名：查看态 / 编辑态（D11-3） -->
+          <template v-if="editingField === 'title'">
+            <el-input v-model="form.title" size="small" class="hdr-title" @keyup.enter="saveEdit('title')" />
+            <el-button size="small" :icon="Check" type="success" link @click="saveEdit('title')" />
+            <el-button size="small" :icon="Close" type="danger" link @click="cancelEdit" />
+          </template>
+          <template v-else>
+            <span class="hdr-title-text">{{ form.title || '未命名案件' }}</span>
+            <el-button size="small" :icon="EditPen" link @click="startEdit('title')" title="编辑" />
+          </template>
           <el-tag size="small" :type="isActive ? 'success' : 'info'">{{ isActive ? '在办' : '已结' }}</el-tag>
           <el-tag v-if="store.workspace.case.close_method" size="small" type="info" effect="plain">
             {{ store.workspace.case.close_method }}结案
           </el-tag>
           <el-tag size="small" type="primary" effect="plain">{{ stageLabel(store.workspace.case.current_stage) }}</el-tag>
+        </div>
+
+        <!-- 别名（D12-4：案件名下方灰色小字，可编辑） -->
+        <div class="alias-line">
+          <template v-if="editingField === 'alias'">
+            <el-input v-model="form.alias" size="small" style="flex:1;max-width:300px" placeholder="输入别名" @keyup.enter="saveEdit('alias')" />
+            <el-button size="small" :icon="Check" type="success" link @click="saveEdit('alias')" />
+            <el-button size="small" :icon="Close" type="danger" link @click="cancelEdit" />
+          </template>
+          <template v-else>
+            <span v-if="form.alias" class="alias-text">{{ form.alias }}</span>
+            <el-button size="small" :icon="EditPen" link @click="startEdit('alias')" :title="form.alias ? '编辑别名' : '添加别名'" />
+          </template>
         </div>
 
         <!-- 程序案号区 -->
@@ -72,25 +94,54 @@
           <el-button size="small" plain @click="openCourtDialog">＋ 新建 / 关联法院</el-button>
         </div>
 
-        <!-- 案由 / 我方 / 标的额 / 阶段 内联编辑 -->
+        <!-- 案由 / 我方 / 标的额 / 阶段 双态编辑（D11-3） -->
         <div class="hdr-line form-line">
+          <!-- 案由 -->
           <span class="lbl">案由</span>
-          <el-input v-model="form.cause" size="small" class="w160" @change="saveCause" />
+          <template v-if="editingField === 'cause'">
+            <el-input v-model="form.cause" size="small" class="w160" @keyup.enter="saveEdit('cause')" />
+            <el-button size="small" :icon="Check" type="success" link @click="saveEdit('cause')" />
+            <el-button size="small" :icon="Close" type="danger" link @click="cancelEdit" />
+          </template>
+          <template v-else>
+            <span class="field-val">{{ form.cause || '—' }}</span>
+            <el-button size="small" :icon="EditPen" link @click="startEdit('cause')" title="编辑" />
+          </template>
+          <!-- 我方 -->
           <span class="lbl">我方</span>
-          <el-input v-model="form.ourRole" size="small" class="w120" @change="saveOurRole" />
+          <template v-if="editingField === 'ourRole'">
+            <el-input v-model="form.ourRole" size="small" class="w120" @keyup.enter="saveEdit('ourRole')" />
+            <el-button size="small" :icon="Check" type="success" link @click="saveEdit('ourRole')" />
+            <el-button size="small" :icon="Close" type="danger" link @click="cancelEdit" />
+          </template>
+          <template v-else>
+            <span class="field-val">{{ form.ourRole || '—' }}</span>
+            <el-button size="small" :icon="EditPen" link @click="startEdit('ourRole')" title="编辑" />
+          </template>
+          <!-- 标的额 -->
           <span class="lbl">标的额(元)</span>
-          <el-input-number
-            v-model="form.subjectAmount"
-            size="small"
-            :min="0"
-            :controls="false"
-            class="w120"
-            @change="saveAmount"
-          />
-          <span class="lbl">当前阶段</span>
-          <el-select v-model="form.stage" size="small" class="w120" @change="saveStage">
-            <el-option v-for="s in STAGE_OPTIONS" :key="s.value" :label="s.label" :value="s.value" />
-          </el-select>
+          <template v-if="editingField === 'subjectAmount'">
+            <el-input-number v-model="form.subjectAmount" size="small" :min="0" :controls="false" class="w120" />
+            <el-button size="small" :icon="Check" type="success" link @click="saveEdit('subjectAmount')" />
+            <el-button size="small" :icon="Close" type="danger" link @click="cancelEdit" />
+          </template>
+          <template v-else>
+            <span class="field-val">{{ form.subjectAmount != null ? form.subjectAmount : '—' }}</span>
+            <el-button size="small" :icon="EditPen" link @click="startEdit('subjectAmount')" title="编辑" />
+          </template>
+          <!-- 当前阶段 -->
+          <span class="lbl">阶段</span>
+          <template v-if="editingField === 'stage'">
+            <el-select v-model="form.stage" size="small" class="w120">
+              <el-option v-for="s in STAGE_OPTIONS" :key="s.value" :label="s.label" :value="s.value" />
+            </el-select>
+            <el-button size="small" :icon="Check" type="success" link @click="saveEdit('stage')" />
+            <el-button size="small" :icon="Close" type="danger" link @click="cancelEdit" />
+          </template>
+          <template v-else>
+            <span class="field-val">{{ stageLabel(ws?.case.current_stage || '') || '—' }}</span>
+            <el-button size="small" :icon="EditPen" link @click="startEdit('stage')" title="编辑" />
+          </template>
           <el-tooltip content="阶段默认由主案号类型派生；此处手工改过即为你裁定值（换主案号会重新派生）">
             <span class="mini muted">D5 可调</span>
           </el-tooltip>
@@ -299,23 +350,41 @@
             <el-tab-pane name="docs">
               <template #label>文书 <span class="tab-n">{{ docTotal }}</span></template>
               <el-empty v-if="!store.currentNumberStr" :image-size="60" description="本案暂无案号——文书按案号归组，先添加案号" />
-              <el-empty v-else-if="!store.groups.length && !store.groupsLoading" :image-size="60" description="该案号下暂无文书" />
-              <el-collapse v-else v-loading="store.groupsLoading">
-                <el-collapse-item v-for="g in store.groups" :key="g.itemCode" :title="`${g.itemName}（${g.docs.length}）`">
-                  <div v-for="d in g.docs" :key="d.id" class="doc-row">
-                    <span class="doc-name" :title="d.document_name || ''">📄 {{ d.doc_title || d.document_name }}</span>
-                    <el-select
-                      :model-value="g.itemCode"
-                      size="small"
-                      style="width: 170px"
-                      @change="(code: string) => onReclassify(d.id, code)"
-                    >
-                      <el-option v-for="it in listItems" :key="it.code" :label="it.name" :value="it.code" />
-                    </el-select>
-                    <el-button size="small" link type="primary" @click="locateDoc(d.file_path)">定位</el-button>
-                  </div>
-                </el-collapse-item>
-              </el-collapse>
+              <template v-else>
+                <!-- D11-4：上传入口（按钮 + 拖拽区） -->
+                <div class="doc-upload-bar">
+                  <el-button size="small" type="primary" :icon="Upload" @click="pickAndUpload">上传文书</el-button>
+                  <span class="mini muted">或将文件拖拽到下方区域</span>
+                </div>
+                <div
+                  class="doc-dropzone"
+                  :class="{ 'is-dragover': isDocDragging }"
+                  @dragenter.prevent.stop="onDocDragEnter"
+                  @dragover.prevent.stop="onDocDragOver"
+                  @dragleave.prevent.stop="onDocDragLeave"
+                  @drop.prevent.stop="onDocDrop"
+                >
+                  <span v-if="!isDocDragging">📥 拖拽文件到此处上传（自动关联案号：{{ store.currentNumberStr }}）</span>
+                  <span v-else style="color: var(--el-color-primary); font-weight: 600;">松开鼠标上传文件</span>
+                </div>
+                <el-empty v-if="!store.groups.length && !store.groupsLoading" :image-size="60" description="该案号下暂无文书" />
+                <el-collapse v-else v-loading="store.groupsLoading">
+                  <el-collapse-item v-for="g in store.groups" :key="g.itemCode" :title="`${g.itemName}（${g.docs.length}）`">
+                    <div v-for="d in g.docs" :key="d.id" class="doc-row">
+                      <span class="doc-name" :title="d.document_name || ''">📄 {{ d.doc_title || d.document_name }}</span>
+                      <el-select
+                        :model-value="g.itemCode"
+                        size="small"
+                        style="width: 170px"
+                        @change="(code: string) => onReclassify(d.id, code)"
+                      >
+                        <el-option v-for="it in listItems" :key="it.code" :label="it.name" :value="it.code" />
+                      </el-select>
+                      <el-button size="small" link type="primary" @click="locateDoc(d.file_path)">定位</el-button>
+                    </div>
+                  </el-collapse-item>
+                </el-collapse>
+              </template>
             </el-tab-pane>
 
             <el-tab-pane name="comms">
@@ -599,8 +668,10 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { EditPen, Check, Close, Upload } from '@element-plus/icons-vue';
 import { useCasesStore } from '../stores/cases';
 import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useDocumentsStore } from '../stores/documents';
 // appmedia 协议化（2026-09-22）：URL 形态唯一出处 rendererUtil/mediaUrl，只传 id
 import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 // 第五红线：组件不得 import ../db/*（M2 形状由 src/types.d.ts declare global 别名提供，唯一出处 caseDomain/caseNumber）
@@ -643,6 +714,7 @@ import {
 
 const store = useCasesStore();
 const recStore = useCallRecordingsStore();
+const docStore = useDocumentsStore();
 const wb = useWorkbenchStore();
 
 /* ==================== 本案下一步（切片②b：与工作台同口径两份投影，过滤/文案零重写） ==================== */
@@ -721,12 +793,13 @@ type NumberRow = NonNullable<typeof ws.value>['case_numbers'][number];
 
 /* ==================== 头部内联编辑（D5 阶段覆盖等；保存一律走 store.updateFields→refreshWorkspace） ==================== */
 
-const form = reactive({ title: '', cause: '', ourRole: '', subjectAmount: null as number | null, stage: '' });
+const form = reactive({ title: '', alias: '', cause: '', ourRole: '', subjectAmount: null as number | null, stage: '' });
 
 function syncForm(): void {
   const c = ws.value?.case;
   if (!c) return;
   form.title = c.title ?? '';
+  form.alias = c.alias ?? '';
   form.cause = c.cause ?? '';
   form.ourRole = c.our_role ?? '';
   form.subjectAmount = c.subject_amount ?? null;
@@ -749,34 +822,51 @@ async function patchAnd(field: Parameters<typeof store.updateFields>[0], okMsg: 
   syncForm();
 }
 
-function saveTitle(): void {
-  const cur = ws.value?.case.title ?? '';
-  const next = form.title.trim() || null;
-  if ((cur || null) === next) return;
-  void patchAnd({ title: next }, '案件名已保存');
+/* ==================== 字段双态编辑（D11-3：查看态↔编辑态，同一时刻最多一个字段编辑中） ==================== */
+
+const editingField = ref<string | null>(null);
+
+function startEdit(field: string): void {
+  // 将当前值拷入 form（已有 syncForm 维护），切到编辑态
+  editingField.value = field;
 }
-function saveCause(): void {
-  const cur = ws.value?.case.cause ?? '';
-  const next = form.cause.trim() || null;
-  if ((cur || null) === next) return;
-  void patchAnd({ cause: next }, '案由已保存');
+function cancelEdit(): void {
+  // 丢弃草稿，恢复原值
+  syncForm();
+  editingField.value = null;
 }
-function saveOurRole(): void {
-  const cur = ws.value?.case.our_role ?? '';
-  const next = form.ourRole.trim() || null;
-  if ((cur || null) === next) return;
-  void patchAnd({ our_role: next }, '已保存');
-}
-function saveAmount(): void {
-  const cur = ws.value?.case.subject_amount ?? null;
-  const next = typeof form.subjectAmount === 'number' ? form.subjectAmount : null;
-  if (cur === next) return;
-  void patchAnd({ subject_amount: next }, '标的额已保存');
-}
-function saveStage(): void {
-  const cur = ws.value?.case.current_stage ?? '';
-  if (cur === form.stage || !form.stage) return;
-  void patchAnd({ current_stage: form.stage }, '阶段已按你的裁定覆盖（D5）');
+async function saveEdit(field: string): Promise<void> {
+  const fieldMap: Record<string, { key: string; label: string }> = {
+    title: { key: 'title', label: '案件名已保存' },
+    alias: { key: 'alias', label: '别名已保存' },
+    cause: { key: 'cause', label: '案由已保存' },
+    ourRole: { key: 'our_role', label: '已保存' },
+    subjectAmount: { key: 'subject_amount', label: '标的额已保存' },
+    stage: { key: 'current_stage', label: '阶段已按你的裁定覆盖（D5）' },
+  };
+  const cfg = fieldMap[field];
+  if (!cfg) return;
+
+  let value: string | number | null;
+  switch (field) {
+    case 'title': value = form.title.trim() || null; break;
+    case 'alias': value = form.alias.trim() || null; break;
+    case 'cause': value = form.cause.trim() || null; break;
+    case 'ourRole': value = form.ourRole.trim() || null; break;
+    case 'subjectAmount': value = typeof form.subjectAmount === 'number' ? form.subjectAmount : null; break;
+    case 'stage': value = form.stage || null; break;
+    default: return;
+  }
+
+  // 值无变化也关闭编辑态
+  const cur = (ws.value?.case as Record<string, unknown>)?.[cfg.key] ?? null;
+  if (cur === value || (cur === '' && value === null)) {
+    editingField.value = null;
+    return;
+  }
+
+  await patchAnd({ [cfg.key]: value } as Parameters<typeof store.updateFields>[0], cfg.label);
+  editingField.value = null;
 }
 
 /* ==================== 案号区 ==================== */
@@ -1124,6 +1214,52 @@ async function locateDoc(p: string | null): Promise<void> {
   await store.openLocalFile(p);
 }
 
+/* ==================== D11-4：文书上传（拖拽 + 文件选择器） ==================== */
+
+const isDocDragging = ref(false);
+const docUploadBusy = ref(false);
+
+function onDocDragEnter(): void { isDocDragging.value = true; }
+function onDocDragOver(): void { isDocDragging.value = true; }
+function onDocDragLeave(e: DragEvent): void {
+  if (!e.currentTarget || !(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) {
+    isDocDragging.value = false;
+  }
+}
+async function onDocDrop(e: DragEvent): Promise<void> {
+  isDocDragging.value = false;
+  const files = Array.from(e.dataTransfer?.files || []);
+  if (files.length === 0) return;
+  const paths = files.map((f) => (f as unknown as { path?: string }).path || '').filter(Boolean);
+  if (paths.length === 0) {
+    ElMessage.warning('拖拽上传失败：未能读取文件路径');
+    return;
+  }
+  await doUpload(paths);
+}
+async function pickAndUpload(): Promise<void> {
+  const r = await docStore.pickFiles();
+  if (r.error) { ElMessage.error(r.error); return; }
+  if (!r.paths || r.paths.length === 0) return;
+  await doUpload(r.paths);
+}
+async function doUpload(paths: string[]): Promise<void> {
+  if (docUploadBusy.value) return;
+  docUploadBusy.value = true;
+  try {
+    const items = paths.map((p) => ({ sourcePath: p, caseNumber: store.currentNumberStr }));
+    const r = await docStore.upload(items);
+    if (!r.ok) {
+      ElMessage.error(r.error || '上传失败');
+      return;
+    }
+    ElMessage.success(`已上传 ${paths.length} 个文件`);
+    await store.loadGroups(); // 刷新文书列表
+  } finally {
+    docUploadBusy.value = false;
+  }
+}
+
 /* ==================== 时间线筛选 ==================== */
 
 function onTimelineKind(v: string | number | boolean | undefined): void {
@@ -1205,6 +1341,66 @@ function onTabChange(t: string | number): void {
 </script>
 
 <style scoped>
+/* D11-3: 字段查看态文本样式 */
+.hdr-title-text {
+  font-size: 15px;
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* D12-4: 别名（案件名下方灰色小字） */
+.alias-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  margin-bottom: 4px;
+}
+.alias-text {
+  font-size: 12px;
+  color: #909399;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 400px;
+}
+.field-val {
+  font-size: 13px;
+  color: #303133;
+  min-width: 40px;
+}
+.form-line .field-val {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* D11-4: 文书上传区样式 */
+.doc-upload-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.doc-dropzone {
+  border: 2px dashed #dcdfe6;
+  border-radius: 6px;
+  padding: 12px;
+  text-align: center;
+  color: #909399;
+  font-size: 13px;
+  margin-bottom: 12px;
+  transition: border-color 0.15s, background 0.15s;
+}
+.doc-dropzone.is-dragover {
+  border-color: #409eff;
+  background: #ecf5ff;
+}
+
 .ws-topbar {
   display: flex;
   align-items: center;

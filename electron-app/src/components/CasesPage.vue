@@ -4,21 +4,31 @@
     <div v-show="!store.workspaceVisible">
       <div class="page-header">
         <h2>📁 案件</h2>
+        <!-- 状态 Tab（D11-2：原 el-radio-group 升级为 el-tabs，带数量角标） -->
+        <el-tabs v-model="store.statusFilter" @tab-change="store.loadList()" class="status-tabs">
+          <el-tab-pane name="">
+            <template #label>全部 <span class="tab-count">{{ store.total }}</span></template>
+          </el-tab-pane>
+          <el-tab-pane name="active">
+            <template #label>在办 <span class="tab-count">{{ store.activeCount }}</span></template>
+          </el-tab-pane>
+          <el-tab-pane name="closed">
+            <template #label>已结 <span class="tab-count">{{ store.closedCount }}</span></template>
+          </el-tab-pane>
+        </el-tabs>
         <div class="cases-toolbar">
-          <el-input
-            v-model="store.keyword"
-            placeholder="搜索案号 / 案件名 / 法院"
-            size="small"
-            style="width: 220px"
-            clearable
-            @keyup.enter="store.loadList()"
-            @clear="store.loadList()"
-          />
-          <el-radio-group v-model="store.statusFilter" size="small" @change="store.loadList()">
-            <el-radio-button value="">全部</el-radio-button>
-            <el-radio-button value="active">在办</el-radio-button>
-            <el-radio-button value="closed">已结</el-radio-button>
-          </el-radio-group>
+          <div class="search-box">
+            <el-input
+              v-model="store.keyword"
+              placeholder="搜索案号 / 案件名 / 法院"
+              size="small"
+              style="width: 220px"
+              clearable
+              @keyup.enter="store.loadList()"
+              @clear="store.loadList()"
+            />
+            <el-button size="small" :icon="Search" @click="store.loadList()" />
+          </div>
           <el-select
             v-model="store.stageFilter"
             size="small"
@@ -92,6 +102,25 @@
         <el-table-column label="案件 / 程序案号" min-width="260">
           <template #default="{ row }">
             <b class="case-title" @click="store.openWorkspace(row.id)">{{ row.title || '未命名案件' }}</b>
+            <!-- D12-4：别名（案件名下方灰色小字） -->
+            <div class="alias-row">
+              <template v-if="editingAliasId === row.id">
+                <el-input
+                  v-model="aliasDraft"
+                  size="small"
+                  style="width: 200px"
+                  placeholder="输入别名"
+                  @keyup.enter="saveAlias(row.id)"
+                />
+                <el-button size="small" :icon="Check" type="success" link @click="saveAlias(row.id)" />
+                <el-button size="small" :icon="Close" type="danger" link @click="editingAliasId = null" />
+              </template>
+              <template v-else>
+                <span v-if="row.alias" class="alias-text">{{ row.alias }}</span>
+                <el-button v-if="row.alias" size="small" :icon="EditPen" link @click.stop="startAliasEdit(row)" title="编辑别名" />
+                <el-button v-else size="small" link @click.stop="startAliasEdit(row)" class="alias-add">+ 别名</el-button>
+              </template>
+            </div>
             <div class="mini num-line">
               <span class="muted">程序案号：</span>
               <el-tag
@@ -196,6 +225,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, onBeforeUnmount } from 'vue';
 import { ElMessage } from 'element-plus';
+import { Search, EditPen, Check, Close } from '@element-plus/icons-vue';
 import { useCasesStore } from '../stores/cases';
 // CaseListRowV2 / CaseNumberBrief 为全局形状别名（types.d.ts 声明，第五红线：组件零 ../db/* import）
 import {
@@ -211,6 +241,20 @@ import CaseWorkspace from './CaseWorkspace.vue';
 import ArchiveDialog from './ArchiveDialog.vue';
 
 const store = useCasesStore();
+
+/* D12-4: 列表页别名内联编辑 */
+const editingAliasId = ref<number | null>(null);
+const aliasDraft = ref('');
+function startAliasEdit(row: { id: number; alias: string | null }): void {
+  editingAliasId.value = row.id;
+  aliasDraft.value = row.alias ?? '';
+}
+async function saveAlias(caseId: number): Promise<void> {
+  const val = aliasDraft.value.trim() || null;
+  await store.updateAliasDirect(caseId, val);
+  editingAliasId.value = null;
+}
+
 const showCreate = ref(false);
 const classifying = ref(false);
 const creating = ref(false);
@@ -347,6 +391,25 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.status-tabs {
+  margin-bottom: 8px;
+}
+.status-tabs :deep(.el-tabs__header) {
+  margin-bottom: 0;
+}
+.tab-count {
+  margin-left: 4px;
+  font-size: 12px;
+  color: #909399;
+  background: #f4f4f5;
+  padding: 0 6px;
+  border-radius: 10px;
+}
+.search-box {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
 .cases-toolbar {
   display: flex;
   gap: 10px;
@@ -370,6 +433,30 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .case-title:hover {
+  color: var(--el-color-primary);
+}
+/* D12-4: 别名行 */
+.alias-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 2px;
+  min-height: 20px;
+}
+.alias-text {
+  font-size: 12px;
+  color: #909399;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+.alias-add {
+  font-size: 12px;
+  color: #c0c4cc;
+  padding: 0;
+}
+.alias-add:hover {
   color: var(--el-color-primary);
 }
 .num-line {

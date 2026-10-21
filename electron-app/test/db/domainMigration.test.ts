@@ -782,3 +782,86 @@ describe('backfillSuggestionSuppression：忽略循环遗留并存 open 行翻�
     db.close();
   });
 });
+
+/* ============================ D11：current_stage 回填 ============================ */
+
+describe('D11：migrateCasesToDomain 回填 cases.current_stage', () => {
+  it('有主案号且 case_number.stage 不为 NULL → current_stage 被回填', () => {
+    const db = upgradeLegacyDb(true);
+    db.close();
+    const s = migrateCasesToDomain(dbFile);
+    // 旧库 fixture 有 4 个 case，其中 3 个有可解析案号（case4 案号脏）
+    // case_number.stage 由 parseCaseNumberParts + stageFromTypeCode 派生
+    expect(s.currentStageBackfilled).toBeGreaterThanOrEqual(3);
+
+    const db2 = new Database(dbFile);
+    // 验证：有主案号的案件 current_stage 不为 NULL
+    const withPrimary = db2
+      .prepare(
+        `SELECT c.id, c.current_stage, cn.stage AS cn_stage
+         FROM cases c
+         JOIN case_number cn ON cn.case_id = c.id AND cn.is_primary = 1
+         WHERE cn.stage IS NOT NULL`,
+      )
+      .all() as Array<{ id: number; current_stage: string | null; cn_stage: string }>;
+    for (const row of withPrimary) {
+      expect(row.current_stage).toBe(row.cn_stage);
+    }
+    db2.close();
+  });
+
+  it('无主案号但 case_type 为 enforcement → current_stage = enforcement', () => {
+    const db = upgradeLegacyDb(false);
+    // 插入一个无案号、case_type='enforcement' 的案件
+    db.prepare(
+      `INSERT INTO cases (case_number, case_type, title, status) VALUES (NULL, 'enforcement', '执行案件', 'active')`,
+    ).run();
+    db.close();
+    const s = migrateCasesToDomain(dbFile);
+    expect(s.currentStageFallback).toBeGreaterThanOrEqual(1);
+
+    const db2 = new Database(dbFile);
+    const row = db2
+      .prepare(
+        `SELECT current_stage FROM cases WHERE case_type = 'enforcement' AND case_number IS NULL`,
+      )
+      .get() as { current_stage: string };
+    expect(row.current_stage).toBe('enforcement');
+    db2.close();
+  });
+
+  it('无主案号且 case_type 为 civil → current_stage = pre_litigation', () => {
+    const db = upgradeLegacyDb(false);
+    db.prepare(
+      `INSERT INTO cases (case_number, case_type, title, status) VALUES (NULL, 'civil', '民事诉前', 'active')`,
+    ).run();
+    db.close();
+    migrateCasesToDomain(dbFile);
+
+    const db2 = new Database(dbFile);
+    const row = db2
+      .prepare(
+        `SELECT current_stage FROM cases WHERE case_type = 'civil' AND case_number IS NULL`,
+      )
+      .get() as { current_stage: string };
+    expect(row.current_stage).toBe('pre_litigation');
+    db2.close();
+  });
+
+  it('幂等：已有 current_stage 的行不被覆盖', () => {
+    const db = upgradeLegacyDb(false);
+    db.prepare(
+      `INSERT INTO cases (case_number, case_type, title, status, current_stage)
+       VALUES (NULL, 'civil', '已设阶段', 'active', 'first')`,
+    ).run();
+    db.close();
+    migrateCasesToDomain(dbFile);
+
+    const db2 = new Database(dbFile);
+    const row = db2
+      .prepare(`SELECT current_stage FROM cases WHERE title = '已设阶段'`)
+      .get() as { current_stage: string };
+    expect(row.current_stage).toBe('first'); // 未被覆盖为 pre_litigation
+    db2.close();
+  });
+});

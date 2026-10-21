@@ -85,21 +85,18 @@
     <el-alert v-if="store.notice" :type="store.notice.level === 'error' ? 'error' : 'warning'" show-icon class="cr-alert"
       :closable="true" :title="store.notice.text" @close="store.clearNotice()" />
 
-    <!-- 统计条（⑩a §3：五项可点=带预设的筛选入口；「转写中/排队」「占用」保持纯统计——Q5 已拍板） -->
+    <!-- 统计条（D13-4：假tab→el-radio-group 正式筛选组件，activeFilter 同步当前选中） -->
     <el-card shadow="never" class="cr-stats">
-      <el-link type="primary" :underline="false" @click="filterAll">总计 <b>{{ store.stats?.total ?? 0 }}</b></el-link>
+      <el-radio-group v-model="activeFilter" size="small" @change="onStatsFilterChange">
+        <el-radio-button value="all">总计 <b>{{ store.stats?.total ?? 0 }}</b></el-radio-button>
+        <el-radio-button value="today">今日 <b>{{ store.stats?.today ?? 0 }}</b></el-radio-button>
+        <el-radio-button value="pending">待确认 <b>{{ store.pendingCount }}</b></el-radio-button>
+        <el-radio-button value="kept">已保存 <b>{{ store.stats?.kept ?? 0 }}</b></el-radio-button>
+        <el-radio-button value="failed">失败 <b>{{ store.stats?.asrFailed ?? 0 }}</b></el-radio-button>
+      </el-radio-group>
+      <span class="cr-stat-readonly">转写中/排队 <b>{{ store.asrBusy }}</b></span>
       <el-divider direction="vertical" />
-      <el-link type="primary" :underline="false" @click="filterToday">今日 <b>{{ store.stats?.today ?? 0 }}</b></el-link>
-      <el-divider direction="vertical" />
-      <el-link type="primary" :underline="false" @click="pendingFilter">待确认 <b>{{ store.pendingCount }}</b></el-link>
-      <el-divider direction="vertical" />
-      <el-link type="primary" :underline="false" @click="filterKept">已保存 <b>{{ store.stats?.kept ?? 0 }}</b></el-link>
-      <el-divider direction="vertical" />
-      <span>转写中/排队 <b>{{ store.asrBusy }}</b></span>
-      <el-divider direction="vertical" />
-      <el-link type="primary" :underline="false" @click="filterAsrFailed">失败 <b>{{ store.stats?.asrFailed ?? 0 }}</b></el-link>
-      <el-divider direction="vertical" />
-      <span>占用 <b>{{ mb(store.storage?.masterBytes) }}</b> MB
+      <span class="cr-stat-readonly">占用 <b>{{ mb(store.storage?.masterBytes) }}</b> MB
         <em class="cr-dim">（原始件 {{ mb(store.storage?.rawBytes) }} MB / {{ store.storage?.rawFiles ?? 0 }} 个，到期自动清理）</em>
       </span>
       <!-- ⑩-0B：旧全局开关面已删，录音改为每设备一个，入口在首页「采集状态」设备行 -->
@@ -383,6 +380,18 @@ function onFilterChange() {
 
 /* ---- 统计条可点项（⑩a §3）：先清全部筛选再置该项预设，与统计数字同口径 ---- */
 
+const activeFilter = ref('all');
+
+function onStatsFilterChange(value: string | number | boolean | undefined) {
+  switch (value) {
+    case 'all': filterAll(); break;
+    case 'today': filterToday(); break;
+    case 'pending': pendingFilter(); break;
+    case 'kept': filterKept(); break;
+    case 'failed': filterAsrFailed(); break;
+  }
+}
+
 function filterAll() {
   store.resetFilters();
   void store.load();
@@ -602,7 +611,10 @@ const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: '
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 12px;
+}
+.cr-stat-readonly {
+  white-space: nowrap;
 }
 .cr-batch {
   margin-bottom: 8px;

@@ -165,8 +165,12 @@ export function planTransitions(
  * 一次通话内自动重启采集的**总上限**（计划文档 §6 D7-6 基线 7「失败不无限循环」）。
  * 实测 scrcpy 冷启动 ≈3.4s、一路起不来最多烧 9s（LEG_PRODUCE_WAIT_MS），
  * 3 次已经把「USB 反复抖动但通话还在」救回来了；再多就是拿额度换幻觉。
+ *
+ * 常量定义已迁至 spliceDisplay.ts（纯函数模块，渲染层可安全导入）；
+ * 本文件从此处 re-export 以保持内部引用不变。
  */
-export const RESTART_MAX_ATTEMPTS = 3;
+import { RESTART_MAX_ATTEMPTS } from './spliceDisplay';
+export { RESTART_MAX_ATTEMPTS };
 
 /**
  * 区分「真断连」与「adb 抖动虚惊」的最短确认盲区（ms）。
@@ -1765,6 +1769,8 @@ export class CallAudioService {
         segments: led ? segLedger.map((s, k) => ({ ...s, offsetSec: led.offsets[k] })) : undefined,
         splice: led ? true : undefined,
         gapSec: led ? led.gapSec : undefined,
+        // D13-6：重启次数持久化进 integrity，供渲染层警示分级用（不另开列，随 integrity_json 走）
+        restartAttempts: a.restartAttempts || undefined,
       };
       const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall || !!stop?.exitedEarly;
       // Q6=A：自动路径保守——未接通不送云端；但人工在列表上点「转写」必须照办：

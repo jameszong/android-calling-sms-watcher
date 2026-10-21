@@ -317,6 +317,7 @@ interface CaseRow {
   subject_amount?: number | null;
   current_stage?: string | null;
   close_method?: string | null;
+  alias?: string | null;
 }
 
 interface ArchiveRuleRow {
