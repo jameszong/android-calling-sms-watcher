@@ -129,6 +129,9 @@ const WIPE_TABLES = [
   'case_number',
   'case_court',
   'court_alias',
+  // D14-4 起时间轴会读 court_numbers；本文件若插过法院电话行，
+  // 必须在 court 之前清（FK RESTRICT：court_numbers.court_id REFERENCES court(id)）
+  'court_numbers',
   'court',
   'link_suggestion',
   'merge_log',
@@ -949,6 +952,90 @@ describe('case:timelineV2', () => {
     expect(events[1].at).toBe('');
     expect(events[2].text).toContain('nullB.pdf');
     expect(events[2].epoch_ms).toBeNull();
+  });
+
+  /* ---------------- D14-4：法院电话上轴 ---------------- */
+
+  /** 建案 + 当前法院（名称取 D14-4 独有前缀，避开法院种子库 3710 行的同名冲突） */
+  function seedCourtCase(): { caseId: number; courtId: number } {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    const court = cd.saveCourt({ name: 'D144测试法院甲' }, dbFile);
+    if (!('courtId' in court)) throw new Error(`saveCourt 意外返回：${JSON.stringify(court)}`);
+    const courtId = court.courtId;
+    expect(cd.setCaseCourt({ caseId: ca.id, courtId }, dbFile)).toEqual({ ok: true });
+    return { caseId: ca.id, courtId };
+  }
+
+  it('D14-4 聚合法院电话：仅自动提取行上轴、文本格式、时间取文书下载时间、法院名随行', () => {
+    const { caseId, courtId } = seedCourtCase();
+    const nA = g<{ id: number }>('SELECT id FROM case_number WHERE case_number = ?', NUM_A)!.id;
+    // 来源文书：下载时间 = 事件时间
+    x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (401, 'summons.pdf', ?, ?, ?, '2026-03-07T02:30:00.000Z')", NUM_A, caseId, nA);
+    // 自动提取行（source_doc_id 非空）→ 上轴
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id) VALUES (501, ?, '08711234567', '2026-03-08 10:00:00', '审判庭', 401)", courtId);
+    // 自动提取但无部门（department NULL）→ 文本不带括号
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id) VALUES (502, ?, '08717654321', '2026-03-08 10:00:00', NULL, 401)", courtId);
+    // 手动添加行（source_doc_id NULL）→ **不上轴**
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id) VALUES (503, ?, '08710000000', '2026-03-09 10:00:00', '立案庭', NULL)", courtId);
+
+    const events = cd.getCaseTimelineV2({ caseId }, dbFile) as TimelineEventV2[];
+    const phones = events.filter((e) => e.kind === 'court_phone');
+    expect(phones.map((e) => e.ref_id).sort((a, b) => a - b)).toEqual([501, 502]);
+    expect(phones.find((e) => e.ref_id === 503)).toBeUndefined(); // 手动行不入轴
+
+    const withDept = phones.find((e) => e.ref_id === 501)!;
+    expect(withDept).toMatchObject({
+      text: '发现法院电话：08711234567（审判庭）',
+      kind: 'court_phone',
+      ref_kind: 'court_phone',
+      court_name: 'D144测试法院甲',
+      // 法院电话是法院级事实，不归属单个案号行
+      case_number_id: null,
+      case_number_label: '诉前',
+      // 时间口径：来源文书下载时间（2026-03-07T02:30Z = 东八区 10:30）
+      at: '2026-03-07 10:30:00',
+    });
+    expect(phones.find((e) => e.ref_id === 502)!.text).toBe('发现法院电话：08717654321');
+  });
+
+  it('D14-4 时间口径回退：来源文书无下载时间 ⇒ 取号码创建时间', () => {
+    const { caseId, courtId } = seedCourtCase();
+    const nA = g<{ id: number }>('SELECT id FROM case_number WHERE case_number = ?', NUM_A)!.id;
+    x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (402, 'nodl.pdf', ?, ?, ?, NULL)", NUM_A, caseId, nA);
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id) VALUES (504, ?, '08711112222', '2026-03-08 10:00:00', '执行局', 402)", courtId);
+    const events = cd.getCaseTimelineV2({ caseId }, dbFile) as TimelineEventV2[];
+    const phone = events.find((e) => e.kind === 'court_phone' && e.ref_id === 504)!;
+    expect(phone.at).toBe('2026-03-08 10:00:00');
+    // 东八区 10:00 ⇒ UTC 02:00（naive 串按 CST 解释，非本机时区）
+    expect(phone.epoch_ms).toBe(Date.UTC(2026, 2, 8, 2, 0, 0));
+  });
+
+  it('D14-4 只聚合本案**当前**法院的号码（历史法院行不上轴）', () => {
+    const { caseId, courtId } = seedCourtCase();
+    const hist = cd.saveCourt({ name: 'D144测试法院乙' }, dbFile);
+    if (!('courtId' in hist)) throw new Error(`saveCourt 意外返回：${JSON.stringify(hist)}`);
+    const histId = hist.courtId;
+    const nA = g<{ id: number }>('SELECT id FROM case_number WHERE case_number = ?', NUM_A)!.id;
+    x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (403, 'cur.pdf', ?, ?, ?, '2026-03-07T02:30:00.000Z')", NUM_A, caseId, nA);
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id) VALUES (505, ?, '08713334444', '2026-03-08 10:00:00', '审判庭', 403)", courtId);
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id) VALUES (506, ?, '08715556666', '2026-03-08 10:00:00', '审判庭', 403)", histId);
+    const events = cd.getCaseTimelineV2({ caseId }, dbFile) as TimelineEventV2[];
+    const ids = events.filter((e) => e.kind === 'court_phone').map((e) => e.ref_id);
+    expect(ids).toEqual([505]);
+  });
+
+  it('D14-4 objectType 过滤支持 court_phone（非法值仍报错）', () => {
+    const { caseId, courtId } = seedCourtCase();
+    const nA = g<{ id: number }>('SELECT id FROM case_number WHERE case_number = ?', NUM_A)!.id;
+    x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (404, 'a.pdf', ?, ?, ?, '2026-03-01T00:00:00.000Z')", NUM_A, caseId, nA);
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id) VALUES (507, ?, '08717778888', '2026-03-08 10:00:00', '财务室', 404)", courtId);
+    const only = cd.getCaseTimelineV2({ caseId, objectType: 'court_phone' }, dbFile) as TimelineEventV2[];
+    expect(only.length).toBeGreaterThanOrEqual(1);
+    expect(only.every((e) => e.kind === 'court_phone')).toBe(true);
+    expect(only.map((e) => e.ref_id)).toEqual([507]);
+    // 白名单仍拒未知类型
+    expect(cd.getCaseTimelineV2({ caseId, objectType: 'court_number' }, dbFile)).toHaveProperty('error');
+    expect(cd.getCaseTimelineV2({ caseId, objectType: 'call' }, dbFile)).toHaveProperty('error');
   });
 });
 

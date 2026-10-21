@@ -443,7 +443,9 @@ interface ElectronAPI {
   courtList: (opts?: { keyword?: string }) => Promise<{ rows: CourtRow[]; total: number }>;
   courtSave: (input: { id?: number; name: string; level?: string | null; standardCode?: string | null; region?: string | null; phone?: string | null; address?: string | null; note?: string | null }) => Promise<{ courtId: number } | { conflictName: number } | { conflictCode: number } | CaseDomainError>;
   courtAliasAdd: (input: { courtId: number; alias: string }) => Promise<{ ok: true } | CaseDomainError>;
-  caseTimelineV2: (input: { caseId: number; objectType?: 'document' | 'hearing' | 'sms'; caseNumberId?: number }) => Promise<TimelineEventV2[] | CaseDomainError>;
+  // D14-4：objectType 白名单与后端 TimelineEventV2['kind'] 同步扩 'court_phone'
+  // （只做契约声明；筛选下拉/图标等 UI 面归 D14-5）。
+  caseTimelineV2: (input: { caseId: number; objectType?: 'document' | 'hearing' | 'sms' | 'court_phone'; caseNumberId?: number }) => Promise<TimelineEventV2[] | CaseDomainError>;
   caseComms: (input: { caseId: number; limit?: number }) => Promise<CaseCommsResult | CaseDomainError>;
   caseHearings: (input: { caseId: number }) => Promise<Record<string, unknown>[] | CaseDomainError>;
   /**

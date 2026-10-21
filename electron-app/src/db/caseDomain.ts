@@ -204,7 +204,8 @@ export interface TimelineEventV2 {
   /** 东八区展示串（无时间则空串） */
   at: string;
   epoch_ms: number | null;
-  kind: 'document' | 'hearing' | 'sms';
+  /** court_phone（D14-4）：从文书 OCR 自动提取的法院部门电话上轴 */
+  kind: 'document' | 'hearing' | 'sms' | 'court_phone';
   /** null = 诉前材料 */
   case_number_id: number | null;
   /** 「民初2841」或「诉前」 */
@@ -2354,12 +2355,14 @@ export function addCourtAlias(
 /* ==================== 读投影：统一时间线 ==================== */
 
 /**
- * 本案统一时间线三源事件（§4 口径，从近到远返回（2026-09-20 卡⑨ 裁决 H 翻序）；
+ * 本案统一时间线四源事件（§4 口径，从近到远返回（2026-09-20 卡⑨ 裁决 H 翻序）；
  * 无时间的事件仍排末尾）：
  *  - documents：case_id 直挂 OR case_number_id IN 本案号 OR 旧串匹配（未回填行兜底）；
  *  - hearings：case_number_id IN OR 旧串匹配；
  *  - sms：**单径**——正文 LIKE 本案任一规范案号（2026-09-20 卡⑥ 裁决 A：
- *    linkedSms（被本案文书 sms_id 引用）径整径移除，见下方注释）。
+ *    linkedSms（被本案文书 sms_id 引用）径整径移除，见下方注释）；
+ *  - court_phone（D14-4）：当前法院下**自动提取**（source_doc_id IS NOT NULL）的
+ *    court_numbers 行；手动添加的行不上轴（见下方 4) 块注释）。
  * 通话/录音/彩信上轴 = M3（§7），此函数零引用。
  */
 function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]): TimelineEventV2[] {
@@ -2500,6 +2503,51 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
     }
   }
 
+  // 4) 法院电话（D14-4）：**只聚合自动提取行**（source_doc_id IS NOT NULL），
+  //    手动添加的号码（source_doc_id NULL）不上轴——它们不是「发现」事件。
+  //    归属口径＝本案**当前法院**（case_court is_current=1，与 getCaseComms 法院窗
+  //    同一谓词；idx_case_court_current 部分唯一 ⇒ 至多一行），故当前法院的全部
+  //    court_numbers 行都在窗内，靠 source_doc_id 谓词收敛到自动提取子集。
+  //    时间口径：来源文书下载时间优先，其次号码创建时间（有文书但无下载时间时
+  //    落到 created_at，与文书事件自身的 null 垫尾口径不同=本事件有兜底时间）。
+  //    court_name 与号码同取 court 主数据名（JOIN 同一 court_id，零额外查询）。
+  //    case_number_id=null ⇒ 标「诉前」：法院电话是**法院级**事实，不属任何单个案号行。
+  const phoneRows = db
+    .prepare(
+      `SELECT cn.id, cn.normalized_number, cn.department, cn.created_at, cn.source_doc_id,
+              cd.download_time, ct.name AS court_name
+         FROM court_numbers cn
+         JOIN case_court cc ON cc.court_id = cn.court_id
+         JOIN court ct ON ct.id = cn.court_id
+         LEFT JOIN court_documents cd ON cd.id = cn.source_doc_id
+        WHERE cc.case_id = ? AND cc.is_current = 1
+          AND cn.source_doc_id IS NOT NULL
+        ORDER BY cn.id`,
+    )
+    .all(caseId) as Array<{
+    id: number;
+    normalized_number: string;
+    department: string | null;
+    created_at: string;
+    source_doc_id: number | null;
+    download_time: string | null;
+    court_name: string | null;
+  }>;
+  for (const p of phoneRows) {
+    const deptText = p.department ? `（${p.department}）` : '';
+    events.push({
+      at: '',
+      epoch_ms: toEpochMs(p.download_time || p.created_at),
+      kind: 'court_phone',
+      case_number_id: null,
+      case_number_label: '诉前',
+      court_name: p.court_name,
+      text: `发现法院电话：${p.normalized_number}${deptText}`,
+      ref_kind: 'court_phone',
+      ref_id: p.id,
+    });
+  }
+
   events.sort((a, b) => {
     // 从近到远（2026-09-20 用户指令）；无时间事件仍垫尾（null 分支与
     // 同 epoch tie-break 均不动=未知时间不霸占头部、确定性保序）。
@@ -2524,7 +2572,9 @@ export function getCaseTimelineV2(
     let events = collectCaseEvents(db, caseId);
     if (input?.objectType) {
       const kind = input.objectType as TimelineEventV2['kind'];
-      if (kind !== 'document' && kind !== 'hearing' && kind !== 'sms') return err('objectType 非法');
+      if (kind !== 'document' && kind !== 'hearing' && kind !== 'sms' && kind !== 'court_phone') {
+        return err('objectType 非法');
+      }
       events = events.filter((e) => e.kind === kind);
     }
     if (input?.caseNumberId != null) {
