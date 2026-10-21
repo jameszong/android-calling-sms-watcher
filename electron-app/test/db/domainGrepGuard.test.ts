@@ -52,6 +52,11 @@ const WHITELIST = new Set([
   path.join('db', 'courtBackfill.ts'),
   // D12-3：documentService 在文书入库时检查 party_membership 判断案件是否已识别当事人（每案只识别一次的幂等守卫）
   path.join('db', 'documentService.ts'),
+  // D14-4B（2026-10-21 派单规格书 §1，预裁）：法院电话 CRUD 服务是 court_numbers
+  // **手动读写**的合法第六出处（list/add/update/delete 四通道）。
+  // 边界：D14-3 的自动提取写路径仍归 documentService→caseDomain.bindCourtNumber，
+  // 本文件不接管提取口径；IPC 注册点（main.js）仍是薄转发，不摸表。
+  path.join('db', 'courtPhoneService.ts'),
 ]);
 
 function walk(dir: string): string[] {

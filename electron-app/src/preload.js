@@ -268,6 +268,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   courtList: (opts) => ipcRenderer.invoke('court:list', opts),
   courtSave: (input) => ipcRenderer.invoke('court:save', input),
   courtAliasAdd: (input) => ipcRenderer.invoke('court:aliasAdd', input),
+  // D14-4B 法院电话 CRUD（手动增改删）：list 回 CourtNumberRow[]，其余回 { success, id?, error? }
+  courtListPhones: (courtId) => ipcRenderer.invoke('court:listPhones', courtId),
+  courtAddPhone: (input) => ipcRenderer.invoke('court:addPhone', input),
+  courtUpdatePhone: (phoneId, updates) => ipcRenderer.invoke('court:updatePhone', phoneId, updates),
+  courtDeletePhone: (phoneId) => ipcRenderer.invoke('court:deletePhone', phoneId),
 
   // M4 工作台待办中心（五切片②a）：待办流（派生+手动）/ 手动 CRUD / 忽略延后 / 建议采纳忽略
   todoList: (opts) => ipcRenderer.invoke('todo:list', opts),

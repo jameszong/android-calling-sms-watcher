@@ -1990,6 +1990,29 @@ ipcMain.handle('court:aliasAdd', async (_e, input = {}) => {
   return addCourtAlias(input);
 });
 
+// ---- D14-4B 法院电话 CRUD（手动增改删；自动提取走 documents:extractPhones）----
+// 五层链：本注册块 → preload 桥 → types.d.ts 声明 → db/courtPhoneService。
+// 薄转发纪律：注册点只做参数归一（courtId/phoneId 数字归零由 service 判非法），零业务逻辑。
+ipcMain.handle('court:listPhones', async (_e, courtId) => {
+  const { listCourtPhones } = await import('./db/courtPhoneService');
+  return listCourtPhones(Number(courtId));
+});
+
+ipcMain.handle('court:addPhone', async (_e, input = {}) => {
+  const { addCourtPhone } = await import('./db/courtPhoneService');
+  return addCourtPhone(input);
+});
+
+ipcMain.handle('court:updatePhone', async (_e, phoneId, updates = {}) => {
+  const { updateCourtPhone } = await import('./db/courtPhoneService');
+  return updateCourtPhone(Number(phoneId), updates);
+});
+
+ipcMain.handle('court:deletePhone', async (_e, phoneId) => {
+  const { deleteCourtPhone } = await import('./db/courtPhoneService');
+  return deleteCourtPhone(Number(phoneId));
+});
+
 // ---- 读投影（时间线 V2 / 通信 / 历次开庭）----
 ipcMain.handle('case:timelineV2', async (_e, input = {}) => {
   const { getCaseTimelineV2 } = await import('./db/caseDomain');

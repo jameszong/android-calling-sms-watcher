@@ -42,6 +42,8 @@ import type {
   // D14-1：court_numbers 扩展字段行形状（单一事实源＝src/db/types.ts）
   CourtNumberRow as _CourtNumberRow,
 } from './db/types';
+// D14-4B：法院电话 CRUD 信封形状（单一事实源＝src/db/courtPhoneService，纯转发防漂移）
+import type { CourtPhoneWriteResult as _CourtPhoneWriteResult } from './db/courtPhoneService';
 // 第五红线配套（①b ambient 统一）：M2 形状**唯一事实源仍是 src/db/caseDomain.ts**，
 // 这里只做别名转发进全局，.vue/组件层不再（也不得）import ../db/*。
 // 注意本文件是模块（顶部 import + 尾部 export {}），模块顶层接口全局不可见——
@@ -443,6 +445,34 @@ interface ElectronAPI {
   courtList: (opts?: { keyword?: string }) => Promise<{ rows: CourtRow[]; total: number }>;
   courtSave: (input: { id?: number; name: string; level?: string | null; standardCode?: string | null; region?: string | null; phone?: string | null; address?: string | null; note?: string | null }) => Promise<{ courtId: number } | { conflictName: number } | { conflictCode: number } | CaseDomainError>;
   courtAliasAdd: (input: { courtId: number; alias: string }) => Promise<{ ok: true } | CaseDomainError>;
+  /**
+   * D14-4B：法院电话 CRUD（手动增改删；实现＝src/db/courtPhoneService）。
+   * 行形状＝CourtNumberRow（db/types 单一出处，含 D14-1 五扩展列）；
+   * 列表排序 verified DESC, confidence DESC, created_at DESC。
+   * 非法 courtId 抛出（而非静默空数组）；增改删一律回信封不抛。
+   * 自动提取与时间轴不上轴的手动行区分见 D14-3/D14-4（source_doc_id 谓词）。
+   */
+  courtListPhones: (courtId: number) => Promise<CourtNumberRow[]>;
+  /** 归一（partyContact 单一出处）→ INSERT OR IGNORE 去重；重复号码回 { success:false, error:'该号码已存在' } */
+  courtAddPhone: (input: {
+    courtId: number;
+    phoneNumber: string;
+    department?: string | null;
+    sourceDocId?: number | null;
+    confidence?: number | null;
+    note?: string | null;
+  }) => Promise<CourtPhoneWriteResult>;
+  /** 只更新出现的键（department/confidence/verified/note）；号码本身不可改 */
+  courtUpdatePhone: (
+    phoneId: number,
+    updates: {
+      department?: string | null;
+      confidence?: number | null;
+      verified?: boolean | number;
+      note?: string | null;
+    },
+  ) => Promise<CourtPhoneWriteResult>;
+  courtDeletePhone: (phoneId: number) => Promise<CourtPhoneWriteResult>;
   // D14-4：objectType 白名单与后端 TimelineEventV2['kind'] 同步扩 'court_phone'
   // （只做契约声明；筛选下拉/图标等 UI 面归 D14-5）。
   caseTimelineV2: (input: { caseId: number; objectType?: 'document' | 'hearing' | 'sms' | 'court_phone'; caseNumberId?: number }) => Promise<TimelineEventV2[] | CaseDomainError>;
@@ -922,6 +952,8 @@ declare global {
   type CourtNumberWriteFailure = _CourtNumberWriteFailure;
   // D14-1：court_numbers 行（含部门电话扩展字段）；唯一出处 src/db/types.ts，纯转发
   type CourtNumberRow = _CourtNumberRow;
+  // D14-4B：法院电话增改删信封；唯一出处 src/db/courtPhoneService，纯转发
+  type CourtPhoneWriteResult = _CourtPhoneWriteResult;
   // ---- ⑤a 转发规则渲染层全局形状别名（唯一出处 src/ruleService.ts，纯转发）----
   type ForwardRuleView = _ForwardRuleView;
   type ForwardRuleInput = _ForwardRuleInput;
