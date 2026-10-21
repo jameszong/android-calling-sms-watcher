@@ -1,89 +1,92 @@
 /**
  * pdfKit — 纯 JS/WASM 的 PDF 能力层（禁止 Python / 本机额外运行时）。
  *
- * - 渲染首页 PNG、文本提取、页数：mupdf（官方 WASM 包，Node 主进程可用）
- * - PDF 合并 + 底部居中页码：pdf-lib
+ * - 渲染首页 PNG、文本提取、页数：pdfjs-dist (Apache-2.0) + @napi-rs/canvas (MIT)
+ * - PDF 合并 + 底部居中页码：pdf-lib (MIT)
  *
- * 打包注意（见 CLAUDE.md / docs/开发任务书-文书卷宗.md）：
- *   mupdf 在运行时通过 `import.meta.url` 相对路径以 fs.readFileSync 加载
- *   `dist/mupdf-wasm.wasm`，因此 vite 主进程构建必须把 `mupdf` 外部化，
- *   forge postPackage 再把整个 node_modules/mupdf 复制进 app 目录。
- *   mupdf 使用顶层 await，必须以动态 import 加载。
+ * D13-1（2026-10-21）：mupdf (AGPL) 替换为 pdfjs-dist + @napi-rs/canvas，消除许可证冲突。
  *
- * License 提示：npm `mupdf` 包为 AGPL-3.0-or-later（可向 Artifex 购买商业许可）。
- * pdf-lib 为 MIT。
+ * 打包注意：pdfjs-dist 的 worker 为 .mjs 文件，需在 Node.js 环境通过 file:// URL 加载。
+ * @napi-rs/canvas 为 NAPI 原生模块，需加入 forge external 和 postPackage 复制。
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createCanvas } from '@napi-rs/canvas';
 import { PDFDocument, StandardFonts, rgb, type PDFPage } from 'pdf-lib';
 import { sha256File as sha256FileAsync } from './hashUtil';
 
-/** mupdf 的类型声明未随包导出为命名模块类型，按需最小化声明。 */
-interface MupdfPixmap {
-  getWidth(): number;
-  getHeight(): number;
-  asPNG(): Uint8Array;
+/* ==================== pdfjs-dist 类型与加载 ==================== */
+
+/** pdfjs-dist 的最小类型声明（避免直接依赖其庞大的 .d.ts） */
+interface PdfjsTextItem {
+  str: string;
+  transform: number[];  // [scaleX, skewY, skewX, scaleY, translateX, translateY]
 }
-interface MupdfStructuredText {
-  asText(): string;
+interface PdfjsTextContent {
+  items: PdfjsTextItem[];
 }
-interface MupdfPage {
-  getBounds(): [number, number, number, number];
-  toPixmap(matrix: unknown, colorspace: unknown, alpha: boolean): MupdfPixmap;
-  toStructuredText(options: unknown): MupdfStructuredText;
+interface PdfjsPage {
+  getViewport(params: { scale: number }): { width: number; height: number };
+  getTextContent(): Promise<PdfjsTextContent>;
+  render(params: { canvasContext: unknown; viewport: unknown }): { promise: Promise<void> };
 }
-interface MupdfDocument {
-  countPages(): number;
-  loadPage(index: number): MupdfPage;
-  /** 加密 PDF 返回 true：首页会渲染成空白，必须识别并报错而不是静默送空图给模型 */
-  needsPassword?(): boolean;
-  destroy(): void;
+interface PdfjsDocument {
+  numPages: number;
+  getPage(index: number): Promise<PdfjsPage>;
+  loadingTask: { destroy(): Promise<void> };
 }
-interface MupdfModule {
-  Document: {
-    openDocument(
-      data: Uint8Array | ArrayBuffer | Buffer,
-      magic?: string,
-    ): MupdfDocument;
-  };
-  Matrix: { scale(sx: number, sy: number): unknown };
-  ColorSpace: { DeviceRGB: unknown };
+interface PdfjsModule {
+  getDocument(params: { data: Uint8Array; password?: string }): { promise: Promise<PdfjsDocument> };
+  GlobalWorkerOptions: { workerSrc: string };
+  PasswordException: new (msg: string, code: number) => Error;
+  InvalidPDFException: new (msg: string) => Error;
 }
 
 /**
- * 动态加载 mupdf（含顶层 await，且被 vite external 后走 Node ESM 解析）。
- * 缓存模块实例，避免重复初始化 10MB 的 wasm 模块。
+ * 动态加载 pdfjs-dist legacy 构建（ESM .mjs）。
+ * 缓存模块实例，避免重复初始化 WASM。
  */
-let mupdfPromise: Promise<MupdfModule> | null = null;
-function loadMupdf(): Promise<MupdfModule> {
-  if (!mupdfPromise) {
-    mupdfPromise = import('mupdf') as unknown as Promise<MupdfModule>;
+let pdfjsPromise: Promise<PdfjsModule> | null = null;
+function loadPdfjs(): Promise<PdfjsModule> {
+  if (!pdfjsPromise) {
+    pdfjsPromise = (async () => {
+      const mod = await import('pdfjs-dist/legacy/build/pdf.mjs') as unknown as PdfjsModule;
+      // 配置 worker 路径：Node.js 环境需要 file:// URL（Windows 路径不能用裸字符串）
+      const __dirname = path.dirname(fileURLToPath(import.meta.url));
+      const workerPath = path.resolve(__dirname, '../node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs');
+      mod.GlobalWorkerOptions.workerSrc = pathToFileURL(workerPath).href;
+      return mod;
+    })();
   }
-  return mupdfPromise;
+  return pdfjsPromise;
 }
 
-function readPdfBytes(pdfPath: string): Buffer {
+function readPdfBytes(pdfPath: string): Uint8Array {
   if (!fs.existsSync(pdfPath)) {
     throw new Error(`PDF 文件不存在: ${pdfPath}`);
   }
-  return fs.readFileSync(pdfPath);
+  return new Uint8Array(fs.readFileSync(pdfPath));
 }
 
 /**
- * 打开 PDF 并拦截须口令的加密件。
+ * 打开 PDF 并拦截加密件。
  *
- * 加密文档在 mupdf 下 countPages/loadPage 不报错但渲染为空白页，
- * 静默送空白图给视觉模型会导致“AI 识别不出传票信息”这种难以排查的现象。
+ * pdfjs-dist 对加密 PDF 抛出 PasswordException；
+ * 静默送空白图给视觉模型会导致"AI 识别不出传票信息"这种难以排查的现象。
  */
-async function openPdfDoc(pdfPath: string): Promise<{ mupdf: MupdfModule; doc: MupdfDocument }> {
-  const mupdf = await loadMupdf();
-  const doc = mupdf.Document.openDocument(readPdfBytes(pdfPath), 'application/pdf');
-  if (doc.needsPassword?.()) {
-    doc.destroy();
-    throw new Error(`PDF 已加密，需口令后才能读取: ${pdfPath}`);
+async function openPdfDoc(pdfPath: string): Promise<PdfjsDocument> {
+  const pdfjs = await loadPdfjs();
+  try {
+    const task = pdfjs.getDocument({ data: readPdfBytes(pdfPath) });
+    return await task.promise;
+  } catch (e) {
+    // pdfjs-dist 加密件抛 PasswordException
+    if (e && typeof e === 'object' && (e as { name?: string }).name === 'PasswordException') {
+      throw new Error(`PDF 已加密，需口令后才能读取: ${pdfPath}`, { cause: e });
+    }
+    throw e;
   }
-  return { mupdf, doc };
 }
 
 export interface RenderedPage {
@@ -102,27 +105,70 @@ export async function renderPdfFirstPageBase64(
   pdfPath: string,
   dpi = 150,
 ): Promise<RenderedPage> {
-  const { mupdf, doc } = await openPdfDoc(pdfPath);
+  const doc = await openPdfDoc(pdfPath);
   try {
-    if (doc.countPages() < 1) {
+    if (doc.numPages < 1) {
       throw new Error(`PDF 无有效页面: ${pdfPath}`);
     }
-    const page = doc.loadPage(0);
+    const page = await doc.getPage(1);
     const scale = dpi / 72;
-    const pixmap = page.toPixmap(
-      mupdf.Matrix.scale(scale, scale),
-      mupdf.ColorSpace.DeviceRGB,
-      false,
-    );
-    const pngBytes = pixmap.asPNG();
+    const viewport = page.getViewport({ scale });
+
+    // 用 @napi-rs/canvas 提供 canvas context
+    const canvas = createCanvas(viewport.width, viewport.height);
+    const ctx = canvas.getContext('2d');
+    await page.render({ canvasContext: ctx, viewport }).promise;
+
+    const pngBuffer = canvas.toBuffer('image/png');
     return {
-      data: Buffer.from(pngBytes).toString('base64'),
-      width: pixmap.getWidth(),
-      height: pixmap.getHeight(),
+      data: pngBuffer.toString('base64'),
+      width: viewport.width,
+      height: viewport.height,
     };
   } finally {
-    doc.destroy();
+    await doc.loadingTask.destroy();
   }
+}
+
+/**
+ * 从 pdfjs-dist 的 TextContent items 拼接为保留空白结构的文本。
+ *
+ * 策略：按 Y 坐标（transform[5]）分组同行，行内按 X 坐标（transform[4]）排序，
+ * 组间用换行符、组内用空格连接。模拟 mupdf 的 'preserve-whitespace' 语义。
+ */
+function textContentToString(textContent: PdfjsTextContent): string {
+  const items = textContent.items;
+  if (!items || items.length === 0) return '';
+
+  // 按 Y 坐标分组（容差 2pt，处理同一行微小偏移）
+  interface LineItem { x: number; str: string }
+  const lines: LineItem[][] = [];
+  let currentY: number | null = null;
+  let currentLine: LineItem[] = [];
+
+  for (const item of items) {
+    if (!item.str) continue;
+    const y = Math.round(item.transform[5]);
+    const x = item.transform[4];
+
+    if (currentY !== null && Math.abs(y - currentY) > 2) {
+      lines.push(currentLine);
+      currentLine = [];
+    }
+    currentY = y;
+    currentLine.push({ x, str: item.str });
+  }
+  if (currentLine.length > 0) lines.push(currentLine);
+
+  // 每行按 X 排序，组内空格连接，行间换行
+  return lines
+    .map(line =>
+      line
+        .sort((a, b) => a.x - b.x)
+        .map(i => i.str)
+        .join(' '),
+    )
+    .join('\n');
 }
 
 /**
@@ -133,28 +179,29 @@ export async function extractPdfText(
   pdfPath: string,
   maxPages = 0,
 ): Promise<string> {
-  const { doc } = await openPdfDoc(pdfPath);
+  const doc = await openPdfDoc(pdfPath);
   try {
-    const total = doc.countPages();
+    const total = doc.numPages;
     const limit = maxPages && maxPages > 0 ? Math.min(maxPages, total) : total;
     const parts: string[] = [];
-    for (let i = 0; i < limit; i += 1) {
-      const stext = doc.loadPage(i).toStructuredText('preserve-whitespace');
-      parts.push(stext.asText());
+    for (let i = 1; i <= limit; i += 1) {
+      const page = await doc.getPage(i);
+      const textContent = await page.getTextContent();
+      parts.push(textContentToString(textContent));
     }
     return parts.join('\n').trim();
   } finally {
-    doc.destroy();
+    await doc.loadingTask.destroy();
   }
 }
 
 /** 获取 PDF 页数。 */
 export async function getPdfPageCount(pdfPath: string): Promise<number> {
-  const { doc } = await openPdfDoc(pdfPath);
+  const doc = await openPdfDoc(pdfPath);
   try {
-    return doc.countPages();
+    return doc.numPages;
   } finally {
-    doc.destroy();
+    await doc.loadingTask.destroy();
   }
 }
 
@@ -222,7 +269,7 @@ export async function mergePdfsWithPageNumbers(
 
   for (const source of sources) {
     // 单个源文件失败只跳过该文件并记录原因，绝不能中断整本卷宗；
-    // 失败项会回传给调用方写入 warnings，否则卷内目录会出现“有目录、无正文”。
+    // 失败项会回传给调用方写入 warnings，否则卷内目录会出现"有目录、无正文"。
     try {
       if (!source.filePath || !fs.existsSync(source.filePath)) {
         perFilePages.push(0);
@@ -231,7 +278,7 @@ export async function mergePdfsWithPageNumbers(
         continue;
       }
       const sourceBytes = fs.readFileSync(source.filePath);
-      // 不用 ignoreEncryption：pdf-lib 无解密能力，强并会产出“有页码但内容空白”的假页面。
+      // 不用 ignoreEncryption：pdf-lib 无解密能力，强并会产出"有页码但内容空白"的假页面。
       const probe = await PDFDocument.load(sourceBytes, { ignoreEncryption: true });
       if (probe.isEncrypted) {
           perFilePages.push(0);
