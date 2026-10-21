@@ -24,9 +24,9 @@ import {
   captureLiveDisplay,
   captureRestartText,
   parseIntegrity,  // D13-6: 与 spliceDisplay 统一单源，消除 store 内重复实现
+  RESTART_MAX_ATTEMPTS,
   type CaptureLiveDisplay,
 } from '../callAudio/spliceDisplay';
-import { RESTART_MAX_ATTEMPTS } from '../callAudio/callAudioService';
 import type { MirrorState } from '../callAudio/mirrorService';
 
 /** 后端未就绪时的空态（与 mirrorService 的 MIRROR_OFF 同形状；type-only 导入不进运行时） */

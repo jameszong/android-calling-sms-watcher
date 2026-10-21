@@ -35,6 +35,13 @@ import type { CallRecordingSegmentEndReason } from '../db/types';
 export type { CallRecordingSegmentEndReason };
 
 /**
+ * 重启上限（D7-6 / D13-6）：采集自动重启次数上限。
+ * 放在本模块（纯函数、零 Node 依赖），渲染层 store 和主进程 service 均从此处取——
+ * 避免渲染层 import callAudioService（含 node:path 等，vite 外部化后白屏）。
+ */
+export const RESTART_MAX_ATTEMPTS = 3;
+
+/**
  * 七值枚举 → 中文文案（诊断区与缺口标记共用）。
  * 表用 `Record<CallRecordingSegmentEndReason, string>` 标注 ⇒ 后端**加第 8 个值时编译期即红**
  * （旧「恰好 7 键」运行时钉只能拦误删/误加，拦不住值集漂移）；键集与后端类型的交叉钉见单测。

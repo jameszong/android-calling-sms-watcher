@@ -165,8 +165,12 @@ export function planTransitions(
  * 一次通话内自动重启采集的**总上限**（计划文档 §6 D7-6 基线 7「失败不无限循环」）。
  * 实测 scrcpy 冷启动 ≈3.4s、一路起不来最多烧 9s（LEG_PRODUCE_WAIT_MS），
  * 3 次已经把「USB 反复抖动但通话还在」救回来了；再多就是拿额度换幻觉。
+ *
+ * 常量定义已迁至 spliceDisplay.ts（纯函数模块，渲染层可安全导入）；
+ * 本文件从此处 re-export 以保持内部引用不变。
  */
-export const RESTART_MAX_ATTEMPTS = 3;
+import { RESTART_MAX_ATTEMPTS } from './spliceDisplay';
+export { RESTART_MAX_ATTEMPTS };
 
 /**
  * 区分「真断连」与「adb 抖动虚惊」的最短确认盲区（ms）。
