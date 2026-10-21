@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { matchBuiltin } from './classifier/rules.ts';
 import { getArchiveItemFolder } from './classifier/checklist.ts';
+import { sanitizePathSegment } from './pathUtil';
 
 // API Endpoint for fetching document list
 const API_ENDPOINT_URL = 'https://zxfw.court.gov.cn/yzw/yzw-zxfw-sdfw/api/v1/sdfw/getWsListBySdbhNew';
@@ -345,7 +346,8 @@ function splitIntoSmsMessages(text) {
  * Process a single court link through the full download pipeline.
  * @param {string} url - Court URL
  * @param {string} downloadDir - Base directory to save downloaded files
- * @param {string|null} [caseNumber=null] - Optional case number for subfolder; files saved to downloadDir/caseNumber/
+ * @param {string|null} [caseNumber=null] - Optional case number for subfolder; files saved to
+ *   downloadDir/[案号消毒]/[归档项]/（与 legalDocUpload.js 同口径；无案号时落 downloadDir/未识别案号/[归档项]/）
  * @param {number|null} [smsId=null] - Optional unique ID used as filename suffix to prevent collisions
  *   when multiple SMS share the same case number (e.g. two 12368 messages arriving in quick succession)
  * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
@@ -372,9 +374,12 @@ async function processCourtLink(url, downloadDir, caseNumber = null, smsId = nul
     // D11-5: 按归档分类建子目录。先做轻量分类（内置规则，无 DB），确定归档项。
     const builtinMatch = matchBuiltin(doc.name);
     const archiveItem = builtinMatch?.itemCode ?? 'p10'; // 未命中归入"其他材料"
+    // 案号来自短信正文/文件名，必须与 legalDocUpload.js 同口径过 path 消毒；
+    // 无案号时与上传管线一致，落「未识别案号」第一层文件夹（原先直接落在 downloadDir 顶层，
+    // 归档项目录会与各案号文件夹混排）。
     const baseDir = caseNumber
-      ? path.join(downloadDir, caseNumber, getArchiveItemFolder(archiveItem))
-      : path.join(downloadDir, getArchiveItemFolder(archiveItem));
+      ? path.join(downloadDir, sanitizePathSegment(caseNumber), getArchiveItemFolder(archiveItem))
+      : path.join(downloadDir, '未识别案号', getArchiveItemFolder(archiveItem));
 
     console.log(`[CourtPDF] Downloading to: ${baseDir}${caseNumber ? ' (case: ' + caseNumber + ')' : ''}${fileSuffix ? ' (suffix: ' + fileSuffix + ')' : ''} (archive: ${archiveItem})`);
 
@@ -403,7 +408,8 @@ async function processCourtLink(url, downloadDir, caseNumber = null, smsId = nul
  * This is the main entry point called from deviceMonitor.js.
  * @param {string} smsContent - SMS text content
  * @param {string} downloadDir - Directory to save downloaded files
- * @param {string|null} [caseNumber=null] - Optional case number; if provided, files saved to downloadDir/caseNumber/
+ * @param {string|null} [caseNumber=null] - Optional case number; if provided, files saved to
+ *   downloadDir/[案号消毒]/[归档项]/（无案号时落 downloadDir/未识别案号/[归档项]/）
  * @param {number|null} [smsId=null] - Optional unique ID used as filename suffix to prevent collisions
  *   when multiple SMS share the same case number
  * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
