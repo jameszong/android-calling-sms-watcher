@@ -116,6 +116,9 @@ export default tseslint.config(
         PartyMembershipRow: 'readonly',
         PartyLibraryRow: 'readonly',
         CourtRow: 'readonly',
+        // D14-5/6：法院电话行形状别名（types.d.ts:954 → 唯一出处 db/types.CourtNumberRow）；
+        // 按本文件上方「与 types.d.ts 别名清单同步」义务登记
+        CourtNumberRow: 'readonly',
         // ②b：M4 待办中心形状别名（types.d.ts declare global 增补后，按上方同步义务登记）
         TodoRow: 'readonly',
         SuggestionRow: 'readonly',

@@ -164,18 +164,22 @@ export function partySummaryText(label: string | null | undefined): string {
   return t || '—';
 }
 
-/** 时间线对象类型筛选（M2 三源；通话/录音/彩信 = M3 不上轴） */
+/** 时间线对象类型筛选（M2 三源 + D14-4 court_phone；通话/录音/彩信 = M3 不上轴） */
 export const TIMELINE_KIND_LABELS: Record<string, string> = {
   '': '全部',
   document: '📄 文书',
   hearing: '🕐 开庭',
   sms: '💬 短信',
+  // D14-5：法院电话发现事件（D14-4 后端上轴；键序=筛选按钮展示序）
+  court_phone: '📞 法院电话',
 };
 
 export const TIMELINE_KIND_ICONS: Record<string, string> = {
   document: '📄',
   hearing: '🕐',
   sms: '💬',
+  // D14-5：与上方 label 同一键集（新增 kind 必须两表同步，否则筛选按钮出现空图标）
+  court_phone: '📞',
 };
 
 /* ==================== 法院级别（court.level，手工维护值集） ==================== */

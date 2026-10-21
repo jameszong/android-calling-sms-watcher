@@ -36,8 +36,21 @@
       <el-table-column prop="region" label="区划" width="120">
         <template #default="{ row }">{{ row.region || '—' }}</template>
       </el-table-column>
-      <el-table-column prop="phone" label="电话" width="130">
-        <template #default="{ row }">{{ row.phone || '—' }}</template>
+      <el-table-column label="电话" min-width="200">
+        <template #default="{ row }">
+          <template v-if="phonesOf(row.id).length">
+            <el-tag
+              v-for="p in phonesOf(row.id)"
+              :key="p.id"
+              size="small"
+              :type="phoneTagType(p.verified)"
+              style="margin-right: 4px"
+            >
+              {{ p.normalized_number }}<span v-if="p.department">{{ phoneDepartmentText(p.department) }}</span>
+            </el-tag>
+          </template>
+          <span v-else class="dim">{{ row.phone || '—' }}</span>
+        </template>
       </el-table-column>
       <el-table-column label="别名" min-width="160">
         <template #default="{ row }">
@@ -93,7 +106,16 @@
           <el-input v-model="edit.region" />
         </el-form-item>
         <el-form-item label="电话">
-          <el-input v-model="edit.phone" />
+          <div class="phone-cell">
+            <el-input v-model="edit.phone" placeholder="总机 / 主联系号（可选）" />
+            <!-- D14-6：多号码电话簿（部门电话/自动提取）走同一管理弹窗，与案件工作区共用实现 -->
+            <template v-if="edit.id">
+              <el-button size="small" plain @click="phoneDlgVisible = true">
+                管理电话{{ editPhoneCount ? `（${editPhoneCount}）` : '' }}
+              </el-button>
+            </template>
+            <span v-else class="dim">保存后可为该法院维护多部门电话</span>
+          </div>
         </el-form-item>
         <el-form-item label="地址">
           <el-input v-model="edit.address" />
@@ -108,13 +130,22 @@
         <el-button size="small" type="primary" :loading="busy" @click="save">保存</el-button>
       </template>
     </el-dialog>
+
+    <!-- D14-6：多号码电话管理（与案件工作区共用 CourtPhoneManager，逻辑零重写） -->
+    <CourtPhoneManager
+      v-model="phoneDlgVisible"
+      :court-id="edit.id"
+      :court-name="edit.name"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCasesStore } from '../stores/cases';
+import CourtPhoneManager from './CourtPhoneManager.vue';
+import { phoneDepartmentText, phoneTagType } from './courtPhoneDisplay';
 
 const store = useCasesStore();
 
@@ -149,6 +180,30 @@ async function reload(): Promise<void> {
 }
 onMounted(reload);
 
+/* ==================== 电话（D14-6） ==================== */
+
+const phoneDlgVisible = ref(false);
+
+/** 某法院的电话行（读 store 缓存；缓存缺失时为空数组，不在此处取数） */
+function phonesOf(courtId: number | null | undefined): CourtNumberRow[] {
+  if (courtId == null) return [];
+  return store.courtPhonesByCourt[courtId] ?? [];
+}
+
+/**
+ * 表格电话列的取数：只取**当前页**的法院（一页 50 行 = 最多 50 次 IPC，已缓存则跳过）。
+ * watch 源＝法院 id 拼接串（原始值，不返回新数组——CLAUDE.md watch 纪律）；
+ * 翻页/搜索/重载都会换串，从而补取新露面行的电话。
+ */
+watch(
+  () => pagedRows.value.map((r) => r.id).join(','),
+  async (key) => {
+    if (!key) return;
+    await store.loadCourtPhonesFor(key.split(',').map(Number));
+  },
+  { immediate: true },
+);
+
 /* ==================== 新建 / 编辑 ==================== */
 
 const editVisible = ref(false);
@@ -163,6 +218,9 @@ const edit = reactive({
   address: '',
   note: '',
 });
+
+/** 编辑对话框「管理电话」按钮的计数（同一缓存；新建态 id=null → 0，按钮不渲染） */
+const editPhoneCount = computed(() => phonesOf(edit.id).length);
 
 function openEdit(row: CourtRow | null): void {
   editErr.value = '';
@@ -193,6 +251,7 @@ async function save(): Promise<void> {
     return;
   }
   busy.value = true;
+  const wasNew = edit.id == null;
   try {
     const r = await store.courtSave({
       id: edit.id ?? undefined,
@@ -208,7 +267,9 @@ async function save(): Promise<void> {
       editErr.value = r.error || '保存失败';
       return;
     }
-    ElMessage.success(edit.id ? '法院已更新' : '法院已新建');
+    // 新建成功后记下 id：再次打开本对话框即可用「管理电话」维护多号码（本弹窗仍按原行为关闭）
+    if (r.courtId != null) edit.id = r.courtId;
+    ElMessage.success(wasNew ? '法院已新建' : '法院已更新');
     editVisible.value = false;
     await reload();
   } finally {
@@ -252,6 +313,13 @@ async function addAlias(row: CourtRow): Promise<void> {
 .dim {
   color: #909399;
   font-size: 12px;
+}
+.phone-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  flex-wrap: wrap;
 }
 .court-pager {
   margin-top: 12px;

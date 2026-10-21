@@ -94,6 +94,29 @@
           <el-button size="small" plain @click="openCourtDialog">＋ 新建 / 关联法院</el-button>
         </div>
 
+        <!-- 法院电话区（D14-5）：自动提取 + 手动添加的部门电话；未核实橙色提示 -->
+        <div class="hdr-line" v-if="currentCourt">
+          <span class="lbl">法院电话：</span>
+          <template v-if="courtPhones.length">
+            <el-tag
+              v-for="phone in courtPhones"
+              :key="phone.id"
+              size="small"
+              :type="phoneTagType(phone.verified)"
+            >
+              {{ phone.normalized_number }}<span v-if="phone.department">{{ phoneDepartmentText(phone.department) }}</span>
+              <el-tooltip v-if="!phone.verified" content="未核实电话，请确认后标记" placement="top">
+                <el-icon class="phone-warn"><Warning /></el-icon>
+              </el-tooltip>
+            </el-tag>
+          </template>
+          <el-tag v-else size="small" type="info" effect="plain">暂无电话</el-tag>
+          <span v-if="hasUnverifiedPhone(courtPhones)" class="mini muted">
+            {{ unverifiedPhoneCount(courtPhones) }} 个待确认
+          </span>
+          <el-button size="small" plain @click="phoneDlgVisible = true">管理电话</el-button>
+        </div>
+
         <!-- 案由 / 我方 / 标的额 / 阶段 双态编辑（D11-3） -->
         <div class="hdr-line form-line">
           <!-- 案由 -->
@@ -646,6 +669,11 @@
     </el-dialog>
 
     <ArchiveDialog v-model="showArchive" :case-number="archiveNumber" />
+    <CourtPhoneManager
+      v-model="phoneDlgVisible"
+      :court-id="currentCourt?.court_id ?? null"
+      :court-name="currentCourt?.court_name ?? null"
+    />
     <CasePartyDialog
       v-model="partyDlg.visible"
       :side="partyDlg.side"
@@ -668,7 +696,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { EditPen, Check, Close, Upload } from '@element-plus/icons-vue';
+import { EditPen, Check, Close, Upload, Warning } from '@element-plus/icons-vue';
 import { useCasesStore } from '../stores/cases';
 import { useCallRecordingsStore } from '../stores/callRecordings';
 import { useDocumentsStore } from '../stores/documents';
@@ -699,6 +727,13 @@ import {
   viaCourtLabel,
 } from './caseDisplay';
 import CasePartyDialog from './CasePartyDialog.vue';
+import CourtPhoneManager from './CourtPhoneManager.vue';
+import {
+  hasUnverifiedPhone,
+  phoneDepartmentText,
+  phoneTagType,
+  unverifiedPhoneCount,
+} from './courtPhoneDisplay';
 import PartyLibraryDialog from './PartyLibraryDialog.vue';
 import ArchiveDialog from './ArchiveDialog.vue';
 import WorkbenchTodoDialog from './WorkbenchTodoDialog.vue';
@@ -790,6 +825,28 @@ const currentNumberLabel = computed(() => {
 });
 
 type NumberRow = NonNullable<typeof ws.value>['case_numbers'][number];
+
+/* ==================== 法院电话（D14-5） ==================== */
+
+const phoneDlgVisible = ref(false);
+/** 当前法院电话：读 store 缓存（与「管理电话」弹窗、法院库表格同一份，避免三面口径分叉） */
+const courtPhones = computed<CourtNumberRow[]>(() => {
+  const id = currentCourt.value?.court_id;
+  return id == null ? [] : store.courtPhonesByCourt[id] ?? [];
+});
+
+/**
+ * 法院变化（含切案件、换审理法院）→ 取该法院电话。
+ * watch 源＝原始值 court_id（非数组/对象），回调只写 store 缓存不清本组件状态（CLAUDE.md watch 纪律）。
+ * immediate：工作区刷新完成后首屏即带电话。
+ */
+watch(
+  () => currentCourt.value?.court_id ?? null,
+  (id) => {
+    if (id != null) void store.loadCourtPhones(id);
+  },
+  { immediate: true },
+);
 
 /* ==================== 头部内联编辑（D5 阶段覆盖等；保存一律走 store.updateFields→refreshWorkspace） ==================== */
 
@@ -1263,7 +1320,7 @@ async function doUpload(paths: string[]): Promise<void> {
 /* ==================== 时间线筛选 ==================== */
 
 function onTimelineKind(v: string | number | boolean | undefined): void {
-  void store.setTimelineKind((v ?? '') as '' | 'document' | 'hearing' | 'sms');
+  void store.setTimelineKind((v ?? '') as '' | 'document' | 'hearing' | 'sms' | 'court_phone');
 }
 function onTimelineNumber(v: unknown): void {
   void store.setTimelineNumber(v as 'all' | 'pre' | number);
@@ -1439,6 +1496,13 @@ function onTabChange(t: string | number): void {
   font-size: 12px;
   color: #909399;
   white-space: nowrap;
+}
+/* D14-5：未核实电话的警示图标（el-tag 内行内图标与文字基线对齐） */
+.phone-warn {
+  margin-left: 4px;
+  vertical-align: -2px;
+  color: #e6a23c;
+  cursor: help;
 }
 .form-line {
   border-top: 1px dashed #ebeef5;

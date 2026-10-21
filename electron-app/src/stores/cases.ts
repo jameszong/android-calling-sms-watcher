@@ -58,6 +58,13 @@ export const useCasesStore = defineStore('cases', () => {
 
   /** 法院主数据缓存（列表筛选下拉 / 工作区法院对话框共用） */
   const courts = ref<CourtRow[]>([]);
+  /**
+   * D14-5/6 法院电话缓存（courtId → 行，后端已按 verified DESC, confidence DESC, created_at DESC 排序）。
+   * 工作区头部标签、法院库表格电话列、电话管理弹窗三处共用同一份数据：
+   * 三面各自取数会出现「刚标已核实在另一面还是未核实」的不一致。
+   * 键缺失 = 未取过（或写后失效），由 loadCourtPhones 填充。
+   */
+  const courtPhonesByCourt = ref<Record<number, CourtNumberRow[]>>({});
 
   // ==================== 工作区态（case:workspace + 四标签投影） ====================
   const workspaceVisible = ref(false);
@@ -72,7 +79,7 @@ export const useCasesStore = defineStore('cases', () => {
 
   // ---- 标签页数据 ----
   const timeline = ref<TimelineEventV2[]>([]);
-  const timelineKind = ref<'' | 'document' | 'hearing' | 'sms'>('');
+  const timelineKind = ref<'' | 'document' | 'hearing' | 'sms' | 'court_phone'>('');
   /** 'all'=全部；'pre'=诉前材料（case_number_id=null，后端无此筛选形，store 内补一刀——
    *  时间线全量已在内存，口径唯一出口在本 store，见 loadTimeline 注释） */
   const timelineNumber = ref<'all' | 'pre' | number>('all');
@@ -266,7 +273,7 @@ export const useCasesStore = defineStore('cases', () => {
     }
   }
 
-  async function setTimelineKind(kind: '' | 'document' | 'hearing' | 'sms'): Promise<void> {
+  async function setTimelineKind(kind: '' | 'document' | 'hearing' | 'sms' | 'court_phone'): Promise<void> {
     timelineKind.value = kind;
     await loadTimeline();
   }
@@ -585,6 +592,82 @@ export const useCasesStore = defineStore('cases', () => {
     return { ok: true };
   }
 
+  // ==================== 法院电话（D14-5/6；唯一取数口） ====================
+
+  /**
+   * 列某法院的电话（D14-5/6 工作区与法院库共用），并写入 courtPhonesByCourt 缓存。
+   * 排序口径在后端（verified DESC, confidence DESC, created_at DESC），渲染层零重排。
+   * 失败回 []：调用方以「空列表」呈现，写操作失败另有信封（下方三动作）。
+   */
+  async function loadCourtPhones(courtId: number): Promise<CourtNumberRow[]> {
+    const fn = need('courtListPhones');
+    let rows: CourtNumberRow[] = [];
+    try {
+      const res = await fn.call(window.electronAPI, courtId);
+      if (Array.isArray(res)) rows = res;
+    } catch {
+      // listCourtPhones 非法 courtId 抛（无信封）；前端按「无电话」呈现，不炸页面
+      rows = [];
+    }
+    courtPhonesByCourt.value = { ...courtPhonesByCourt.value, [courtId]: rows };
+    return rows;
+  }
+
+  /** 新增电话（手动）；重复号码/格式无效等回 { ok:false, error }（后端信封单一出处） */
+  async function courtAddPhone(input: Parameters<El['courtAddPhone']>[0]): Promise<OpResult & { id?: number }> {
+    const fn = need('courtAddPhone');
+    const res = await fn.call(window.electronAPI, input);
+    if (!res || res.success !== true) return { ok: false, error: res?.error || '添加失败' };
+    return { ok: true, id: res.id };
+  }
+
+  /** 改电话（部门/置信度/核实标记/备注；号码本身不可改） */
+  async function courtUpdatePhone(
+    phoneId: number,
+    updates: Parameters<El['courtUpdatePhone']>[1],
+  ): Promise<OpResult> {
+    const fn = need('courtUpdatePhone');
+    const res = await fn.call(window.electronAPI, phoneId, updates);
+    if (!res || res.success !== true) return { ok: false, error: res?.error || '更新失败' };
+    return { ok: true };
+  }
+
+  async function courtDeletePhone(phoneId: number): Promise<OpResult> {
+    const fn = need('courtDeletePhone');
+    const res = await fn.call(window.electronAPI, phoneId);
+    if (!res || res.success !== true) return { ok: false, error: res?.error || '删除失败' };
+    return { ok: true };
+  }
+
+  /**
+   * 批量填缓存（法院库表格一页 50 行用）：并发取各法院电话，每法院一次 IPC。
+   * 已缓存且非 force 的键跳过——翻页/搜索不重复打库；写操作后调用方传 force=true。
+   * 单法院失败按空列表记（不整批中断：3710 行法院里个别行缺电话不该拖白整页）。
+   */
+  async function loadCourtPhonesFor(
+    courtIds: number[],
+    opts: { force?: boolean } = {},
+  ): Promise<void> {
+    const fn = need('courtListPhones');
+    const todo = Array.from(new Set(courtIds.filter((id) => Number.isInteger(id) && id > 0))).filter(
+      (id) => opts.force || courtPhonesByCourt.value[id] === undefined,
+    );
+    if (!todo.length) return;
+    const results = await Promise.all(
+      todo.map(async (id) => {
+        try {
+          const res = await fn.call(window.electronAPI, id);
+          return [id, Array.isArray(res) ? res : []] as const;
+        } catch {
+          return [id, [] as CourtNumberRow[]] as const;
+        }
+      }),
+    );
+    const next = { ...courtPhonesByCourt.value };
+    for (const [id, rows] of results) next[id] = rows as CourtNumberRow[];
+    courtPhonesByCourt.value = next;
+  }
+
   /** 归属调整对话框的「目标案件」搜索（listV2 只读投影，不开工作区） */
   async function searchCasesForReassign(kw: string): Promise<CaseListRowV2[]> {
     const caseListV2 = need('caseListV2');
@@ -751,6 +834,9 @@ export const useCasesStore = defineStore('cases', () => {
     partyList, partySave, partyVerify, partyMerge, partyContactAdd, partyContactRevoke,
     // 法院库
     courtList, courtSave, courtAliasAdd,
+    // 法院电话（D14-5/6；组件零直调 IPC；三处展示面共用 courtPhonesByCourt 缓存）
+    courtPhonesByCourt, loadCourtPhones, loadCourtPhonesFor,
+    courtAddPhone, courtUpdatePhone, courtDeletePhone,
     // 文书 / 卷宗（学习规则 ③b 起归 documents store，本 store 不再暴露 rules/loadRules/deleteRule）
     reclassify, loadChecklist, buildArchive, subscribeArchiveProgress, classifyAll,
     // shell 薄转发
