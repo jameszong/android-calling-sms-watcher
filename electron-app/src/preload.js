@@ -293,6 +293,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   documentsAutoArchive: (docId, pdfPath) => ipcRenderer.invoke('documents:autoArchive', docId, pdfPath),
   documentsAssign: (docId, caseNumber) => ipcRenderer.invoke('documents:assign', docId, caseNumber),
   documentsPickFiles: () => ipcRenderer.invoke('documents:pickFiles'),
+  // D14-2：手动触发 OCR 全量文本提取（自动触发在文书入库路径，无需渲染层参与）
+  documentsOcrFullText: (docId) => ipcRenderer.invoke('documents:ocrFullText', docId),
 
   // 文书分类与学习规则
   docClassifyAll: () => ipcRenderer.invoke('doc:classifyAll'),

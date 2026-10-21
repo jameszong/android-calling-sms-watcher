@@ -227,6 +227,130 @@ export async function extractCaseNumberFromPdf(
   }
 }
 
+/* ==================== D14-2：文书 OCR 全量文本提取 ==================== */
+
+/**
+ * D14-2：文书 OCR 全量文本提取。
+ *
+ * 调用视觉模型从 PDF 首页提取全量文字内容（纯文本，保持段落结构），
+ * 供后续法院电话挖掘（D14-3）消费。
+ *
+ * 与 extractFeeInfoByAI 的合同差异：本函数**把失败原因交给调用方**（{success,error}），
+ * 因为 OCR 状态要落库（failed 与未配置 key 都是可观测状态，不能静默吞成空文本）。
+ * 未配置 key 在渲染**之前**拦截（不出站、也不白耗一次首页渲染；宪法①）。
+ *
+ * @param pdfPath PDF 文件路径
+ * @param config 视觉模型配置（用户在设置中自配 API Key）
+ * @returns { success, text?, error? }
+ */
+export async function ocrFullText(
+  pdfPath: string,
+  config: VisionApiConfig,
+): Promise<{ success: boolean; text?: string; error?: string }> {
+  if (!config.apiKey) {
+    return { success: false, error: '请先在设置中配置 AI API Key' };
+  }
+  if (!fs.existsSync(pdfPath)) {
+    return { success: false, error: `PDF文件不存在: ${pdfPath}` };
+  }
+
+  console.log(`[AI OCR] Processing: ${pdfPath}`);
+  try {
+    const base64Image = await pdfPageToBase64(pdfPath, 150);
+    console.log(`[AI OCR] Image base64 length: ${base64Image.length}`);
+
+    const result = await callVisionApiForText(base64Image, config, buildOcrPrompt());
+    console.log(`[AI OCR] Result length: ${result.length}`);
+
+    return { success: true, text: result };
+  } catch (e) {
+    console.error('[AI OCR] Error:', (e as Error).message);
+    return { success: false, error: `OCR 失败: ${(e as Error).message}` };
+  }
+}
+
+/** OCR prompt：要求纯文本（非 JSON），保持原始段落结构 */
+export function buildOcrPrompt(): string {
+  return `你是一个法院文书 OCR 助手。请从这张图片中精确提取所有文字内容，保持原始段落结构，以纯文本格式返回（不要 JSON，不要 markdown，不要添加任何解释或说明）。`;
+}
+
+/**
+ * D14-2：视觉模型调用（返回纯文本，非 JSON）。
+ *
+ * 与 requestVisionJson 的唯一差异：**不设 response_format**（默认 text），
+ * 且直接返回模型输出的文本（不解析 JSON）。为什么不复用 requestVisionJson：
+ * 后者固定 `response_format: { type: 'json_object' }` 且强制 JSON 解析，
+ * OCR 要的是保持段落的纯文本，JSON 模式会把正文压成结构化字段。
+ * 其余 HTTP 形态（Bearer、错误串、空响应判定）与 requestVisionJson 逐字同口径；
+ * 若将来该管线也要加公共能力，请把差异抽成参数后合并，不要复制第二份 HTTP 逻辑。
+ *
+ * max_tokens=4096：OCR 全量文本远超开庭四要素/交费的 500 token；
+ * 超时 120s：长文本推理明显慢于短字段提取。
+ */
+async function callVisionApiForText(
+  base64Image: string,
+  config: VisionApiConfig,
+  promptText: string,
+): Promise<string> {
+  const { apiUrl, apiKey, model } = config;
+
+  const requestBody = {
+    model: model || 'doubao-vision-pro-32k',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'image_url',
+            image_url: {
+              url: `data:image/png;base64,${base64Image}`,
+              detail: 'high',
+            },
+          },
+          {
+            type: 'text',
+            text: promptText,
+          },
+        ],
+      },
+    ],
+    max_tokens: 4096,
+    temperature: 0,
+  };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 120000);
+
+  try {
+    const response = await fetch(apiUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(requestBody),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      throw new Error(`Vision API error ${response.status}: ${errText.substring(0, 200)}`);
+    }
+
+    const data = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = data?.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error('Empty response from Vision API');
+    }
+
+    return content.trim();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 /**
  * 从传票 PDF 提取开庭四要素。
  */

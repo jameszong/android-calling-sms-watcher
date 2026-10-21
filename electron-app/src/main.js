@@ -1572,6 +1572,14 @@ async function documentsAutoArchive(_event, docId, pdfPath) {
 ipcMain.handle('documents:autoArchive', documentsAutoArchive);
 // ③b parity 摘除（2026-09-18）：旧通道 autoArchiveCourtDocument 薄转发已删。
 
+// D14-2：手动触发文书 OCR 全量文本提取（调试/重试用；自动触发在入库富化路径）。
+// 实现体在 documentService（与自动队列同一串行执行体、同一份 SQL 与护栏），
+// 本 handler 只做薄转发——court_documents 的 SELECT * 出处仍只两处（守卫 T12-D）。
+ipcMain.handle('documents:ocrFullText', async (_event, docId) => {
+  const { ocrDocumentFullText } = await import('./db/documentService');
+  return ocrDocumentFullText(Number(docId) || 0);
+});
+
 ipcMain.handle('openCourtDownloadDir', async () => {
   const { dialog } = require('electron');
   const currentDir = resolveCourtDownloadDir();

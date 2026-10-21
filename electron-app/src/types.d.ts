@@ -509,6 +509,12 @@ interface ElectronAPI {
   documentsAssign: (docId: number, caseNumber: string) => Promise<{ success: boolean }>;
   /** 文件选择对话框（旧 pickLegalDocFiles 的新名） */
   documentsPickFiles: () => Promise<string[] | null>;
+  /**
+   * D14-2：手动触发文书 OCR 全量文本提取（自动触发在入库富化路径）。
+   * completed 行直接返回库内文本（cached:true）；processing 行返回失败「正在处理中」；
+   * 同 content_hash 复用既有结果时亦带 cached:true。
+   */
+  documentsOcrFullText: (docId: number) => Promise<{ success: boolean; text?: string; error?: string; cached?: boolean }>;
 
   // 文书分类与学习规则
   docClassifyAll: () => Promise<{ hashed: number; classified: number }>;

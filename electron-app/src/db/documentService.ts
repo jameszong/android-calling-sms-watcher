@@ -838,6 +838,14 @@ export function enrichDocumentOnInsert(db: DB, input: InsertEnrichInput): Insert
     }
   }
 
+  // D14-2：所有入库文书 → OCR 全量文本提取（用户裁决：不限文书类型）。
+  // 放在分类块**之外**：规格书示例将其置于 `if (result)` 内，那样「分类不命中」
+  // （文件名无关键词的手动上传、未识别件）永远不 OCR，与「所有文书」验收冲突。
+  // 幂等由队列消费点的 ocr_status 护栏承担（重复排入=零成本）；未配 key 立即记 failed 即退。
+  // 注意：本触发只覆盖**新入库**；存量行（D14-1 建列后为 pending）与卡在 processing 的行
+  // 需手动 documents:ocrFullText 或另卡批量补救——不做启动即全库 OCR（会一次性打满额度）。
+  if (filePath) scheduleOcrExtraction(docId, filePath);
+
   // 2) 建案 + 关联（同连接，不额外开关）
   if (caseNumber) {
     try {
@@ -1203,6 +1211,231 @@ async function runFeeExtraction(docId: number, filePath: string, dbPath?: string
   } finally {
     db.close();
   }
+}
+
+/* --------------------------- D14-2：OCR 全量文本提取 --------------------------- */
+
+/**
+ * 文书 OCR 全量文本提取队列（fire-and-forget 串行队列）。
+ *
+ * 为什么异步：ocrFullText 走视觉模型 API，单次调用 10–30s（渲染 + 网络 + 推理），
+ * 不得进写入热路径（D8-0 主进程冻结教训）。与 feeQueue/hashQueue 同型**串行**：
+ * 批量下载几十上百件并发调用既触发 API 限流，也会并发写同一 WAL 库。
+ *
+ * 收敛哨兵：ocr_status ∈ pending（D14-1 建列 DEFAULT）/ processing / completed / failed。
+ * - pending：入库默认值（待处理）
+ * - processing：开始 OCR 前写入（防重入；本队列串行，护栏主要防手动 IPC 并发）
+ * - completed：ocr_text 已写入（成功或自同哈希复制）
+ * - failed：OCR 失败（不自动重试；手动 documents:ocrFullText 可重跑）
+ *
+ * 幂等护栏：消费时重读行，completed/processing 一律跳过。
+ * content_hash 去重：同哈希已有完成行则**复制** ocr_text/ocr_model，不重复调用 API。
+ *
+ * 遗留（未在本卡实现）：消费点读到 processing 即跳过 ⇒ 若进程在 OCR 期间退出，
+ * 该行会永久停在 processing（自动触发只在入库时发生一次）。当前出口＝手动
+ * documents:ocrFullText（其护栏只挡 completed）；存量/卡死行的批量补救需另卡裁决。
+ */
+let ocrQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * 串行入队（单一实现体）：自动触发与手动 IPC 共用同一条链，
+ * 手动触发因此不会与后台队列并发 ping 同一个 API/同一个库行。
+ */
+function enqueueOcrTask<T>(task: () => Promise<T>): Promise<T> {
+  const run = ocrQueue.catch(() => undefined).then(task);
+  ocrQueue = run.catch(() => undefined);
+  return run;
+}
+
+export function scheduleOcrExtraction(docId: number, filePath: string, dbPath?: string): void {
+  if (!docId || !filePath) return;
+  void enqueueOcrTask(() => runOcrExtraction(docId, filePath, dbPath)).catch((e) => {
+    console.error(`[DB] 文书 #${docId} OCR 异步提取失败:`, e && e.message ? e.message : e);
+  });
+}
+
+/** 仅供测试/退出前等待队列排空 */
+export function flushOcrExtractionQueue(): Promise<unknown> {
+  return ocrQueue.catch(() => undefined);
+}
+
+/** OCR 执行结果（队列消费方忽略；手动 IPC 原样透出） */
+export interface OcrExtractionOutcome {
+  success: boolean;
+  text?: string;
+  error?: string;
+  /** 幂等跳过（行已是 completed/processing）：text 为库内既有值 */
+  skipped?: boolean;
+  /** 结果取自同 content_hash 的既有完成行：本次零 API 调用 */
+  copied?: boolean;
+}
+
+/** 手动触发（documents:ocrFullText）：走到与自动队列**同一执行体**，仅多一层出参形态 */
+export async function ocrDocumentFullText(
+  docId: number,
+  dbPath?: string,
+): Promise<{ success: boolean; text?: string; error?: string; cached?: boolean }> {
+  if (!docId) return { success: false, error: '文书不存在' };
+  const db = openDb(dbPath);
+  let filePath: string | null = null;
+  try {
+    const row = db
+      .prepare('SELECT file_path FROM court_documents WHERE id = ?')
+      .get(docId) as { file_path: string | null } | undefined;
+    if (!row) return { success: false, error: '文书不存在' };
+    filePath = row.file_path;
+  } finally {
+    db.close();
+  }
+  if (!filePath) return { success: false, error: '文书文件路径为空' };
+
+  const out = await enqueueOcrTask(() => runOcrExtraction(docId, filePath as string, dbPath));
+  if (out.skipped) {
+    // 已完成行：返回库内既有文本（cached），与规格书「completed → cached」一致；
+    // processing 行则如实报忙，不冒充结果。
+    if (out.text != null) return { success: true, text: out.text, cached: true };
+    return { success: false, error: out.error ?? '该文书 OCR 正在处理中，请稍候' };
+  }
+  if (out.success) return { success: true, text: out.text, cached: out.copied ? true : undefined };
+  return { success: false, error: out.error };
+}
+
+/** OCR 失败落账（唯一出处；success 分支列不同、单独写） */
+function markOcrFailed(docId: number, dbPath?: string): void {
+  const db = openDb(dbPath);
+  try {
+    db.prepare(
+      `UPDATE court_documents
+          SET ocr_status = 'failed', ocr_at = datetime('now')
+        WHERE id = ?`,
+    ).run(docId);
+  } finally {
+    db.close();
+  }
+}
+
+async function runOcrExtraction(
+  docId: number,
+  filePath: string,
+  dbPath?: string,
+): Promise<OcrExtractionOutcome> {
+  // 1) 幂等护栏：已完成的跳过；processing 的跳过（防手动 IPC 与队列并发双跑）
+  // fetchPath：入参可能已过期——enrichDocumentOnInsert 同期还排了 moveFileToCorrectArchiveFolder
+  // （复制+unlink 源文件），入队路径可能在消费前被移走。库登记行是路径唯一真值
+  // （mediaProtocol 同一原则），故消费时重读 file_path，库值优先、入参兜底。
+  const pre = openDb(dbPath);
+  let row:
+    | { ocr_status: string | null; ocr_text: string | null; content_hash: string | null; file_path: string | null }
+    | undefined;
+  try {
+    row = pre
+      .prepare(`SELECT ocr_status, ocr_text, content_hash, file_path FROM court_documents WHERE id = ?`)
+      .get(docId) as typeof row | undefined;
+    if (!row) return { success: false, error: '文书不存在' };
+    if (row.ocr_status === 'completed') {
+      return { success: true, text: row.ocr_text ?? '', skipped: true };
+    }
+    if (row.ocr_status === 'processing') {
+      return { success: false, skipped: true, error: '该文书 OCR 正在处理中，请稍候' };
+    }
+  } finally {
+    pre.close();
+  }
+  const targetPath = row.file_path || filePath;
+
+  // 2) content_hash 去重：同哈希已有完成行则复制结果（省一次 API 调用）
+  let contentHash = row.content_hash;
+  if (!contentHash && targetPath) {
+    // 竞态说明：入库时 enrich 先排 OCR、addCourtDocument 尾部才排哈希，
+    // 首个消费点读到的 content_hash 常仍为 NULL——若在此直接放行，本卡验收
+    // 「同 content_hash 不重复调用 API」在生产路径上永远不生效。故按 hashUtil
+    // 唯一实现补算并回写（hashDocumentAsync 回读时 content_hash 非空即早退，
+    // 双写同值、幂等；不另立哈希口径）。读失败（文件缺失）保持 NULL，继续走 OCR
+    // 由其报「文件不存在」→ failed。
+    const h = await sha256FileAsync(targetPath);
+    if (h) {
+      const dbHash = openDb(dbPath);
+      try {
+        dbHash
+          .prepare(`UPDATE court_documents SET content_hash = ? WHERE id = ? AND content_hash IS NULL`)
+          .run(h, docId);
+      } finally {
+        dbHash.close();
+      }
+      contentHash = h;
+    }
+  }
+  if (contentHash) {
+    const db = openDb(dbPath);
+    try {
+      const existing = db
+        .prepare(
+          `SELECT ocr_text, ocr_model FROM court_documents
+            WHERE content_hash = ? AND ocr_status = 'completed' AND id != ?
+            LIMIT 1`,
+        )
+        .get(contentHash, docId) as { ocr_text: string | null; ocr_model: string | null } | undefined;
+      if (existing?.ocr_text) {
+        db.prepare(
+          `UPDATE court_documents
+              SET ocr_text = ?, ocr_status = 'completed',
+                  ocr_model = ?, ocr_at = datetime('now')
+            WHERE id = ?`,
+        ).run(existing.ocr_text, existing.ocr_model, docId);
+        console.log(`[DB] 文书 #${docId} OCR 复制自同哈希已有结果`);
+        return { success: true, text: existing.ocr_text, copied: true };
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  // 3) 标记为处理中（防并发）
+  const db1 = openDb(dbPath);
+  try {
+    db1.prepare(`UPDATE court_documents SET ocr_status = 'processing' WHERE id = ?`).run(docId);
+  } finally {
+    db1.close();
+  }
+
+  // 4) 加载 AI 配置（取数唯一出处 settingsService；动态 import 不扩静态依赖面）
+  let aiConfig: VisionApiConfig | null = null;
+  try {
+    const { loadVisionApiConfig } = await import('../settingsService');
+    const cfg = loadVisionApiConfig();
+    if (cfg.apiKey) aiConfig = cfg;
+  } catch {
+    /* settingsService 未接线/读取异常：按未配置处理 */
+  }
+
+  if (!aiConfig) {
+    // 未配置 API Key → failed（不重试，避免每次启动白跑；配 key 后可手动触发）
+    markOcrFailed(docId, dbPath);
+    return { success: false, error: '请先在设置中配置 AI API Key' };
+  }
+
+  // 5) 调用 OCR（aiPdf 静态依赖 pdfKit/NAPI canvas，动态 import 免把重依赖拖进 boot 与单测）
+  const { ocrFullText } = await import('../aiPdf');
+  const result = await ocrFullText(targetPath, aiConfig);
+  if (result.success && result.text) {
+    const db2 = openDb(dbPath);
+    try {
+      db2.prepare(
+        `UPDATE court_documents
+            SET ocr_text = ?, ocr_status = 'completed',
+                ocr_model = ?, ocr_at = datetime('now')
+          WHERE id = ?`,
+      ).run(result.text, aiConfig.model, docId);
+    } finally {
+      db2.close();
+    }
+    console.log(`[DB] 文书 #${docId} OCR 完成，文本长度 ${result.text.length}`);
+    return { success: true, text: result.text };
+  }
+  // 失败落账唯一出口：未配置 key 与调用失败共用 markOcrFailed（列口径不二写）
+  markOcrFailed(docId, dbPath);
+  console.error(`[DB] 文书 #${docId} OCR 失败: ${result.error}`);
+  return { success: false, error: result.error };
 }
 
 /* --------------------------- 批量回填 --------------------------- */
