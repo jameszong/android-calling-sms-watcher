@@ -37,7 +37,7 @@ interface PdfjsDocument {
   loadingTask: { destroy(): Promise<void> };
 }
 interface PdfjsModule {
-  getDocument(params: { data: Uint8Array; password?: string }): { promise: Promise<PdfjsDocument> };
+  getDocument(params: { data: Uint8Array; password?: string; cMapUrl?: string; cMapPacked?: boolean; standardFontDataUrl?: string }): { promise: Promise<PdfjsDocument> };
   GlobalWorkerOptions: { workerSrc: string };
   PasswordException: new (msg: string, code: number) => Error;
   InvalidPDFException: new (msg: string) => Error;
@@ -62,6 +62,19 @@ function loadPdfjs(): Promise<PdfjsModule> {
   return pdfjsPromise;
 }
 
+/** pdfjs-dist 字体数据目录（cMap + standardFonts），CJK 文本提取必需 */
+let fontDataBasePath: string | null = null;
+function getFontDataPaths() {
+  if (!fontDataBasePath) {
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    fontDataBasePath = path.resolve(__dirname, '../node_modules/pdfjs-dist');
+  }
+  return {
+    cMapUrl: pathToFileURL(path.join(fontDataBasePath, 'cmaps/')).href,
+    standardFontDataUrl: pathToFileURL(path.join(fontDataBasePath, 'standard_fonts/')).href,
+  };
+}
+
 function readPdfBytes(pdfPath: string): Uint8Array {
   if (!fs.existsSync(pdfPath)) {
     throw new Error(`PDF 文件不存在: ${pdfPath}`);
@@ -77,8 +90,14 @@ function readPdfBytes(pdfPath: string): Uint8Array {
  */
 async function openPdfDoc(pdfPath: string): Promise<PdfjsDocument> {
   const pdfjs = await loadPdfjs();
+  const fontPaths = getFontDataPaths();
   try {
-    const task = pdfjs.getDocument({ data: readPdfBytes(pdfPath) });
+    const task = pdfjs.getDocument({
+      data: readPdfBytes(pdfPath),
+      cMapUrl: fontPaths.cMapUrl,
+      cMapPacked: true,
+      standardFontDataUrl: fontPaths.standardFontDataUrl,
+    });
     return await task.promise;
   } catch (e) {
     // pdfjs-dist 加密件抛 PasswordException
@@ -140,8 +159,8 @@ function textContentToString(textContent: PdfjsTextContent): string {
   const items = textContent.items;
   if (!items || items.length === 0) return '';
 
-  // 按 Y 坐标分组（容差 2pt，处理同一行微小偏移）
-  interface LineItem { x: number; str: string }
+  // 按 Y 坐标分组同行（容差 2pt）
+  interface LineItem { x: number; endX: number; str: string; height: number }
   const lines: LineItem[][] = [];
   let currentY: number | null = null;
   let currentLine: LineItem[] = [];
@@ -150,24 +169,37 @@ function textContentToString(textContent: PdfjsTextContent): string {
     if (!item.str) continue;
     const y = Math.round(item.transform[5]);
     const x = item.transform[4];
+    // transform[0] = scaleX (≈字号), str 宽度 ≈ str.length * scaleX
+    const height = Math.abs(item.transform[0]) || 12;
+    const endX = x + item.str.length * height;
 
     if (currentY !== null && Math.abs(y - currentY) > 2) {
       lines.push(currentLine);
       currentLine = [];
     }
     currentY = y;
-    currentLine.push({ x, str: item.str });
+    currentLine.push({ x, endX, str: item.str, height });
   }
   if (currentLine.length > 0) lines.push(currentLine);
 
-  // 每行按 X 排序，组内空格连接，行间换行
+  // 每行按 X 排序，近距离 items 直接拼接（无空格），远距离用空格分隔
   return lines
-    .map(line =>
-      line
-        .sort((a, b) => a.x - b.x)
-        .map(i => i.str)
-        .join(' '),
-    )
+    .map(line => {
+      const sorted = line.sort((a, b) => a.x - b.x);
+      let result = sorted[0].str;
+      for (let i = 1; i < sorted.length; i++) {
+        const prev = sorted[i - 1];
+        const cur = sorted[i];
+        const gap = cur.x - prev.endX;
+        // 间距 < 字号的 30% → 视为连续文本（如同一数字"108"被拆成"10"+"8"）
+        if (gap < prev.height * 0.3) {
+          result += cur.str;
+        } else {
+          result += ' ' + cur.str;
+        }
+      }
+      return result;
+    })
     .join('\n');
 }
 
