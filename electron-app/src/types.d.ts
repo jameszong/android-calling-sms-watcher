@@ -39,6 +39,8 @@ import type {
   NumberIdentityRow as _NumberIdentityRow,
   NumberIdentityBinding as _NumberIdentityBinding,
   NumberIdentityCourtBinding as _NumberIdentityCourtBinding,
+  // D14-1：court_numbers 扩展字段行形状（单一事实源＝src/db/types.ts）
+  CourtNumberRow as _CourtNumberRow,
 } from './db/types';
 // 第五红线配套（①b ambient 统一）：M2 形状**唯一事实源仍是 src/db/caseDomain.ts**，
 // 这里只做别名转发进全局，.vue/组件层不再（也不得）import ../db/*。
@@ -350,6 +352,16 @@ interface CourtDocumentRow {
   classifier_src: 'builtin' | 'learned' | 'manual' | 'ai' | null;
   case_id: number | null;
 
+  // —— D14-1 新增列（OCR 全量文本提取）——
+  // 可选：旧库行在幂等 ALTER 之前不含这些键。
+  /** OCR 全量文本（纯文本，视觉模型提取） */
+  ocr_text?: string | null;
+  /** OCR 状态：pending/processing/completed/failed */
+  ocr_status?: string | null;
+  /** OCR 模型名称（如 'doubao-vision-pro-32k'） */
+  ocr_model?: string | null;
+  /** OCR 完成时间（datetime 格式） */
+  ocr_at?: string | null;
 }
 
 interface CourtDocGroup {
@@ -888,6 +900,8 @@ declare global {
   type CaseCommCourtMark = _CaseCommCourtMark;
   type CourtNumberWriteResult = _CourtNumberWriteResult;
   type CourtNumberWriteFailure = _CourtNumberWriteFailure;
+  // D14-1：court_numbers 行（含部门电话扩展字段）；唯一出处 src/db/types.ts，纯转发
+  type CourtNumberRow = _CourtNumberRow;
   // ---- ⑤a 转发规则渲染层全局形状别名（唯一出处 src/ruleService.ts，纯转发）----
   type ForwardRuleView = _ForwardRuleView;
   type ForwardRuleInput = _ForwardRuleInput;

@@ -26,6 +26,9 @@ import {
   TODO_INDEXES,
   CREATE_COURT_NUMBERS_TABLE,
   COURT_NUMBERS_INDEXES,
+  COURT_NUMBERS_ADD_COLUMNS,
+  COURT_DOCUMENTS_OCR_ADD_COLUMNS,
+  COURT_DOCUMENTS_OCR_ADD_INDEXES,
 } from './schema';
 import {
   normalizeCaseNumber,
@@ -153,6 +156,30 @@ export function applyDomainSchema(db: DB): void {
   // DOMAIN_CREATE_STATEMENTS 已建，FK REFERENCES court(id) 有落点。
   db.exec(CREATE_COURT_NUMBERS_TABLE);
   for (const sql of COURT_NUMBERS_INDEXES) db.exec(sql);
+  // D14-1（2026-10-21）：court_numbers 扩展字段（法院部门电话/来源文书/置信度等）。
+  // 逐条 ALTER + 只吞 duplicate column（沿用上方 DOMAIN_M1/M2 同纪律）；
+  // 语句单一出处为 schema.ts 的 COURT_NUMBERS_ADD_COLUMNS。
+  for (const sql of COURT_NUMBERS_ADD_COLUMNS) {
+    try {
+      db.exec(sql);
+    } catch (e) {
+      const msg = e && typeof e === 'object' && 'message' in e ? String((e as Error).message) : '';
+      if (!/duplicate column name|already exists/i.test(msg)) throw e;
+    }
+  }
+  // D14-1：court_documents 的 OCR 列与索引。
+  // ⚠ 生产库里 court_documents 的历史建列由 database.js 的私有 newDocColumns 数组执行，
+  // 该数组不引用 schema.ts，故 OCR 列若只加进 COURT_DOCUMENTS_ADD_COLUMNS 就只在测试夹具
+  // 生效、生产库静默缺列。此处是生产唯一落点是刻意设计（语句仍单一出处＝schema.ts）。
+  for (const sql of COURT_DOCUMENTS_OCR_ADD_COLUMNS) {
+    try {
+      db.exec(sql);
+    } catch (e) {
+      const msg = e && typeof e === 'object' && 'message' in e ? String((e as Error).message) : '';
+      if (!/duplicate column name|already exists/i.test(msg)) throw e;
+    }
+  }
+  for (const sql of COURT_DOCUMENTS_OCR_ADD_INDEXES) db.exec(sql);
   // ⑦-2（2026-09-20 任务书裁决 H）：法院主数据种子（docs/法院信息.xlsx → courtSeedData.ts）。
   // 放在尾部（court 表建表之后）；幂等、手工行不覆盖，详见 seedCourtsFromData。
   seedCourtsFromData(db);

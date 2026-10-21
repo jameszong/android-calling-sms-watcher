@@ -121,6 +121,43 @@ export interface DocumentRow {
   fee_deadline?: string | null;
   /** 缴费金额含单位串（如 `520元`）；'' / NULL 语义同上 */
   fee_amount?: string | null;
+
+  // —— D14-1 新增列（OCR 全量文本提取）——
+  // 可选声明：既有库行在迁移前不含这些键；SELECT * 行建列后必带。
+  /** OCR 全量文本（纯文本，视觉模型提取） */
+  ocr_text?: string | null;
+  /** OCR 状态：pending/processing/completed/failed */
+  ocr_status?: string | null;
+  /** OCR 模型名称（如 'doubao-vision-pro-32k'） */
+  ocr_model?: string | null;
+  /** OCR 完成时间（datetime 格式） */
+  ocr_at?: string | null;
+}
+
+/**
+ * D14-1：court_numbers 表行（含扩展字段）。
+ *
+ * 语义：法院号码绑定（含部门电话），复用 ⑩c-1 的 court_numbers 表；
+ * 唯一读写出处仍是 src/db/caseDomain.ts。前四列必填（建表即有），
+ * D14-1 五列为幂等 ALTER 追加故声明可选。
+ */
+export interface CourtNumberRow {
+  id: number;
+  court_id: number;
+  normalized_number: string;
+  created_at: string;
+
+  // —— D14-1 扩展字段 ——
+  /** 部门名称（如"立案庭"/"审判庭"/"执行局"/"财务室"） */
+  department?: string | null;
+  /** 来源文书 ID（关联 court_documents.id）；NULL = 手动添加 */
+  source_doc_id?: number | null;
+  /** 置信度（0-1）：正则 0.7 / LLM 确认 0.9 / 手动 1.0 */
+  confidence?: number | null;
+  /** 是否已核实（0=未核实，1=已核实） */
+  verified?: number;
+  /** 备注（人工标注） */
+  note?: string | null;
 }
 
 export interface ClassificationPatch {

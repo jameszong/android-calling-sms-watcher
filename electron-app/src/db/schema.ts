@@ -53,6 +53,30 @@ export const CREATE_ARCHIVE_RULES_INDEXES: string[] = [
 ];
 
 /**
+ * D14-1（2026-10-21）court_documents 的 OCR 全量文本提取列。
+ *
+ * 独立导出供两处消费，语句只写一份：
+ *  - `COURT_DOCUMENTS_ADD_COLUMNS`（下方展开并入，测试夹具消费全量列）；
+ *  - `applyDomainSchema()` 生产接线（database.js 的 court_documents 建列另有
+ *    历史私有数组，不引用本文件 —— 故新列必须由 applyDomainSchema 兜底执行，
+ *    否则生产库不建列、仅测试可见）。
+ *
+ * ocr_status 取值 pending|processing|completed|failed；建列时 DEFAULT 'pending'
+ * 会把既有行一并回填为待处理。ocr_at = 完成时间（datetime 文本）。
+ */
+export const COURT_DOCUMENTS_OCR_ADD_COLUMNS: string[] = [
+  `ALTER TABLE court_documents ADD COLUMN ocr_text TEXT`,
+  `ALTER TABLE court_documents ADD COLUMN ocr_status TEXT DEFAULT 'pending'`,
+  `ALTER TABLE court_documents ADD COLUMN ocr_model TEXT`,
+  `ALTER TABLE court_documents ADD COLUMN ocr_at TEXT`,
+];
+
+/** D14-1：OCR 状态索引（同样两处消费，语句只写一份） */
+export const COURT_DOCUMENTS_OCR_ADD_INDEXES: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_court_documents_ocr_status ON court_documents(ocr_status)`,
+];
+
+/**
  * court_documents 新增列的幂等 ALTER 语句。
  * 接线层需逐条 try/catch（列已存在时 SQLite 会抛错，忽略即可）。
  */
@@ -65,6 +89,7 @@ export const COURT_DOCUMENTS_ADD_COLUMNS: string[] = [
   `ALTER TABLE court_documents ADD COLUMN classifier_src TEXT NOT NULL DEFAULT 'builtin'`,
   `ALTER TABLE court_documents ADD COLUMN case_id INTEGER`,
   // event_date 曾作为预留列入内，因无任何写入点已撤除（本期新增列，未随版本发布，无数据风险）
+  ...COURT_DOCUMENTS_OCR_ADD_COLUMNS,
 ];
 
 /** 新列索引（CREATE IF NOT EXISTS，可直接执行） */
@@ -72,6 +97,7 @@ export const COURT_DOCUMENTS_ADD_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_court_documents_hash ON court_documents(content_hash)`,
   `CREATE INDEX IF NOT EXISTS idx_court_documents_case ON court_documents(case_id)`,
   `CREATE INDEX IF NOT EXISTS idx_court_documents_archive_item ON court_documents(archive_item)`,
+  ...COURT_DOCUMENTS_OCR_ADD_INDEXES,
 ];
 
 /**
@@ -495,6 +521,28 @@ CREATE TABLE IF NOT EXISTS court_numbers (
 /** idx_court_numbers_norm：case:numberIdentity / getCaseComms 法院窗按归一号反查 */
 export const COURT_NUMBERS_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_court_numbers_norm ON court_numbers(normalized_number)`,
+];
+
+/**
+ * D14-1：court_numbers 扩展字段（法院部门电话）。
+ *
+ * 用户裁决：复用 court_numbers 表（不新建 court_phone 表），语义从「短信归案号码绑定」
+ * 扩展为「法院号码绑定」（含部门电话）。
+ *
+ * 接线层需逐条 try/catch（列已存在时 SQLite 报 duplicate column，忽略即可）；
+ * 实现在 domainMigration.applyDomainSchema()。
+ */
+export const COURT_NUMBERS_ADD_COLUMNS: string[] = [
+  // 部门名称：如「立案庭」/「审判庭」/「执行局」/「财务室」
+  `ALTER TABLE court_numbers ADD COLUMN department TEXT`,
+  // 来源文书 ID（关联 court_documents.id）；NULL = 手动添加
+  `ALTER TABLE court_numbers ADD COLUMN source_doc_id INTEGER`,
+  // 置信度（0-1）：正则匹配 0.7，LLM 确认 0.9，手动添加 1.0
+  `ALTER TABLE court_numbers ADD COLUMN confidence REAL`,
+  // 是否已核实（0=未核实，1=已核实）
+  `ALTER TABLE court_numbers ADD COLUMN verified INTEGER DEFAULT 0`,
+  // 备注（人工标注）
+  `ALTER TABLE court_numbers ADD COLUMN note TEXT`,
 ];
 
 /** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */
