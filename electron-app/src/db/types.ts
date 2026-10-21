@@ -594,6 +594,8 @@ export interface CallRecordingIntegrity {
    * ＝相邻段之间 (后段起点墙钟 − 前段终点墙钟) 之和；0/缺失＝无采集断连。
    */
   gapSec?: number;
+  /** D13-6：本通话累计自动重启次数（≥ RESTART_MAX_ATTEMPTS = 额度耗尽）。 */
+  restartAttempts?: number;
 }
 
 export interface CallRecordingListOptions {

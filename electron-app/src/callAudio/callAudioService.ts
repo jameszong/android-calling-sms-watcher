@@ -1765,6 +1765,8 @@ export class CallAudioService {
         segments: led ? segLedger.map((s, k) => ({ ...s, offsetSec: led.offsets[k] })) : undefined,
         splice: led ? true : undefined,
         gapSec: led ? led.gapSec : undefined,
+        // D13-6：重启次数持久化进 integrity，供渲染层警示分级用（不另开列，随 integrity_json 走）
+        restartAttempts: a.restartAttempts || undefined,
       };
       const truncated = loss.truncated || loss.lostSec > 0.5 || !!a.integrity.multiCall || !!stop?.exitedEarly;
       // Q6=A：自动路径保守——未接通不送云端；但人工在列表上点「转写」必须照办：
