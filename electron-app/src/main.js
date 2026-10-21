@@ -1580,6 +1580,14 @@ ipcMain.handle('documents:ocrFullText', async (_event, docId) => {
   return ocrDocumentFullText(Number(docId) || 0);
 });
 
+// D14-3：手动触发法院电话提取（调试/重试用；自动触发在 OCR 成功分支）。
+// 薄转发——court_documents 行读仍在 documentService（main.js 的 SELECT * 出处守卫，
+// 见 test/ipcGuards.test.ts T12-D 白名单：本 handler 不得自己查库）。
+ipcMain.handle('documents:extractPhones', async (_event, docId) => {
+  const { extractCourtPhonesForDocument } = await import('./db/documentService');
+  return extractCourtPhonesForDocument(Number(docId) || 0);
+});
+
 ipcMain.handle('openCourtDownloadDir', async () => {
   const { dialog } = require('electron');
   const currentDir = resolveCourtDownloadDir();

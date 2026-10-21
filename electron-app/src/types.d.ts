@@ -516,6 +516,18 @@ interface ElectronAPI {
    */
   documentsOcrFullText: (docId: number) => Promise<{ success: boolean; text?: string; error?: string; cached?: boolean }>;
 
+  /**
+   * D14-3：手动触发法院电话提取（自动触发在 OCR 成功分支之后，异步不阻塞 OCR 队列）。
+   * saved = 本次实际写入 court_numbers 的行数（重复绑定不计）；extracted = 正则命中的唯一号码数。
+   * 失败原因：文书不存在 / 文书未 OCR / 文书未归案 / 案件未关联法院。
+   */
+  documentsExtractPhones: (docId: number) => Promise<{
+    success: boolean;
+    saved?: number;
+    extracted?: number;
+    error?: string;
+  }>;
+
   // 文书分类与学习规则
   docClassifyAll: () => Promise<{ hashed: number; classified: number }>;
   docReclassify: (docId: number, itemCode: string) => Promise<{ success: boolean }>;

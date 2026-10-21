@@ -1383,6 +1383,8 @@ async function runOcrExtraction(
             WHERE id = ?`,
         ).run(existing.ocr_text, existing.ocr_model, docId);
         console.log(`[DB] 文书 #${docId} OCR 复制自同哈希已有结果`);
+        // D14-3：复制件同样是完整 OCR 文本，同权触发电话提取（不因「没花 API 额度」而漏采）
+        scheduleCourtPhoneExtraction(docId, existing.ocr_text, dbPath);
         return { success: true, text: existing.ocr_text, copied: true };
       }
     } finally {
@@ -1426,6 +1428,10 @@ async function runOcrExtraction(
                 ocr_model = ?, ocr_at = datetime('now')
           WHERE id = ?`,
       ).run(result.text, aiConfig.model, docId);
+      // D14-3：OCR 成功后自动触发电话提取（fire-and-forget，不阻塞本队列）。
+      // 入队位置在此（成功分支内、连接关闭前）——与「复制自同哈希」分支同权：
+      // 两者都把 ocr_text 落库完成，故两者都触发（复制件同样是完整文本）。
+      scheduleCourtPhoneExtraction(docId, result.text, dbPath);
     } finally {
       db2.close();
     }
@@ -1436,6 +1442,163 @@ async function runOcrExtraction(
   markOcrFailed(docId, dbPath);
   console.error(`[DB] 文书 #${docId} OCR 失败: ${result.error}`);
   return { success: false, error: result.error };
+}
+
+/* --------------------------- D14-3：法院电话提取 --------------------------- */
+
+/**
+ * 电话提取队列（fire-and-forget，**串行**）。
+ *
+ * 为什么串行：与 hashQueue/feeQueue 同型——批量 OCR 完成后逐个 `bindCourtNumber`
+ * 会开/关大量短连接去写同一 WAL 库，并发即 SQLITE_BUSY（哈希队列已踩过的坑，
+ * better-sqlite3 默认 busy_timeout 在此路径靠 openDb 的 5000ms 兜底，但串行更省）。
+ *
+ * 为什么独立于 ocrQueue：电话提取只是 OCR 结果的派生产物，若并入 ocrQueue，
+ * 一次写库抖动会把后续文书的 OCR 挡在队列里（OCR 才是耗时段）。独立链 = 互不阻塞。
+ *
+ * dbPath 语义：测试注入临时库时必传（与 OCR/fee 队列同约定），生产为 undefined。
+ */
+let phoneQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * 排入电话提取（fire-and-forget）：OCR 成功后调用，**永不 throw 进 OCR 队列**。
+ * 无 ocrText 即直接返回（复制分支与被跳过分支不会带空文本进来）。
+ */
+export function scheduleCourtPhoneExtraction(
+  docId: number,
+  ocrText: string | null | undefined,
+  dbPath?: string,
+): void {
+  if (!docId || !ocrText) return;
+  phoneQueue = phoneQueue
+    .catch(() => undefined)
+    .then(() => runCourtPhoneExtraction(docId, ocrText, dbPath))
+    .catch((e) => {
+      console.error(`[DB] 文书 #${docId} 法院电话提取失败:`, e && e.message ? e.message : e);
+    });
+}
+
+/** 仅供测试/退出前等待队列排空 */
+export function flushCourtPhoneExtractionQueue(): Promise<unknown> {
+  return phoneQueue.catch(() => undefined);
+}
+
+/** runCourtPhoneExtraction 结果（IPC 手动触发原样透出；队列消费方忽略） */
+export interface CourtPhoneExtractionOutcome {
+  success: boolean;
+  /** 本次实际写入 court_numbers 的行数（重复绑定不计） */
+  saved?: number;
+  /** 正则提取到的唯一号码数（含后续被跳过的） */
+  extracted?: number;
+  error?: string;
+}
+
+/**
+ * 从 OCR 文本提取法院电话并写入 court_numbers（唯一实现体）。
+ *
+ * 口径（规格书 §2 + 本仓约束）：
+ *  - 文书未归案（case_id IS NULL）或本案无当前法院（case_court is_current=1）⇒ 不写，
+ *    返回 success:false 并带原因（法院电话必须挂在某法院下，否则 court_numbers 的
+ *    UNIQUE(court_id, normalized_number) 语义无处落脚）；
+ *  - 每个号码先 `normalizePhone`（partyContact 单一出处）→ `bindCourtNumber`
+ *    （INSERT OR IGNORE 去重 + 域表就位检查 + court 行存在检查）→ 成功后用
+ *    `source_doc_id` 做**写入凭证**回填 department/confidence；
+ *  - **不覆写人工核实过的行**：`verified=1` 的行一律跳过扩展字段回填
+ *    （D14-1 语义「是否已核实」；自动提取不得冲掉人工标注的部门/备注）。
+ *    这一条是规格书的补充：规格书只写「bindCourtNumber 后 UPDATE」，未提人工数据保护。
+ *  - 失败不抛（不阻塞 OCR 队列）。
+ */
+async function runCourtPhoneExtraction(
+  docId: number,
+  ocrText: string,
+  dbPath?: string,
+): Promise<CourtPhoneExtractionOutcome> {
+  const { extractCourtPhonesFromText, normalizePhone } = await import('../phoneExtractor');
+  const { bindCourtNumber } = await import('./caseDomain');
+
+  const pre = openDb(dbPath);
+  let docRow: { doc_type: string | null; case_id: number | null } | undefined;
+  let courtId: number | null = null;
+  try {
+    // ocr_text 不从库重读：入参即刚落库的同一份文本（复制分支亦然），
+    // 且 court_documents 的 SELECT * 出处守卫不允许本文件新增第三个读取面。
+    docRow = pre
+      .prepare('SELECT doc_type, case_id FROM court_documents WHERE id = ?')
+      .get(docId) as { doc_type: string | null; case_id: number | null } | undefined;
+    if (!docRow) return { success: false, error: '文书不存在' };
+    if (!docRow.case_id) return { success: false, error: '文书未归案' };
+    const courtRow = pre
+      .prepare('SELECT court_id FROM case_court WHERE case_id = ? AND is_current = 1 LIMIT 1')
+      .get(docRow.case_id) as { court_id: number } | undefined;
+    courtId = courtRow?.court_id ?? null;
+  } finally {
+    pre.close();
+  }
+  if (!courtId) {
+    console.log(`[DB] 文书 #${docId} 未关联法院，跳过电话提取`);
+    return { success: false, error: '案件未关联法院' };
+  }
+
+  const phones = extractCourtPhonesFromText(ocrText, docRow?.doc_type ?? null);
+  if (phones.length === 0) return { success: true, saved: 0, extracted: 0 };
+
+  let saved = 0;
+  for (const phone of phones) {
+    const normalized = normalizePhone(phone.phoneNumber);
+    if (!normalized) continue; // 归一失败（理论上正则会挡住，防御性跳过）
+    const bound = bindCourtNumber({ courtId, number: normalized }, dbPath);
+    if (!bound.ok) {
+      console.warn(`[DB] 文书 #${docId} 号码绑定失败（${normalized}）: ${bound.error}`);
+      continue;
+    }
+    // 扩展字段回填：department/confidence 只在「自动提取」状态下写，
+    // 人工核实过的行（verified=1）保持人工值（note/department 归属人工）。
+    const db = openDb(dbPath);
+    try {
+      const info = db
+        .prepare(
+          `UPDATE court_numbers
+              SET department = ?, confidence = ?, source_doc_id = ?
+            WHERE court_id = ? AND normalized_number = ?
+              AND (verified IS NULL OR verified = 0)`,
+        )
+        .run(phone.department, phone.confidence, docId, courtId, normalized);
+      if (info.changes > 0) saved++;
+    } finally {
+      db.close();
+    }
+  }
+
+  if (saved > 0) console.log(`[DB] 文书 #${docId} 提取 ${saved} 个法院电话`);
+  return { success: true, saved, extracted: phones.length };
+}
+
+/**
+ * 手动触发（documents:extractPhones）：调试/重试用。
+ * 走**同一实现体**（不入队列，同步等待结果以便透出计数与原因）。
+ */
+export async function extractCourtPhonesForDocument(
+  docId: number,
+  dbPath?: string,
+): Promise<CourtPhoneExtractionOutcome> {
+  if (!docId) return { success: false, error: '文书不存在' };
+  const db = openDb(dbPath);
+  let ocrText: string | null = null;
+  try {
+    const row = db
+      .prepare('SELECT ocr_text FROM court_documents WHERE id = ?')
+      .get(docId) as { ocr_text: string | null } | undefined;
+    if (!row) return { success: false, error: '文书不存在' };
+    ocrText = row.ocr_text;
+  } finally {
+    db.close();
+  }
+  if (!ocrText) return { success: false, error: '文书未 OCR 或不存在' };
+  try {
+    return await runCourtPhoneExtraction(docId, ocrText, dbPath);
+  } catch (e) {
+    return { success: false, error: e && (e as Error).message ? (e as Error).message : String(e) };
+  }
 }
 
 /* --------------------------- 批量回填 --------------------------- */

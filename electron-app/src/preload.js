@@ -295,6 +295,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   documentsPickFiles: () => ipcRenderer.invoke('documents:pickFiles'),
   // D14-2：手动触发 OCR 全量文本提取（自动触发在文书入库路径，无需渲染层参与）
   documentsOcrFullText: (docId) => ipcRenderer.invoke('documents:ocrFullText', docId),
+  // D14-3：手动触发法院电话提取（自动触发在 OCR 成功分支之后）
+  documentsExtractPhones: (docId) => ipcRenderer.invoke('documents:extractPhones', docId),
 
   // 文书分类与学习规则
   docClassifyAll: () => ipcRenderer.invoke('doc:classifyAll'),
