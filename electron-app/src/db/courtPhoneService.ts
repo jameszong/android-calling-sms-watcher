@@ -199,10 +199,23 @@ export function updateCourtPhone(
 }
 
 /**
+ * deleteCourtPhone 的「行不存在」信号：必须在事务内抛出才能**回滚**已执行的解引用
+ * UPDATE——失败信封不得留下任何写入（better-sqlite3 的事务在函数正常返回时即提交，
+ * 返回 `{ success:false }` 不会回滚）。
+ */
+class PhoneNotFound extends Error {}
+
+/**
  * 删除法院电话。
  *
  * 硬删除：court_numbers 是绑定关系式数据，无软删语义；时间轴上的
  * 「发现法院电话」事件（D14-4 从本表派生）随之消失，属预期。
+ *
+ * 孤儿引用清理（D15-1 评审 P1-1）：`call_recordings.court_phone_id` 指向本行的
+ * 录音同步置 NULL。该列**没有** FK（DDL 顺序约束：call_recordings 建表在
+ * initDb:377，court_numbers 在 initDb:618，详见 schema.ts 该列注释），
+ * 所以清理必须由本函数负责——删号不删录音（录音本身是证据），只解除关联。
+ * 两条语句同一事务：不能出现「号没了、录音还指着已不存在的 id」的中间态。
  *
  * @returns 成功 { success:true }；失败 { success:false, error }
  */
@@ -211,9 +224,19 @@ export function deleteCourtPhone(phoneId: number): CourtPhoneWriteResult {
 
   const db = openDb();
   try {
-    const result = db.prepare('DELETE FROM court_numbers WHERE id = ?').run(Number(phoneId));
-    if (result.changes === 0) return { success: false, error: '电话不存在' };
-    return { success: true };
+    const run = db.transaction((): CourtPhoneWriteResult => {
+      // 先解引用再删行：即使将来给该列补上 FK（RESTRICT），顺序也同样成立。
+      db.prepare('UPDATE call_recordings SET court_phone_id = NULL WHERE court_phone_id = ?').run(
+        Number(phoneId),
+      );
+      const result = db.prepare('DELETE FROM court_numbers WHERE id = ?').run(Number(phoneId));
+      if (result.changes === 0) throw new PhoneNotFound('电话不存在');
+      return { success: true };
+    });
+    return run();
+  } catch (e) {
+    if (e instanceof PhoneNotFound) return { success: false, error: '电话不存在' };
+    throw e;
   } finally {
     db.close();
   }

@@ -1583,7 +1583,7 @@ function addCourtDocument(docData) {
   // 一条 12368 短信带 3–5 份就会把主进程冻 0.5–1.5s（用户侧「收到短信后 app 卡死」）。
   // 等价性论证：findDocumentByHash 的查询条件是 `content_hash = ? AND case_number = ?`，
   // 故**库里若没有任何同案号且 content_hash 非空的行，无论哈希算成什么都不可能命中**。
-  // 因此冒号同案号 + 同文件大小的候选不存在时跳过哈希，判重结果与原先逐字等价
+  // 因此同案号 + 同文件大小的候选不存在时跳过哈希，判重结果与原先逐字等价
   // （新案号首次来文＝零候选＝零开销；真正的重复推送仍有候选，哈希照算、照旧命中）。
   // 文件大小是安全的收敛条件：内容相同 ⇒ 字节数必须相同；大小未知（0）的行不参与收敛。
   if (caseNumber && docData.file_path && fs.existsSync(docData.file_path)) {

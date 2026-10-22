@@ -208,10 +208,14 @@ export const CALL_RECORDINGS_ADD_COLUMNS: string[] = [
   // 校订绑定「该次识别」的段身份，段换了旧校订就是失配死数据（用户拍板②）。
   'corrections_json TEXT',
   // —— D15-1（2026-10-22）通话录音关联案件 ——
-  // 关联的 court_numbers.id（NULL = 未关联）。不加 REFERENCES：本列由 ALTER 补入，
-  // 而 SQLite 的 ADD COLUMN 带外键需默认值且老库不会回溯校验，写路径由服务层保证。
+  // 关联的 court_numbers.id（NULL = 未关联）。刻意不加 REFERENCES court_numbers(id)：
+  // initDb 里 call_recordings 建表/补列在第 377 行（ensureCallRecordingSchema），
+  // 而 court_numbers 建表晚得多——第 618 行 applyDomainSchema 内（CREATE IF NOT EXISTS）。
+  // 带上外键后，任何在本窗口内触碰子表的语句（含 DDL 后的写/索引重建）都会撞
+  // `no such table: main.court_numbers`。清理孤儿引用由服务层做：
+  // courtPhoneService.deleteCourtPhone 删号时同步置 NULL（P1-1 修复）。
   'court_phone_id INTEGER',
-  // 关联置信度（0-1）：0.7 正则/单案件自动关联、0.9 LLM 判断、1.0 人工确认（口径同 court_numbers.confidence）
+  // 关联置信度（0-1），阈值见 docs/设计方案-通话录音关联案件.md
   'court_match_confidence REAL',
   // 关联理由（如"单案件自动关联"、"LLM判断"、"人工确认"），供 UI 说明与复盘
   'court_match_reason TEXT',
@@ -560,16 +564,3 @@ export const COURT_NUMBERS_ADD_COLUMNS: string[] = [
   // 备注（人工标注）
   `ALTER TABLE court_numbers ADD COLUMN note TEXT`,
 ];
-
-/** 接线层一次性顺序执行的全部迁移语句（ALTER 需逐条 try/catch） */
-export function allCreateStatements(): string[] {
-  return [
-    CREATE_CASES_TABLE,
-    CREATE_ARCHIVE_RULES_TABLE,
-    ...CREATE_CASES_INDEXES,
-    ...CREATE_ARCHIVE_RULES_INDEXES,
-    ...COURT_DOCUMENTS_ADD_INDEXES,
-    CREATE_CALL_RECORDINGS_TABLE,
-    ...CREATE_CALL_RECORDINGS_INDEXES,
-  ];
-}

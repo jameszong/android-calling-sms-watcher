@@ -458,7 +458,7 @@ export interface CallRecordingRow {
   // 是唯一写入方——此处只声明形状，不在本层加任何读写逻辑。
   /** 关联的 court_numbers.id（NULL = 未关联） */
   court_phone_id?: number | null;
-  /** 关联置信度（0-1）：0.7 单案件/正则自动关联、0.9 LLM、1.0 人工确认 */
+  /** 关联置信度（0-1），阈值见 docs/设计方案-通话录音关联案件.md */
   court_match_confidence?: number | null;
   /** 关联理由（如"单案件自动关联"、"LLM判断"、"人工确认"） */
   court_match_reason?: string | null;

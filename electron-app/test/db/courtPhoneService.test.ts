@@ -490,6 +490,65 @@ describe('D14-4B · deleteCourtPhone', () => {
     deleteCourtPhone(id);
     expect(() => ok(addCourtPhone({ courtId, phoneNumber: '010-12345678' }))).not.toThrow();
   });
+
+  // D15-1 评审 P1-1：该列无 FK（DDL 顺序约束），孤儿引用只能由本函数清理。
+  it('删号时关联录音行的 court_phone_id 置 NULL，录音行本身保留', () => {
+    const courtId = mkCourt();
+    const id = ok(addCourtPhone({ courtId, phoneNumber: '010-99990000' }));
+    run(
+      `INSERT INTO call_recordings (device_serial, number, call_start_ms, status, court_phone_id, court_match_confidence, court_match_reason)
+       VALUES ('S1', '01099990000', 1772000000000, 'finalized', ?, 0.9, '单案件自动关联')`,
+      id,
+    );
+    const recId = all<{ id: number }>(
+      'SELECT id FROM call_recordings WHERE court_phone_id = ?',
+      id,
+    )[0].id;
+
+    expect(deleteCourtPhone(id)).toEqual({ success: true });
+
+    const rows = all<{
+      id: number;
+      court_phone_id: number | null;
+      court_match_confidence: number | null;
+      court_match_reason: string | null;
+    }>('SELECT id, court_phone_id, court_match_confidence, court_match_reason FROM call_recordings WHERE id = ?', recId);
+    // 录音是证据：行必须还在，只解除关联；理由/置信度是关联的快照，一并留在原行
+    expect(rows).toHaveLength(1);
+    expect(rows[0].court_phone_id).toBeNull();
+    expect(rows[0].court_match_reason).toBe('单案件自动关联');
+
+    // 不留脏数据影响后续用例
+    run('DELETE FROM call_recordings WHERE id = ?', recId);
+  });
+
+  // 失败路径必须整体回滚：本用例让 UPDATE **真命中一行**（孤儿行指向不存在的号），
+  // 若事务在 `changes === 0` 时正常返回，解引用会随事务提交把该行洗成 NULL。
+  it('删不存在的号 ⇒ 信封，且解引用 UPDATE 整体回滚（不留部分写入）', () => {
+    const courtId = mkCourt();
+    ok(addCourtPhone({ courtId, phoneNumber: '010-88880000' }));
+    // ghostId 不与自增序列撞车：MAX(id)+1000（硬编码大数在用例增多后会失效）
+    const ghostId =
+      all<{ m: number | null }>('SELECT MAX(id) AS m FROM court_numbers')[0].m! + 1000;
+    // 脏数据/历史残留形态：录音行指向一个 court_numbers 里已不存在的 id
+    run(
+      `INSERT INTO call_recordings (device_serial, call_start_ms, status, court_phone_id)
+       VALUES ('S1', 1772000000000, 'finalized', ?)`,
+      ghostId,
+    );
+    const recId = all<{ id: number }>(
+      'SELECT id FROM call_recordings WHERE court_phone_id = ?',
+      ghostId,
+    )[0].id;
+
+    expect(fail(deleteCourtPhone(ghostId), '不存在的号')).toBe('电话不存在');
+    expect(
+      all<{ court_phone_id: number | null }>('SELECT court_phone_id FROM call_recordings WHERE id = ?', recId)[0]
+        .court_phone_id,
+    ).toBe(ghostId);
+
+    run('DELETE FROM call_recordings WHERE id = ?', recId);
+  });
 });
 
 describe('D14-4B · IPC 五层链对表（缺一层即静默失效）', () => {
