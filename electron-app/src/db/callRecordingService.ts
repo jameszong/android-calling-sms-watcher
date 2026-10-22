@@ -45,16 +45,26 @@ import type {
   StorageStats,
 } from './types';
 
-/** 供测试与 initDb 复用的建表语句 */
+/**
+ * 建表语句（仅 CREATE TABLE，不含补列与索引）。
+ *
+ * 为什么不再把 `CREATE_CALL_RECORDINGS_INDEXES` 拼进来：D15-1 的
+ * `idx_cr_court_phone` 索引列 `court_phone_id` **只由 ALTER 落地**（未写进 CREATE TABLE），
+ * 索引必须先等补列完成。执行顺序的单一出处 = 下方 `ensureCallRecordingSchema`
+ * （建表 → 补列 → 建索引），单独拿本函数的返回值去建索引会在任何库上抛
+ * `no such column: court_phone_id`（该错误不属于可吞的 duplicate 类）。
+ */
 export function callRecordingDdl(): string[] {
-  return [CREATE_CALL_RECORDINGS_TABLE, ...CREATE_CALL_RECORDINGS_INDEXES];
+  return [CREATE_CALL_RECORDINGS_TABLE];
 }
 
 /**
- * 幂等建表 + 存库补列（测试里直接对临时库调用）。
+ * 幂等建表 + 存库补列 + 建索引（测试里直接对临时库调用）。
  * 老库上 CREATE TABLE IF NOT EXISTS 不会加新列，所以新列必须另走 ALTER；
  * 与 database.js 对 court_documents 的做法一致：只吞 duplicate column，
  * 其余错误（SQLITE_BUSY/磁盘满）必须冒出来，否则就静默进入半迁移状态。
+ *
+ * ⚠ 三步顺序即语义，勿重排：补列必须早于索引（新索引列可能只由 ALTER 存在）。
  */
 export function ensureCallRecordingSchema(db: DB): void {
   for (const sql of callRecordingDdl()) db.exec(sql);
@@ -66,6 +76,9 @@ export function ensureCallRecordingSchema(db: DB): void {
       if (!/duplicate column name|already exists/i.test(msg)) throw e;
     }
   }
+  // 索引置于补列之后（见函数头注释）：CREATE INDEX IF NOT EXISTS 本身幂等，
+  // 不吞任何错误——列缺失/写失败都必须冒出来。
+  for (const sql of CREATE_CALL_RECORDINGS_INDEXES) db.exec(sql);
 }
 
 /** 与 database.js 的 getDb() 行为一致：每次操作独立连接 */

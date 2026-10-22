@@ -166,12 +166,20 @@ export const CREATE_CALL_RECORDINGS_TABLE = `
     )
 `;
 
+/**
+ * 索引 DDL。⚠ 必须在 `CALL_RECORDINGS_ADD_COLUMNS` 的 ALTER 全部执行**之后**运行：
+ * `idx_cr_court_phone` 的索引列 court_phone_id 只由 ALTER 落地（未写进 CREATE TABLE），
+ * 先建索引会在老库上直接抛 `no such column: court_phone_id`，且不是 duplicate 可吞类错误。
+ * 执行顺序的唯一出处 = callRecordingService.ensureCallRecordingSchema。
+ */
 export const CREATE_CALL_RECORDINGS_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_cr_dev_time ON call_recordings(device_serial, call_start_ms)`,
   `CREATE INDEX IF NOT EXISTS idx_cr_pending ON call_recordings(keep_decision, status)`,
   `CREATE INDEX IF NOT EXISTS idx_cr_asr ON call_recordings(asr_status, asr_next_retry_ms)`,
   `CREATE INDEX IF NOT EXISTS idx_cr_case ON call_recordings(case_id)`,
   `CREATE INDEX IF NOT EXISTS idx_cr_call ON call_recordings(call_id)`,
+  // D15-1：通话录音按法院电话反查
+  `CREATE INDEX IF NOT EXISTS idx_cr_court_phone ON call_recordings(court_phone_id)`,
 ];
 
 /**
@@ -199,6 +207,14 @@ export const CALL_RECORDINGS_ADD_COLUMNS: string[] = [
   // 任何写 asr_dialogue_json 的 UPDATE（updateAsr 单点）同句清 NULL——
   // 校订绑定「该次识别」的段身份，段换了旧校订就是失配死数据（用户拍板②）。
   'corrections_json TEXT',
+  // —— D15-1（2026-10-22）通话录音关联案件 ——
+  // 关联的 court_numbers.id（NULL = 未关联）。不加 REFERENCES：本列由 ALTER 补入，
+  // 而 SQLite 的 ADD COLUMN 带外键需默认值且老库不会回溯校验，写路径由服务层保证。
+  'court_phone_id INTEGER',
+  // 关联置信度（0-1）：0.7 正则/单案件自动关联、0.9 LLM 判断、1.0 人工确认（口径同 court_numbers.confidence）
+  'court_match_confidence REAL',
+  // 关联理由（如"单案件自动关联"、"LLM判断"、"人工确认"），供 UI 说明与复盘
+  'court_match_reason TEXT',
 ];
 
 /* ==========================================================================
