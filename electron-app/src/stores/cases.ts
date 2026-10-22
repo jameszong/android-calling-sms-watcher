@@ -208,8 +208,12 @@ export const useCasesStore = defineStore('cases', () => {
     // 屏 2 注 1：点案号标记进工作区 → 时间线按该案号预筛选；整行进 → 全部
     timelineNumber.value = opts?.numberId ?? 'all';
     await refreshWorkspace(opts?.numberId);
-    if (opts?.tab === 'comms') await loadComms();
-    if (opts?.tab === 'hearings') await loadHearings();
+    // tab 标签上的计数（通信 commsTotal / 开庭 hearings.length）读的就是这两个投影，
+    // 而它们原本只在切到对应 tab 时取数（懒加载）⇒ 打开工作区时两个角标恒显示 0。
+    // 这里 fire-and-forget 预取：不 await（不拖慢工作区打开），也不影响 activeTab；
+    // 取数失败与懒加载同语义（comms=null / hearings=[]，组件按空态+重试呈现）。
+    void loadComms();
+    void loadHearings();
   }
 
   /** 重取 workspace 聚合（所有写操作后的统一刷新口；交接③：reassign 不重派生 stage，
@@ -298,25 +302,37 @@ export const useCasesStore = defineStore('cases', () => {
     await loadTimeline();
   }
 
+  /**
+   * 通信投影。**预取友好**：openWorkspace 起 fire-and-forget 调用（tab 角标要靠它），
+   * 因此这里吞掉 IPC 拒绝并落「失败态」（comms=null）——
+   *  - 裸抛出去在 fire-and-forget 场景只会变成未处理拒绝（控制台噪声、无人消费）；
+   *  - 更糟的是保留上一案件的数据：角标会把 A 案的通信数报在 B 案名下。
+   * 失败态与懒加载同一呈现口径（组件出「通信读取失败」+ 重试）。
+   */
   async function loadComms(): Promise<void> {
-    const caseComms = need('caseComms');
     if (currentCaseId.value == null) return;
     commsLoading.value = true;
     try {
+      const caseComms = need('caseComms');
       const res = await caseComms.call(window.electronAPI, { caseId: currentCaseId.value });
       comms.value = isErr(res) ? null : res;
+    } catch {
+      comms.value = null;
     } finally {
       commsLoading.value = false;
     }
   }
 
+  /** 开庭投影（失败语义同 loadComms：吞拒绝并落空集，不留上一案件的计数） */
   async function loadHearings(): Promise<void> {
-    const caseHearings = need('caseHearings');
     if (currentCaseId.value == null) return;
     hearingsLoading.value = true;
     try {
+      const caseHearings = need('caseHearings');
       const res = await caseHearings.call(window.electronAPI, { caseId: currentCaseId.value });
       hearings.value = isErr(res) ? [] : res;
+    } catch {
+      hearings.value = [];
     } finally {
       hearingsLoading.value = false;
     }

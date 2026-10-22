@@ -1,8 +1,8 @@
 /**
  * D14-3：法院电话提取纯函数测试。
  *
- * 覆盖：座机正则匹配（含边界形态）/ 原文去重保插入序 / 部门纯映射 /
- * 置信度定值 / 空输入与非法输入不抛 / 归一化转发单一出处。
+ * 覆盖：座机/手机号正则匹配（含边界形态）/ 原文去重保阅读序 / 部门纯映射 /
+ * 两族置信度定值 / 空输入与非法输入不抛 / 归一化转发单一出处。
  *
  * 零 IO、零 DB、零网络（纯函数表驱动）。
  */
@@ -11,6 +11,7 @@ import {
   extractCourtPhonesFromText,
   inferDepartment,
   normalizePhone,
+  REGEX_MOBILE_CONFIDENCE,
   REGEX_PHONE_CONFIDENCE,
 } from '../src/phoneExtractor';
 import { normalizePhoneNumber } from '../src/db/partyContact';
@@ -45,9 +46,8 @@ describe('extractCourtPhonesFromText · 正则提取', () => {
     ]);
   });
 
-  it('非座机形态不提取（手机号、无区号、无连字符、本地号长度不合）', () => {
+  it('非座机且非手机形态不提取（无区号、无连字符、本地号长度不合）', () => {
     const text = [
-      '13800138000', // 手机号
       '12345678', // 无区号
       '01012345678', // 无连字符
       '010-1234', // 本地号过短
@@ -119,6 +119,95 @@ describe('extractCourtPhonesFromText · 空输入与异常输入', () => {
 
   it('无号码的长文本 → 空数组', () => {
     expect(extractCourtPhonesFromText('本院定于二〇二六年十一月一日开庭审理。', 'summons')).toEqual([]);
+  });
+});
+
+describe('extractCourtPhonesFromText · 手机号', () => {
+  it('应提取 11 位手机号（用户报障回归：15775271171 曾被漏提）', () => {
+    const text = '承办法官联系电话：15775271171。';
+    expect(extractCourtPhonesFromText(text, 'summons')).toEqual([
+      { phoneNumber: '15775271171', department: '审判庭', confidence: 0.5 },
+    ]);
+  });
+
+  it('手机号置信度低于座机（0.5 vs 0.7，口径常量单点）', () => {
+    expect(REGEX_MOBILE_CONFIDENCE).toBe(0.5);
+    expect(REGEX_PHONE_CONFIDENCE).toBe(0.7);
+    const [mobile] = extractCourtPhonesFromText('15775271171', null);
+    const [landline] = extractCourtPhonesFromText('010-12345678', null);
+    expect(mobile.confidence).toBe(REGEX_MOBILE_CONFIDENCE);
+    expect(landline.confidence).toBe(REGEX_PHONE_CONFIDENCE);
+    expect(mobile.confidence).toBeLessThan(landline.confidence);
+  });
+
+  it('1[3-9] 各号段与 13x 老号段均可匹配', () => {
+    const text = '13012345678 / 13312345678 / 15912345678 / 18812345678 / 19912345678';
+    expect(extractCourtPhonesFromText(text, null).map((r) => r.phoneNumber)).toEqual([
+      '13012345678',
+      '13312345678',
+      '15912345678',
+      '18812345678',
+      '19912345678',
+    ]);
+  });
+
+  it('非手机形态不提取（12 位、10 位、10/11/12 开头）', () => {
+    const text = [
+      '157752711710', // 12 位
+      '1577527117', // 10 位
+      '12775271171', // 12 开头
+      '11775271171', // 11 开头
+      '10775271171', // 10 开头
+    ].join('\n');
+    expect(extractCourtPhonesFromText(text, null)).toEqual([]);
+  });
+
+  it('数字边界：被更长数字串夹住的 11 位片段不提取（宁可漏召回不可造错号）', () => {
+    // 裸 /1[3-9]\d{9}/ 会从第 2 位起截出 11 位子串当手机号
+    expect(extractCourtPhonesFromText('215775271171', null)).toEqual([]);
+    expect(extractCourtPhonesFromText('1577527117123', null)).toEqual([]);
+  });
+
+  it('同串重复出现只保留一条（与座机同去重口径）', () => {
+    const text = '电话 15775271171；备用 15775271171。';
+    expect(extractCourtPhonesFromText(text, null).map((r) => r.phoneNumber)).toEqual(['15775271171']);
+  });
+
+  it('排序键是真实匹配下标：同串先出现在被拒绝的长数字串里也不打乱阅读序', () => {
+    // "015775271171" 里的 15775271171 片段被边界断言拒绝（前一位是数字），
+    // 若用 indexOf 取序，会把后面真正独立的手机号误判成「先出现」。
+    const text = '编号 015775271171；承办人 15775271171，总机 010-12345678。';
+    expect(extractCourtPhonesFromText(text, null).map((r) => r.phoneNumber)).toEqual([
+      '15775271171',
+      '010-12345678',
+    ]);
+  });
+
+  it('连续多次调用结果稳定（模块级 /g 正则的 lastIndex 已复位，无跨调用串味）', () => {
+    const text = '总机 010-12345678，承办人 15775271171。';
+    const first = extractCourtPhonesFromText(text, 'summons');
+    const second = extractCourtPhonesFromText(text, 'summons');
+    const third = extractCourtPhonesFromText(text, 'summons');
+    expect(second).toEqual(first);
+    expect(third).toEqual(first);
+    expect(first.map((r) => r.phoneNumber)).toEqual(['010-12345678', '15775271171']);
+  });
+
+  it('座机与手机号共存：按文本首现顺序返回，各自带各自置信度', () => {
+    const text = '总机 010-12345678，承办人 15775271171，再备用 0871-1234567。';
+    expect(extractCourtPhonesFromText(text, 'acceptance')).toEqual([
+      { phoneNumber: '010-12345678', department: '立案庭', confidence: 0.7 },
+      { phoneNumber: '15775271171', department: '立案庭', confidence: 0.5 },
+      { phoneNumber: '0871-1234567', department: '立案庭', confidence: 0.7 },
+    ]);
+  });
+
+  it('手机号在前时不被排到座机之后（返回序＝阅读序，不是按族拼接）', () => {
+    const text = '承办人 15775271171，总机 010-12345678。';
+    expect(extractCourtPhonesFromText(text, null).map((r) => r.phoneNumber)).toEqual([
+      '15775271171',
+      '010-12345678',
+    ]);
   });
 });
 

@@ -153,6 +153,69 @@ describe('cases store（V2）：列表错误态 / 工作区 / 时间线 / 案号
     expect(store.timeline).toHaveLength(2);
   });
 
+  it('打开工作区即预取 comms/hearings（tab 角标不再恒 0），失败不抛不留上一案件计数', async () => {
+    const calls: string[] = [];
+    mockElectronAPI({
+      caseWorkspace: async () => wsFixture([{ id: 11, case_number: 'A号', is_primary: 1 }]),
+      caseTimelineV2: async () => [],
+      docGroupsByCase: async () => [],
+      caseComms: async (input: { caseId: number }) => {
+        calls.push(`comms:${input.caseId}`);
+        return {
+          calls: [{ id: 1 }, { id: 2 }],
+          sms: [{ id: 3 }],
+          mms: [],
+          recordings: [{ id: 4 }],
+        };
+      },
+      caseHearings: async (input: { caseId: number }) => {
+        calls.push(`hearings:${input.caseId}`);
+        return [{ id: 1, hearing_time: '2026-11-01 09:00:00' }];
+      },
+    });
+    const store = useCasesStore();
+    await store.openWorkspace(5);
+    // openWorkspace 只等待 workspace 聚合；两个预取是 fire-and-forget，需让微任务跑完
+    await new Promise((r) => setTimeout(r, 0));
+
+    // 角标数据在打开时就位（无需切 tab）
+    expect(store.comms?.calls).toHaveLength(2);
+    expect(store.comms?.sms).toHaveLength(1);
+    expect(store.comms?.recordings).toHaveLength(1);
+    expect(store.hearings).toHaveLength(1);
+    expect(calls.sort()).toEqual(['comms:5', 'hearings:5']);
+    // 预取不得改变当前 tab（角标预取 ≠ 自动跳转）
+    expect(store.activeTab).toBe('timeline');
+  });
+
+  it('预取失败（桥缺失/IPC 拒绝）不产生未处理拒绝，并清空上一案件数据', async () => {
+    let fail = false;
+    mockElectronAPI({
+      caseWorkspace: async () => wsFixture([{ id: 11, case_number: 'A号', is_primary: 1 }]),
+      caseTimelineV2: async () => [],
+      docGroupsByCase: async () => [],
+      caseComms: async () => {
+        if (fail) throw new Error('ipc broken');
+        return { calls: [{ id: 1 }], sms: [], mms: [], recordings: [] };
+      },
+      caseHearings: async () => {
+        if (fail) throw new Error('ipc broken');
+        return [{ id: 1 }];
+      },
+    });
+    const store = useCasesStore();
+    await store.openWorkspace(5);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.comms?.calls).toHaveLength(1);
+
+    fail = true;
+    await store.openWorkspace(7);
+    await new Promise((r) => setTimeout(r, 0));
+    // A 案的通信/开庭不得挂在 B 案名下（角标归零而不是报旧数）
+    expect(store.comms).toBeNull();
+    expect(store.hearings).toEqual([]);
+  });
+
   it('addNumber 冲突：返回 conflictCaseId 提示文案，且【不】触发 refreshWorkspace / loadList', async () => {
     let wsCalls = 0;
     let listCalls = 0;
