@@ -207,16 +207,25 @@ export function decideNumericMatch(
  * 第一层批量执行（含幂等跳过与批间让出）。
  *
  * @param force 已关联行是否重算（缺省 false = 幂等跳过）
+ * @param sinceMs D15-3 反向匹配的时间窗：只匹配 `call_start_ms >= sinceMs` 的录音。
+ *        缺省 = 全量（D15-2 批量匹配口径不变）。**不做兜底扩窗**：窗外录音一律不看。
+ * @param includePhoneId 把「本次刚添加的号码行」纳入可比对集合（D15-3）。理由见
+ *        `caseDomain.listCourtNumberMatchSources` 的 JSDoc：手动添加行固定是
+ *        `verified = 0 / source_doc_id = NULL`，不开这个口子反向匹配恒为空转。
  * @returns 本轮第一层产生的结论（含被跳过的行不入结果）与统计
  */
-export async function matchByNumber(options: { force?: boolean; dbPath?: string } = {}): Promise<{
+export async function matchByNumber(
+  options: { force?: boolean; dbPath?: string; sinceMs?: number; includePhoneId?: number } = {},
+): Promise<{
   results: CourtPhoneMatchResult[];
   ambiguousIds: number[];
   skippedLinked: number;
   error?: string;
 }> {
   const force = options.force === true;
-  const bindings = listCourtNumberMatchSources(options.dbPath);
+  const bindings = listCourtNumberMatchSources(options.dbPath, {
+    includePhoneId: options.includePhoneId,
+  });
   if (!Array.isArray(bindings)) {
     // DomainError（域表未就位）
     return { results: [], ambiguousIds: [], skippedLinked: 0, error: bindings.error };
@@ -233,10 +242,12 @@ export async function matchByNumber(options: { force?: boolean; dbPath?: string 
     return { results: [], ambiguousIds: [], skippedLinked: 0 };
   }
 
-  // 拉全部带号录音（id, number 两列，见服务层注释：不用 IN 窗，形态太杂会漏行）。
+  // 拉带号录音（id, number 两列，见服务层注释：不用 IN 窗，形态太杂会漏行）。
   // 归一判定在 JS 侧（normalizePhoneNumber 单一出处）。
+  // sinceMs 是 D15-3 的时间窗（窗外行**不参与本轮**：既不改写也不写 no_match）。
   const rows = listCourtPhoneMatchCandidates({
     excludeLinked: !force,
+    sinceMs: options.sinceMs,
     dbPath: options.dbPath,
   });
 

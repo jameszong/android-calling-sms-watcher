@@ -1735,19 +1735,27 @@ export interface CourtPhoneMatchFields {
  *
  * 显式列投影（不是 `SELECT *`）：本文件是 call_recordings 读写唯一出处，
  * 但引擎只需两列，避免把整行（含转写 JSON）搬进内存。
+ *
+ * @param opts.sinceMs D15-3 反向匹配的时间窗：只取 `call_start_ms >= sinceMs` 的行。
+ *        缺省/undefined = 全量（D15-2 批量与存量口径不变）。注意**不**用 `created_at`：
+ *        录音行可能在采集后很久才 finalize，业务时间轴一律以通话开始时刻为准
+ *        （与列表排序、`getCaseComms` 录音窗同一列）。
  */
 export function listCourtPhoneMatchCandidates(
-  opts: { excludeLinked?: boolean; dbPath?: string } = {},
+  opts: { excludeLinked?: boolean; sinceMs?: number; dbPath?: string } = {},
 ): Array<{ id: number; number: string | null }> {
   return withDb((db) => {
     const linkedGuard = opts.excludeLinked ? 'AND case_id IS NULL' : '';
+    const timeGuard = opts.sinceMs != null ? 'AND call_start_ms >= ?' : '';
+    const params: unknown[] = [];
+    if (opts.sinceMs != null) params.push(opts.sinceMs);
     return db
       .prepare(
         `SELECT id, number FROM call_recordings
-          WHERE number IS NOT NULL ${linkedGuard}
+          WHERE number IS NOT NULL ${linkedGuard} ${timeGuard}
           ORDER BY id ASC`,
       )
-      .all() as Array<{ id: number; number: string | null }>;
+      .all(...params) as Array<{ id: number; number: string | null }>;
   }, opts.dbPath);
 }
 

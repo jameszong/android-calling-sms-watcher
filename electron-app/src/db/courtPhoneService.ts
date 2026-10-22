@@ -20,10 +20,18 @@
 import { openDb, type DB } from './connection';
 import { normalizePhoneNumber } from './partyContact';
 import { fromEpochMsCst } from './caseService';
+import { matchByNumber } from '../callAudio/courtPhoneMatcher';
 import type { CourtNumberRow } from './types';
 
 /** created_at 时间口径（东八区 naive，与 caseDomain.nowCst 逐字同形） */
 const nowCst = (): string => fromEpochMsCst(Date.now());
+
+/**
+ * D15-3：反向匹配的时间窗（用户裁决「只匹配近 3 天，不要兜底」）。
+ * 时间基准是**通话开始时刻** `call_start_ms`（与录音列表排序同一列），不是行创建时间。
+ */
+const REVERSE_MATCH_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+const REVERSE_MATCH_WINDOW_DAYS = 3;
 
 /**
  * `court_numbers` 行形状的显式列清单（**不用 `SELECT *`**）：
@@ -123,6 +131,7 @@ export function addCourtPhone(input: CourtPhoneAddInput | undefined): CourtPhone
   if (!normalized) return { success: false, error: '电话号码格式无效' };
 
   const db = openDb();
+  let newPhoneId: number;
   try {
     if (!courtExists(db, Number(courtId))) return { success: false, error: '法院不存在' };
 
@@ -137,11 +146,28 @@ export function addCourtPhone(input: CourtPhoneAddInput | undefined): CourtPhone
       .run(Number(courtId), normalized, department, sourceDocId, confidence, note, nowCst());
 
     if (result.changes === 0) return { success: false, error: '该号码已存在' };
-
-    return { success: true, id: Number(result.lastInsertRowid) };
+    newPhoneId = Number(result.lastInsertRowid);
   } finally {
     db.close();
   }
+
+  // D15-3 反向匹配：新加的法院电话 ⇒ 回头匹配**近 3 天**的通话录音（用户裁决：
+  // 只匹配近 3 天，不做兜底全库扫描）。刻意 fire-and-forget：
+  //  - 本函数是 IPC 写口，匹配含 SQL 扫描 + 批间让出，await 会拖住「添加成功」的反馈；
+  //  - 匹配失败（库忙/域表未就位）**不回滚电话**——号码已经加对了，匹配只是锦上添花，
+  //    下一次批量匹配（callAudio:matchCourtPhones）会再看到它，不丢结果。
+  // 放在 try/finally 之外：此刻短连接已关闭，否则并发开第二连接写同一库会撞 SQLITE_BUSY。
+  // includePhoneId 不可省：手动行 verified=0/source_doc_id=NULL，不显式纳入则本轮空转
+  // （见 caseDomain.listCourtNumberMatchSources 的 JSDoc）。
+  void matchByNumber({
+    includePhoneId: newPhoneId,
+    sinceMs: Date.now() - REVERSE_MATCH_WINDOW_MS,
+  }).catch((e: unknown) => {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error(`[DB] 法院电话反向匹配失败（近 ${REVERSE_MATCH_WINDOW_DAYS} 天）：${msg}`);
+  });
+
+  return { success: true, id: newPhoneId };
 }
 
 /**

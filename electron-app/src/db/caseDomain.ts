@@ -2286,22 +2286,37 @@ export interface CaseMatchCandidateRow {
 
 /**
  * D15-2：可参与号码匹配的法院号码绑定（source_doc_id 非空 或 verified = 1）。
+ *
+ * D15-3（反向匹配）的 `includePhoneId`：把**用户刚手动添加的那一行**纳入本轮可比对集合。
+ * 为什么必须开这个口子——`addCourtPhone` 落库形态固定是 `verified = 0, source_doc_id = NULL`
+ * （手动行无来源文书、等人工核实），**恰好**被上面的谓词整类排除。若反向匹配直接复用
+ * 无条件版本，「添加法院电话 ⇒ 匹配近 3 天录音」会是**恒定空转**：它拿不到新号，
+ * 第一层永远判 no_match。这不是放宽口径，而是把「本次动作的对象」加进来——
+ * 用户刚刚亲手录入了这个号，其可信度由该动作本身提供；其余「手填未核实」行
+ * 仍然不参与自动关联（设计 §四谓词不变，D15-2 既有测试继续钉住）。
+ *
+ * @param opts.includePhoneId 额外纳入的 court_numbers.id（D15-3 传新插入行 id）；缺省不纳入
  * @returns 行数组（按 id 升序，保证批量匹配的写入顺序稳定可复现）；域表未就位回 DomainError。
  */
 export function listCourtNumberMatchSources(
   dbPath?: string,
+  opts: { includePhoneId?: number } = {},
 ): CourtNumberMatchSourceRow[] | DomainError {
   const db = openDb(dbPath);
   try {
     if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const extraId = Number(opts.includePhoneId);
+    const includeExtra = Number.isInteger(extraId) && extraId > 0;
     return db
       .prepare(
         `SELECT cn.id AS court_phone_id, cn.court_id, cn.normalized_number
            FROM court_numbers cn
-          WHERE cn.source_doc_id IS NOT NULL OR cn.verified = 1
+          WHERE cn.source_doc_id IS NOT NULL OR cn.verified = 1${
+            includeExtra ? ' OR cn.id = ?' : ''
+          }
           ORDER BY cn.id ASC`,
       )
-      .all() as CourtNumberMatchSourceRow[];
+      .all(...(includeExtra ? [extraId] : [])) as CourtNumberMatchSourceRow[];
   } finally {
     db.close();
   }
