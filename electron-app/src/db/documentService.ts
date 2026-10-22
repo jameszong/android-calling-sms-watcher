@@ -26,7 +26,7 @@ import {
   type DocType,
 } from '../classifier/rules';
 import { getArchiveItemFolder } from '../classifier/checklist';
-import { toEpochMs, upsertCaseOnDb } from './caseService';
+import { toEpochMs, upsertCaseOnDb, fromEpochMsCst } from './caseService';
 // 交费通知书要素提取（fee_notice → court_documents.fee_deadline/fee_amount，fire-and-forget 队列）
 import { extractFeeInfoFromPdf } from '../fees/feeExtractor';
 import { extractPartiesFromDocument } from '../partyExtractor';
@@ -1306,9 +1306,9 @@ function markOcrFailed(docId: number, dbPath?: string): void {
   try {
     db.prepare(
       `UPDATE court_documents
-          SET ocr_status = 'failed', ocr_at = datetime('now')
+          SET ocr_status = 'failed', ocr_at = ?
         WHERE id = ?`,
-    ).run(docId);
+    ).run(fromEpochMsCst(Date.now()), docId);
   } finally {
     db.close();
   }
@@ -1379,9 +1379,9 @@ async function runOcrExtraction(
         db.prepare(
           `UPDATE court_documents
               SET ocr_text = ?, ocr_status = 'completed',
-                  ocr_model = ?, ocr_at = datetime('now')
+                  ocr_model = ?, ocr_at = ?
             WHERE id = ?`,
-        ).run(existing.ocr_text, existing.ocr_model, docId);
+        ).run(existing.ocr_text, existing.ocr_model, fromEpochMsCst(Date.now()), docId);
         console.log(`[DB] 文书 #${docId} OCR 复制自同哈希已有结果`);
         // D14-3：复制件同样是完整 OCR 文本，同权触发电话提取（不因「没花 API 额度」而漏采）
         scheduleCourtPhoneExtraction(docId, existing.ocr_text, dbPath);
@@ -1425,9 +1425,9 @@ async function runOcrExtraction(
       db2.prepare(
         `UPDATE court_documents
             SET ocr_text = ?, ocr_status = 'completed',
-                ocr_model = ?, ocr_at = datetime('now')
+                ocr_model = ?, ocr_at = ?
           WHERE id = ?`,
-      ).run(result.text, aiConfig.model, docId);
+      ).run(result.text, aiConfig.model, fromEpochMsCst(Date.now()), docId);
       // D14-3：OCR 成功后自动触发电话提取（fire-and-forget，不阻塞本队列）。
       // 入队位置在此（成功分支内、连接关闭前）——与「复制自同哈希」分支同权：
       // 两者都把 ocr_text 落库完成，故两者都触发（复制件同样是完整文本）。
