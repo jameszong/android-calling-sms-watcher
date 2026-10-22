@@ -1695,4 +1695,159 @@ export function patchRecordingNumber(id: number, number: string, dbPath?: string
   }, dbPath ?? undefined);
 }
 
+/* ==========================================================================
+ * D15-2（2026-10-22）关联引擎的录音侧读写口。
+ *
+ * 本文件是 `SELECT * FROM call_recordings` 的唯一出处（test/ipcGuards 白名单），
+ * 也是 call_recordings 列写的唯一落点——关联引擎（callAudio/courtPhoneMatcher.ts）
+ * 只做编排与判定，SQL 一律经下面三个函数。禁在引擎侧另写 call_recordings 语句。
+ * ========================================================================== */
+
+/** 关联引擎看到的录音投影（只含匹配所需列，避免把整行（含转写 94MB 级 JSON）搬进内存） */
+export interface CourtPhoneMatchFields {
+  id: number;
+  /** 对方号码裸串（零归一，历史行可能带 +86/0086） */
+  number: string | null;
+  case_id: number | null;
+  court_phone_id: number | null;
+  court_match_confidence: number | null;
+  court_match_reason: string | null;
+}
+
+/**
+ * 第一层预筛：所有带号码的录音（**不含**归一判定，归一在引擎侧做）。
+ *
+ * 为什么**不用** `number IN (三形态窗)`（与 caseDomain comms 窗不同）：
+ * `numberRawVariants` 只罩 +86/0086 前缀，而 `call_recordings.number` 是写路径直取的裸串，
+ * 实测形态还可能是 `+86 138 0013 8000`（含空格/连字符/括号）。用 IN 窗预筛会把这些行
+ * **静默漏掉**——SQL 只做窗、JS 做判定，窗漏了 JS 就永远看不到它们（D15-2 测试实锤）。
+ * 该表在本工具的量级（设计 §四：~1000 行）下，拉 `id, number` 两列全扫的代价远低于
+ * 「漏匹配一通法院电话」；判定仍走 normalizePhoneNumber 单一出处。
+ *
+ * @param opts.excludeLinked true ⇒ 跳过**已归案**的行（`case_id IS NOT NULL`），
+ *        即 D15-2 的幂等口径。
+ *        为什么以 case_id 而不是 court_phone_id 判「已关联」：歧义行也会写
+ *        court_phone_id（记录依据哪个号命中），但 case_id 仍是 NULL。若按
+ *        court_phone_id 跳过，这些行会被永久跳过——用户**事后**才配 AI key 时
+ *        第二层就再也没机会判断它们。按 case_id 判，则：
+ *          - 已自动/LLM/人工确认归案 ⇒ 跳过（幂等，不重复烧额度）；
+ *          - 歧义 / no_match / 用户手工 assignCase 前 ⇒ 每轮重算（第一层零成本）。
+ *
+ * 显式列投影（不是 `SELECT *`）：本文件是 call_recordings 读写唯一出处，
+ * 但引擎只需两列，避免把整行（含转写 JSON）搬进内存。
+ */
+export function listCourtPhoneMatchCandidates(
+  opts: { excludeLinked?: boolean; dbPath?: string } = {},
+): Array<{ id: number; number: string | null }> {
+  return withDb((db) => {
+    const linkedGuard = opts.excludeLinked ? 'AND case_id IS NULL' : '';
+    return db
+      .prepare(
+        `SELECT id, number FROM call_recordings
+          WHERE number IS NOT NULL ${linkedGuard}
+          ORDER BY id ASC`,
+      )
+      .all() as Array<{ id: number; number: string | null }>;
+  }, opts.dbPath);
+}
+
+/**
+ * 单条录音的关联现状 + 送 LLM 用的文本。
+ *
+ * 转写优先级：`summary_text`（人工/AI 纪要，浓缩且已校订）→ `asr_text`（整片转写）。
+ * 二者都为空时 transcript 为空串，由引擎判定「无判断依据 → 不进 LLM」（不烧额度）。
+ * 不读 asr_dialogue_json：那里是分轨结构，送模型还要再做一次投影，而 asr_text
+ * 本就由 segmentsToAsrText 投影而来（D7-3A 单点），性价比不成立。
+ */
+export function getMatchFields(
+  id: number,
+  dbPath?: string,
+): (CourtPhoneMatchFields & { summary_text: string | null; asr_text: string | null }) | null {
+  return withDb((db) => {
+    // 刻意**不** JOIN court_numbers：域表 SQL 的合法出处不包括本文件
+    // （test/db/domainGrepGuard 钉死）。court_id 由调用方经
+    // caseDomain.listCourtNumberMatchSources / 传参补齐。
+    const row = db
+      .prepare(
+        `SELECT id, number, case_id, court_phone_id, court_match_confidence,
+                court_match_reason, summary_text, asr_text
+           FROM call_recordings
+          WHERE id = ?`,
+      )
+      .get(id) as
+      | (CourtPhoneMatchFields & { summary_text: string | null; asr_text: string | null })
+      | undefined;
+    return row ?? null;
+  }, dbPath);
+}
+
+/**
+ * 写入关联结论（引擎唯一写口）。
+ *
+ * 三列同写、不拆分：`court_phone_id`（依据哪个号）+ `court_match_confidence` + `court_match_reason`
+ * 是同一判定结果的三个面，分开写会留下「有置信度没理由」这类不可解释的中间态
+ * （D15-1 deleteCourtPhone 解引用时也只置 court_phone_id=NULL，理由列不动＝留痕，属既定口径）。
+ *
+ * `caseId` 传 null = 只写匹配元数据（ambiguous / no_match），**不动既有 case_id**：
+ * 用户手工归案（callAudio:assignCase）不能被一次歧义判定抹掉。
+ * 传数字 = 关联到该案（含自动关联与 LLM 建议）。
+ *
+ * @returns 受影响行数（0 = 录音不存在）
+ */
+export function applyCourtPhoneLink(
+  input: {
+    recordingId: number;
+    caseId: number | null;
+    courtPhoneId: number | null;
+    confidence: number;
+    reason: string;
+  },
+  dbPath?: string,
+): number {
+  return withDb((db) => {
+    const info =
+      input.caseId === null
+        ? db
+            .prepare(
+              `UPDATE call_recordings
+                  SET court_phone_id = ?, court_match_confidence = ?, court_match_reason = ?,
+                      updated_at = ?
+                WHERE id = ?`,
+            )
+            .run(input.courtPhoneId, input.confidence, input.reason, NOW(), input.recordingId)
+        : db
+            .prepare(
+              `UPDATE call_recordings
+                  SET case_id = ?, court_phone_id = ?, court_match_confidence = ?,
+                      court_match_reason = ?, updated_at = ?
+                WHERE id = ?`,
+            )
+            .run(
+              input.caseId,
+              input.courtPhoneId,
+              input.confidence,
+              input.reason,
+              NOW(),
+              input.recordingId,
+            );
+    return info.changes;
+  }, dbPath);
+}
+
+/**
+ * 已归案录音计数（`case_id IS NOT NULL`，与 listCourtPhoneMatchCandidates 的
+ * excludeLinked 谓词**同一口径**）。
+ *
+ * 幂等汇报用：批量匹配默认跳过已归案行，`CourtPhoneMatchReport.skipped_linked`
+ * 需要这个数（该 SQL 必须留本文件——call_recordings 读写唯一出处）。
+ */
+export function countCourtPhoneLinked(dbPath?: string): number {
+  return withDb((db) => {
+    const r = db
+      .prepare('SELECT COUNT(*) AS c FROM call_recordings WHERE case_id IS NOT NULL')
+      .get() as { c: number };
+    return r.c;
+  }, dbPath);
+}
+
 export type { AsrStatus, CallRecordingRow, CallRecordingStatus };

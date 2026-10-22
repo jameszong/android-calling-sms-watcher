@@ -345,6 +345,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateSummaryText: (id, text) => ipcRenderer.invoke('summary:update', id, text),
   // D9-2：按指令调整纪要（一次 LLM 校订；后端 await 完整请求后才回 {ok,error}）
   refineSummary: (id, instruction) => ipcRenderer.invoke('summary:refine', id, instruction),
+  // D15-2：关联引擎（法院电话 → 案件）。批量匹配/查建议/人工确认三通道。
+  // 批量匹配耗尽一次 LLM 预算：opts.force=true 才重算已关联行（缺省幂等跳过）。
+  callAudioMatchCourtPhones: (opts) => ipcRenderer.invoke('callAudio:matchCourtPhones', opts),
+  callAudioGetMatchSuggestion: (recordingId) => ipcRenderer.invoke('callAudio:getMatchSuggestion', recordingId),
+  callAudioConfirmMatch: (recordingId, caseId) => ipcRenderer.invoke('callAudio:confirmMatch', recordingId, caseId),
   // ⑩-0A：每设备录音开关（canonicalId 入，active serial 由主进程边界解析；R4）
   callAudioSetDeviceEnabled: (input) => ipcRenderer.invoke('callAudio:setDeviceEnabled', input),
   // P1 设备自适应：每设备录音档案（canonicalId 维；写侧主进程过归一闸，脏形状拒存）

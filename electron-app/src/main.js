@@ -797,6 +797,34 @@ ipcMain.handle('summary:update', async (_e, id, text) => {
 ipcMain.handle('summary:refine', async (_e, id, instruction) =>
   callAudioRefineSummary(Number(id), String(instruction ?? '')));
 
+// D15-2：关联引擎（三层递进，docs/D15-2-派单规格书.md）。
+// 引擎实现唯一出处 src/callAudio/courtPhoneMatcher.ts；此处只做参数归一与配置注入，
+// 零业务逻辑（同 callAudio:confirm / summary:update 先例）。
+// 第二层 LLM 配置走 loadVisionApiConfig（用户在设置里自填 key）；未配 key 时引擎
+// 只跑第一层并回 llm_skipped_no_key=true —— 不触网是宪法①要求，不是失败。
+ipcMain.handle('callAudio:matchCourtPhones', async (_e, opts = {}) => {
+  try {
+    const { runCourtPhoneMatch } = await import('./callAudio/courtPhoneMatcher');
+    const report = await runCourtPhoneMatch({
+      force: opts && opts.force === true,
+      config: loadVisionApiConfig(),
+    });
+    return report.error ? { ok: false, ...report } : { ok: true, ...report };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+ipcMain.handle('callAudio:getMatchSuggestion', async (_e, recordingId) => {
+  const { getMatchSuggestion } = await import('./callAudio/courtPhoneMatcher');
+  return { ok: true, suggestion: getMatchSuggestion(Number(recordingId)) };
+});
+
+ipcMain.handle('callAudio:confirmMatch', async (_e, recordingId, caseId) => {
+  const { confirmManualMatch } = await import('./callAudio/courtPhoneMatcher');
+  return confirmManualMatch(Number(recordingId), Number(caseId));
+});
+
 // ⑩-0A（R4）：每设备录音开关。canonicalId 进、**在本边界解析为 active serial**
 //（与监测开关 startMonitoringInternal/stopMonitoringInternal 同一先例：优先监控实例
 // currentSerial，其次 registry 选路）。无通道（未监测/离线）不是错误：设定照常落 KV，

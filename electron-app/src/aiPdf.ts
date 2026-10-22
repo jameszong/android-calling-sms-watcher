@@ -77,49 +77,58 @@ export function buildCaseNumberPrompt(): string {
 }
 
 /**
- * 视觉模型调用核心（2026-10-08 交费 LLM 回退时自 callVisionAPI 收编）：
- * 组装 OpenAI 兼容请求体 → POST（60s 超时）→ 解析模型返回的 JSON
- * （含 markdown 代码块 / 裸文本内嵌 JSON 兼容），**不做任何字段归一**，失败抛错。
- * callVisionAPI（开庭四要素）与 extractFeeInfoByAI（交费期限/金额）共用本管线——
- * HTTP 与解析规则单一出处（CLAUDE.md「一件事只允许一个出处」），不得再造第二份拷贝。
- * @param base64Image PDF 首页 PNG（base64，无前缀）
- * @param config 用户自配的 API 配置
- * @param promptText prompt 正文（缺省文本由调用方解析后传入，本函数不做 || 兜底）
+ * 宽松 JSON 对象解析（视觉/文本模型输出的容错单一出处，D15-2 收编）：
+ * 依次尝试 ①整串 JSON ②markdown 代码块内 JSON ③正文中首个 `{…}` 片段。
+ * 全部失败抛错（调用方决定是否降级）。
+ * **顺序即语义**：整串优先，避免正文里的花括号片段抢在真 JSON 之前命中。
  */
-export async function requestVisionJson(
-  base64Image: string,
-  config: VisionApiConfig,
-  promptText: string,
-): Promise<Record<string, string>> {
-  const { apiUrl, apiKey, model } = config;
+export function parseLooseJsonObject(content: string): Record<string, unknown> {
+  try {
+    return JSON.parse(content) as Record<string, unknown>;
+  } catch {
+    // 兼容模型返回 markdown 代码块或前后带说明文字的情况
+    const jsonMatch = content.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
+    if (jsonMatch) {
+      return JSON.parse(jsonMatch[1].trim()) as Record<string, unknown>;
+    }
+    const braceMatch = content.match(/\{[\s\S]*\}/);
+    if (braceMatch) {
+      return JSON.parse(braceMatch[0]) as Record<string, unknown>;
+    }
+    throw new Error(`Could not parse JSON from response: ${content.substring(0, 200)}`);
+  }
+}
 
-  const requestBody = {
+/** chat/completions 请求体（视觉与纯文本两形态共用；仅响应格式与 token 上限不同） */
+interface ChatPayloadOptions {
+  maxTokens: number;
+  /** true ⇒ 请求体带 response_format: json_object */
+  jsonMode: boolean;
+}
+
+/**
+ * chat/completions HTTP 薄壳（**本文件唯一出口**）：组包 → POST → 取回 content 文本。
+ * requestVisionJson / callVisionApiForText / callTextChatJson 三处共用，Bearer 头、
+ * 非 2xx 错误串、空响应判定只有这一份（CLAUDE.md「一件事只允许一个出处」）。
+ * @param content 一组 OpenAI 兼容消息内容块（视觉=image+text，纯文本=[{type:'text'}]）
+ */
+async function postChatCompletion(
+  content: Array<Record<string, unknown>>,
+  config: VisionApiConfig,
+  opts: ChatPayloadOptions,
+  timeoutMs: number,
+): Promise<string> {
+  const { apiUrl, apiKey, model } = config;
+  const requestBody: Record<string, unknown> = {
     model: model || 'doubao-vision-pro-32k',
-    messages: [
-      {
-        role: 'user',
-        content: [
-          {
-            type: 'image_url',
-            image_url: {
-              url: `data:image/png;base64,${base64Image}`,
-              detail: 'high',
-            },
-          },
-          {
-            type: 'text',
-            text: promptText,
-          },
-        ],
-      },
-    ],
-    max_tokens: 500,
+    messages: [{ role: 'user', content }],
+    max_tokens: opts.maxTokens,
     temperature: 0,
-    response_format: { type: 'json_object' },
   };
+  if (opts.jsonMode) requestBody.response_format = { type: 'json_object' };
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 60000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(apiUrl, {
@@ -140,28 +149,50 @@ export async function requestVisionJson(
     const data = (await response.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
-    const content = data?.choices?.[0]?.message?.content;
-    if (!content) {
+    const text = data?.choices?.[0]?.message?.content;
+    if (!text) {
       throw new Error('Empty response from Vision API');
     }
-
-    try {
-      return JSON.parse(content) as Record<string, string>;
-    } catch {
-      // 兼容模型返回 markdown 代码块或前后带说明文字的情况
-      const jsonMatch = content.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
-      if (jsonMatch) {
-        return JSON.parse(jsonMatch[1].trim()) as Record<string, string>;
-      }
-      const braceMatch = content.match(/\{[\s\S]*\}/);
-      if (braceMatch) {
-        return JSON.parse(braceMatch[0]) as Record<string, string>;
-      }
-      throw new Error(`Could not parse JSON from response: ${content.substring(0, 200)}`);
-    }
+    return text;
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/**
+ * 视觉模型调用核心（2026-10-08 交费 LLM 回退时自 callVisionAPI 收编）：
+ * 组装 OpenAI 兼容请求体 → POST（60s 超时）→ 解析模型返回的 JSON
+ * （含 markdown 代码块 / 裸文本内嵌 JSON 兼容），**不做任何字段归一**，失败抛错。
+ * callVisionAPI（开庭四要素）与 extractFeeInfoByAI（交费期限/金额）共用本管线——
+ * HTTP 与解析规则单一出处（CLAUDE.md「一件事只允许一个出处」），不得再造第二份拷贝。
+ * @param base64Image PDF 首页 PNG（base64，无前缀）
+ * @param config 用户自配的 API 配置
+ * @param promptText prompt 正文（缺省文本由调用方解析后传入，本函数不做 || 兜底）
+ */
+export async function requestVisionJson(
+  base64Image: string,
+  config: VisionApiConfig,
+  promptText: string,
+): Promise<Record<string, string>> {
+  const content = await postChatCompletion(
+    [
+      {
+        type: 'image_url',
+        image_url: {
+          url: `data:image/png;base64,${base64Image}`,
+          detail: 'high',
+        },
+      },
+      {
+        type: 'text',
+        text: promptText,
+      },
+    ],
+    config,
+    { maxTokens: 500, jsonMode: true },
+    60000,
+  );
+  return parseLooseJsonObject(content) as Record<string, string>;
 }
 
 /**
@@ -292,63 +323,54 @@ async function callVisionApiForText(
   config: VisionApiConfig,
   promptText: string,
 ): Promise<string> {
-  const { apiUrl, apiKey, model } = config;
-
-  const requestBody = {
-    model: model || 'doubao-vision-pro-32k',
-    messages: [
+  const content = await postChatCompletion(
+    [
       {
-        role: 'user',
-        content: [
-          {
-            type: 'image_url',
-            image_url: {
-              url: `data:image/png;base64,${base64Image}`,
-              detail: 'high',
-            },
-          },
-          {
-            type: 'text',
-            text: promptText,
-          },
-        ],
+        type: 'image_url',
+        image_url: {
+          url: `data:image/png;base64,${base64Image}`,
+          detail: 'high',
+        },
+      },
+      {
+        type: 'text',
+        text: promptText,
       },
     ],
-    max_tokens: 4096,
-    temperature: 0,
-  };
+    config,
+    { maxTokens: 4096, jsonMode: false },
+    120000,
+  );
+  return content.trim();
+}
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 120000);
-
-  try {
-    const response = await fetch(apiUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      throw new Error(`Vision API error ${response.status}: ${errText.substring(0, 200)}`);
-    }
-
-    const data = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = data?.choices?.[0]?.message?.content;
-    if (!content) {
-      throw new Error('Empty response from Vision API');
-    }
-
-    return content.trim();
-  } finally {
-    clearTimeout(timeout);
+/**
+ * D15-2：**纯文本** chat/completions 调用并返回 JSON 对象（无图片块）。
+ *
+ * 与 requestVisionJson 的关系：同一 HTTP 薄壳（postChatCompletion）、同一宽松 JSON 解析
+ * （parseLooseJsonObject），差别只有「消息内容不含 image_url」这一条——语音转写/通话纪要
+ * 这类纯文本输入不需要视觉模型，也不该为它另造第三份 fetch。
+ * 请求体仍带 `response_format: json_object`，因为调用方（关联引擎）要的是确定性字段。
+ *
+ * @param config 用户自配 AI 配置（未配 key 时抛错——调用方在**触网前**拦截，宪法①）
+ * @param promptText 完整 prompt 正文
+ * @returns 解析后的 JSON 对象；HTTP/解析失败抛错
+ */
+export async function callTextChatJson(
+  config: VisionApiConfig,
+  promptText: string,
+): Promise<Record<string, unknown>> {
+  if (!(config.apiKey || '').trim()) {
+    // 与 summaryService.SUMMARY_NO_KEY_NOTE 同一事实：未配 key 一律不触网
+    throw new Error('请先在设置中配置 AI API Key');
   }
+  const content = await postChatCompletion(
+    [{ type: 'text', text: promptText }],
+    config,
+    { maxTokens: 500, jsonMode: true },
+    60000,
+  );
+  return parseLooseJsonObject(content);
 }
 
 /**

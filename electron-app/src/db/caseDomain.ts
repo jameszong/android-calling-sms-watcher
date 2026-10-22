@@ -2249,6 +2249,162 @@ export function unbindCourtNumber(
 
 /* ==================== 法院库 ==================== */
 
+/* ------------------------------------------------------------------ *
+ * D15-2（2026-10-22）关联引擎的域侧读投影。
+ *
+ * 为什么放在本文件而不是新的 callAudio 模块：`court_numbers` / `case_court` /
+ * `court` / `case_number` 的 SQL 级引用被 test/db/domainGrepGuard.test.ts 钉在白名单
+ * 文件内（含本文件）。关联引擎（callAudio/courtPhoneMatcher.ts）只消费这里的投影，
+ * 自身**零域表 SQL**——口径不扩散、白名单不扩。
+ *
+ * 读面口径（与 getCaseComms 法院窗同源）：
+ *  - 「在办案件」= case_court.is_current = 1 且 cases.status = 'active'（设计 §二）；
+ *  - 号码绑定可比对集合 = court_numbers 中 source_doc_id 非空 **或** verified = 1 的行
+ *    （设计 §四），即「有文书来源」或「人工核实过」的号；手填未核实的号不参与自动关联。
+ *  - normalized_number 已是写路径归一的产物（addCourtPhone / bindCourtNumber 都过
+ *    partyContact.normalizePhoneNumber）；本层不再二次清洗，仅原样透传给调用方。
+ * ------------------------------------------------------------------ */
+
+/** 关联引擎的号码绑定行（court_numbers 投影，只含匹配所需三列） */
+export interface CourtNumberMatchSourceRow {
+  court_phone_id: number;
+  court_id: number;
+  normalized_number: string;
+}
+
+/** 关联引擎的候选案件行（在办 + 当前法院归属 + 案号/当事人摘要，供 LLM prompt 与自动关联共用） */
+export interface CaseMatchCandidateRow {
+  caseId: number;
+  title: string | null;
+  /** 该案全部案号（主案号在前） */
+  caseNumbers: string[];
+  primaryCaseNumber: string | null;
+  courtName: string | null;
+  /** 当事人姓名（经 resolvePartyTerminal 落到终态主体，与列表读同口径） */
+  partyNames: string[];
+}
+
+/**
+ * D15-2：可参与号码匹配的法院号码绑定（source_doc_id 非空 或 verified = 1）。
+ * @returns 行数组（按 id 升序，保证批量匹配的写入顺序稳定可复现）；域表未就位回 DomainError。
+ */
+export function listCourtNumberMatchSources(
+  dbPath?: string,
+): CourtNumberMatchSourceRow[] | DomainError {
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    return db
+      .prepare(
+        `SELECT cn.id AS court_phone_id, cn.court_id, cn.normalized_number
+           FROM court_numbers cn
+          WHERE cn.source_doc_id IS NOT NULL OR cn.verified = 1
+          ORDER BY cn.id ASC`,
+      )
+      .all() as CourtNumberMatchSourceRow[];
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * D15-2：某法院下**恰好/可能**归属的在办案件（is_current = 1 且 status = 'active'）。
+ * 调用方据 length 判「单案件自动关联（1）」/「歧义待确认（>1）」/「无可关联（0）」。
+ * @returns 候选案件行（按 caseId 升序，prompt 编号稳定）；域表未就位回 DomainError。
+ */
+export function listActiveCasesForCourt(
+  courtId: number,
+  dbPath?: string,
+): CaseMatchCandidateRow[] | DomainError {
+  const id = Number(courtId);
+  if (!Number.isInteger(id) || id <= 0) return err('courtId 必须是正整数');
+  const db = openDb(dbPath);
+  try {
+    if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
+    const base = db
+      .prepare(
+        `SELECT c.id AS caseId, c.title, c.court_name AS courtName
+           FROM cases c
+           JOIN case_court cc ON cc.case_id = c.id
+          WHERE cc.court_id = ? AND cc.is_current = 1 AND c.status = 'active'
+          ORDER BY c.id ASC`,
+      )
+      .all(id) as Array<{ caseId: number; title: string | null; courtName: string | null }>;
+    if (!base.length) return [];
+    const caseIds = base.map((r) => r.caseId);
+    const ph = caseIds.map(() => '?').join(',');
+
+    // 主案号在前（is_primary DESC），同案号按 id 稳定
+    const numRows = db
+      .prepare(
+        `SELECT case_id, case_number, is_primary FROM case_number
+          WHERE case_id IN (${ph}) ORDER BY case_id, is_primary DESC, id ASC`,
+      )
+      .all(...caseIds) as Array<{ case_id: number; case_number: string; is_primary: number }>;
+    const numbersByCase = new Map<number, { all: string[]; primary: string | null }>();
+    for (const r of numRows) {
+      const slot = numbersByCase.get(r.case_id) ?? { all: [], primary: null };
+      slot.all.push(r.case_number);
+      if (r.is_primary === 1 && slot.primary === null) slot.primary = r.case_number;
+      numbersByCase.set(r.case_id, slot);
+    }
+
+    // 当事人姓名：经终态主体取（合并留行并入目标，与 listCasesV2 的 P1-2 同口径）
+    const memRows = db
+      .prepare(
+        `SELECT m.case_id, m.party_id FROM party_membership m WHERE m.case_id IN (${ph})`,
+      )
+      .all(...caseIds) as Array<{ case_id: number; party_id: number }>;
+    const terminalOf = resolveTerminalMap(
+      db,
+      memRows.map((m) => m.party_id),
+    );
+    const terminalIds = [...new Set(terminalOf.values())];
+    const names = loadPartyNames(db, terminalIds);
+    const namesByCase = new Map<number, Set<string>>();
+    for (const m of memRows) {
+      const name = names.get(terminalOf.get(m.party_id) ?? m.party_id);
+      if (!name) continue;
+      const set = namesByCase.get(m.case_id) ?? new Set<string>();
+      set.add(name);
+      namesByCase.set(m.case_id, set);
+    }
+
+    return base.map((r) => {
+      const nums = numbersByCase.get(r.caseId);
+      return {
+        caseId: r.caseId,
+        title: r.title,
+        caseNumbers: nums?.all ?? [],
+        primaryCaseNumber: nums?.primary ?? null,
+        courtName: r.courtName,
+        partyNames: [...(namesByCase.get(r.caseId) ?? [])],
+      };
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * D15-2：人工确认关联前的目标案件存在性检查（`callAudio:confirmMatch` 用）。
+ * 只查存在性、**不**限定 active：人工确认是第三层兜底，用户明确指定的案件不该被
+ * 状态谓词否决（与 callRecordingService.assignCase 的零状态校验同口径）。
+ */
+export function caseExistsForMatch(caseId: number, dbPath?: string): boolean {
+  const id = Number(caseId);
+  if (!Number.isInteger(id) || id <= 0) return false;
+  const db = openDb(dbPath);
+  try {
+    return !!db.prepare('SELECT 1 AS x FROM cases WHERE id = ?').get(id);
+  } catch {
+    // 旧形状库（无 cases 表）⇒ 视为不存在，由调用方回失败信封
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
 export function listCourts(
   opts: { keyword?: string } = {},
   dbPath?: string,

@@ -180,6 +180,9 @@ export const CREATE_CALL_RECORDINGS_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_cr_call ON call_recordings(call_id)`,
   // D15-1：通话录音按法院电话反查
   `CREATE INDEX IF NOT EXISTS idx_cr_court_phone ON call_recordings(court_phone_id)`,
+  // D15-2：关联引擎按号码反查（number 列写路径零归一=裸串，索引只加速等值/前缀命中，
+  // 归一比对仍在 JS 侧走 partyContact.normalizePhoneNumber 单一出处）
+  `CREATE INDEX IF NOT EXISTS idx_cr_number ON call_recordings(number)`,
 ];
 
 /**

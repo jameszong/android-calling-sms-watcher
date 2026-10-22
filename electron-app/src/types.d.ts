@@ -44,6 +44,12 @@ import type {
 } from './db/types';
 // D14-4B：法院电话 CRUD 信封形状（单一事实源＝src/db/courtPhoneService，纯转发防漂移）
 import type { CourtPhoneWriteResult as _CourtPhoneWriteResult } from './db/courtPhoneService';
+// D15-2：关联引擎的形状（单一事实源＝src/callAudio/courtPhoneMatcher，纯转发防漂移）。
+// 只转发渲染层消费的两张面：建议形状 + 理由枚举（回显/文案映射用）。
+import type {
+  MatchSuggestion as _MatchSuggestion,
+  CourtMatchReason as _CourtMatchReason,
+} from './callAudio/courtPhoneMatcher';
 // 第五红线配套（①b ambient 统一）：M2 形状**唯一事实源仍是 src/db/caseDomain.ts**，
 // 这里只做别名转发进全局，.vue/组件层不再（也不得）import ../db/*。
 // 注意本文件是模块（顶部 import + 尾部 export {}），模块顶层接口全局不可见——
@@ -622,6 +628,27 @@ interface ElectronAPI {
    */
   refineSummary: (id: number, instruction: string) => Promise<{ ok: boolean; error?: string; skipped?: boolean; note?: string }>;
   /**
+   * D15-2：存量/手动触发的批量关联（第一层号码匹配 + 第二层 LLM 判断）。
+   * 幂等：已关联行（court_phone_id 非空且有 reason）默认跳过，`{force:true}` 才重算。
+   * 未配 AI key ⇒ 只跑第一层并回 `llm_skipped_no_key: true`（不是失败：一条请求都没发）。
+   * 域表未就位等前置失败 ⇒ `ok:false` + error，各计数为 0。
+   * 计数口径：matched=写入 case_id 的条数；ambiguous=仍待人工确认；llm_queued=进第二层的条数。
+   */
+  callAudioMatchCourtPhones: (opts?: { force?: boolean }) => Promise<{ ok: boolean; error?: string; matched?: number; ambiguous?: number; llm_queued?: number; llm_succeeded?: number; llm_failed?: number; skipped_linked?: number; llm_skipped_no_key?: boolean }>;
+  /**
+   * D15-2：某录音的关联建议（三层中的「建议」面）。
+   * 录音不存在/参数非法 ⇒ `suggestion: null`（不是错误）。
+   * `resolved=false` 表示置信度未达阈值，UI 应给「确认/改选」入口；
+   * `resolved=true` 表示已可视为终态（人工确认或达自动阈值）。
+   */
+  callAudioGetMatchSuggestion: (recordingId: number) => Promise<{ ok: boolean; suggestion: MatchSuggestion | null }>;
+  /**
+   * D15-2：人工确认关联（第三层兜底）。写 case_id + court_phone_id + confidence=1.0 +
+   * reason='manual_confirm'（让「这通电话是谁找到的」可复盘）。
+   * 与 callAudioAssignCase 的区别：assignCase 只动 case_id（手工分案），本通道同时落匹配元数据。
+   */
+  callAudioConfirmMatch: (recordingId: number, caseId: number) => Promise<{ ok: boolean; error?: string }>;
+  /**
    * ⑩-0A（R4）：单设备录音开/关。canonicalId 入参（与首页设备行同维），主进程边界解析为
    * active serial；无通道（未监测/离线）时只落 KV，接入时承接。persisted=false 表示
    * legacy 裸 serial 且 registry 查无 canonical、未持久化。回显走 callAudioGetState().deviceEnabled。
@@ -956,6 +983,9 @@ declare global {
   type CourtNumberRow = _CourtNumberRow;
   // D14-4B：法院电话增改删信封；唯一出处 src/db/courtPhoneService，纯转发
   type CourtPhoneWriteResult = _CourtPhoneWriteResult;
+  // D15-2：关联建议形状 + 理由枚举；唯一出处 src/callAudio/courtPhoneMatcher，纯转发
+  type MatchSuggestion = _MatchSuggestion;
+  type CourtMatchReason = _CourtMatchReason;
   // ---- ⑤a 转发规则渲染层全局形状别名（唯一出处 src/ruleService.ts，纯转发）----
   type ForwardRuleView = _ForwardRuleView;
   type ForwardRuleInput = _ForwardRuleInput;
