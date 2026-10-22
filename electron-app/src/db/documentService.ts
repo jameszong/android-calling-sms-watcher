@@ -889,6 +889,72 @@ export function enrichDocumentOnInsert(db: DB, input: InsertEnrichInput): Insert
   return out;
 }
 
+/* ------------------- 入库富化异步队列（D15 紧急修复） ------------------- */
+
+/**
+ * 入库富化串行队列（fire-and-forget）。
+ *
+ * 为什么异步：`addCourtDocument` 位于「收到短信 → 下载文书 → 入库」的同步返回路径上，
+ * 而富化内部要跑分类、建案/关联、排入 OCR 队列。同步执行等于把整段耗时压进设备轮询
+ * 的同步栈，短信到达时主进程事件循环被占住 ⇒ 渲染层 IPC 全部排队
+ * （用户侧表现：「收到一条短信后 app 完全卡死」）。
+ *
+ * 为什么串行：一条 12368 短信可带多份 PDF，`processSmsCourtLinks` 是循环入库；
+ * 若每份都独立开连接并发写同一 WAL 库，会触发 SQLITE_BUSY（与 hashQueue/ocrQueue 同型，
+ * 见 scheduleDocumentHash 的踩坑注释）。
+ *
+ * 为什么让出必须是 setImmediate **宏任务**：`Promise.resolve().then()` 之类的微任务
+ * 不把控制权交回 event loop，主进程照样停摆（D8-0 已实测取证，见 callAudio/mp3Encode.ts）。
+ *
+ * 连接归属：调用方（database.js addCourtDocument）的 `db` 在其返回前就会 close，
+ * 故本队列**必须自行 openDb()**，绝不能复用调用方的连接（复用=恒抛
+ * "database connection is not open"，富化静默全失效）。
+ */
+let enrichQueue: Promise<unknown> = Promise.resolve();
+
+/** 队列消费点：自己开关连接 + 行存在性守卫，**永不 throw 进队列** */
+function runEnrichOnInsert(input: InsertEnrichInput, dbPath?: string): void {
+  const db = openDb(dbPath);
+  try {
+    // 行可能在排队窗口内被删（用户删档/测试清理）：不为不存在的文书建案。
+    const exists = db
+      .prepare('SELECT 1 AS x FROM court_documents WHERE id = ?')
+      .get(input.docId) as { x: number } | undefined;
+    if (!exists) return;
+    enrichDocumentOnInsert(db, input);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 排入入库富化（fire-and-forget 语义）：`addCourtDocument` 写入后立即返回，不占同步栈。
+ * 失败只记日志、不阻断写入（既有纪律）——原同步路径的 try/catch 由本队列尾部承担。
+ *
+ * 返回本次入队的 promise（**永不 reject**）：只给需要"等富化可见"的调用方
+ * （下载链路在发 courtDocsArrived 前）用，默认调用方直接丢弃即可。
+ */
+export function scheduleEnrichOnInsert(input: InsertEnrichInput, dbPath?: string): Promise<void> {
+  if (!input || !input.docId) return Promise.resolve();
+  const run = enrichQueue
+    .catch(() => undefined)
+    .then(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    .then(() => runEnrichOnInsert(input, dbPath))
+    .catch((e) => {
+      console.error(
+        `[DB] 文书 #${input.docId} 入库富化失败（不阻断写入）:`,
+        e && e.message ? e.message : e,
+      );
+    });
+  enrichQueue = run.catch(() => undefined);
+  return run;
+}
+
+/** 仅供测试/退出前等待队列排空 */
+export function flushEnrichQueue(): Promise<unknown> {
+  return enrichQueue.catch(() => undefined);
+}
+
 /**
  * 写后异步计哈希（流式，不阻塞事件循环）；仅短信下载路径顺带做同案号内容去重判定。
  * 失败静默（下次启动的 backfill 会重扫 content_hash IS NULL 的行）。
@@ -945,7 +1011,8 @@ async function moveFileToCorrectArchiveFolder(
     // 检查当前目录是否符合「案号/归档项」结构（父目录应为案号）
     const caseDir = path.dirname(currentDir);
     const caseDirName = path.basename(caseDir);
-    // 如果父目录看起来不像案号（不含"号"字），说明文件在扁平目录，跳过（交迁移处理）
+    // 如果父目录看起来不像案号（不含"号"字），说明文件在扁平目录，
+    // 不在根目录造归档子文件夹，直接跳过（migrateFilesToArchiveFolders 同样不处理）
     if (!caseDirName.includes('号')) return;
 
     const targetDir = path.join(caseDir, expectedFolder);
@@ -1003,13 +1070,24 @@ async function fileExistsAsync(filePath: string): Promise<boolean> {
 }
 
 /**
- * D11-5: 存量文件迁移——将已分类但未归入归档子目录的文件移动到正确位置。
- * 幂等：已迁移的文件跳过（检查当前目录名是否匹配预期）。
- * 应在应用启动后异步调用（不阻塞 initDb）。
+ * D11-5: 存量文件归档目录巡检。
+ *
+ * **红线**：归档子文件夹只允许挂在案号文件夹内。本函数绝不在案号文件夹之外
+ * （尤其是下载根目录）创建归档子文件夹——历史上的生产事故就是这样在
+ * `X:\法院文书\` 根下凭空造出「09-送达与通知\」。
+ *
+ * 因此当前实现只做巡检与计数（moved 恒为 0）：
+ *   - 已在正确归档子目录 → skipped；
+ *   - 文件在扁平目录/根目录（父级不含"号"字）→ skipped，**不迁移、不建目录**；
+ *   - 父级是案号但子目录名不匹配 → skipped，交由 moveFileToCorrectArchiveFolder 处理。
+ *
+ * 幂等：可重复调用。应在应用启动后异步调用（不阻塞 initDb）。
  */
 export async function migrateFilesToArchiveFolders(dbPath?: string): Promise<{ moved: number; skipped: number; errors: number }> {
   const db = openDb(dbPath);
-  let moved = 0;
+  // moved 恒为 0：本函数已不再移动文件（扁平目录不迁，见下方分支注释），
+  // 保留该字段只为维持既有返回契约（调用方读 moved）。故用 const 表达「不会变」。
+  const moved = 0;
   let skipped = 0;
   let errors = 0;
 
@@ -1033,49 +1111,14 @@ export async function migrateFilesToArchiveFolders(dbPath?: string): Promise<{ m
           continue;
         }
 
-        // 检查父目录是否为案号（含"号"字）
-        const caseDir = path.dirname(currentDir);
-        const caseDirName = path.basename(caseDir);
-        if (!caseDirName.includes('号')) {
-          // 文件在扁平目录，需移动
-          const targetDir = path.join(caseDir, expectedFolder);
-          const fileName = path.basename(row.file_path);
-          const targetPath = path.join(targetDir, fileName);
-
-          await fs.promises.mkdir(targetDir, { recursive: true });
-
-          // 确保唯一性
-          let finalPath = targetPath;
-          if (await fileExistsAsync(targetPath)) {
-            const ext = path.extname(fileName);
-            const base = path.basename(fileName, ext);
-            let counter = 2;
-            do {
-              finalPath = path.join(targetDir, `${base}_${counter}${ext}`);
-              counter++;
-            } while (await fileExistsAsync(finalPath));
-          }
-
-          await fs.promises.copyFile(row.file_path, finalPath);
-          await fs.promises.unlink(row.file_path);
-
-          // 清理空目录
-          try {
-            const remaining = await fs.promises.readdir(currentDir);
-            if (remaining.length === 0) {
-              await fs.promises.rmdir(currentDir);
-            }
-          } catch {
-            // 忽略
-          }
-
-          db.prepare('UPDATE court_documents SET file_path = ? WHERE id = ?').run(finalPath, row.id);
-          moved++;
-        } else {
-          // 父目录是案号，但当前子目录名不匹配（可能是预分类与全分类不一致）
-          // 这种情况由 moveFileToCorrectArchiveFolder 处理，此处跳过
-          skipped++;
-        }
+        // 剩余情形一律不迁移，只计数：
+        //  1) 文件在扁平目录/归档根目录下：其父级（往往是下载根目录）不含"号"，
+        //     若在此拼接 expectedFolder 会在根目录凭空造出「09-送达与通知」这类
+        //     归档子文件夹（已发生过的生产事故）。归档子文件夹只允许挂在案号文件夹内。
+        //  2) 父目录是案号文件夹，但当前子目录名不匹配（预分类与全分类不一致）：
+        //     这种情况由 moveFileToCorrectArchiveFolder 处理。
+        // 待文件归属到具体案号后，由 moveFileToCorrectArchiveFolder 正常移动。
+        skipped++;
       } catch (e) {
         console.error(`[DB] migrateFilesToArchiveFolders #${row.id} failed:`, e && (e as Error).message);
         errors++;
