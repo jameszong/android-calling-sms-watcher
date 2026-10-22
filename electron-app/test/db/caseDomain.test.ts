@@ -50,10 +50,10 @@ import {
   getCaseByNumber,
 } from '../../src/db/caseService';
 import { migrateCasesToDomain } from '../../src/db/domainMigration';
-import type { CaseListV2Options, CaseListRowV2 } from '../../src/db/caseDomain';
+import type { CaseListV2Options, CaseListV2Result, CaseListRowV2 } from '../../src/db/caseDomain';
 
 /** P2-4：listCasesV2 现在可返回 DomainError（域表门禁）；测试统一走此解包器 */
-function lv2(opts: CaseListV2Options = {}): { rows: CaseListRowV2[]; total: number } {
+function lv2(opts: CaseListV2Options = {}): CaseListV2Result {
   const r = cd.listCasesV2(opts, dbFile);
   if ('error' in r) throw new Error(`listCasesV2 意外报错：${r.error}`);
   return r;
@@ -200,7 +200,8 @@ describe('case:listV2', () => {
     const row = rows[0];
     expect(Object.keys(row).sort()).toEqual(
       [
-        'case_numbers', 'case_type', 'checklist', 'close_method', 'cause', 'current_court_name',
+        // 'alias' 随 D14-5/6 案件别名进行形状（本断言旧清单漏列，一直红）
+        'alias', 'case_numbers', 'case_type', 'checklist', 'close_method', 'cause', 'current_court_name',
         'current_stage', 'folder_path', 'id', 'latest_events', 'next_hearing_at', 'our_role',
         'party_summary', 'status', 'subject_amount', 'title',
       ].sort(),
@@ -214,6 +215,31 @@ describe('case:listV2', () => {
     expect(row.latest_events[0].kind).toBe('document');
     expect(row.latest_events[0].at >= row.latest_events[1].at).toBe(true); // 时间 DESC
     expect(row.case_numbers[0]).toMatchObject({ case_number: NUM_A, is_primary: 1, type_code: '民初' });
+  });
+
+  it('D15 角标计数：allCount/activeCount/closedCount 为全库口径，不随 status/keyword 筛选变化', () => {
+    // 3 在办 + 1 已结
+    upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    upsertCaseFromCaseNumber(NUM_C, {}, dbFile);
+    const active3 = cd.createCase({ title: 'D15 咨询案' }, dbFile);
+    expect('caseId' in active3).toBe(true);
+    const closedCase = cd.createCase({ title: 'D15 已结案' }, dbFile);
+    expect('caseId' in closedCase).toBe(true);
+    closeCase((closedCase as { caseId: number }).caseId, '调解', dbFile);
+
+    const all = lv2({});
+    expect(all).toMatchObject({ total: 4, allCount: 4, activeCount: 3, closedCount: 1 });
+
+    // 切「在办」：total 收窄，三个角标原封不动（旧缺陷：变 3-3-0）
+    expect(lv2({ status: 'active' })).toMatchObject({ total: 3, allCount: 4, activeCount: 3, closedCount: 1 });
+    // 切「已结」
+    expect(lv2({ status: 'closed' })).toMatchObject({ total: 1, allCount: 4, activeCount: 3, closedCount: 1 });
+    // keyword 收窄到 0 命中：角标仍是全库事实
+    expect(lv2({ keyword: '不存在的关键字' })).toMatchObject({ total: 0, allCount: 4, activeCount: 3, closedCount: 1 });
+    // limit 只收窄 rows，不影响 total 与角标
+    const paged = lv2({ limit: 1 });
+    expect(paged.rows).toHaveLength(1);
+    expect(paged).toMatchObject({ total: 4, allCount: 4, activeCount: 3, closedCount: 1 });
   });
 
   it('无主案号案件 checklist=null；有案号无文书 done=0', () => {
@@ -996,6 +1022,33 @@ describe('case:timelineV2', () => {
       at: '2026-03-07 10:30:00',
     });
     expect(phones.find((e) => e.ref_id === 502)!.text).toBe('发现法院电话：08717654321');
+  });
+
+  it('D15 手动添加并核实（source_doc_id NULL + verified=1）的电话上轴；未核实的仍不上轴', () => {
+    const { caseId, courtId } = seedCourtCase();
+    const nA = g<{ id: number }>('SELECT id FROM case_number WHERE case_number = ?', NUM_A)!.id;
+    x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (405, 'ocr.pdf', ?, ?, ?, '2026-03-08T01:00:00.000Z')", NUM_A, caseId, nA);
+    // 手动添加（无来源文书）但已人工核实 → 上轴，时间走 created_at
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id, verified) VALUES (511, ?, '08718880001', '2026-03-10 09:00:00', '立案庭', NULL, 1)", courtId);
+    // 手动添加、未核实 → 不上轴（未被确认的号码不当成发现事实）
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id, verified) VALUES (512, ?, '08718880002', '2026-03-10 09:00:00', '立案庭', NULL, 0)", courtId);
+    // 自动提取 + 人工核实（两条件同真）→ 只出一行，OR 谓词不产生重复
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id, verified) VALUES (513, ?, '08718880003', '2026-03-10 09:00:00', '审判庭', 405, 1)", courtId);
+    // 自动提取、未核实 → 仍上轴（原口径不变）
+    x("INSERT INTO court_numbers (id, court_id, normalized_number, created_at, department, source_doc_id, verified) VALUES (514, ?, '08718880004', '2026-03-10 09:00:00', NULL, 405, 0)", courtId);
+
+    const events = cd.getCaseTimelineV2({ caseId }, dbFile) as TimelineEventV2[];
+    const phones = events.filter((e) => e.kind === 'court_phone');
+    expect(phones.map((e) => e.ref_id).sort((a, b) => a - b)).toEqual([511, 513, 514]);
+    expect(phones.find((e) => e.ref_id === 512)).toBeUndefined();
+    const manual = phones.find((e) => e.ref_id === 511)!;
+    expect(manual).toMatchObject({
+      text: '发现法院电话：08718880001（立案庭）',
+      case_number_id: null,
+      case_number_label: '诉前',
+      court_name: 'D144测试法院甲',
+      at: '2026-03-10 09:00:00',
+    });
   });
 
   it('D14-4 时间口径回退：来源文书无下载时间 ⇒ 取号码创建时间', () => {

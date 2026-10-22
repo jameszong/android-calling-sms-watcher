@@ -49,6 +49,7 @@ import type { CourtPhoneWriteResult as _CourtPhoneWriteResult } from './db/court
 // 注意本文件是模块（顶部 import + 尾部 export {}），模块顶层接口全局不可见——
 // 必须在 declare global 里以别名形态暴露。
 import type {
+  CaseListV2Result as _CaseListV2Result,
   CaseListRowV2 as _CaseListRowV2,
   CaseNumberBrief as _CaseNumberBrief,
   PartyMembershipRow as _PartyMembershipRow,
@@ -423,7 +424,7 @@ interface ElectronAPI {
   }>;
 
   // ---- M2 案件工作区（五切片①a；实现在 src/db/caseDomain.ts）----
-  caseListV2: (opts?: { keyword?: string; status?: 'active' | 'closed' | ''; stage?: string; courtId?: number; limit?: number; offset?: number }) => Promise<{ rows: CaseListRowV2[]; total: number } | CaseDomainError>;
+  caseListV2: (opts?: { keyword?: string; status?: 'active' | 'closed' | ''; stage?: string; courtId?: number; limit?: number; offset?: number }) => Promise<CaseListV2Result | CaseDomainError>;
   caseWorkspace: (input: { caseId: number }) => Promise<CaseWorkspaceDetail | CaseDomainError>;
   caseCreate: (input: { title: string; cause?: string | null; ourRole?: string | null; subjectAmount?: number | null }) => Promise<{ caseId: number } | CaseDomainError>;
   caseNumberAdd: (input: { caseId: number; rawNumber: string }) => Promise<{ numberId: number; canonical: string; courtId: number | null; courtPending: boolean } | { conflictCaseId: number; canonical: string } | CaseDomainError>;
@@ -915,6 +916,7 @@ declare global {
   }
 
   // ---- M2 渲染层全局形状别名（唯一出处 caseDomain/caseNumber，纯转发不复制字段）----
+  type CaseListV2Result = _CaseListV2Result;
   type CaseListRowV2 = _CaseListRowV2;
   type CaseNumberBrief = _CaseNumberBrief;
   type PartyMembershipRow = _PartyMembershipRow;

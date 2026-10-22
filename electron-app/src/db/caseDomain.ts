@@ -102,6 +102,27 @@ export interface PartySummary {
   label: string;
 }
 
+/**
+ * listV2 返回形状。
+ *
+ * 两个计数口径必须分开（D15 计数 bug 根修）：
+ *  - `total` = **当前筛选**命中数（status/stage/courtId/keyword 全部生效，分页上限无关）；
+ *  - `allCount`/`activeCount`/`closedCount` = **全库**计数（不带任何 WHERE），供列表页
+ *    三个状态标签的角标使用。角标若取 `total` 或前端从 `rows` 计数，切换标签时
+ *    其余两个数字会跟着变（旧缺陷：37-31-6 → 选「在办」变 31-31-0）。
+ */
+export interface CaseListV2Result {
+  rows: CaseListRowV2[];
+  /** 当前筛选命中数（`rows` 的完整集大小，不受 limit/offset 影响） */
+  total: number;
+  /** 全库案件数（无筛选） */
+  allCount: number;
+  /** 全库在办数（status='active'，无筛选） */
+  activeCount: number;
+  /** 全库已结数（status='closed'，无筛选） */
+  closedCount: number;
+}
+
 export interface CaseListRowV2 {
   id: number;
   title: string | null;
@@ -754,7 +775,7 @@ function fillUnknownLegacyTypeStage(db: DB, caseId: number, num: string): void {
 export function listCasesV2(
   opts: CaseListV2Options = {},
   dbPath?: string,
-): { rows: CaseListRowV2[]; total: number } | DomainError {
+): CaseListV2Result | DomainError {
   const limit = opts.limit ?? 300;
   const offset = opts.offset ?? 0;
   const db = openDb(dbPath);
@@ -790,6 +811,20 @@ export function listCasesV2(
     const total = (
       db.prepare(`SELECT COUNT(*) AS c FROM cases c ${whereSql}`).get(...params) as { c: number }
     ).c;
+    // D15：三个状态标签的角标口径 = **全库**计数，与上面的筛选集彻底解耦。
+    // 一次聚合查询取齐（单表扫描，idx_cases_status 覆盖 status 分组），
+    // 不按 status 逐条 COUNT，也不在渲染层从 rows 反推（rows 是筛选后的一页）。
+    const statusCounts = db
+      .prepare(`SELECT status, COUNT(*) AS c FROM cases GROUP BY status`)
+      .all() as Array<{ status: string; c: number }>;
+    let allCount = 0;
+    let activeCount = 0;
+    let closedCount = 0;
+    for (const r of statusCounts) {
+      allCount += r.c;
+      if (r.status === 'active') activeCount = r.c;
+      else if (r.status === 'closed') closedCount = r.c;
+    }
     // M2/T18 新列按实际表结构取用（半迁移库不炸；缺列时行内值为 undefined → null）
     const extraCols = CASE_M2_EXTRA_COLS.filter((c) => caseColumnsPresent(db).has(c)).map((c) => `c.${c}`);
     const base = db
@@ -806,7 +841,7 @@ export function listCasesV2(
 
     const ids = base.map((r) => r.id);
     const rows = ids.length ? assembleListRows(db, ids, base) : [];
-    return { rows, total };
+    return { rows, total, allCount, activeCount, closedCount };
   } finally {
     db.close();
   }
@@ -2361,8 +2396,9 @@ export function addCourtAlias(
  *  - hearings：case_number_id IN OR 旧串匹配；
  *  - sms：**单径**——正文 LIKE 本案任一规范案号（2026-09-20 卡⑥ 裁决 A：
  *    linkedSms（被本案文书 sms_id 引用）径整径移除，见下方注释）；
- *  - court_phone（D14-4）：当前法院下**自动提取**（source_doc_id IS NOT NULL）的
- *    court_numbers 行；手动添加的行不上轴（见下方 4) 块注释）。
+ *  - court_phone（D14-4）：当前法院下的 **自动提取**（source_doc_id IS NOT NULL）
+ *    或 **人工已核实**（verified = 1）court_numbers 行；未核实的手动添加行不上轴
+ *    （D15：旧口径漏了 verified 支，手动核实过的号码在时间轴看不见，见下方 4) 块注释）。
  * 通话/录音/彩信上轴 = M3（§7），此函数零引用。
  */
 function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]): TimelineEventV2[] {
@@ -2503,13 +2539,18 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
     }
   }
 
-  // 4) 法院电话（D14-4）：**只聚合自动提取行**（source_doc_id IS NOT NULL），
-  //    手动添加的号码（source_doc_id NULL）不上轴——它们不是「发现」事件。
+  // 4) 法院电话（D14-4）：聚合**自动提取行**（source_doc_id IS NOT NULL）与
+  //    **人工已核实行**（verified = 1）。
+  //    D15 修复：旧谓词只认 source_doc_id，手动添加的电话（source_doc_id NULL）
+  //    即使标了「已核实」也上不了轴 ⇒ 时间轴「法院电话」标签空。已核实 = 用户
+  //    确认过的事实，与自动提取同样是「本案法院可联系的号码」，应当上轴；
+  //    未核实的纯手动行仍不上轴（未被确认的号码不当成发现事实）。
   //    归属口径＝本案**当前法院**（case_court is_current=1，与 getCaseComms 法院窗
   //    同一谓词；idx_case_court_current 部分唯一 ⇒ 至多一行），故当前法院的全部
-  //    court_numbers 行都在窗内，靠 source_doc_id 谓词收敛到自动提取子集。
+  //    court_numbers 行都在窗内，靠下方谓词收敛。
   //    时间口径：来源文书下载时间优先，其次号码创建时间（有文书但无下载时间时
-  //    落到 created_at，与文书事件自身的 null 垫尾口径不同=本事件有兜底时间）。
+  //    落到 created_at，与文书事件自身的 null 垫尾口径不同=本事件有兜底时间；
+  //    手动行无来源文书 ⇒ 走 created_at）。
   //    court_name 与号码同取 court 主数据名（JOIN 同一 court_id，零额外查询）。
   //    case_number_id=null ⇒ 标「诉前」：法院电话是**法院级**事实，不属任何单个案号行。
   const phoneRows = db
@@ -2521,7 +2562,7 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
          JOIN court ct ON ct.id = cn.court_id
          LEFT JOIN court_documents cd ON cd.id = cn.source_doc_id
         WHERE cc.case_id = ? AND cc.is_current = 1
-          AND cn.source_doc_id IS NOT NULL
+          AND (cn.source_doc_id IS NOT NULL OR cn.verified = 1)
         ORDER BY cn.id`,
     )
     .all(caseId) as Array<{

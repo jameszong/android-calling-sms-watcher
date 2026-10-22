@@ -97,8 +97,17 @@ export const useCasesStore = defineStore('cases', () => {
   //      doc:rules:* 的唯一消费面在文书库页，本 store 不再持第二份） ----
   const checklistCache = ref<Partial<Record<Template, ChecklistItem[]>>>({});
 
-  const activeCount = computed(() => rows.value.filter((r) => r.status === 'active').length);
-  const closedCount = computed(() => rows.value.filter((r) => r.status === 'closed').length);
+  /**
+   * 状态标签角标（D15 计数 bug 根修）：三个数字都取自后端 listV2 的**全库**计数，
+   * 与 `rows`（当前筛选后的一页）和 `total`（当前筛选命中数）彻底解耦。
+   *
+   * 旧实现 `computed(() => rows.value.filter(...))` 的缺陷：rows 是筛选结果，
+   * 切到「在办」后 rows 里再无 closed 行 ⇒ 已结角标瞬间变 0、在办角标退化成当前
+   * 页在办数（37-31-6 → 31-31-0）。计数是数据库事实，不在渲染层推演。
+   */
+  const allCount = ref(0);
+  const activeCount = ref(0);
+  const closedCount = ref(0);
   /** 当前选号对应的规范案号串（文书分组/卷宗按案号键的旧管线仍吃串；无选号=null） */
   const currentNumberStr = computed<string | null>(() => {
     const n = workspace.value?.case_numbers.find((x) => x.id === currentNumberId.value);
@@ -137,8 +146,14 @@ export const useCasesStore = defineStore('cases', () => {
         return;
       }
       listError.value = null;
-      rows.value = (res as { rows: CaseListRowV2[]; total: number }).rows;
-      total.value = (res as { total: number }).total ?? 0;
+      const ok = res as CaseListV2Result;
+      rows.value = ok.rows;
+      total.value = ok.total ?? 0;
+      // D15：角标走全库计数（后端单次聚合），不从前端 rows/total 反推。
+      // `?? 0` 只兜半迁移/旧桥缺字段的过渡态，不改变正常口径。
+      allCount.value = ok.allCount ?? 0;
+      activeCount.value = ok.activeCount ?? 0;
+      closedCount.value = ok.closedCount ?? 0;
     } finally {
       listLoading.value = false;
     }
@@ -808,7 +823,7 @@ export const useCasesStore = defineStore('cases', () => {
   return {
     // 列表
     rows, total, keyword, statusFilter, stageFilter, courtFilterId,
-    listLoading, listError, courts, activeCount, closedCount,
+    listLoading, listError, courts, allCount, activeCount, closedCount,
     loadList, resetFilters, loadCourts,
     // 选择器全量读（收尾卡 §2-F；录音页批量归案下拉专用，独立于 rows 过滤集）
     caseSelectRows, loadCaseSelectRows,

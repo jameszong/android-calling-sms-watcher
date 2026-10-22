@@ -4,10 +4,12 @@
     <div v-show="!store.workspaceVisible">
       <div class="page-header">
         <h2>📁 案件</h2>
-        <!-- 状态 Tab（D11-2：原 el-radio-group 升级为 el-tabs，带数量角标） -->
+        <!-- 状态 Tab（D11-2：原 el-radio-group 升级为 el-tabs，带数量角标）
+             D15：三个角标一律取 store 的全库计数（allCount/activeCount/closedCount），
+             不得用 store.total 或 rows 反推——那些随筛选变，切标签时数字会自己跳。 -->
         <el-tabs v-model="store.statusFilter" @tab-change="store.loadList()" class="status-tabs">
           <el-tab-pane name="">
-            <template #label>全部 <span class="tab-count">{{ store.total }}</span></template>
+            <template #label>全部 <span class="tab-count">{{ store.allCount }}</span></template>
           </el-tab-pane>
           <el-tab-pane name="active">
             <template #label>在办 <span class="tab-count">{{ store.activeCount }}</span></template>
@@ -187,7 +189,9 @@
         </el-table-column>
       </el-table>
 
-      <div class="cases-footer">共 {{ store.total }} 件，本页在办 {{ store.activeCount }} 件</div>
+      <!-- D15：筛选命中数用 total（随筛选/搜索变），在办用全库 activeCount——
+           两件事不同口径，故分开陈述，不再写「共 N 件，本页在办 N 件」的联动措辞。 -->
+      <div class="cases-footer">当前筛选 {{ store.total }} 件 · 全库在办 {{ store.activeCount }} 件</div>
     </div>
 
     <!-- ===== 案件工作区（原型屏 3，整屏替代旧抽屉） ===== -->

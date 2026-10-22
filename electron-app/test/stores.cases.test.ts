@@ -41,6 +41,35 @@ describe('cases store（V2）：列表错误态 / 工作区 / 时间线 / 案号
     (globalThis as Record<string, unknown>).window = prevWindow;
   });
 
+  it('D15 角标：allCount/activeCount/closedCount 取后端全库计数，切换标签不联动（37-31-6 恒守）', async () => {
+    // 后端按 status 返回不同 rows/total，但三个角标恒为全库事实（37 / 31 / 6）。
+    // 旧缺陷：角标从 rows 过滤而来 ⇒ 切「在办」变 31-31-0、切「已结」变 6-0-6。
+    const activeRows = Array.from({ length: 31 }, (_, i) => ({
+      id: i + 1, status: 'active', case_type: 'civil', case_numbers: [],
+      party_summary: { plaintiff: 0, defendant: 0, third_party: 0, agents: 0, label: '' },
+    }));
+    const closedRows = Array.from({ length: 6 }, (_, i) => ({
+      id: 100 + i, status: 'closed', case_type: 'civil', case_numbers: [],
+      party_summary: { plaintiff: 0, defendant: 0, third_party: 0, agents: 0, label: '' },
+    }));
+    mockElectronAPI({
+      caseListV2: async (opts: { status?: string }) => {
+        const rows = opts?.status === 'closed' ? closedRows : opts?.status === 'active' ? activeRows : [...activeRows, ...closedRows];
+        return { rows, total: rows.length, allCount: 37, activeCount: 31, closedCount: 6 };
+      },
+    });
+    const store = useCasesStore();
+
+    for (const [status, wantTotal] of [['', 37], ['active', 31], ['closed', 6]] as const) {
+      store.statusFilter = status;
+      await store.loadList();
+      // total 随筛选走（它是「当前筛选命中数」，页脚用）
+      expect(store.total).toBe(wantTotal);
+      // 三个角标恒定，一个都不许变
+      expect([store.allCount, store.activeCount, store.closedCount]).toEqual([37, 31, 6]);
+    }
+  });
+
   it('loadList 成功：写 rows/total 并清 listError；DomainError：置错误态且保留旧行（交接⑥可重试）', async () => {
     let mode = 'ok';
     mockElectronAPI({
