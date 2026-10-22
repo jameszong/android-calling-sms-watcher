@@ -437,7 +437,13 @@
                       <span class="muted">{{ str(r, 'number') }}</span>
                       <span>{{ fmtDurationSec(r.bill_duration_sec) }}</span>
                       <span class="spacer"></span>
-                      <el-tag size="small" type="success" effect="plain">{{ str(r, 'party_name') }}</el-tag>
+                      <!-- D15-5：经关联引擎归入本案、但号码不在当事人绑号里的录音（法院号码径）。
+                           这类行后端不给 party_name（号码不属当事人），故不能沿用下面那颗
+                           party tag（会渲染成空标签=假元件），改出「经法院关联」来源标。 -->
+                      <el-tag v-if="str(r, 'via_match') === 'true'" size="small" type="primary" effect="plain">
+                        经法院关联
+                      </el-tag>
+                      <el-tag v-else size="small" type="success" effect="plain">{{ str(r, 'party_name') }}</el-tag>
                       <audio
                         v-if="playable(r)"
                         :src="audioSrc(r)"

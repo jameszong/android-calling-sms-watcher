@@ -13,6 +13,10 @@ import { ref, computed } from 'vue';
 import type { ArchiveTemplate, BuildArchiveResult, DocumentGroup } from '../db/types';
 import type { ChecklistItem } from '../classifier/checklist';
 import { useDocumentsStore } from './documents';
+// D15-5：通信 tab 的「本院关联录音」窗走 callRecordings store 的唯一 callAudioList 出口
+// （静态 import：无循环依赖——callRecordings 只依赖 devices store；动态 import 在
+//  vitest 里要现编译模块，会让通信投影的预取多花数百毫秒，属无谓开销）。
+import { useCallRecordingsStore } from './callRecordings';
 // M2 形状（CaseListRowV2 / CaseWorkspaceDetail / CaseCommsResult / CourtRow /
 // PartyLibraryRow / TimelineEventV2 / CaseNumberParts 等）经 src/types.d.ts 的
 // declare global 别名取自唯一出处 caseDomain/caseNumber——渲染层不得 import ../db/*（第五红线）。
@@ -308,19 +312,75 @@ export const useCasesStore = defineStore('cases', () => {
    *  - 裸抛出去在 fire-and-forget 场景只会变成未处理拒绝（控制台噪声、无人消费）；
    *  - 更糟的是保留上一案件的数据：角标会把 A 案的通信数报在 B 案名下。
    * 失败态与懒加载同一呈现口径（组件出「通信读取失败」+ 重试）。
+   *
+   * **D15-5 归并**：后端 `getCaseComms` 的 recordings 窗是**当事人绑号专用**
+   * （caseDomain 注释「法院窗三表共用不含 call_recordings」），关联引擎经法院号码归案的
+   * 录音因此一条都不出通信 tab —— UI 上「关联成功却看不到」。这里在渲染层并一次本案窗：
+   * 后端已有 `callAudioList({ caseId })`（case_id 等值，D15-1 列），**不新开通道、不碰 SQL**。
+   * 归并规则与不加号窗门控的理由见 mergeLinkedRecordings。
    */
   async function loadComms(): Promise<void> {
     if (currentCaseId.value == null) return;
+    // 固定本次请求的案件与号窗前提，避免 await 期间切案造成串数据
+    const caseId = currentCaseId.value;
     commsLoading.value = true;
     try {
       const caseComms = need('caseComms');
-      const res = await caseComms.call(window.electronAPI, { caseId: currentCaseId.value });
-      comms.value = isErr(res) ? null : res;
+      const res = await caseComms.call(window.electronAPI, { caseId });
+      if (isErr(res)) {
+        comms.value = null;
+        return;
+      }
+      const merged = await mergeLinkedRecordings(res, caseId);
+      if (currentCaseId.value !== caseId) return; // 已切到别的案件：丢弃本次结果
+      comms.value = merged;
     } catch {
       comms.value = null;
     } finally {
       commsLoading.value = false;
     }
+  }
+
+  /**
+   * D15-5：把「本案关联录音」并入 comms.recordings（纯归并，失败退回原投影）。
+   *
+   * 归并规则：
+   *  - 同 id 已在绑号窗 ⇒ **原行原样保留**（它有 party_name，归属比来源标更有价值）；
+   *  - 仅经关联窗进来的行 ⇒ 补 `via_match: true`，让组件出「经法院关联」而非空 tag。
+   *
+   * **不加号窗门控**：法院号码径归案的录音，其号码按定义不是当事人绑号，几乎总是只出现在
+   * 关联窗里；若沿用「绑号窗为空就不补」的取舍，最典型场景（只经法院电话关联、当事人号码
+   * 未绑定）恰好一条都看不到 —— 那正是本卡要修的缺陷。关联窗本身由 `case_id = ?` 等值
+   * 过滤，天然只含本案录音，不存在把全库塞进通信 tab 的风险。
+   */
+  async function mergeLinkedRecordings(
+    base: CaseCommsResult,
+    caseId: number,
+  ): Promise<CaseCommsResult> {
+    const boundRows = base.recordings ?? [];
+    let linked: Array<{ id: number }> = [];
+    try {
+      const recs = useCallRecordingsStore();
+      const r = await recs.listLinkedByCase(caseId);
+      if (!r.ok) return base; // 归并是增值能力：失败保持原投影，不把通信 tab 打成错误态
+      linked = r.rows;
+    } catch {
+      return base;
+    }
+    if (!linked.length) return base;
+
+    // 同一录音可能同时命中绑号窗与关联窗：按 id 去重（前者优先，带 party_name）
+    const seen = new Set<number>();
+    const out: Record<string, unknown>[] = boundRows.map((r) => {
+      seen.add(Number(r.id));
+      return r;
+    });
+    for (const row of linked) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push({ ...(row as unknown as Record<string, unknown>), via_match: true });
+    }
+    return { ...base, recordings: out };
   }
 
   /** 开庭投影（失败语义同 loadComms：吞拒绝并落空集，不留上一案件的计数） */

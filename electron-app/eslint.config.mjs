@@ -138,6 +138,10 @@ export default tseslint.config(
         // 按本文件「与 types.d.ts 别名清单同步」义务登记）
         ForwardRuleView: 'readonly',
         ForwardRuleInput: 'readonly',
+        // D15-5：关联建议形状 + 理由枚举别名（types.d.ts 由 courtPhoneMatcher 纯转发，
+        // D15-5 起列表页/建议对话框消费；按上方同步义务登记）
+        MatchSuggestion: 'readonly',
+        CourtMatchReason: 'readonly',
       },
     },
     plugins: { vue: eslintPluginVue },

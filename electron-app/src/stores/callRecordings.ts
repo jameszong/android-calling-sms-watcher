@@ -212,6 +212,12 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   /** 投影模式开/收请求进行中（防连点：连点会“搬家”两次，窗口闪来闪去） */
   const mirrorBusy = ref(false);
 
+  // ---- D15-5：法院关联（关联引擎的人工面） ----
+  /** 「匹配法院关联」批量动作进行中（防连点：第二层会逐条调 LLM，连点=重复烧额度） */
+  const matchBusy = ref(false);
+  /** 建议对话框取数中（只挡对话框内骨架/确认钮，不复用列表 loading） */
+  const suggestionLoading = ref(false);
+
   /**
    * D7-6 在采侧实时态（**事件侧真源**，与 `state.active[]` 的持久真值分开）：
    *  - `liveBlind`：最近一次 capture-blind（只多给一个**成因**：state.active[].blind 是布尔，
@@ -599,6 +605,138 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   /** 硬删（含文件）由后端 IPC `callAudio:delete` 提供；契约 §5.1 的行内操作只有
    *  「丢弃」（软删），所以本 store 不保留无人调用的 remove() 包装。 */
 
+  /* ==================== D15-5：法院关联（三步走的人工面） ==================== */
+
+  /**
+   * 「匹配法院关联」：手动触发 D15-2 引擎跑一轮（第一层号码匹配 + 第二层 LLM 判断）。
+   *
+   * **force 恒为 false（刻意）**：已关联行（case_id 非空）由后端 `skipped_linked` 跳过。
+   * 重算已关联行会把人工确认（manual_confirm）的结论冲掉，那是数据损失而不是「刷新」。
+   * 需要把某条已关联录音改挂别案时，走「归入案件 / 移出案件」这两个显式动作。
+   *
+   * 第二层走用户在设置里自填的 key（后端 main.js 注入 loadVisionApiConfig）；
+   * 未配 key 时后端只跑第一层并回 `llmSkippedNoKey=true` —— 这是诚实记账，不是失败。
+   * 跑完**必刷列表**（matched/ambiguous 都体现在行字段上），失败也要把列表刷回来
+   * （第一层可能已写入部分行，界面对不上库才是更糟的谎）。
+   */
+  async function matchCourtPhones(): Promise<{
+    ok: boolean;
+    error?: string;
+    matched: number;
+    ambiguous: number;
+    llmQueued: number;
+    llmSkippedNoKey: boolean;
+  }> {
+    if (matchBusy.value) {
+      // 连点保护：返回「未做」而不是静默 resolve，调用方据此不弹成功 toast
+      return { ok: false, error: '匹配进行中', matched: 0, ambiguous: 0, llmQueued: 0, llmSkippedNoKey: false };
+    }
+    matchBusy.value = true;
+    try {
+      const res = await api().callAudioMatchCourtPhones({ force: false });
+      return {
+        ok: res?.ok === true,
+        error: res?.error ?? undefined,
+        matched: Number(res?.matched ?? 0),
+        ambiguous: Number(res?.ambiguous ?? 0),
+        llmQueued: Number(res?.llm_queued ?? 0),
+        llmSkippedNoKey: res?.llm_skipped_no_key === true,
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: String((e as { message?: string })?.message ?? e),
+        matched: 0,
+        ambiguous: 0,
+        llmQueued: 0,
+        llmSkippedNoKey: false,
+      };
+    } finally {
+      matchBusy.value = false;
+      // 无论成败都把列表拉回库值（第一层可能已部分写入）
+      await load();
+    }
+  }
+
+  /**
+   * 取某录音的关联建议（对话框打开时调用）。
+   *
+   * 顺带补一层**候选案件**：后端 `MatchSuggestion` 只回 courtPhoneId/caseId/confidence/reason，
+   * 不回案件名——`ambiguous` 行 caseId 恒为 null，用户要挑案就必须有候选列表。候选来源
+   * 取 cases store 的选案行（`case:listV2`，与归案下拉同一份，不新开取数通道）。
+   * 候选**不在这里裁剪**：为什么是这几起案件由后端第一层的法院归属决定，
+   * 前端猜不出来；对话框只把「该号码所属法院下有多起在办案件」说清楚，让用户自己选。
+   *
+   * 录音不存在/参数非法 ⇒ suggestion=null（后端不是报错），调用方显示「暂无关联建议」。
+   */
+  async function loadMatchSuggestion(recordingId: number): Promise<{
+    ok: boolean;
+    error?: string;
+    suggestion: MatchSuggestion | null;
+  }> {
+    suggestionLoading.value = true;
+    try {
+      const res = await api().callAudioGetMatchSuggestion(recordingId);
+      return {
+        ok: res?.ok !== false,
+        error: res?.ok === false ? (res as { error?: string }).error : undefined,
+        suggestion: (res?.suggestion ?? null) as MatchSuggestion | null,
+      };
+    } catch (e) {
+      return { ok: false, error: String((e as { message?: string })?.message ?? e), suggestion: null };
+    } finally {
+      suggestionLoading.value = false;
+    }
+  }
+
+  /**
+   * 人工确认关联（第三层兜底）：写 case_id + court_phone_id + confidence=1.0 +
+   * reason='manual_confirm'（让「这通电话是谁找到的」可复盘）。
+   *
+   * 与 `assignCase` 的分工见后端 JSDoc：assignCase 只动 case_id（手工分案），
+   * 本通道同时落匹配元数据 —— UI 上「确认关联」必须走这个，否则列表的
+   * 「已关联」徽标虽然亮了，匹配元数据却仍是上一轮的 ambiguous。
+   *
+   * 成功后刷新列表（徽标/建议按钮随之收敛）；失败不乐观回显（行不动，由调用方报错）。
+   */
+  async function confirmMatch(
+    recordingId: number,
+    caseId: number,
+  ): Promise<{ ok: boolean; error?: string }> {
+    setBusy(recordingId, true);
+    try {
+      const res = await api().callAudioConfirmMatch(recordingId, caseId);
+      if (res?.ok) await load();
+      return { ok: res?.ok === true, error: res?.error ?? undefined };
+    } finally {
+      setBusy(recordingId, false);
+    }
+  }
+
+  /**
+   * D15-5：案件工作区通信 tab 的「已关联到本案」录音（关联引擎归案的录音）。
+   *
+   * 为什么需要这一路：`getCaseComms` 的 recordings 窗是**当事人绑号专用**（后端注释
+   * 「法院窗三表共用不含 call_recordings」，D15-2/⑩c-1 裁决），所以法院号码径归案的录音
+   * 在通信 tab 里一条都不出——UI 上「关联成功了却看不到」。
+   * 这里走已有的 `callAudioList({ caseId })`（case_id 等值过滤，D15-1 就有的列），
+   * **不新开 IPC 通道、不在渲染层拼 SQL**；只取通信 tab 需要的字段子集。
+   *
+   * 归并去重由调用方（cases store / 工作区）按 id 做：同一录音可能同时命中绑号窗与本案窗，
+   * 那属于正常重叠（绑号窗已有 party_name，保留它、只补 via_match 标记即可）。
+   */
+  async function listLinkedByCase(caseId: number, limit = 200): Promise<{ ok: boolean; rows: CallRecordingRow[]; error?: string }> {
+    try {
+      const res = await api().callAudioList({ caseId, limit });
+      if (res?.ok === false) {
+        return { ok: false, rows: [], error: (res as { error?: string }).error };
+      }
+      return { ok: true, rows: (res?.rows ?? []) as CallRecordingRow[] };
+    } catch (e) {
+      return { ok: false, rows: [], error: String((e as { message?: string })?.message ?? e) };
+    }
+  }
+
   async function openFile(id: number, mode: 'file' | 'folder'): Promise<{ ok: boolean; error?: string }> {
     const res = await api().callAudioOpen(id, mode);
     return { ok: res?.ok === true, error: res?.error ?? undefined };
@@ -977,6 +1115,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     rows, loading, filters, page, pageSize, hasMore, selectedIds, recent,
     stats, storage, state, notice,
     current, currentPlayable, detailLoading, reviewVisible, reviewId, busyIds,
+    // D15-5：法院关联（批量匹配进行中 / 建议取数中 / 三个动作）
+    matchBusy, suggestionLoading,
+    matchCourtPhones, loadMatchSuggestion, confirmMatch, listLinkedByCase,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
     deviceEnabledMap, deviceProfileMap, liveBlind, liveRestart, activeLiveHint, restartLine, restartFailed,

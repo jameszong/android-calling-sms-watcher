@@ -216,8 +216,78 @@ describe('cases store（V2）：列表错误态 / 工作区 / 时间线 / 案号
     expect(store.hearings).toEqual([]);
   });
 
-  it('addNumber 冲突：返回 conflictCaseId 提示文案，且【不】触发 refreshWorkspace / loadList', async () => {
-    let wsCalls = 0;
+  /* ------------------------------------------------------------------ */
+  /* D15-5：通信 tab 归并「已关联到本案」的录音（后端 recordings 窗是绑号专用） */
+  /* ------------------------------------------------------------------ */
+
+  it('D15-5 归并：法院号码径关联的录音即便无任何当事人绑号也出现在通信 tab', async () => {
+    mockElectronAPI({
+      caseWorkspace: async () => wsFixture([{ id: 11, case_number: 'A号', is_primary: 1 }]),
+      caseTimelineV2: async () => [],
+      docGroupsByCase: async () => [],
+      // 后端号窗为空（当事人号码未绑定 / 来电号码是法院总机）
+      caseComms: async () => ({ calls: [], sms: [], mms: [], recordings: [] }),
+      caseHearings: async () => [],
+      // 关联引擎把该录音挂到了本案
+      callAudioList: async (opts: { caseId?: number }) =>
+        opts?.caseId === 5
+          ? { ok: true, rows: [{ id: 41, number: '010-12368', asr_status: 'done', status: 'ready', master_path: '/m/41.wav' }] }
+          : { ok: true, rows: [] },
+    });
+    const store = useCasesStore();
+    await store.openWorkspace(5);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(store.comms?.recordings).toHaveLength(1);
+    expect(store.comms?.recordings[0]).toMatchObject({ id: 41, via_match: true });
+  });
+
+  it('D15-5 归并：同一录音两边命中时保留绑号行（有 party_name），不重复不覆盖', async () => {
+    mockElectronAPI({
+      caseWorkspace: async () => wsFixture([{ id: 11, case_number: 'A号', is_primary: 1 }]),
+      caseTimelineV2: async () => [],
+      docGroupsByCase: async () => [],
+      caseComms: async () => ({
+        calls: [],
+        sms: [],
+        mms: [],
+        recordings: [{ id: 41, number: '13800000001', party_name: '张三', asr_status: 'done' }],
+      }),
+      caseHearings: async () => [],
+      callAudioList: async () => ({ ok: true, rows: [{ id: 41, number: '13800000001' }, { id: 42, number: '010-12368' }] }),
+    });
+    const store = useCasesStore();
+    await store.openWorkspace(5);
+    await new Promise((r) => setTimeout(r, 0));
+
+    const recs = store.comms?.recordings as Array<Record<string, unknown>>;
+    expect(recs.map((r) => r.id)).toEqual([41, 42]);
+    // 绑号行原样（有当事人，且不被 via_match 覆盖成来源标）
+    expect(recs[0]).toMatchObject({ id: 41, party_name: '张三' });
+    expect(recs[0].via_match).toBeUndefined();
+    // 仅关联窗进来的行带来源标
+    expect(recs[1]).toMatchObject({ id: 42, via_match: true });
+  });
+
+  it('D15-5 归并：关联窗取数失败/桥缺失时退回原投影（不把通信 tab 打成错误态）', async () => {
+    mockElectronAPI({
+      caseWorkspace: async () => wsFixture([{ id: 11, case_number: 'A号', is_primary: 1 }]),
+      caseTimelineV2: async () => [],
+      docGroupsByCase: async () => [],
+      caseComms: async () => ({ calls: [{ id: 1 }], sms: [], mms: [], recordings: [{ id: 41, party_name: '张三' }] }),
+      caseHearings: async () => [],
+      // 旧构建没有 callAudioList：不得抛、不得清空 comms
+      callAudioList: undefined,
+    });
+    const store = useCasesStore();
+    await store.openWorkspace(5);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(store.comms?.calls).toHaveLength(1);
+    expect(store.comms?.recordings).toHaveLength(1);
+  });
+
+  it('addNumber 冲突：返回 conflictCaseId 提示文案，且【不】触发 refreshWorkspace / loadList', async () => {    let wsCalls = 0;
     let listCalls = 0;
     mockElectronAPI({
       caseWorkspace: async () => {

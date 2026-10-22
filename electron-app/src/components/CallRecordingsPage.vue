@@ -50,6 +50,12 @@
           @clear="onFilterChange"
         />
         <el-button size="small" :loading="store.loading" @click="store.refresh()">刷新</el-button>
+        <!-- D15-5：手动触发关联引擎一轮（第一层号码匹配 + 第二层 LLM）。
+             loading 直接吃 store.matchBusy（防连点＝第二层会逐条烧 LLM 额度；
+             组件不再自持第二份布尔，否则两处各判一次必然分叉）。 -->
+        <el-button size="small" :loading="store.matchBusy" :disabled="store.loading" @click="runMatchCourtPhones">
+          匹配法院关联
+        </el-button>
         <!-- 投影模式：开关本体在 MirrorModeControl.vue（首页卡用同一份，避免两处文案各说一套） -->
         <MirrorModeControl :align-default="filters.deviceSerial" />
       </div>
@@ -205,6 +211,29 @@
         </template>
       </el-table-column>
 
+      <el-table-column label="法院关联" width="150">
+        <template #default="{ row }">
+          <!-- D15-5：三态判定唯一出处＝courtMatchDisplay.courtMatchState（零依赖纯函数，
+               与后端 resolved 逐条同构 + 漂移钉看住阈值）。案号不在此列重复——
+               右边「决策 / 案件」列已经在显示它；这里只说「关联到什么程度」。 -->
+          <el-tooltip :content="matchReasonText(row.court_match_reason) || '未参与关联匹配'" placement="top">
+            <el-tag size="small" :type="COURT_MATCH_STATE_TAG[courtMatchState(row)]">
+              {{ COURT_MATCH_STATE_TEXT[courtMatchState(row)] }}
+            </el-tag>
+          </el-tooltip>
+          <el-button
+            v-if="courtMatchState(row) === 'pending'"
+            size="small"
+            link
+            type="primary"
+            :disabled="row.status === 'capturing'"
+            @click="openMatchSuggestion(row)"
+          >
+            查看建议
+          </el-button>
+        </template>
+      </el-table-column>
+
       <el-table-column label="操作" width="170" fixed="right">
         <template #default="{ row }">
           <!-- D8-1：行操作＝复核（主动作，进全页工作区）+ 保存 + 丢弃 + 更多。
@@ -253,6 +282,66 @@
       :current-case-id="assignRow?.case_id ?? null"
       :current-row="assignCurrentRow"
     />
+
+    <!-- D15-5：关联建议对话框（「待确认」行的唯一人工兜底口）
+         数据面：row 三列（判定） + callAudio:getMatchSuggestion（置信度/理由权威读）。
+         `ambiguous` 行 caseId 恒为 null（该法院下多起在办案件，后端不替你挑），
+         所以"建议关联到 X"只在 LLM 低置信形态出现，其余形态让用户自己选案——
+         选案走既有 CasePickerField（远程搜索 + 就地建档），不新开第二套选案 UI。 -->
+    <el-dialog
+      v-model="matchDlgVisible"
+      title="关联建议"
+      width="520px"
+      append-to-body
+      :close-on-click-modal="false"
+    >
+      <div v-loading="store.suggestionLoading" class="cm-body">
+        <template v-if="matchSuggestion">
+          <!-- 有指向：LLM 低置信形态（case_id 已落库但不达自动阈值） -->
+          <template v-if="matchSuggestion.caseId != null">
+            <p class="cm-line">
+              建议关联到：
+              <el-tag v-if="caseNoOf(matchSuggestion.caseId)" size="small" type="primary">{{ caseNoOf(matchSuggestion.caseId) }}</el-tag>
+              <!-- 案号落在 300 行窗口外：不给 #id 兜底（id 不是用户口径），如实说取不到 -->
+              <span v-else class="cr-dim">案号不在本地窗口，请在下方按案号搜索</span>
+            </p>
+            <p class="cm-line">
+              置信度：<b>{{ matchConfidenceText(matchSuggestion.confidence) }}</b>
+              <span class="cr-dim">（未达自动关联阈值，需你确认）</span>
+            </p>
+          </template>
+          <template v-else>
+            <p class="cm-line">该号码所属法院下有多起在办案件，请选定具体案件：</p>
+            <p class="cm-line">
+              置信度：<b>{{ matchConfidenceText(matchSuggestion.confidence) }}</b>
+            </p>
+          </template>
+          <p v-if="matchReasonText(matchSuggestion.reason)" class="cm-line cr-dim">
+            {{ matchReasonText(matchSuggestion.reason) }}
+          </p>
+          <p class="cm-line" v-if="matchDlgRow">
+            通话：{{ fmtMs(matchDlgRow.call_start_ms) }} · {{ matchDlgRow.number || '未知号码' }}
+          </p>
+          <div class="cm-pick">
+            <span class="cm-pick-label">关联到案件</span>
+            <CasePickerField v-model="pickedCaseId" :current-row="pickedCaseRow" />
+          </div>
+        </template>
+        <el-empty v-else-if="!store.suggestionLoading" description="暂无关联建议" :image-size="60" />
+      </div>
+      <template #footer>
+        <el-button size="small" @click="matchDlgVisible = false">取消</el-button>
+        <el-button
+          size="small"
+          type="primary"
+          :loading="matchConfirming"
+          :disabled="!matchSuggestion || pickedCaseId == null"
+          @click="confirmMatchSuggestion"
+        >
+          确认关联
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -264,11 +353,20 @@ import { useCasesStore } from '../stores/cases';
 import { useDevicesStore } from '../stores/devices';
 import CallRecordingWorkspace from './CallRecordingWorkspace.vue';
 import CaseAssignDialog from './CaseAssignDialog.vue';
+import CasePickerField from './CasePickerField.vue';
 import MirrorModeControl from './MirrorModeControl.vue';
 import {
   caseNumberCellLabel,
   type CaseOptionRow,
 } from './caseOptionDisplay';
+// D15-5：三态判定与文案唯一出处（零依赖纯函数；与后端 resolved 逐条同构，阈值有漂移钉看住）
+import {
+  COURT_MATCH_STATE_TAG,
+  COURT_MATCH_STATE_TEXT,
+  courtMatchState,
+  matchConfidenceText,
+  matchReasonText,
+} from './courtMatchDisplay';
 // T15c：#15 点名手抄口径收编进 rendererUtil/format（本组件只转发）
 import { formatDateTime, formatElapsedMmSs, formatDateDay, formatMb, ASR_SKIPPED_HINT } from '../rendererUtil/format';
 // D7-6：分段拼接/缺口/在采实时态的**判据与文案唯一出处**（零依赖纯函数，表驱动单测钉；
@@ -483,6 +581,80 @@ async function onRowCommand(row: CallRecordingRow, cmd: string) {
   if (cmd === 'setnumber') return void (await onSetNumber(row));
 }
 
+/* ==================== D15-5：法院关联 ==================== */
+
+/** 手动触发关联引擎一轮。结果三件事分开说（自动关联 / 待确认 / 没配 key），
+ *  绝不把「没配 key」说成失败——那是宪法①下的正常态（一条请求都没发）。 */
+async function runMatchCourtPhones(): Promise<void> {
+  const r = await store.matchCourtPhones();
+  if (!r.ok) {
+    ElMessage.error(r.error === '匹配进行中' ? '匹配正在进行，请稍候' : r.error || '匹配失败');
+    return;
+  }
+  const base = `匹配完成：关联 ${r.matched} 条，待确认 ${r.ambiguous} 条`;
+  if (r.llmQueued > 0 && r.llmSkippedNoKey) {
+    ElMessage.warning(`${base}。未配置 AI Key，跳过内容判断（只做了号码匹配）`);
+  } else if (r.llmQueued > 0) {
+    ElMessage.success(`${base}（其中 ${r.llmQueued} 条经 AI 判断）`);
+  } else if (r.matched === 0 && r.ambiguous === 0) {
+    ElMessage.info('没有新的可关联录音（已关联的不会重算）');
+  } else {
+    ElMessage.success(base);
+  }
+}
+
+/* 建议对话框：目标行 + 后端建议（权威读） + 用户选案草稿。
+   watch 源用原始标量（开关 + 行 id），不返回对象/数组——CLAUDE.md 强制规范 2
+   （getter 返新对象时 Vue 只能按引用比较，回调写任一依赖就自触发）。 */
+const matchDlgVisible = ref(false);
+const matchDlgRow = ref<CallRecordingRow | null>(null);
+const matchSuggestion = ref<MatchSuggestion | null>(null);
+const pickedCaseId = ref<number | null>(null);
+const matchConfirming = ref(false);
+
+/** 草稿对应的案件展示行（可能落在 300 行窗口外；取不到时 CasePickerField 靠远程搜索补） */
+const pickedCaseRow = computed<CaseOptionRow | null>(() => {
+  const id = pickedCaseId.value;
+  if (id == null) return null;
+  return caseOptions.value.find((c) => c.id === id) ?? null;
+});
+
+async function openMatchSuggestion(row: CallRecordingRow): Promise<void> {
+  matchDlgRow.value = row;
+  matchSuggestion.value = null;
+  // 预填：LLM 低置信形态后端已落 case_id（建议目标）；ambiguous 形态为 null 让用户选
+  pickedCaseId.value = row.case_id ?? null;
+  matchDlgVisible.value = true;
+  const r = await store.loadMatchSuggestion(row.id);
+  // 请求可能在对话框关掉/换目标之后才回来：只回填仍属当前目标的结果
+  if (!matchDlgVisible.value || matchDlgRow.value?.id !== row.id) return;
+  if (!r.ok) {
+    ElMessage.error(r.error || '读取关联建议失败');
+    return;
+  }
+  matchSuggestion.value = r.suggestion;
+  if (r.suggestion?.caseId != null) pickedCaseId.value = r.suggestion.caseId;
+}
+
+async function confirmMatchSuggestion(): Promise<void> {
+  const row = matchDlgRow.value;
+  const caseId = pickedCaseId.value;
+  if (!row || caseId == null) return;
+  matchConfirming.value = true;
+  try {
+    const r = await store.confirmMatch(row.id, caseId);
+    if (!r.ok) {
+      ElMessage.error(r.error || '关联失败');
+      return;
+    }
+    ElMessage.success('已关联到案件');
+    matchDlgVisible.value = false;
+    // 列表由 store.confirmMatch 刷新（内部 load）；案号列读现成的 caseOptions 映射即时更新
+  } finally {
+    matchConfirming.value = false;
+  }
+}
+
 async function doBatch(kind: 'transcribe' | 'assign' | 'keep' | 'discard') {
   batching.value = true;
   try {
@@ -666,6 +838,29 @@ const asrTag = (s: string) => (({ done: 'success', running: 'warning', queued: '
 }
 .cr-dim {
   color: #a8abb2;
+}
+/* D15-5 关联建议对话框：行距收紧（信息少，不要空荡），选案块与说明分行 */
+.cm-body {
+  min-height: 80px;
+}
+.cm-line {
+  margin: 6px 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.cm-pick {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+.cm-pick-label {
+  flex: none;
+  padding-top: 6px;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
 }
 .cr-footer {
   margin-top: 10px;

@@ -364,6 +364,29 @@ app.whenReady().then(() => {
       });
   }, 4000);
 
+  // D15-4：存量通话录音↔法院电话关联（用户裁决「存量数据也跑一下」）。
+  // 引擎唯一出处 src/callAudio/courtPhoneMatcher.ts；幂等可重跑（已关联行由
+  // skipped_linked 跳过，除非 force）。延迟到启动关键任务之后 + 动态 import：
+  //  · 不抢首屏时间（同期还有 D11-5 迁移 / post-schema 迁移 / bootCallAudio 在跑）；
+  //  · 失败只 log 不阻断启动（匹配是增值能力，不是启动前置）。
+  // 刻意不传 config：启动时**只跑第一层（号码匹配，零成本零网络）**，第二层 LLM
+  // 由用户手动触发 IPC `callAudio:matchCourtPhones` 时才带 loadVisionApiConfig()
+  //（宪法① + 不擅自烧额度；报告里 llm_skipped_no_key=true 即诚实记账，不是失败）。
+  setTimeout(() => {
+    import('./callAudio/courtPhoneMatcher')
+      .then(({ runCourtPhoneMatch }) => runCourtPhoneMatch())
+      .then((report) => {
+        console.log(
+          `[D15-4] 存量关联完成: matched=${report.matched}, ambiguous=${report.ambiguous}, ` +
+            `llm_queued=${report.llm_queued}, llm_skipped_no_key=${report.llm_skipped_no_key}, ` +
+            `skipped_linked=${report.skipped_linked}${report.error ? `, error=${report.error}` : ''}`,
+        );
+      })
+      .catch((e) => {
+        console.error('[D15-4] 存量关联失败:', (e && e.message) || e);
+      });
+  }, 5000);
+
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
