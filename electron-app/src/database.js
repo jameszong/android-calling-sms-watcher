@@ -9,7 +9,7 @@ import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
 // src/db/domainMigration.ts（可单测），此处只做接线；存量迁移挂 boot 后
 // runPostSchemaMigrations（见下）。重建例外说明见 domainMigration 头注释与 CLAUDE.md 第 4 节。
 import { applyDomainSchema, backfillSuggestionSuppression, migrateCasesToDomain } from './db/domainMigration';
-import { backfillDocumentHashesAndClassification, enrichDocumentOnInsert, scheduleDocumentHash, findDocumentByHash, dedupCourtDocumentsByHash, backfillSmsDocCaseNumbers } from './db/documentService';
+import { backfillDocumentHashesAndClassification, scheduleEnrichOnInsert, scheduleDocumentHash, findDocumentByHash, dedupCourtDocumentsByHash, backfillSmsDocCaseNumbers } from './db/documentService';
 // 卡⑨（2026-09-20 夜终裁）：案件法院短信回填（启动自愈链第 6 块）；口径出处 src/db/courtBackfill.ts。
 import { backfillCaseCourtsFromSms } from './db/courtBackfill';
 // 卡⑥（2026-09-20）：入库哈希去重用的同步分块哈希（hashUtil 注释即为此用途预留）。
@@ -1577,8 +1577,26 @@ function addCourtDocument(docData) {
   // 双键命中既有行则不再 INSERT，直接返回既有 id（12368 重复推送/手动重复上传同文件）。
   // 仅当案号非空且文件存在时判重（无案号或文件缺失的行交给写后异步哈希链兜底）。
   // 查重复用 findDocumentByHash（唯一口径出处，禁在本文件另写 hash+case_number 查询）。
+  //
+  // D15 紧急修复：**先查候选集，再决定要不要同步算哈希**。
+  // 同步哈希实测 4–11MB 扫描件要 144–367ms（31MB/s，且下载目录可能在网络盘），
+  // 一条 12368 短信带 3–5 份就会把主进程冻 0.5–1.5s（用户侧「收到短信后 app 卡死」）。
+  // 等价性论证：findDocumentByHash 的查询条件是 `content_hash = ? AND case_number = ?`，
+  // 故**库里若没有任何同案号且 content_hash 非空的行，无论哈希算成什么都不可能命中**。
+  // 因此冒号同案号 + 同文件大小的候选不存在时跳过哈希，判重结果与原先逐字等价
+  // （新案号首次来文＝零候选＝零开销；真正的重复推送仍有候选，哈希照算、照旧命中）。
+  // 文件大小是安全的收敛条件：内容相同 ⇒ 字节数必须相同；大小未知（0）的行不参与收敛。
   if (caseNumber && docData.file_path && fs.existsSync(docData.file_path)) {
-    const hash = sha256FileSync(docData.file_path);
+    const newSize = Number(docData.file_size) || 0;
+    const candidate = db
+      .prepare(
+        `SELECT 1 AS x FROM court_documents
+          WHERE case_number = ? AND content_hash IS NOT NULL AND content_hash <> ''
+            ${newSize > 0 ? 'AND (IFNULL(file_size, 0) = 0 OR file_size = ?)' : ''}
+          LIMIT 1`,
+      )
+      .get(...(newSize > 0 ? [caseNumber, newSize] : [caseNumber]));
+    const hash = candidate ? sha256FileSync(docData.file_path) : null;
     const existing = hash ? findDocumentByHash(hash, caseNumber) : null;
     if (existing) {
       console.log('[DB] 文书哈希去重：跳过入库，已有 id=' + existing.id + '（同案号同哈希，新文件=' + docData.file_path + '）');
@@ -1630,20 +1648,22 @@ function addCourtDocument(docData) {
     docData.source_type || (docData.sms_id ? 'sms' : 'manual_upload')
   );
 
-  // 写入即富化：算内容哈希、跑分类、建案并关联。
+  // 写入即富化：算分类、建案并关联、排入 OCR。
   // 以前这些列只在启动回填里写，导致刚收到的文书在“案件”页看不到、
-  // 也没有种类标鉴，必须重启才生效。失败不能阻断写入主流程，故全部包 try。
-  try {
-    enrichDocumentOnInsert(db, {
-      docId: Number(result.lastInsertRowid),
-      filePath: docData.file_path || '',
-      documentName: docData.document_name || '',
-      caseNumber: caseNumber || null,
-      sourceType: docData.source_type || (docData.sms_id ? 'sms' : 'manual_upload'),
-    });
-  } catch (e) {
-    console.error('[DB] 文书入库富化失败（不阻断写入）:', e && e.message ? e.message : e);
-  }
+  // 也没有种类标鉴，必须重启才生效。
+  //
+  // D15 紧急修复：改为**异步排入串行队列**，不在本函数的同步栈上执行。
+  // 本函数位于「收到短信 → 下载文书 → 入库」路径（courtPdfDownloader.processSmsCourtLinks
+  // 循环调用），同步跑富化会把主进程事件循环占住 ⇒ 短信到达后渲染层 IPC 全部排队，
+  // 用户侧表现为 app 完全卡死。queue 自行开连接（本函数 1648 行即 close，不得复用）。
+  // 富化失败不阻断写入主流程（既有纪律），失败日志由队列尾部统一输出。
+  scheduleEnrichOnInsert({
+    docId: Number(result.lastInsertRowid),
+    filePath: docData.file_path || '',
+    documentName: docData.document_name || '',
+    caseNumber: caseNumber || null,
+    sourceType: docData.source_type || (docData.sms_id ? 'sms' : 'manual_upload'),
+  });
 
   db.close();
 

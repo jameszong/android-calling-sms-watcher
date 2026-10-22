@@ -441,6 +441,17 @@ app.on('before-quit', async (e) => {
   } catch (e) {
     console.error('[Main] flush hash queue failed:', e && e.message);
   }
+  // 等入库富化队列落完：D15 起富化改为异步串行队列（不再占短信处理同步栈），
+  // 退出瞬间在途的那几份文书若被丢掉，会缺分类/建案关联（启动回填可自愈，但不该白丢）。
+  try {
+    const { flushEnrichQueue } = await import('./db/documentService');
+    await Promise.race([
+      flushEnrichQueue(),
+      new Promise((r) => setTimeout(r, 2000)), // 最多等 2s，不拖慢退出
+    ]);
+  } catch (e) {
+    console.error('[Main] flush enrich queue failed:', e && e.message);
+  }
   // 不重置 quitCleanupDone：app.quit() 会再触发一次 before-quit，
   // 第二次进入时早退且不再 preventDefault，退出才能正常完成。
   app.quit();
@@ -1654,6 +1665,10 @@ ipcMain.handle('testCourtDownload', async (_event, url) => {
       });
     }
     // Check for subpoena files and notify renderer
+    // D15：富化已异步化（addCourtDocument 不再同步分类/建案）。返回与事件发出前排空一次，
+    // 保持旧语义：渲染层刷新时分类标签与案件关联已可见。await 不阻塞事件循环。
+    const { flushEnrichQueue } = await import('./db/documentService');
+    await flushEnrichQueue();
     const subpoenaFiles = findSubpoenaFiles(files);
     if (subpoenaFiles.length > 0 && mainWindow) {
       mainWindow.webContents.send('subpoena-downloaded', {
@@ -1731,6 +1746,9 @@ ipcMain.handle('batchDownloadCourtPdfs', async (_event, textContent) => {
   }
 
   // Check for subpoena files and notify renderer
+  // D15：同上（testCourtDownload）——事件发出前把异步富化排空，保持"返回即已分类/已关联"的旧语义。
+  const { flushEnrichQueue } = await import('./db/documentService');
+  await flushEnrichQueue();
   const subpoenaFiles = findSubpoenaFiles(allFiles);
   if (subpoenaFiles.length > 0 && mainWindow) {
     mainWindow.webContents.send('subpoena-downloaded', {

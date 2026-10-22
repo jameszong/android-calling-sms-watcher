@@ -508,6 +508,10 @@ export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtD
       downloadedFiles.map(f => ({ name: f.name, filePath: f.filePath, originalUrl: f.originalUrl })),
       smsContent,
     );
+    // D15：入库富化已异步化（addCourtDocument 不再同步分类/建案）。
+    // 循环入库后、事件/通知发出前等队列排空，否则渲染层收到 courtDocsArrived 时
+    // 分类标签与案件关联还没落库（旧同步语义是「返回即可见」）。
+    // 队列为毫秒级 SQL 的串行链，await 不阻塞 event loop。
     for (let i = 0; i < downloadedFiles.length; i++) {
       const file = downloadedFiles[i];
       const inheritedCaseNumber = inheritedList[i];
@@ -526,6 +530,9 @@ export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtD
         case_number: inheritedCaseNumber || null,
       });
     }
+    // flush 永久 resolve（失败已在队列尾部记日志），不影响本函数既有 try/catch 语义。
+    const { flushEnrichQueue } = await import('./db/documentService');
+    await flushEnrichQueue();
     const webhookUrl = getSetting('wecom_webhook', '');
     if (webhookUrl) {
       const fileList = downloadedFiles.map(f =>

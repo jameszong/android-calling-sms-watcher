@@ -230,6 +230,16 @@ async function ingestMany(items) {
     }
   }
 
+  // D15：入库富化已异步化（addCourtDocument 不再同步分类/建案）。批末等队列排空，
+  // 保持「返回即可见」的旧语义：上传页拿到结果时分类标签/归档项/案件关联都已落库。
+  // flush 永久 resolve（失败已在队列尾部记日志），await 不阻塞 event loop。
+  try {
+    const { flushEnrichQueue } = await import('./db/documentService');
+    await flushEnrichQueue();
+  } catch {
+    /* 排空失败不影响上传结果（启动回填可自愈） */
+  }
+
   return {
     success: failed.length === 0,
     uploaded,
