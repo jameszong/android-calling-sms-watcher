@@ -60,6 +60,9 @@ function makeR(o: ROpts) {
   const enqueued: number[] = [];
   const sessions: Array<{ outPath: string; pid: number; source: string }> = [];
   const alive = new Set<number>();
+  /** 会话日志假 fd 表（任务 I：open/write/close；用于钉 finalsize 收口不泄漏） */
+  const fds = new Map<number, string>();
+  let nextFd = 0;
   const clock = { ms: 1_700_000_000_000 };
   let nextId = 100;
   let nextPid = 4000;
@@ -180,8 +183,19 @@ function makeR(o: ROpts) {
         files.delete(from);
         files.set(to, b);
       },
-      append: (p, text) => {
+      // 任务 I：会话日志改为保持 fd（open/write/close），假件同语义
+      openAppend: (p) => {
+        const fd = 8000 + nextFd++;
+        fds.set(fd, p);
+        return fd;
+      },
+      writeAppend: (fd, text) => {
+        const p = fds.get(fd);
+        if (p === undefined) throw new Error(`EBADF ${fd}`);
         files.set(p, Buffer.concat([files.get(p) ?? Buffer.alloc(0), Buffer.from(text, 'utf8')]));
+      },
+      closeAppend: (fd) => {
+        if (!fds.delete(fd)) throw new Error(`EBADF ${fd}`);
       },
     },
     sha256: (b) => crypto.createHash('sha256').update(b).digest('hex'),
@@ -209,7 +223,7 @@ function makeR(o: ROpts) {
     await svc['tick']();
   };
   return {
-    svc, deps, files, rows, patches, events, enqueued, sessions, alive, clock, tickOnce, aborted,
+    svc, deps, files, rows, patches, events, enqueued, sessions, alive, clock, tickOnce, aborted, fds,
     rowIntegrity: (id: number): CallRecordingIntegrity =>
       JSON.parse((rows.get(id)?.integrity_json as string | null) ?? '{}') as CallRecordingIntegrity,
     /** 本通话路径族（段 1 占既有基名；段 N 带 .segN 中缀） */
@@ -553,6 +567,8 @@ describe('D7-6 启动恢复（崩溃在拼接行上）', () => {
     // 模拟进程重启：新实例 + boot（旧实例不再被 tick，无需 shutdown——行状态上面已整行覆写）
     const svc2 = new CallAudioService(f.deps);
     f.aborted.push({ id: 100, raw_path: P.tmp(2), device_serial: 'A', call_start_ms: f.clock.ms });
+    // 旧实例的会话日志句柄仍开着（那是活会话，合法持有）。这里只钉 boot-repair 不新增常开句柄。
+    const fdsBeforeBoot = f.fds.size;
     const res = await svc2.boot();
     expect(res.repairedOnBoot).toBe(1);
 
@@ -577,5 +593,7 @@ describe('D7-6 启动恢复（崩溃在拼接行上）', () => {
     expect(f.files.has(P.raw(2))).toBe(true);
     expect(f.enqueued).toContain(100);
     expect(f.sessionLogLines().map((l) => l.type)).toContain('boot-repair');
+    // 任务 I 钉：boot-repair 是**一次性写入**（写完即关），不得新增常开句柄
+    expect(f.fds.size).toBe(fdsBeforeBoot);
   });
 });

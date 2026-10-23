@@ -12,9 +12,10 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { openDb } from '../db/connection';
 import { sanitizePathSegment } from '../pathUtil';
-import { sha256File, mergePdfsWithPageNumbers } from '../pdfKit';
+import { mergePdfsWithPageNumbers } from '../pdfKit';
 import { assembleArchivePdf, type AssembleItem } from './pdfAssemble';
 import { writeArchiveDocx } from './docGenerate';
 import {
@@ -109,22 +110,31 @@ function todayString(): string {
 }
 
 /** 选择输出目录：<root>/归档/YYYY-MM-DD，重名追加 -2/-3。 */
-function resolveOutputDir(root: string, date: string, existsSync: (p: string) => boolean): string {
+async function resolveOutputDir(
+  root: string,
+  date: string,
+  exists: (p: string) => Promise<boolean>,
+): Promise<string> {
   const base = path.join(root, '归档', date);
-  if (!existsSync(base)) return base;
+  if (!(await exists(base))) return base;
   for (let i = 2; i < 1000; i += 1) {
     const candidate = `${base}-${i}`;
-    if (!existsSync(candidate)) return candidate;
+    if (!(await exists(candidate))) return candidate;
   }
   return `${base}-${Date.now()}`;
 }
 
-/** 默认依赖：真实 fs / pdfKit / docGenerate。 */
+/** 默认依赖：真实 fs / pdfKit / docGenerate（任务 I：全部走 fs.promises）。 */
 export const defaultDeps: ArchiveDeps = {
-  existsSync: (p) => fs.existsSync(p),
-  mkdirSync: (p) => fs.mkdirSync(p, { recursive: true }),
-  writeFileSync: (p, data) => fs.writeFileSync(p, data),
-  sha256File,
+  exists: (p) =>
+    fs.promises.stat(p).then(
+      () => true,
+      () => false,
+    ),
+  mkdir: async (p, opts) => {
+    await fs.promises.mkdir(p, { recursive: opts.recursive });
+  },
+  readFile: (p) => fs.promises.readFile(p),
   mergePdfsWithPageNumbers,
   writeDocx: writeArchiveDocx,
 };
@@ -161,25 +171,44 @@ export async function buildArchiveFromGroups(
     : () => {};
 
   const caseRoot = path.join(options.outRoot, sanitizePathSegment(caseNumber || '未识别案号'));
-  const outDir = resolveOutputDir(caseRoot, date, deps.existsSync);
-  deps.mkdirSync(outDir, { recursive: true });
+  const outDir = await resolveOutputDir(caseRoot, date, deps.exists);
+  await deps.mkdir(outDir, { recursive: true });
 
   const missingRequired = findMissingRequired(groups, template);
 
-  /* ---- 1. 哈希去重 + 文件存在性过滤 ---- */
+  /* ---- 1. 哈希去重 + 文件存在性过滤 ----
+   * 任务 I：原先每份文书是「existsSync → sha256File（流式读）→ 合并时整文件读」三次触碰磁盘。
+   * 现在：
+   *  - 有 content_hash（绝大多数行，回填过）⇒ 异步 stat 判存在 + 合并时一次读（同步→异步，触碰数不变）；
+   *  - 无 content_hash ⇒ **一次读**同时得到存在性与哈希（三次降为两次）。
+   * 存在性判定保留是**刻意的行为等价**：缺文件的行必须按「文件丢失，已跳过」过滤掉、
+   * 不进卷内目录；若省掉这一步，它会以「⚠ 未装订」混进目录（语义变化不该夹带在性能卡里）。
+   */
   const seenHashes = new Set<string>();
   const usable: { group: ArchiveGroup; doc: ArchiveDocumentInput; hash: string }[] = [];
   for (const group of groups) {
     for (const doc of group.docs) {
-      if (!doc.file_path || !deps.existsSync(doc.file_path)) {
+      if (!doc.file_path) {
         warnings.push(`文件丢失，已跳过：${doc.document_name}（id=${doc.id}）`);
         continue;
       }
       let hash = doc.content_hash || '';
-      if (!hash) {
+      if (hash) {
+        // 已有哈希：只需异步确认文件还在（不再同步 existsSync）
+        if (!(await deps.exists(doc.file_path))) {
+          warnings.push(`文件丢失，已跳过：${doc.document_name}（id=${doc.id}）`);
+          continue;
+        }
+      } else {
         try {
-          hash = await deps.sha256File(doc.file_path);
+          // 一次异步读：文件存在性 + 内容哈希同时得到（不再先 existsSync 再读一遍）
+          const buf = await deps.readFile(doc.file_path);
+          hash = crypto.createHash('sha256').update(buf).digest('hex');
         } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+            warnings.push(`文件丢失，已跳过：${doc.document_name}（id=${doc.id}）`);
+            continue;
+          }
           warnings.push(`哈希计算失败，按未去重处理：${doc.document_name}（${(e as Error).message}）`);
           hash = `__nohash_${doc.id}`;
         }

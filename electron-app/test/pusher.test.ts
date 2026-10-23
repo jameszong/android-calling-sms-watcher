@@ -51,7 +51,7 @@ const http = vi.hoisted(() => {
 /** settings KV 假件（database.js getSetting 的取值源，逐用例重置） */
 const settings = vi.hoisted(() => ({ values: {} as Record<string, string> }));
 
-/** node:fs 假件（sendTelegramDocument 的存在性/读取门禁） */
+/** node:fs 假件（sendTelegramDocument 的读取门禁：任务 I 起走异步 readFile） */
 const fsFlags = vi.hoisted(() => ({ exists: true }));
 
 /** 全局 fetch 假件：记录发起时刻与 URL */
@@ -79,10 +79,18 @@ vi.mock('../src/db/caseService', () => ({
 vi.mock('../src/adb.js', () => ({
   runAdbCommand: async () => ({ success: false, output: '' }),
 }));
+/**
+ * node:fs 假件：任务 I 起 pusher 只剩 `fs.promises.readFile`（存在性由 ENOENT 给出，
+ * 旧 existsSync 探测已删）。fsFlags.exists=false 时按 ENOENT 拒绝，覆盖「文件不存在」分支。
+ */
 vi.mock('node:fs', () => ({
   default: {
-    existsSync: () => fsFlags.exists,
-    readFileSync: () => new Uint8Array([1, 2, 3]),
+    promises: {
+      readFile: async () => {
+        if (!fsFlags.exists) throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
+        return new Uint8Array([1, 2, 3]);
+      },
+    },
   },
 }));
 

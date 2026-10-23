@@ -235,6 +235,6 @@ export async function writeArchiveDocx(outPath: string, model: ArchiveDocModel):
       throw new Error(`未知归档文书类型: ${String(model.kind)}`);
   }
   const buffer = await Packer.toBuffer(doc);
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, buffer);
+  await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+  await fs.promises.writeFile(outPath, buffer);
 }

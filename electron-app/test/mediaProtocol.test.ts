@@ -6,14 +6,42 @@
  * test/db/caseDomain.test.ts），零真实窗口/网络/文件。
  * 末组做「渲染层 mediaUrl → parseMediaUrl」回环钉：两侧形态漂移当场现形。
  */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 vi.mock('electron', () => ({
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: vi.fn() },
   app: { getPath: () => '/tmp/unused-media-protocol' },
 }));
 
-import { parseByteRange, parseMediaUrl, APP_MEDIA_SCHEME } from '../src/mediaProtocol';
+/** 库与可播判定打桩：本组只关心「解析→响应」的 IO 行为，不碰真实 SQLite */
+const lookup = vi.hoisted(() => ({
+  recording: null as null | { id: number; master_path: string | null; status: string },
+  attachment: null as null | { filepath: string | null; content_type: string | null },
+}));
+
+vi.mock('../src/db/connection', () => ({
+  openDb: () => ({
+    prepare: () => ({ get: () => lookup.attachment ?? undefined }),
+    close: () => undefined,
+  }),
+}));
+vi.mock('../src/db/callRecordingService', () => ({
+  getCallRecording: () => lookup.recording,
+}));
+vi.mock('../src/callAudio/callAudioService', () => ({
+  isPlayable: (row: { status?: string }) => row?.status === 'finalized',
+}));
+
+import {
+  parseByteRange,
+  parseMediaUrl,
+  APP_MEDIA_SCHEME,
+  handleAppMediaRequest,
+  resetMediaCacheForTest,
+} from '../src/mediaProtocol';
 import { recordingMediaUrl, attachmentMediaUrl } from '../src/rendererUtil/mediaUrl';
 
 describe('mediaProtocol · parseByteRange', () => {
@@ -100,5 +128,106 @@ describe('mediaProtocol · 渲染层 URL 回环（mediaUrl.ts → parseMediaUrl�
       expect(parseMediaUrl(recordingMediaUrl(id))).toEqual({ kind: 'recording', id });
       expect(parseMediaUrl(attachmentMediaUrl(id))).toEqual({ kind: 'attachment', id });
     }
+  });
+});
+
+/* ==================== 任务 I：解析缓存 + ETag/Last-Modified + 异步 IO ==================== */
+
+describe('mediaProtocol · 解析缓存与响应头（任务 I）', () => {
+  let tmpDir: string;
+  let mediaFile: string;
+
+  beforeEach(() => {
+    resetMediaCacheForTest();
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'appmedia-test-'));
+    mediaFile = path.join(tmpDir, 'a.wav');
+    fs.writeFileSync(mediaFile, Buffer.alloc(100, 7));
+    lookup.recording = { id: 1, master_path: mediaFile, status: 'finalized' };
+    lookup.attachment = null;
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    lookup.recording = null;
+    lookup.attachment = null;
+  });
+
+  it('200 全量：带 ETag / Last-Modified / Accept-Ranges / Content-Length', async () => {
+    const res = await handleAppMediaRequest(recordingMediaUrl(1), null);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-length')).toBe('100');
+    expect(res.headers.get('accept-ranges')).toBe('bytes');
+    expect(res.headers.get('last-modified')).toBeTruthy();
+    // 弱校验：size-mtime 两要素
+    expect(res.headers.get('etag')).toMatch(/^W\/"100-\d+"$/);
+    await res.body?.cancel();
+  });
+
+  it('206 切片：Content-Range 与 Content-Length 按区间收口', async () => {
+    const res = await handleAppMediaRequest(recordingMediaUrl(1), 'bytes=10-19');
+    expect(res.status).toBe(206);
+    expect(res.headers.get('content-range')).toBe('bytes 10-19/100');
+    expect(res.headers.get('content-length')).toBe('10');
+    await res.body?.cancel();
+  });
+
+  it('416 越界：Content-Range 回 */total', async () => {
+    const res = await handleAppMediaRequest(recordingMediaUrl(1), 'bytes=100-');
+    expect(res.status).toBe(416);
+    expect(res.headers.get('content-range')).toBe('bytes */100');
+  });
+
+  it('TTL 内命中缓存：同一 id 的成串 Range 请求只 stat 一次（拖动风暴）', async () => {
+    const spy = vi.spyOn(fs.promises, 'stat');
+    try {
+      const r1 = await handleAppMediaRequest(recordingMediaUrl(1), 'bytes=0-9');
+      const r2 = await handleAppMediaRequest(recordingMediaUrl(1), 'bytes=10-19');
+      const r3 = await handleAppMediaRequest(recordingMediaUrl(1), null);
+      expect([r1.status, r2.status, r3.status]).toEqual([206, 206, 200]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      await r1.body?.cancel();
+      await r2.body?.cancel();
+      await r3.body?.cancel();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('缓存按 kind:id 分键：recording 与 attachment 不串', async () => {
+    const other = path.join(tmpDir, 'b.jpg');
+    fs.writeFileSync(other, Buffer.alloc(50, 1));
+    lookup.recording = { id: 7, master_path: mediaFile, status: 'finalized' };
+    lookup.attachment = { filepath: other, content_type: 'image/jpeg' };
+    const r = await handleAppMediaRequest(recordingMediaUrl(7), null);
+    const a = await handleAppMediaRequest(attachmentMediaUrl(7), null);
+    expect(r.headers.get('content-length')).toBe('100');
+    expect(a.headers.get('content-type')).toBe('image/jpeg');
+    expect(a.headers.get('content-length')).toBe('50');
+    await r.body?.cancel();
+    await a.body?.cancel();
+  });
+
+  it('失败结果不缓存：封存后立刻可播（不需要等 TTL）', async () => {
+    // 第一次：未封存 ⇒ 404
+    lookup.recording = { id: 1, master_path: mediaFile, status: 'capturing' };
+    const r1 = await handleAppMediaRequest(recordingMediaUrl(1), null);
+    expect(r1.status).toBe(404);
+    // 状态变成可播（模拟刚封存）⇒ 同一 URL 立即 200，不被上一个 negative 结果挡住
+    lookup.recording = { id: 1, master_path: mediaFile, status: 'finalized' };
+    const r2 = await handleAppMediaRequest(recordingMediaUrl(1), null);
+    expect(r2.status).toBe(200);
+    await r2.body?.cancel();
+  });
+
+  it('文件被删除：下一次未命中直接 404（不返回过期条目）', async () => {
+    const r1 = await handleAppMediaRequest(recordingMediaUrl(1), null);
+    expect(r1.status).toBe(200);
+    await r1.body?.cancel();
+    fs.rmSync(mediaFile);
+    resetMediaCacheForTest(); // 绕过 TTL，模拟条目过期
+    const r2 = await handleAppMediaRequest(recordingMediaUrl(1), null);
+    expect(r2.status).toBe(404);
+    const body = (await r2.json()) as { error: string };
+    expect(body.error).toContain('已移动或缺失');
   });
 });

@@ -200,6 +200,9 @@ type SettingsLike = Partial<CallAudioSettings>;
 function makeFake(opts: Options = {}) {
   const files = new Map<string, Buffer>();
   const rows = new Map<number, CallRecordingRow>();
+  /** 会话日志假 fd 表（任务 I：open/write/close 三件套；用来钉 fd 不泄漏） */
+  const fds = new Map<number, string>();
+  let nextFd = 0;
   const inserted: unknown[] = [];
   const patches: Array<{ id: number; patch: Record<string, unknown> }> = [];
   const events: CallAudioEvent[] = [];
@@ -373,9 +376,20 @@ function makeFake(opts: Options = {}) {
         files.delete(from);
         files.set(to, b);
       },
-      // D7-5 会话日志：与生产 appendFileSync 同语义的内存假件（逐行累积）
-      append: (p, text) => {
+      // D7-5 会话日志：与生产「保持 fd」模型同语义的内存假件（open 绑定路径，
+      // write 逐行累积，close 解绑）。fd 从 9000 起单调递增（不复用），便于钉泄漏。
+      openAppend: (p) => {
+        const fd = 9000 + nextFd++;
+        fds.set(fd, p);
+        return fd;
+      },
+      writeAppend: (fd, text) => {
+        const p = fds.get(fd);
+        if (p === undefined) throw new Error(`EBADF ${fd}`);
         files.set(p, Buffer.concat([files.get(p) ?? Buffer.alloc(0), Buffer.from(text, 'utf8')]));
+      },
+      closeAppend: (fd) => {
+        if (!fds.delete(fd)) throw new Error(`EBADF ${fd}`);
       },
     },
     sha256: (b) => crypto.createHash('sha256').update(b).digest('hex'),
@@ -400,7 +414,7 @@ function makeFake(opts: Options = {}) {
     pollMs: 500,
   };
   const advanceClock = (ms: number): void => { clockMs += ms; };
-  return { advanceClock, deps, files, rows, inserted, patches, events, timers, enqueued, sessions, micSessions, db };
+  return { advanceClock, deps, files, rows, inserted, patches, events, timers, enqueued, sessions, micSessions, db, fds };
 }
 
 describe('CallAudioService 来电全流程', () => {
@@ -541,6 +555,8 @@ describe('CallAudioService 失败路径', () => {
     expect(last.patch.status).toBe('failed');
     expect(String((last.patch.integrity as { error?: string }).error)).toContain('adb 断开');
     expect(svc.getState().active).toHaveLength(0);
+    // 任务 I 钉：起录失败是「没有 ActiveState 接管」的早退路径，必须自己关句柄（否则漏 fd）
+    expect(f.fds.size).toBe(0);
   });
 
   it('找不到 scrcpy 时是 unavailable 状态而非崩溃', async () => {
@@ -1570,6 +1586,8 @@ describe('D7-5 会话日志：正常通话全周期', () => {
       voicedSec: ig.voicedSec,
       truncated: fin.patch.truncated,
     });
+    // 任务 I 钉：finalize 收口 → 会话日志 fd 归零（保持 fd 模型的唯一泄漏风险点）
+    expect(f.fds.size).toBe(0);
   });
 
   it('mic 兜底双路：两条 leg-start / 两条 leg-stop 各归其 leg', async () => {
@@ -1632,9 +1650,10 @@ describe('D7-5 会话日志：正常通话全周期', () => {
     expect(evs[4]).toMatchObject({ where: 'artifact-check', message: '采集产物为空' });
   });
 
-  it('写日志故障绝不拖垮采集（append 抛错→封存照常完成）', async () => {
+  it('写日志故障绝不拖垮采集（write 抛错→封存照常完成，fd 仍被收口）', async () => {
     const f = makeFake();
-    f.deps.fs.append = () => {
+    // 保持 fd 模型下"写失败"发生在 writeAppend；打开成功 ⇒ 写入器必须自己关掉旧句柄
+    f.deps.fs.writeAppend = () => {
       throw new Error('EROFS read-only file system');
     };
     const svc = new CallAudioService(f.deps);
@@ -1645,6 +1664,7 @@ describe('D7-5 会话日志：正常通话全周期', () => {
     await svc.onCallState('A', CALL_STATE.IDLE);
     const fin = f.patches.find((p) => p.patch.status === 'finalized');
     expect(fin).toBeTruthy(); // 日志全灭，封存管线毫发无损
+    expect(f.fds.size).toBe(0); // fd 不泄漏：写失败自清 + finalize 收口双保险
   });
 });
 

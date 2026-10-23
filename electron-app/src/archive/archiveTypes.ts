@@ -110,12 +110,15 @@ export interface CatalogEntry {
 /**
  * 构建依赖（文件 IO / PDF 合并 / docx 生成 / 哈希），默认用真实实现，
  * 测试可注入替身。核心纯逻辑 buildArchiveFromGroups 通过本接口与副作用隔离。
+ *
+ * 任务 I（2026-10-24）：IO 端口一律**异步**——卷宗内单份文书常见 5–30MB，
+ * 同步 `readFileSync`/`existsSync` 会把主进程事件循环按住（界面转圈、IPC 无响应）。
  */
 export interface ArchiveDeps {
-  existsSync(p: string): boolean;
-  mkdirSync(p: string, opts: { recursive: boolean }): void;
-  writeFileSync(p: string, data: Buffer | Uint8Array): void;
-  sha256File(p: string): Promise<string>;
+  exists(p: string): Promise<boolean>;
+  mkdir(p: string, opts: { recursive: boolean }): Promise<void>;
+  /** 整文件读（哈希与存在性判定的唯一入口：ENOENT 即"文件丢失"） */
+  readFile(p: string): Promise<Buffer>;
   mergePdfsWithPageNumbers(
     sources: { filePath: string; title?: string }[],
     outPath: string,

@@ -13,9 +13,9 @@
  * 媒体 URL 不再携带路径；主进程绝不按 URL 里的任意字符串读文件，
  * 媒体路径唯一出处 = SQLite 登记行本身（防任意文件读）。
  *
- * 可播门禁：主进程侧复用 callAudioService.isPlayable 单一出处 + 文件级 existsSync
- * 校验：未封存/已丢弃/文件缺失一律 404 + 中文短句 JSON，绝不把半成品 WAV 交给播放器
- * （未回填长度的 WAV 会"不报错也不发声"）。
+ * 可播门禁：主进程侧复用 callAudioService.isPlayable 单一出处 + 文件级 `stat` 校验
+ * （任务 I 起异步，且带 5s TTL 解析缓存）：未封存/已丢弃/文件缺失一律 404 + 中文短句 JSON，
+ * 绝不把半成品 WAV 交给播放器（未回填长度的 WAV 会"不报错也不发声"）。
  *
  * 接线（main.js）：
  *  - app ready **之前**（模块顶层）调 `registerAppMediaScheme()`；
@@ -124,36 +124,147 @@ function jsonError(status: number, error: string): Response {
   });
 }
 
-/** 文件尺寸；不存在/不是普通文件返回 null */
-function statSize(filePath: string): number | null {
-  try {
-    const st = fs.statSync(filePath);
-    return st.isFile() ? st.size : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Node Readable → Response body（Electron 的 protocol.handle 支持流式响应） */
-function streamBody(filePath: string, start?: number, end?: number): ReadableStream<Uint8Array> {
+/**
+ * Node Readable → Response body（Electron 的 protocol.handle 支持流式响应）。
+ *
+ * `onError` 用于让调用方在"缓存里的路径已失效"时清掉缓存条目：解析缓存让
+ * 「stat 成功 → 开流」之间出现最长 RESOLVE_TTL_MS 的可乘之机（文件被移走/删除/改名）。
+ * 未处理的 'error' 会让整个主进程收到 uncaught exception，故必须吞掉并结束这条流
+ * （播放器侧表现为一次加载失败，符合 @error 已有文案的预期）。
+ */
+function streamBody(
+  filePath: string,
+  range: { start?: number; end?: number } | null,
+  onError: () => void,
+): ReadableStream<Uint8Array> {
   const nodeStream =
-    start !== undefined && end !== undefined
-      ? fs.createReadStream(filePath, { start, end })
+    range && range.start !== undefined && range.end !== undefined
+      ? fs.createReadStream(filePath, { start: range.start, end: range.end })
       : fs.createReadStream(filePath);
+  nodeStream.on('error', (e) => {
+    console.error('[appmedia] stream failed:', e instanceof Error ? e.message : e);
+    onError();
+    nodeStream.destroy();
+  });
   return Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
 }
 
 /**
- * 单文件响应：Range 命中 → 206 + Content-Range + 切片流；无/非法 Range → 200 全量。
- * 一律带 Accept-Ranges / CORS 头（dev http origin 的跨源兜底，无害）。
+ * 已解析的媒体目标（一次 DB 查 + 一次 stat 的结果）。
+ * `size`/`mtimeMs` 是响应头与 Range 判定的**唯一依据**——不再每次请求重 stat。
  */
-function serveFile(filePath: string, contentType: string, rangeHeader: string | null): Response {
-  const total = statSize(filePath);
-  if (total === null) return jsonError(404, '文件不存在或不可读');
+interface ResolvedMedia {
+  filePath: string;
+  contentType: string;
+  size: number;
+  mtimeMs: number;
+}
+
+interface MmsAttachmentMediaRow {
+  filepath: string | null;
+  content_type: string | null;
+}
+
+/**
+ * 解析结果缓存（任务 I，2026-10-24）。
+ *
+ * 为什么需要：播放/拖动一次音频，Chromium 会发**大量** Range 请求（每段 seek 一个），
+ * 原实现每次都要 `openDb() + close() + existsSync + statSync`，而这些在两次 seek 之间
+ * 不可能变化。5s TTL 足够覆盖一次拖动风暴，又短到用户替换文件后不会长期看旧尺寸。
+ *
+ * 两条纪律：
+ *  - **只缓存成功解析**（negative 不缓存）：未封存/已丢弃/文件缺失都必须即时反映，
+ *    否则用户刚封存完还要等 TTL 才能播。
+ *  - key = `kind:id`，与 URL 同构（URL 里也只有这两段），不引入第三维。
+ *
+ * 已知可接受窗口（不是缺陷，勿"顺手修"）：号码回填改名（applyNumberRename）会把
+ * master_path 换新，而缓存里仍是旧路径 ⇒ 该 id 在 TTL 内的下一次请求会走到
+ * 「stat 失败 → 404 + 删条目」，Chromium 的重试随即命中新路径自愈。代价是一次加载重试；
+ * 反过来在 mediaProtocol 里挂回 callAudio 的改名事件，会造出一条只为消一次 404 的
+ * 跨模块反向依赖，不值得。（若文件在 stat 之后才消失，流层 error 也会自清该 key，见 streamBody。）
+ */
+const RESOLVE_TTL_MS = 5000;
+const resolveCache = new Map<string, { at: number; media: ResolvedMedia }>();
+
+/** 仅供测试：清空解析缓存（生产代码不得调用） */
+export function resetMediaCacheForTest(): void {
+  resolveCache.clear();
+}
+
+/** 解析失败＝带中文短句的 404 结果（错误文案与缓存无关，由各路由给出） */
+type MediaLookup = { ok: true; media: ResolvedMedia } | { ok: false; error: string };
+
+/**
+ * 查路径（DB）→ 校验可播/可读 → 异步 stat（任务 I：statSync 换 stat）。
+ * 命中缓存直接返回；未命中先清掉旧条目再解析，失败也清（防止过期条目在 TTL 内复活）。
+ */
+async function resolveMedia(kind: MediaKind, id: number): Promise<MediaLookup> {
+  const key = `${kind}:${id}`;
+  const cached = resolveCache.get(key);
+  if (cached && Date.now() - cached.at < RESOLVE_TTL_MS) return { ok: true, media: cached.media };
+
+  const looked = await lookupMedia(kind, id);
+  if (!looked.ok) {
+    resolveCache.delete(key);
+    return looked;
+  }
+  resolveCache.set(key, { at: Date.now(), media: looked.media });
+  return looked;
+}
+
+async function lookupMedia(kind: MediaKind, id: number): Promise<MediaLookup> {
+  // 1) 库登记行 → 路径（URL 绝不参与路径构造，见文件头安全红线）
+  let filePath: string;
+  let contentType: string;
+  if (kind === 'recording') {
+    const row = getCallRecording(id);
+    if (!row) return { ok: false, error: '录音记录不存在' };
+    // isPlayable 返回 boolean，不带类型谓词：master_path 的非空收窄仍由第二个条件负责
+    if (!isPlayable(row) || !row.master_path) return { ok: false, error: '录音未封存或已丢弃，不可播放' };
+    filePath = row.master_path;
+    contentType = guessMime(filePath);
+  } else {
+    let row: MmsAttachmentMediaRow | undefined;
+    const db = openDb();
+    try {
+      row = db
+        .prepare('SELECT filepath, content_type FROM mms_attachments WHERE id = ?')
+        .get(id) as MmsAttachmentMediaRow | undefined;
+    } finally {
+      db.close();
+    }
+    if (!row) return { ok: false, error: '附件记录不存在' };
+    if (!row.filepath) return { ok: false, error: '附件尚未下载到本机' };
+    filePath = row.filepath;
+    contentType = row.content_type || guessMime(filePath);
+  }
+
+  // 2) 文件级校验：stat 一次同时给出「是否存在/是否普通文件」与响应头所需元数据
+  try {
+    const st = await fs.promises.stat(filePath);
+    if (!st.isFile()) return { ok: false, error: kind === 'recording' ? '录音文件已移动或缺失' : '附件文件已移动或缺失' };
+    return { ok: true, media: { filePath, contentType, size: st.size, mtimeMs: st.mtimeMs } };
+  } catch {
+    return { ok: false, error: kind === 'recording' ? '录音文件已移动或缺失' : '附件文件已移动或缺失' };
+  }
+}
+
+/**
+ * 单文件响应：Range 命中 → 206 + Content-Range + 切片流；无/非法 Range → 200 全量。
+ * 一律带 Accept-Ranges / CORS / ETag / Last-Modified 头（dev http origin 的跨源兜底，无害）。
+ *
+ * 为何不发 304：媒体请求几乎恒带 Range，Chromium 期待的是 206；在 Range 上回 304
+ * 属于自造分叉。省下来的重复解析已由 RESOLVE_TTL_MS 缓存承担。
+ */
+function serveFile(media: ResolvedMedia, rangeHeader: string | null, onStreamError: () => void): Response {
+  const { filePath, contentType, size: total, mtimeMs } = media;
   const headers: Record<string, string> = {
     'Content-Type': contentType,
     'Accept-Ranges': 'bytes',
     'Access-Control-Allow-Origin': '*',
+    // 弱校验：同一文件被替换（尺寸或 mtime 变）即视为新实体
+    ETag: `W/"${total}-${Math.floor(mtimeMs)}"`,
+    'Last-Modified': new Date(mtimeMs).toUTCString(),
   };
   const range = parseByteRange(rangeHeader);
   if (range) {
@@ -166,7 +277,7 @@ function serveFile(filePath: string, contentType: string, rangeHeader: string | 
     }
     const start = range.start;
     const end = Math.min(range.end ?? total - 1, total - 1);
-    return new Response(streamBody(filePath, start, end), {
+    return new Response(streamBody(filePath, { start, end }, onStreamError), {
       status: 206,
       headers: {
         ...headers,
@@ -175,42 +286,10 @@ function serveFile(filePath: string, contentType: string, rangeHeader: string | 
       },
     });
   }
-  return new Response(streamBody(filePath), {
+  return new Response(streamBody(filePath, null, onStreamError), {
     status: 200,
     headers: { ...headers, 'Content-Length': String(total) },
   });
-}
-
-/** recording 路由：DB 行 → 可播门禁（callAudioService.isPlayable 单一出处）→ 文件级 existsSync → master_path */
-function resolveRecording(id: number, rangeHeader: string | null): Response {
-  const row = getCallRecording(id);
-  if (!row) return jsonError(404, '录音记录不存在');
-  // isPlayable 返回 boolean，不带类型谓词：master_path 的非空收窄仍由第二个条件负责
-  if (!isPlayable(row) || !row.master_path) return jsonError(404, '录音未封存或已丢弃，不可播放');
-  if (!fs.existsSync(row.master_path)) return jsonError(404, '录音文件已移动或缺失');
-  return serveFile(row.master_path, guessMime(row.master_path), rangeHeader);
-}
-
-interface MmsAttachmentMediaRow {
-  filepath: string | null;
-  content_type: string | null;
-}
-
-/** attachment 路由：短连接读 mms_attachments（与 callRecordingService 同一开关连接纪律） */
-function resolveAttachment(id: number, rangeHeader: string | null): Response {
-  let row: MmsAttachmentMediaRow | undefined;
-  const db = openDb();
-  try {
-    row = db
-      .prepare('SELECT filepath, content_type FROM mms_attachments WHERE id = ?')
-      .get(id) as MmsAttachmentMediaRow | undefined;
-  } finally {
-    db.close();
-  }
-  if (!row) return jsonError(404, '附件记录不存在');
-  if (!row.filepath) return jsonError(404, '附件尚未下载到本机');
-  if (!fs.existsSync(row.filepath)) return jsonError(404, '附件文件已移动或缺失');
-  return serveFile(row.filepath, row.content_type || guessMime(row.filepath), rangeHeader);
 }
 
 /** 注册特权 scheme：**必须在 app ready 之前**（main.js 模块顶层调用） */
@@ -231,9 +310,11 @@ export function registerAppMediaScheme(): void {
 
 /** 挂载 handler：**必须在 app ready 之后**（main.js whenReady 内调用） */
 export function setupAppMediaProtocol(): void {
-  protocol.handle(APP_MEDIA_SCHEME, (request) => {
+  // protocol.handle 允许返回 Promise<Response>：解析链路上的 DB 查与 stat 均为异步，
+  // 不能在这里缓冲成同步等待（那正是本卡要消除的主进程阻塞）。
+  protocol.handle(APP_MEDIA_SCHEME, async (request) => {
     try {
-      return handleAppMediaRequest(request.url, request.headers.get('range'));
+      return await handleAppMediaRequest(request.url, request.headers.get('range'));
     } catch (e) {
       console.error('[appmedia] handler failed:', e instanceof Error ? e.message : e);
       return jsonError(500, '媒体服务内部错误');
@@ -244,14 +325,23 @@ export function setupAppMediaProtocol(): void {
 /**
  * 路由内核（从 protocol.handle 剥出，入参只有 url + Range 头，便于评审与日后加测试缝）。
  * 任何错误都转 4xx/5xx 响应，不向上抛。
+ *
+ * 任务 I（2026-10-24）：改 async——DB 查与 `stat` 都不再同步阻塞；解析结果经
+ * `resolveMedia` 的 5s TTL 缓存，一次拖动里的成串 Range 请求只解析一次。
  */
-export function handleAppMediaRequest(url: string, rangeHeader: string | null): Response {
+export async function handleAppMediaRequest(
+  url: string,
+  rangeHeader: string | null,
+): Promise<Response> {
   try {
     const parsed = parseMediaUrl(url);
     if (!parsed) return jsonError(404, '不支持的媒体地址');
-    return parsed.kind === 'recording'
-      ? resolveRecording(parsed.id, rangeHeader)
-      : resolveAttachment(parsed.id, rangeHeader);
+    const resolved = await resolveMedia(parsed.kind, parsed.id);
+    if (!resolved.ok) return jsonError(404, resolved.error);
+    // 流层失败（文件在 stat 之后被移走/改名）⇒ 清掉该 key，让下一次请求重新解析。
+    // 这是「缓存 + 外部改名」唯一会留下陈旧路径的缝；不在此清，用户要等满 TTL 才能播。
+    const key = `${parsed.kind}:${parsed.id}`;
+    return serveFile(resolved.media, rangeHeader, () => resolveCache.delete(key));
   } catch (e) {
     console.error('[appmedia] handler failed:', e instanceof Error ? e.message : e);
     return jsonError(500, '媒体服务内部错误');

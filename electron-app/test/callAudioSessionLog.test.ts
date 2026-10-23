@@ -95,15 +95,30 @@ describe('sanitizeRunnerLine', () => {
 /* ============================ 写入器（吞错/触顶/ts 注入） ============================ */
 
 describe('openSessionLog', () => {
-  function harness(appendImpl?: (p: string, text: string) => void) {
+  /** 内存假件：open 返回自增 fd，write 追加到 lines，close 解绑（钉 fd 生命周期） */
+  function harness(appendImpl?: (fd: number, text: string) => void) {
     const lines: string[] = [];
+    const openFds = new Set<number>();
+    let fdSeq = 100;
     let n = 0;
     const w = openSessionLog({
       filePath: 'L',
-      append: appendImpl ?? ((p, text) => void lines.push(text)),
+      open: () => {
+        const fd = fdSeq++;
+        openFds.add(fd);
+        return fd;
+      },
+      write: (fd, text) => {
+        if (!openFds.has(fd)) throw new Error(`EBADF ${fd}`);
+        if (appendImpl) appendImpl(fd, text);
+        else lines.push(text);
+      },
+      close: (fd) => {
+        if (!openFds.delete(fd)) throw new Error(`EBADF ${fd}`);
+      },
       now: () => (n += 10),
     });
-    return { w, lines };
+    return { w, lines, openFds };
   }
 
   it('逐事件写行，ts 由注入时钟补齐；written 计数', () => {
@@ -115,12 +130,59 @@ describe('openSessionLog', () => {
     expect(w.capped).toBe(false);
   });
 
+  it('保持 fd：一次 open 复用给所有事件（不是每事件开闭）', () => {
+    let opens = 0;
+    const opened: number[] = [];
+    const w = openSessionLog({
+      filePath: 'L',
+      open: () => (opens++, opened.push(opens), opens),
+      write: () => undefined,
+      close: () => undefined,
+      now: () => 1,
+    });
+    w.line({ type: 'promote' });
+    w.line({ type: 'finalize', reason: 'idle' });
+    w.line({ type: 'boot-repair' });
+    expect(opens).toBe(1);
+  });
+
+  it('惰性打开：没有事件就不 open（与旧 appendFileSync 建文件时机一致）', () => {
+    let opens = 0;
+    openSessionLog({ filePath: 'L', open: () => (opens++, opens), write: () => undefined, close: () => undefined, now: () => 1 });
+    expect(opens).toBe(0);
+  });
+
+  it('close 幂等；关闭后 line 变 no-op（会话已结束不再写）', () => {
+    const { w, lines, openFds } = harness();
+    w.line({ type: 'promote' });
+    w.close();
+    expect(openFds.size).toBe(0);
+    w.close(); // 幂等，不抛
+    w.line({ type: 'finalize', reason: 'idle' });
+    expect(lines).toHaveLength(1);
+    expect(w.written).toBe(1);
+  });
+
+  it('未写过事件也要能 close（无句柄时是纯 no-op）', () => {
+    const { w, openFds } = harness();
+    expect(() => w.close()).not.toThrow();
+    expect(openFds.size).toBe(0);
+  });
+
   it('触顶：写一条 log-truncated 后全部丢弃（病态 stderr 循环兜底）', () => {
     const { w, lines } = harness();
     // 默认上限存在且为正数（形状钉）；触顶分支用小上限走：
     expect(SESSION_LOG_MAX_EVENTS).toBeGreaterThan(0);
     const capped: string[] = [];
-    const w3 = openSessionLog({ filePath: 'L', append: (_p, x) => void capped.push(x), now: () => 7, maxEvents: 2 });
+    const fds = new Set<number>([7]);
+    const w3 = openSessionLog({
+      filePath: 'L',
+      open: () => 7,
+      write: (_fd, x) => void capped.push(x),
+      close: (fd) => void fds.delete(fd),
+      now: () => 7,
+      maxEvents: 2,
+    });
     w3.line({ type: 'promote' });
     w3.line({ type: 'promote' });
     w3.line({ type: 'promote' }); // 触顶 → 写 log-truncated
@@ -131,21 +193,46 @@ describe('openSessionLog', () => {
     expect(w3.written).toBe(3);
   });
 
-  it('append 抛错被吞：failed 计数、不 throw、采集侧无感（宪法级旁路纪律）', () => {
+  it('写抛错被吞：failed 计数、不 throw、采集侧无感（宪法级旁路纪律）', () => {
     let boom = true;
+    const openFds = new Set<number>();
+    let seq = 0;
     const w = openSessionLog({
       filePath: 'L',
-      append: () => {
+      open: () => {
+        const fd = ++seq;
+        openFds.add(fd);
+        return fd;
+      },
+      write: () => {
         if (boom) throw new Error('EROFS');
       },
+      close: (fd) => void openFds.delete(fd),
       now: () => 1,
     });
     expect(() => w.line({ type: 'promote' })).not.toThrow();
     expect(w.failed).toBe(1);
     expect(w.written).toBe(0);
+    // 写失败必须丢掉失效句柄，否则后续每次写都撞同一个坏 fd
+    expect(openFds.size).toBe(0);
     boom = false;
     w.line({ type: 'promote' }); // 恢复后继续可写（不是一次性熔断）
     expect(w.written).toBe(1);
+  });
+
+  it('open 抛错同样被吞（目录不存在/无权限的场景）', () => {
+    const w = openSessionLog({
+      filePath: 'L',
+      open: () => {
+        throw new Error('EACCES');
+      },
+      write: () => undefined,
+      close: () => undefined,
+      now: () => 1,
+    });
+    expect(() => w.line({ type: 'promote' })).not.toThrow();
+    expect(w.failed).toBe(1);
+    expect(w.written).toBe(0);
   });
 });
 

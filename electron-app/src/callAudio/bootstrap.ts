@@ -377,9 +377,13 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
       },
       mkdir: (p) => fs.mkdirSync(p, { recursive: true }),
       rename: (from, to) => fs.renameSync(from, to),
-      // D7-5 采集会话日志：逐事件同步 append（返回即已交 OS——collector 早死也留得下）。
-      // 抛错由 sessionLog 写入器吞并计数，采集主链路不感知（旁路记账纪律）。
-      append: (p, text) => fs.appendFileSync(p, text, 'utf8'),
+      // D7-5 采集会话日志（任务 I 起**保持 fd**，不再每事件 appendFileSync）：
+      // open 惰性发生在首次事件，writeSync 返回即已交 OS——collector 早死也留得下。
+      // 抛错由 sessionLog 写入器吞并计数，采集主链路不感知（旁路记账纪律）；
+      // 句柄由 finalize 的 finally / 一次性写入点自行 close，绝不泄漏。
+      openAppend: (p) => fs.openSync(p, 'a'),
+      writeAppend: (fd, text) => fs.writeSync(fd, text),
+      closeAppend: (fd) => fs.closeSync(fd),
     },
     sha256: (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('hex'),
     db: {

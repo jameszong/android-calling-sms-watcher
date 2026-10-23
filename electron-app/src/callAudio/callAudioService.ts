@@ -25,6 +25,7 @@ import {
   sanitizeRunnerLine,
   sessionLogPathNear,
   type SessionLeg,
+  type SessionLogEventInput,
   type SessionLogWriter,
 } from './sessionLog';
 // P1 设备自适应：采集决策的纯函数唯一出处（resolveCaptureConfig）。服务读 profile 只走注入端口
@@ -495,8 +496,15 @@ export interface CallAudioDeps {
     mkdir(p: string): void;
     /** 号码回填后改名用 */
     rename(from: string, to: string): void;
-    /** D7-5 采集会话日志逐事件追加（生产=appendFileSync；抛错由日志写入器吞，不拖垮采集） */
-    append(p: string, text: string): void;
+    /**
+     * D7-5 采集会话日志：**打开追加句柄**（生产=`fs.openSync(p,'a')`；抛错由日志写入器吞）。
+     * 任务 I 起由「每事件 appendFileSync」改为保持 fd，故需 open/write/close 三件套。
+     */
+    openAppend(p: string): number;
+    /** 向已打开句柄写入（生产=`fs.writeSync`；抛错由日志写入器吞） */
+    writeAppend(fd: number, text: string): void;
+    /** 关闭句柄（生产=`fs.closeSync`；finalize 的 finally 负责调用，防 fd 泄漏） */
+    closeAppend(fd: number): void;
   };
   sha256(buf: Buffer): string;
   db: CallAudioDbPort;
@@ -1389,7 +1397,9 @@ export class CallAudioService {
     // 清理侧由 raw_path 目录+id 唯一重导出，见 sessionLog.sessionLogPathNear）
     const slog = openSessionLog({
       filePath: sessionLogPathNear(paths.rawPath, id),
-      append: (p, t) => this.deps.fs.append(p, t),
+      open: (p) => this.deps.fs.openAppend(p),
+      write: (fd, t) => this.deps.fs.writeAppend(fd, t),
+      close: (fd) => this.deps.fs.closeAppend(fd),
       now: () => this.deps.now(),
     });
     slog.line({ type: 'session-start', id, serial, preArm, dialing: !!dialing, exeSource: res.source });
@@ -1417,6 +1427,9 @@ export class CallAudioService {
     if (!far.session) {
       const msg = far.error ?? '起录失败';
       slog.line({ type: 'leg-failed', leg: 'far', attempts: far.retries + 1, error: sanitizeRunnerLine(msg) });
+      // 任务 I：保持 fd 模型下，"起不来就没有 ActiveState"这条早退路径必须自己收口句柄，
+      // 否则每次起录失败都泄漏一个 fd（平时一小时也遇不到一次，正因如此更难被发现）。
+      slog.close();
       this.deps.db.finalizeRecording(id, {
         status: 'failed',
         integrity: { conflictSuspect: false, error: msg, startRetries: far.retries },
@@ -1499,6 +1512,23 @@ export class CallAudioService {
     if (!a) return null;
     this.active.delete(serial);
     const slog = a.sessionLog;
+    // 任务 I：日志写入器改为**保持 fd**（原 appendFileSync 每次自开自闭，不需要收口）。
+    // 这里就是 fd 的唯一收口点——任何分支（含抛错、早退）都保证关闭，否则泄漏与文件锁
+    // 会让后续清理/改名失败（Windows 上尤其）。日志写入器自身永不抛，close 也只是尽力而为。
+    try {
+      return await this.finalizeLocked(a, serial, reason, slog);
+    } finally {
+      slog.close();
+    }
+  }
+
+  /** finalize 主体（与旧 finalize 逐行等价；收口与 fd 生命周期由外层 finalize 统一管） */
+  private async finalizeLocked(
+    a: ActiveState,
+    serial: string,
+    reason: string,
+    slog: SessionLogWriter,
+  ): Promise<CallRecordingRow | null> {
     slog.line({ type: 'finalize', reason });
     let stop: StopResult | null = null;
     try {
@@ -2085,6 +2115,27 @@ export class CallAudioService {
     }
   }
 
+  /**
+   * 一次性会话日志写入（boot-repair 等启动恢复事件用）。
+   *
+   * 任务 I：written 句柄模型下，"用一次就走"的调用方必须自己收口，否则每恢复一行
+   * 就漏一个 fd。此处 open→line→close 一气呵成，写入失败照样被 writer 吞（旁路记账纪律）。
+   */
+  private appendOneShotLog(nearPath: string, id: number, ev: SessionLogEventInput): void {
+    const w = openSessionLog({
+      filePath: sessionLogPathNear(nearPath, id),
+      open: (p) => this.deps.fs.openAppend(p),
+      write: (fd, t) => this.deps.fs.writeAppend(fd, t),
+      close: (fd) => this.deps.fs.closeAppend(fd),
+      now: () => this.deps.now(),
+    });
+    try {
+      w.line(ev);
+    } finally {
+      w.close();
+    }
+  }
+
   /** 启动恢复：把 aborted 行的 WAV 头修好并重建主档，成功则升级为可播 */
   private repairRow(id: number, storedPath: string | null, serial: string, startMs: number): boolean {
     try {
@@ -2144,12 +2195,9 @@ export class CallAudioService {
         },
         asr_status: resolveGating(this.settings()).allowed ? 'queued' : 'skipped',
       });
-      // D7-5：崩溃前那份会话日志已在盘上（逐事件 append），这里向同一文件续记恢复事件
-      openSessionLog({
-        filePath: sessionLogPathNear(rawPath, id),
-        append: (p, t) => this.deps.fs.append(p, t),
-        now: () => this.deps.now(),
-      }).line({ type: 'boot-repair' });
+      // D7-5：崩溃前那份会话日志已在盘上，这里向同一文件续记恢复事件。
+      // 一次性写入：写完立刻关句柄（任务 I 起保持 fd，别处一律 finalize 收口，此处自管）。
+      this.appendOneShotLog(rawPath, id, { type: 'boot-repair' });
       this.deps.log(`启动恢复：#${id}（${serial} @${startMs}）已修头升级为可播`);
       this.deps.asr.enqueue(id);
       return true;
@@ -2253,11 +2301,7 @@ export class CallAudioService {
         },
         asr_status: resolveGating(this.settings()).allowed ? 'queued' : 'skipped',
       });
-      openSessionLog({
-        filePath: sessionLogPathNear((firstRaw ?? masterPath) as string, id),
-        append: (p, t) => this.deps.fs.append(p, t),
-        now: () => this.deps.now(),
-      }).line({ type: 'boot-repair' });
+      this.appendOneShotLog((firstRaw ?? masterPath) as string, id, { type: 'boot-repair' });
       this.deps.log(
         `启动恢复（分段）：#${id}（${serial} @${startMs}）已按 ${ledger.length} 段拼接升级为可播`
         + (led ? `，缺 ${led.gapSec}s` : ''),

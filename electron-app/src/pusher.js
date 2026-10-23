@@ -153,6 +153,12 @@ async function sendTelegramMessage(botToken, chatId, title, contentDict) {
 
 /**
  * Send a PDF file via Telegram sendDocument API using multipart/form-data.
+ *
+ * 任务 I（2026-10-24）：读文件改异步——原先 `existsSync + readFileSync` 是两次同步
+ * syscall，法院文书 PDF 常有数 MB，取值那一刻就把主进程事件循环按住。
+ * **读取仍在入队之前**（"缺文件早退不进队列、不占间隔"的既有语义不变），
+ * 只是改为 `await fs.promises.readFile`：存在性由 ENOENT 给出，不另做同步探测。
+ *
  * @param {string} botToken - Telegram bot token
  * @param {string} chatId - Telegram chat ID
  * @param {string} filePath - Absolute path to the PDF file
@@ -160,11 +166,16 @@ async function sendTelegramMessage(botToken, chatId, title, contentDict) {
  */
 async function sendTelegramDocument(botToken, chatId, filePath) {
   if (!botToken || !chatId) return { success: false, message: 'Bot Token 或 Chat ID 未配置' };
-  if (!fs.existsSync(filePath)) return { success: false, message: `文件不存在: ${filePath}` };
 
   const url = `https://api.telegram.org/bot${botToken}/sendDocument`;
   const filename = path.basename(filePath);
-  const fileBuffer = fs.readFileSync(filePath);
+  let fileBuffer;
+  try {
+    fileBuffer = await fs.promises.readFile(filePath);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return { success: false, message: `文件不存在: ${filePath}` };
+    return { success: false, message: e?.message ?? String(e) };
+  }
   const fileSize = fileBuffer.length;
 
   return telegramQueue.enqueue(async () => {

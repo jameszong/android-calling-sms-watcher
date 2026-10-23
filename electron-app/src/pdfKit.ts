@@ -75,11 +75,32 @@ function getFontDataPaths() {
   };
 }
 
-function readPdfBytes(pdfPath: string): Uint8Array {
-  if (!fs.existsSync(pdfPath)) {
-    throw new Error(`PDF 文件不存在: ${pdfPath}`);
+/**
+ * Buffer → Uint8Array **零拷贝视图**（避免 `new Uint8Array(buf)` 双拷贝）。
+ * 仅当 Buffer 独占整个 ArrayBuffer 时安全：小文件（< 4KB）来自 Node 内存池的切片，
+ * 把池的 ArrayBuffer 交给下游库（pdfjs 可能 transfer 给 worker）会连带 detach 整块池，
+ * 所以这类退回拷贝——几 KB 的代价可忽略。
+ */
+function asByteView(buf: Buffer): Uint8Array {
+  return buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength
+    ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    : new Uint8Array(buf);
+}
+
+/**
+ * 读 PDF 字节（异步，任务 I）：法院扫描件常见 5–30MB，同步读会阻塞主进程事件循环。
+ */
+async function readPdfBytes(pdfPath: string): Promise<Uint8Array> {
+  try {
+    return asByteView(await fs.promises.readFile(pdfPath));
+  } catch (e) {
+    // 不做 existsSync 预检（那是又一次同步 syscall）：ENOENT 直接映射为原有中文文案，
+    // 其余错误（EACCES/EBUSY…）原样抛，保留真实原因。
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`PDF 文件不存在: ${pdfPath}`, { cause: e });
+    }
+    throw e;
   }
-  return new Uint8Array(fs.readFileSync(pdfPath));
 }
 
 /**
@@ -93,7 +114,7 @@ async function openPdfDoc(pdfPath: string): Promise<PdfjsDocument> {
   const fontPaths = getFontDataPaths();
   try {
     const task = pdfjs.getDocument({
-      data: readPdfBytes(pdfPath),
+      data: await readPdfBytes(pdfPath),
       cMapUrl: fontPaths.cMapUrl,
       cMapPacked: true,
       standardFontDataUrl: fontPaths.standardFontDataUrl,
@@ -303,13 +324,26 @@ export async function mergePdfsWithPageNumbers(
     // 单个源文件失败只跳过该文件并记录原因，绝不能中断整本卷宗；
     // 失败项会回传给调用方写入 warnings，否则卷内目录会出现"有目录、无正文"。
     try {
-      if (!source.filePath || !fs.existsSync(source.filePath)) {
+      if (!source.filePath) {
         perFilePages.push(0);
-        failed.push({ filePath: source.filePath || '(空路径)', reason: '文件不存在' });
+        failed.push({ filePath: '(空路径)', reason: '文件不存在' });
         opts.onFileDone?.(perFilePages.length, sources.length);
         continue;
       }
-      const sourceBytes = fs.readFileSync(source.filePath);
+      // 一次异步读完成「存在性判定 + 取字节」（任务 I）：原写法 existsSync + readFileSync
+      // 是两次同步 syscall，且大文件会把主进程事件循环按住。
+      let sourceBytes: Buffer;
+      try {
+        sourceBytes = await fs.promises.readFile(source.filePath);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+          perFilePages.push(0);
+          failed.push({ filePath: source.filePath, reason: '文件不存在' });
+          opts.onFileDone?.(perFilePages.length, sources.length);
+          continue;
+        }
+        throw e;
+      }
       // 不用 ignoreEncryption：pdf-lib 无解密能力，强并会产出"有页码但内容空白"的假页面。
       const probe = await PDFDocument.load(sourceBytes, { ignoreEncryption: true });
       if (probe.isEncrypted) {
@@ -355,9 +389,10 @@ export async function mergePdfsWithPageNumbers(
     throw new Error('mergePdfsWithPageNumbers: 没有可合并的有效 PDF');
   }
 
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  // mkdir 的 recursive 语义本身就是「不存在则建、存在则无操作」，不必先 existsSync
+  await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
   const outBytes = await merged.save();
-  fs.writeFileSync(outPath, outBytes);
+  await fs.promises.writeFile(outPath, outBytes);
 
   return { pages: merged.getPageCount(), perFilePages, failed, pagesWithoutNumber };
 }

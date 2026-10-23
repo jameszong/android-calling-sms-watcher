@@ -7,11 +7,12 @@
  * 供事后取证（以及 D7-6 的失败原因兜底）。
  *
  * 三条设计纪律：
- *  1. **旁路记账，绝不影响采集**：写入走注入的 `append`（生产=appendFileSync，逐事件
- *     落 OS，崩溃存活优先——事故场景恰恰是 collector 早死）；任何写失败一律吞掉并
- *     记内存计数，**永不 throw** 进采集热路径（24.2s 扫描事故先例：热路径上的一切
- *     开销都要过堂）。事件量级：每会话十几条生命周期事件 + scrcpy stderr 稀疏行，
- *     无逐包写入。
+ *  1. **旁路记账，绝不影响采集**：写入走注入的 `open/write/close`（生产=`fs.openSync` +
+ *     `fs.writeSync`，逐事件落 OS，崩溃存活优先——事故场景恰恰是 collector 早死）；
+ *     任何写失败一律吞掉并记内存计数，**永不 throw** 进采集热路径（24.2s 扫描事故先例：
+ *     热路径上的一切开销都要过堂）。事件量级：每会话十几条生命周期事件 + scrcpy stderr
+ *     稀疏行，无逐包写入。任务 I 起**保持 fd**（原为每事件 appendFileSync 三次 syscall），
+ *     因此 close 责任明确：finalize 的 finally 关（唯一收口点），一次性写入点用完即关。
  *  2. **零 PII**：事件只含设备 serial、时间戳、整数/布尔/枚举数值；scrcpy stderr 逐行
  *     入日志前一律过 `sanitizeRunnerLine` 剥离文件系统路径（录音路径含用户目录与
  *     设备名，属可剥的旁证，剥掉不影响「cleaning up handlers」类退出前兆的可见性）。
@@ -134,6 +135,11 @@ export const SESSION_LOG_MAX_EVENTS = 2000;
 export interface SessionLogWriter {
   /** 记一条事件。**任何情况下不抛**（写失败=内存计数，采集照常）。 */
   line(ev: SessionLogEventInput): void;
+  /**
+   * 关闭底层句柄（幂等）。**finalize / 设备断开时必须调用**，否则 fd 泄漏。
+   * 调用后 line 变 no-op（会话已结束，不应再有事件）。
+   */
+  close(): void;
   /** 已写行数（含 log-truncated 那一行） */
   readonly written: number;
   /** 写失败次数（内存标记，供 getState/诊断面将来取用） */
@@ -144,38 +150,76 @@ export interface SessionLogWriter {
 
 export interface OpenSessionLogInput {
   filePath: string;
-  /** 注入落盘口（生产=fs.appendFileSync utf8；测试=内存 Map） */
-  append: (p: string, text: string) => void;
+  /**
+   * 打开追加句柄（生产=`fs.openSync(p,'a')`；测试=内存实现）。
+   * **惰性打开**：首次 line 才 open，与被替换的 appendFileSync 建文件时机一致。
+   */
+  open: (p: string) => number;
+  /** 写入已打开的句柄（生产=`fs.writeSync`）。抛错由 writer 吞。 */
+  write: (fd: number, text: string) => void;
+  /** 关闭句柄（生产=`fs.closeSync`）。抛错由 writer 吞。 */
+  close: (fd: number) => void;
   now: () => number;
   maxEvents?: number;
 }
 
 /**
- * 打开（实为“附着”）一份会话日志：JSONL 逐事件 append，进程中途被杀也已落 OS——
- * 这正是事故场景（collector 早死）要的崩溃存活形态。无句柄常开，故**无需 close**。
+ * 打开（实为“附着”）一份会话日志：JSONL 逐事件写入，进程中途被杀也已落 OS——
+ * 这正是事故场景（collector 早死）要的崩溃存活形态。
+ *
+ * 任务 I（2026-10-24）：由「每事件 appendFileSync」改为**保持 fd**。
+ * 原写法每次事件开/写/关三个同步 syscall；会话内事件虽稀疏（十几条/通），
+ * 但 scrcpy stderr 逐行旁录时会被放大。保持 fd 后每事件仅一次 write。
+ * 代价是**必须有人负责关闭**：`finalize` 的 finally 调 `close()`（唯一收口点），
+ * 一次性写入点（boot-repair）用完即关。
  */
 export function openSessionLog(input: OpenSessionLogInput): SessionLogWriter {
   const cap = input.maxEvents ?? SESSION_LOG_MAX_EVENTS;
   let written = 0;
   let failed = 0;
   let capped = false;
+  let logFd: number | null = null;
+  let closed = false;
   const write = (ev: SessionLogEvent): void => {
+    if (closed) return;
     try {
-      input.append(input.filePath, serializeSessionEvent(ev));
+      if (logFd === null) logFd = input.open(input.filePath);
+      input.write(logFd, serializeSessionEvent(ev));
       written += 1;
     } catch {
       failed += 1; // 吞错：日志故障绝不拖垮采集（宪法：旁路记账）
+      // 打开失败或写失败（如句柄已失效）都要丢掉句柄，下次重新 open 而不是对所有事件空转
+      if (logFd !== null) {
+        try {
+          input.close(logFd);
+        } catch {
+          /* 关闭失败无从补救，计数已体现 */
+        }
+        logFd = null;
+      }
     }
   };
   return {
     line(raw: SessionLogEventInput): void {
-      if (capped) return;
+      if (capped || closed) return;
       if (written >= cap) {
         capped = true;
         write({ ts: input.now(), type: 'log-truncated', cap });
         return;
       }
       write({ ...(raw as object), ts: input.now() } as SessionLogEvent);
+    },
+    close(): void {
+      if (closed) return;
+      closed = true;
+      if (logFd !== null) {
+        try {
+          input.close(logFd);
+        } catch {
+          /* 关闭失败无可补救；句柄最终由进程退出回收 */
+        }
+        logFd = null;
+      }
     },
     get written() {
       return written;

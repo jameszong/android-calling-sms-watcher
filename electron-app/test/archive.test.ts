@@ -163,6 +163,7 @@ describe('buildArchiveFromGroups 一键卷宗', () => {
   });
 
   it('重名归档目录自动追加 -2', async () => {
+
     const srcDir = fs.mkdtempSync(path.join(tmpRoot, 'src4-'));
     const pdf = path.join(srcDir, 'a.pdf');
     await makePdf(pdf, 1);
@@ -183,5 +184,61 @@ describe('buildArchiveFromGroups 一键卷宗', () => {
     const second = await buildArchiveFromGroups(groupDocuments(docs, 'practical'), opts, defaultDeps);
     expect(first.outDir).not.toBe(second.outDir);
     expect(second.outDir.endsWith('-2')).toBe(true);
+  });
+});
+
+/* ==================== 任务 I：IO 全异步 + 触碰次数收敛 ==================== */
+
+describe('buildArchiveFromGroups · 任务 I 异步 IO', () => {
+  it('已有 content_hash 但文件已丢失：仍按「文件丢失，已跳过」过滤（行为等价钉）', async () => {
+    const srcDir = fs.mkdtempSync(path.join(tmpRoot, 'task-i-missing-'));
+    const present = path.join(srcDir, 'present.pdf');
+    await makePdf(present, 1);
+    const ghost = path.join(srcDir, 'ghost.pdf');
+    const docs: ArchiveDocumentInput[] = [
+      // 带存量 content_hash：跳过哈希计算分支，只做存在性判定
+      docInput({ id: 40, document_name: '幽灵.pdf', file_path: ghost, archive_item: 'p02', content_hash: 'f'.repeat(64) }),
+      docInput({ id: 41, document_name: '在盘.pdf', file_path: present, archive_item: 'p01', content_hash: 'e'.repeat(64) }),
+    ];
+    const { result } = await buildOnce(docs, '（2026）京0105民初77号');
+    expect(result.warnings.some((w) => w.includes('文件丢失，已跳过：幽灵.pdf'))).toBe(true);
+    // 幽灵件不得以「⚠ 未装订」混进卷内目录（省掉存在性判定就会这样）
+    expect(result.warnings.some((w) => w.includes('幽灵'))).toBe(true);
+    expect(result.pages).toBe(1);
+  });
+
+  it('无 content_hash：一次读同时得到存在性与哈希（不再 existsSync + 读两趟）', async () => {
+    const srcDir = fs.mkdtempSync(path.join(tmpRoot, 'task-i-read-'));
+    const pdf = path.join(srcDir, 'a.pdf');
+    await makePdf(pdf, 1);
+
+    const reads: string[] = [];
+    const existsCalls: string[] = [];
+    const deps = {
+      ...defaultDeps,
+      readFile: async (p: string) => {
+        reads.push(p);
+        return defaultDeps.readFile(p);
+      },
+      exists: async (p: string) => {
+        existsCalls.push(p);
+        return defaultDeps.exists(p);
+      },
+    };
+    const outRoot = fs.mkdtempSync(path.join(tmpRoot, 'out-i-'));
+    createdDirs.push(outRoot);
+    const docs: ArchiveDocumentInput[] = [
+      docInput({ id: 50, document_name: 'a.pdf', file_path: pdf, archive_item: 'p01' }),
+    ];
+    const res = await buildArchiveFromGroups(
+      groupDocuments(docs, 'practical'),
+      { caseNumber: '（2026）京0105民初88号', template: 'practical', outRoot },
+      deps,
+    );
+    expect(res.pages).toBe(1);
+    // 文书本体只被读一次（哈希）；merged 阶段的读由 pdfKit 自己的 fs.promises 完成，不经本端口
+    expect(reads).toEqual([pdf]);
+    // 存在性判定：只有输出目录避让会走 exists，文书路径不再被单独探测
+    expect(existsCalls.filter((p) => p === pdf)).toHaveLength(0);
   });
 });
