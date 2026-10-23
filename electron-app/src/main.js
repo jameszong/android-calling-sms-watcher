@@ -141,12 +141,23 @@ const createWindow = () => {
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
+    // QW-5：先构造不可见窗口，等渲染层首帧就绪再 show，消除 initDb 期间的白屏。
+    show: false,
+    backgroundColor: '#f5f6f8',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
     },
   });
+
+  // QW-5：正常路径——渲染层首帧就绪即显示。
+  mainWindow.once('ready-to-show', () => mainWindow.show());
+  // QW-5：兜底——若 ready-to-show 因加载异常永不触发，800ms 后仍要出窗口
+  //（否则打包后表现为“进程驻留但没界面”）。
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isVisible()) mainWindow.show();
+  }, 800);
 
   if (!app.isPackaged) {
     // Dev mode: load from Vite dev server
@@ -896,14 +907,8 @@ ipcMain.handle('callAudio:runCallProbe', async (_e, input) => { try { return awa
 ipcMain.handle('callAudio:finishCalibration', async (_e, input) => { try { return callAudioFinishCalibration(input, callAudioHost); } catch (e) { return { ok: false, error: String((e && e.message) || e), profile: null }; } });
 ipcMain.handle('callAudio:cancelCalibration', async (_e, input) => { try { return callAudioCancelCalibration(input, callAudioHost); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 
-// 通话态 → 采集状态机。独立监听，不动既有 callStateChanged 处理（通知/已读/入库照旧）。
-monitorManager.on('callStateChanged', (state, serial, callData) => {
-  try {
-    void getCallAudio(callAudioHost).onCallState(serial, state, callData);
-  } catch (e) {
-    console.error('[CallAudio] onCallState failed:', e && e.message);
-  }
-});
+// QW-7：callStateChanged → 采集状态机的监听已并入下方 “Forward monitor events” 段的
+// 单一监听器（顺序契约：状态机先行、UI 面随后），此处不再单独注册。
 
 // IPC Handlers for historical sync
 // T5c-1：target 可以是 canonical id（新 UI / 手动“同步历史”按物理设备）或裸 serial
@@ -996,7 +1001,16 @@ ipcMain.handle('getMms', async (_event, limit = 100, offset = 0) => {
 // （渲染层零消费取证见 ④ parity 回报；计数/附件唯一读口 mms:query / mms:attachments）。
 
 // Forward monitor events to renderer
+// QW-7：callStateChanged 的唯一监听器（原第 900 行附近的采集状态机监听已并入此处）。
 monitorManager.on('callStateChanged', (state, serial, callData) => {
+  // 1) 状态机先行：录音采集决策必须在 UI 面之前拿到同一份事件。
+  try {
+    void getCallAudio(callAudioHost).onCallState(serial, state, callData);
+  } catch (e) {
+    console.error('[CallAudio] onCallState failed:', e && e.message);
+  }
+
+  // 2) 渲染层 + 通知 + 标记已读（行为与旧独立监听器逐字一致）。
   const isNew = callData?.isNew === true;
 
   // Forward to all windows

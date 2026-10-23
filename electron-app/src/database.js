@@ -9,6 +9,10 @@ import { migrateDocumentsToCases, normalizeCaseNumber } from './db/caseService';
 // src/db/domainMigration.ts（可单测），此处只做接线；存量迁移挂 boot 后
 // runPostSchemaMigrations（见下）。重建例外说明见 domainMigration 头注释与 CLAUDE.md 第 4 节。
 import { applyDomainSchema, backfillSuggestionSuppression, migrateCasesToDomain } from './db/domainMigration';
+// 性能索引（任务 C）：18 条读路径索引的 DDL 单一出处 = schema.ts 的 PERF_INDEXES，
+// 此处只做幂等执行（必须在 ensureCallRecordingSchema + applyDomainSchema 之后，
+// 索引列涉及 call_recordings / case_court / court_numbers / party_membership）。
+import { PERF_INDEXES } from './db/schema.ts';
 import { backfillDocumentHashesAndClassification, scheduleEnrichOnInsert, scheduleDocumentHash, findDocumentByHash, dedupCourtDocumentsByHash, backfillSmsDocCaseNumbers } from './db/documentService';
 // 卡⑨（2026-09-20 夜终裁）：案件法院短信回填（启动自愈链第 6 块）；口径出处 src/db/courtBackfill.ts。
 import { backfillCaseCourtsFromSms } from './db/courtBackfill';
@@ -628,6 +632,44 @@ function initDb() {
 
   // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
   // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。
+
+  // ==========================================================================
+  // 性能索引（任务 C）：18 条读路径索引，DDL 单一出处 = src/db/schema.ts 的 PERF_INDEXES。
+  // 位置必须在 applyDomainSchema 之后：索引列涉及 call_recordings（ensureCallRecordingSchema）、
+  // case_court / court_numbers / party_membership（applyDomainSchema），此前这些表/列才落位。
+  // 幂等：全部 IF NOT EXISTS，已建库每次启动只付一次 sqlite_master 查询的代价。
+  //
+  // 失败纪律：索引只影响性能、不阻断启动，单条失败记日志继续（与上方 court_documents
+  // 索引块同口径）。但**必须**在最后做一次齐全性核对——只记日志不核对时，
+  // 「某条一直失败」与「某条一直成功」在启动日志之外完全不可区分（静默降级）。
+  // 单条重试一次：大库首次建索引可能与设备轮询写并发偶发 SQLITE_BUSY（本连接有
+  // busy_timeout 5s，重试只兜「超时后仍失败」的抖动态）。
+  // ==========================================================================
+  const indexExistsStmt = db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type='index' AND name = ?"
+  );
+  for (const sql of PERF_INDEXES) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        db.exec(sql);
+        break;
+      } catch (e) {
+        if (attempt === 1) {
+          console.error('[DB] perf index creation failed:', sql, e && e.message);
+        }
+      }
+    }
+  }
+  // 齐全性核对独立于上面的错误分支：错误被吞、索引却也没建成的情形必须可见。
+  const missingIndexes = PERF_INDEXES.map(
+    (sql) => (/CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+(\w+)/i.exec(sql) || [])[1]
+  ).filter((name) => name && !indexExistsStmt.get(name));
+  if (missingIndexes.length > 0) {
+    console.warn(
+      `[DB] 性能索引缺失 ${missingIndexes.length}/${PERF_INDEXES.length}：${missingIndexes.join(', ')}`
+    );
+  }
+
   db.close();
   console.log('Database initialized:', DB_FILE);
 }
@@ -850,20 +892,47 @@ function findCanonicalLiveRow(db, kind, row, canonical) {
 
 /**
  * Settings operations
+ *
+ * 性能（阶段 A）：settings 是**读多写少**的小表，热路径（设备轮询 / 推送 / 3s 轮询的
+ * 提醒判定）原先每次 getSetting 都新开一条 SQLite 连接，建连开销远大于查询本身。
+ * 这里用 module 作用域快照缓存整表（键数很少，几条到几十条），把 N 次建连压成 1 次。
+ *
+ * 失效纪律（唯一）：**本文件内的写入函数在写成功后置 null**，下次读重建快照。
+ * 因此凡是写 settings 的代码都必须走 setSetting（或本文件后续新增的写函数），
+ * 直接 SQL 写库会绕过失效缓存（见 callRecordingService.ts 的 `callAudio.*` 写点：
+ * 那些键不经 getSetting 读，暂无观测面；若将来要经 getSetting 读，必须先接失效）。
  */
+/** @type {Map<string, string> | null} 整表快照；null = 未加载/已失效 */
+let settingsCache = null;
+
 function getSetting(key, defaultValue = '') {
-  const db = getDb();
-  const stmt = db.prepare('SELECT value FROM settings WHERE key = ?');
-  const row = stmt.get(key);
-  db.close();
-  return row ? row.value : defaultValue;
+  if (!settingsCache) {
+    const db = getDb();
+    try {
+      settingsCache = new Map(
+        db.prepare('SELECT key, value FROM settings')
+          .all()
+          .map((r) => [r.key, r.value])
+      );
+    } finally {
+      db.close();
+    }
+  }
+  // 语义与旧实现逐字等价：行存在但 value 为 NULL 时返回 null（不回落默认值），
+  // 仅「键不存在」才返回 defaultValue。
+  const v = settingsCache.get(key);
+  return v === undefined ? defaultValue : v;
 }
 
 function setSetting(key, value) {
   const db = getDb();
-  const stmt = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
-  stmt.run(key, value);
-  db.close();
+  try {
+    const stmt = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+    stmt.run(key, value);
+    settingsCache = null;
+  } finally {
+    db.close();
+  }
 }
 
 // ⑤ parity（2026-09-19，T 裁决）：旧 getSettings IPC handler 已删，本函数**导出保留**——
@@ -2160,10 +2229,19 @@ function getCourtHearingsCount() {
 
 function getCourtHearingsByMonth(year, month) {
   const db = getDb();
-  const ym = `${year}-${String(month).padStart(2, '0')}`;
+  // QW-6：改用半开区间 [月初, 次月初)，不再用 strftime('%Y-%m', hearing_time) = ?
+  // —— 把列包进函数会让 hearing_time 上的索引失效。
+  // hearing_time 是定宽 ISO 文本（'YYYY-MM-DD HH:mm...'），与 'YYYY-MM-01' 直接做
+  // 字符串比较即等价于月份归属（字典序 = 时间序）。
+  const y = Number(year);
+  const m = Number(month);
+  const monthStart = `${y}-${String(m).padStart(2, '0')}-01`;
+  const nextMonthStart = m === 12
+    ? `${y + 1}-01-01`
+    : `${y}-${String(m + 1).padStart(2, '0')}-01`;
   const rows = db.prepare(
-    "SELECT * FROM court_hearings WHERE strftime('%Y-%m', hearing_time) = ? ORDER BY hearing_time ASC"
-  ).all(ym);
+    'SELECT * FROM court_hearings WHERE hearing_time >= ? AND hearing_time < ? ORDER BY hearing_time ASC'
+  ).all(monthStart, nextMonthStart);
   db.close();
   return rows;
 }
