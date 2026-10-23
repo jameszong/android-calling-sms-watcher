@@ -1485,14 +1485,18 @@ describe('方案 D：串行化 poll + 差异化 maxFailures', () => {
     vi.useRealTimers();
   });
 
-  /** 可控 poll 替身：每次调用登记一个 resolve 句柄，由用例决定「上一次何时完成」 */
+  /**
+   * 可控 poll 替身：每次调用登记一个 resolve 句柄，由用例决定「上一次何时完成」。
+   * 任务 E 起 poll 返回本轮是否有活动（boolean），替身统一 resolve(false)
+   * ——本组只钉串行化/世代，不关心节奏档。
+   */
   function controllablePoll(monitor: InstanceType<typeof DeviceMonitor>) {
     const calls: number[] = [];
     const pend: Array<() => void> = [];
     monitor.poll = () => {
       calls.push(1);
-      return new Promise<void>((resolve) => {
-        pend.push(() => resolve());
+      return new Promise<boolean>((resolve) => {
+        pend.push(() => resolve(false));
       });
     };
     return { calls, pend };
@@ -1730,3 +1734,221 @@ function isWirelessMirror(serial: string) {
 function tierOf(serial: string) {
   return isWirelessMirror(serial) ? 'wireless' : 'usb';
 }
+
+// ---------------------------------------------------------------------------
+// 性能优化 任务 E（2026-10-24）：自适应节奏 + 批量（并发）探测。
+//
+// 实测依据（R5CN90784DH / USB）：单条 adb 调用的固定开销 ≈1.0s（echo ping）
+// ~2.2s（content query），与返回行数几乎无关（785 行与 5 行的探测同为 ~2.1s；
+// 加 --where 收窄行数后仍是 ~2.1s）。故 adb 压力由**调用次数**与**并发度**决定：
+//  - 节奏：空闲 5s / 活跃 2s（固定 3s ⇒ 空闲退避约 −60% 轮询量）；
+//  - 批量：三条探测并发（实测 2.4–3.1s vs 串行 4.5–5.1s，每轮省 ~2s）；
+//  - 增量游标（按行数收窄）：**实测无收益**，明确不做（见 poll 注释与报告）。
+// ---------------------------------------------------------------------------
+describe('任务 E：自适应轮询节奏 + 并发批量探测', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('构造默认档位：2s 活跃 / 5s 空闲；首跳 pollInterval 保持 3000（初始 poll 出结果前沿用旧节奏）', () => {
+    const monitor = new DeviceMonitor(USB);
+    expect(monitor.pollActiveInterval).toBe(2000);
+    expect(monitor.pollIdleInterval).toBe(5000);
+    expect(monitor.pollInterval).toBe(3000);
+    expect(monitor.lastPollHadActivity).toBe(false);
+  });
+
+  it('无活动 ⇒ poll 返回 false 且节奏切到空闲 5s', async () => {
+    // 无任何行 ⇒ 三条探测都“无新数据”
+    const ctx = makeCanonicalMonitor();
+    const { monitor } = ctx;
+    monitor.running = true;
+
+    expect(await monitor.poll()).toBe(false);
+    expect(monitor.lastPollHadActivity).toBe(false);
+    expect(monitor.pollInterval).toBe(5000);
+  });
+
+  it('新短信 ⇒ poll 返回 true 且节奏切到活跃 2s；下一轮无新数据 ⇒ 退回空闲 5s', async () => {
+    adbState.rowsByUri.set('content://sms', SMS_PROBE_ROW);
+    const ctx = makeCanonicalMonitor();
+    const { monitor } = ctx;
+    monitor.running = true;
+    // 首轮只初始化游标（不算活动，与旧行为一致：初始化不 emit 不推送）
+    expect(await monitor.poll()).toBe(false);
+    expect(monitor.pollInterval).toBe(5000);
+
+    // 新短信：探测 id 变化 ⇒ fetch ⇒ 活动
+    adbState.rowsByUri.set('content://sms', 'Row: 0 _id=8, date=1767323999000, type=1, address=13800000000, body=second');
+    expect(await monitor.poll()).toBe(true);
+    expect(monitor.lastPollHadActivity).toBe(true);
+    expect(monitor.pollInterval).toBe(2000);
+
+    // 下一轮仍是 id=8 ⇒ 无活动，退回空闲
+    expect(await monitor.poll()).toBe(false);
+    expect(monitor.pollInterval).toBe(5000);
+  });
+
+  it('通话在途（state 非 0）即使未翻转也算活动：保持快节奏以便尽早拿到挂断话单', async () => {
+    const ctx = makeCanonicalMonitor();
+    const { monitor } = ctx;
+    monitor.running = true;
+    adbState.dumpsysOut = 'mCallState=1'; // ACTIVE
+
+    expect(await monitor.poll()).toBe(true);
+    expect(monitor.pollInterval).toBe(2000);
+
+    // 仍在通话（未翻转）⇒ 继续算活动，不退回 5s
+    expect(await monitor.poll()).toBe(true);
+    expect(monitor.pollInterval).toBe(2000);
+
+    // 挂断：state 0 且从 1 翻转 ⇒ 拉话单，仍算活动
+    adbState.dumpsysOut = 'mCallState=0';
+    expect(await monitor.poll()).toBe(true);
+
+    // 之后持续空闲 ⇒ 退回空闲档
+    expect(await monitor.poll()).toBe(false);
+    expect(monitor.pollInterval).toBe(5000);
+  });
+
+  it('探活失败 / 保活态：poll 返回 false 并按空闲档退避（失败不触发快重试）', async () => {
+    const pingFailCtx = makeCanonicalMonitor();
+    pingFailCtx.monitor.running = true;
+    adbState.pingFail = true;
+    expect(await pingFailCtx.monitor.poll()).toBe(false);
+    expect(pingFailCtx.monitor.pollInterval).toBe(5000);
+    adbState.pingFail = false;
+    adbState.serialsSeen.length = 0; // 保活态断言只针对下半个用例（上半 ping 失败已记过 serial）
+
+    const idleCtx = makeCanonicalMonitor({ getActiveTransportSerial: () => null });
+    idleCtx.monitor.running = true;
+    expect(await idleCtx.monitor.poll()).toBe(false);
+    expect(idleCtx.monitor.pollInterval).toBe(5000);
+    // 保活态不发 adb
+    expect(adbState.serialsSeen).toHaveLength(0);
+  });
+
+  it('批量探测：三条 check 并发（不是串行），且各自失败互不影响', async () => {
+    const ctx = makeCanonicalMonitor();
+    const { monitor } = ctx;
+    monitor.running = true;
+
+    const order: string[] = [];
+    /** 可控 check 替身：登记「已发起」，由用例统一放行 ⇒ 若串行则第二条永不会发起 */
+    const releases: Array<() => void> = [];
+    const makeCheck = (name: string, result: boolean) => () => {
+      order.push(name);
+      return new Promise<boolean>((resolve) => {
+        releases.push(() => resolve(result));
+      });
+    };
+    (monitor as any).checkCallState = makeCheck('call', false);
+    (monitor as any).checkSmsState = makeCheck('sms', true);
+    (monitor as any).checkMmsState = makeCheck('mms', false);
+
+    const polling = monitor.poll();
+    await vi.waitFor(() => expect(order).toHaveLength(3)); // 三条都已发起 = 并发
+    expect(order).toEqual(['call', 'sms', 'mms']); // 发起顺序稳定（便于日志排查）
+    releases.forEach((release) => release());
+
+    expect(await polling).toBe(true); // 任一活动即为活动
+    expect(monitor.pollInterval).toBe(2000);
+  });
+
+  it('一个探测抛错 ⇒ 整轮按异常兜底（emit error、返回 false），不吞掉其他两条的结果', async () => {
+    const ctx = makeCanonicalMonitor();
+    const { monitor } = ctx;
+    monitor.running = true;
+    const errors: Error[] = [];
+    monitor.on('error', (e) => errors.push(e));
+
+    (monitor as any).checkCallState = async () => {
+      throw new Error('dumpsys exploded');
+    };
+    (monitor as any).checkSmsState = async () => true;
+    (monitor as any).checkMmsState = async () => false;
+
+    expect(await monitor.poll()).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toBe('dumpsys exploded');
+    expect(monitor.pollInterval).toBe(5000); // 异常按空闲退避
+  });
+
+  it('节奏翻转只在档位变化时落日志（不按 2s/5s 刷屏）', () => {
+    const monitor = new DeviceMonitor(USB);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      (monitor as any)._applyPollPace(false); // 首次落定 ⇒ 打一行
+      expect(logSpy.mock.calls.filter((c) => String(c[0]).includes('轮询节奏'))).toHaveLength(1);
+
+      (monitor as any)._applyPollPace(false); // 同档 ⇒ 不再打
+      (monitor as any)._applyPollPace(false);
+      expect(logSpy.mock.calls.filter((c) => String(c[0]).includes('轮询节奏'))).toHaveLength(1);
+
+      (monitor as any)._applyPollPace(true); // 翻转 ⇒ 再打一行
+      expect(logSpy.mock.calls.filter((c) => String(c[0]).includes('轮询节奏'))).toHaveLength(2);
+      expect(monitor.pollInterval).toBe(2000);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('排期消费的是自适应后的 pollInterval：活跃档下一跳 2s、空闲档下一跳 5s', async () => {
+    vi.useFakeTimers();
+    const monitor = new DeviceMonitor(USB);
+    const { calls, pend } = controllablePollForPace(monitor);
+    monitor.start(); // 初始 poll（独立 fire-and-forget）
+    expect(calls).toHaveLength(1);
+
+    // 初始 poll 结束 ⇒ 首跳按构造值 3000（pollInterval 仍是 3000，尚未被 _applyPollPace 改写）
+    pend[0](false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(monitor.pollInterval).toBe(5000);
+
+    // 首跳在构造值 3000 后触发
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(calls).toHaveLength(2);
+
+    // 该轮有活动 ⇒ 下一跳按活跃档 2000
+    pend[1](true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(monitor.pollInterval).toBe(2000);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(calls).toHaveLength(2); // 差一拍钉
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toHaveLength(3);
+
+    // 该轮无活动 ⇒ 下一跳按空闲档 5000
+    pend[2](false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(monitor.pollInterval).toBe(5000);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(calls).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toHaveLength(4);
+
+    pend[3](false);
+    monitor.stop();
+  });
+
+  /**
+   * 可控 poll 替身（节奏版）：每次调用登记 resolve 句柄，由用例决定何时完成 + 返回值。
+   * 与上方 controllablePoll 的区别是完成时**带回活动标志**（自适应节奏的输入）；
+   * 真 poll 在 finally 里调 _applyPollPace，这里等价转发（本组只钉「排期消费
+   * pollInterval」这一层，节奏判定本身由 _applyPollPace 的直接用例钉）。
+   */
+  function controllablePollForPace(monitor: InstanceType<typeof DeviceMonitor>) {
+    const calls: number[] = [];
+    const pend: Array<(hadActivity: boolean) => void> = [];
+    monitor.poll = () => {
+      calls.push(1);
+      return new Promise<boolean>((resolve) => {
+        pend.push((hadActivity: boolean) => {
+          (monitor as any)._applyPollPace(hadActivity);
+          resolve(hadActivity);
+        });
+      });
+    };
+    return { calls, pend };
+  }
+});

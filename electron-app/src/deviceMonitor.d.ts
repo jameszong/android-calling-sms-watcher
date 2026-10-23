@@ -104,8 +104,19 @@ export class DeviceMonitor extends EventEmitter {
   getEpoch: (() => number) | null;
   running: boolean;
   transportState: TransportState;
-  /** 链上相邻两次 poll 的最小间隔（ms）；方案 D 串行化后实际节奏 = pollInterval + poll 耗时 */
+  /**
+   * 下一次 poll 的间隔（ms）。**排期实际消费的就是这个值**（start() 的 scheduleNext），
+   * 每轮 poll 结束时由 _applyPollPace 按「上一轮是否检测到活动」在
+   * pollActiveInterval / pollIdleInterval 之间切换。
+   * 构造值 3000（首跳，初始 poll 出结果前的旧节奏）。
+   */
   pollInterval: number;
+  /** 活跃档间隔（ms）：上一轮检测到活动时采用，默认 2000 */
+  pollActiveInterval: number;
+  /** 空闲档间隔（ms）：上一轮无活动时采用，默认 5000 */
+  pollIdleInterval: number;
+  /** 上一轮 poll 是否检测到活动（新短信/新彩信/通话状态翻转或通话在途） */
+  lastPollHadActivity: boolean;
   /**
    * 连续探活失败判死阈值（方案 D，2026-10-19 无线稳定性评审）：构造默认 3（USB 档，
    * 向后兼容），start() 时按 currentSerial 形态重设——无线（IP:port/mDNS）⇒ 5，
@@ -140,10 +151,10 @@ export class DeviceMonitor extends EventEmitter {
   canonicalWriteColumns(): { physical_device_id: string; identity_epoch: number } | null;
   eventMeta(serial?: string | null): TransportEventMeta;
 
-  // ---- 生命周期 / 轮询 ----
+  /** 生命周期 / 轮询。poll 返回本轮是否检测到活动（同时更新 pollInterval 档位） */
   start(): void;
   stop(): void;
-  poll(): Promise<void>;
+  poll(): Promise<boolean>;
   healthCheck(serial?: string | null): Promise<boolean>;
   runShellCommand(cmd: string): Promise<{ success: boolean; output: string }>;
   buildContentQueryCommand(
@@ -152,11 +163,12 @@ export class DeviceMonitor extends EventEmitter {
     extra?: string,
     serial?: string | null,
   ): string;
-  /** serial 缺省才读 currentSerial；poll 会透传本轮已解析的 serial（读侧同源） */
-  checkCallState(serial?: string | null): Promise<void>;
-  checkSmsState(serial?: string | null): Promise<void>;
-  checkSmsViaNotification(serial?: string | null): Promise<void>;
-  checkMmsState(serial?: string | null): Promise<void>;
+  /** serial 缺省才读 currentSerial；poll 会透传本轮已解析的 serial（读侧同源）。
+   *  返回本轮是否检测到活动（驱动自适应节奏）。 */
+  checkCallState(serial?: string | null): Promise<boolean>;
+  checkSmsState(serial?: string | null): Promise<boolean>;
+  checkSmsViaNotification(serial?: string | null): Promise<boolean>;
+  checkMmsState(serial?: string | null): Promise<boolean>;
   /**
    * T5c-0b 复审第 8 条：serial 由 checkCallState 透传（缺省才读 currentSerial）。
    * 返回布尔（与 sms/mms 统一）：**false = 本轮根本没采到**（无通道 / 查询失败 /

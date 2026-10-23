@@ -85,7 +85,31 @@ class DeviceMonitor extends EventEmitter {
     this.lastNotifText = null;
     this.lastSmsData = null;
     this.lastCallData = null;
-    this.pollInterval = 3000; // 3 seconds
+    /**
+     * 下一次 poll 的间隔（ms）。**这是排期真正消费的那个值**（见 start() 的
+     * scheduleNext），由 _applyPollPace 按上一轮是否检测到活动在
+     * pollActiveInterval / pollIdleInterval 之间切换。
+     * 构造值 3000 = 首跳（第一次排期发生在初始 poll 出结果之前，保持旧节奏 3s）。
+     * 注意：stop→start 不清档，重启后的首跳沿用上一轮算出的档位（那是最近的实测
+     * 活动状态，比盲目回到 3s 更准）；同一实例的 _lastPaceActive 也不复位，
+     * 因此只有**档位真的变化**时才会再打日志。
+     */
+    this.pollInterval = 3000;
+    /**
+     * 自适应节奏（性能优化 任务 E）：有活动（新短信/新彩信/通话状态翻转或通话在途）
+     * ⇒ 2s（尽快看到后续事件；通话结束要尽早拿到话单）；无活动 ⇒ 5s（空闲退避，
+     * 把固定 3s 的 adb 调用量降到约 60%）。
+     *
+     * 实测依据（R5CN90784DH，2026-10-24）：单条 adb 调用固定开销 ≈1.0s（echo ping）
+     * ~2.2s（content query），与返回行数几乎无关；因此**调用次数**才是 adb 压力的
+     * 主因，空闲时拉长间隔与把三条探测并发（见 poll）是本章的两个杠杆。
+     */
+    this.pollActiveInterval = 2000;
+    this.pollIdleInterval = 5000;
+    /** 上一轮 poll 是否检测到活动（可观测字段，供日志/测试读取） */
+    this.lastPollHadActivity = false;
+    /** 上一次**已落定**的节奏档（null = 尚未落定，首轮必打一行翻转日志） */
+    this._lastPaceActive = null;
     this.intervalId = null;
     this.consecutiveFailures = 0;
     // 方案 D（2026-10-19 无线稳定性评审）：连续探活失败判死阈值按传输形态差异化。
@@ -286,10 +310,56 @@ class DeviceMonitor extends EventEmitter {
   }
 
   /**
-   * Main polling loop
+   * Main polling loop（对外入口）：**返回本轮是否检测到活动**，并把节奏写回
+   * pollInterval 供 start() 的 scheduleNext 排下一跳（性能优化 任务 E）。
+   *
+   * 返回值契约：true ⇒ 本轮有新短信/新彩信/通话状态翻转或通话在途；false ⇒
+   * 无事发生（含保活态、探活失败等早退）。
+   *
+   * 为什么节奏在**完成时**算而不是事先定：活动是上一轮 poll 的观察结果，
+   * 只有等这一轮真正跑完才能知道下一跳该快还是慢（旧 setInterval 固定 3s，
+   * 空闲时纯白跑 adb）。
    */
   async poll() {
-    if (!this.running) return;
+    let hadActivity = false;
+    try {
+      hadActivity = (await this._pollOnce()) === true;
+    } finally {
+      // 异常路径也更新节奏（异常按“无活动”退避，避免失败时高频重试压垮 adb）
+      this._applyPollPace(hadActivity);
+    }
+    return hadActivity;
+  }
+
+  /**
+   * 自适应节奏（性能优化 任务 E）：按上一轮是否检测到活动切换下一跳间隔。
+   *  - 有活动 ⇒ pollActiveInterval（2s）：事件往往成串到达（例如通话结束紧接
+   *    话单入库、多条短信连发），快节奏能及时跟上；
+   *  - 无活动 ⇒ pollIdleInterval（5s）：adb 压力与**调用次数**成正比（实测单次
+   *    固定开销 1.0–2.2s，与返回行数几乎无关），空闲退避把稳态轮询量降到约 60%。
+   * 只在档位翻转时打一行日志，避免 2s/5s 级日志刷屏；翻转日志就是真机验证
+   * “频率确实随活动变化”的观察点。
+   * @private
+   */
+  _applyPollPace(hadActivity) {
+    const active = hadActivity === true;
+    this.lastPollHadActivity = active;
+    this.pollInterval = active ? this.pollActiveInterval : this.pollIdleInterval;
+    if (active !== this._lastPaceActive) {
+      this._lastPaceActive = active;
+      console.log(
+        `[${this.label}] 轮询节奏 → ${active ? '活跃' : '空闲'}档（下一跳 ${this.pollInterval}ms）`,
+      );
+    }
+  }
+
+  /**
+   * 单轮轮询主体（异常仍由本方法内的 try/catch 兜住，与旧 poll 逐字一致）。
+   * @returns {Promise<boolean>} 本轮是否检测到活动
+   * @private
+   */
+  async _pollOnce() {
+    if (!this.running) return false;
 
     // T5b2 保活状态机：serial 在**本轮执行瞬间**解析。
     // provider 返回 null（物理机全离线）→ 不发任何 adb 命令、不刷红字，
@@ -302,7 +372,8 @@ class DeviceMonitor extends EventEmitter {
         console.log(`[${this.label}] 无可用通道，暂停轮询保活（实例/游标保留）`);
         this.emit('transport-unavailable', this.eventMeta());
       }
-      return;
+      // 保活态：无 adb 调用、无事发生 ⇒ 按空闲档退避（避免无通道时仍 2s 空转）
+      return false;
     }
 
     // 方案 D P1-2（2026-10-19 Tom 评审必修）：阈值按**本轮当前 serial** 形态现取，
@@ -330,7 +401,8 @@ class DeviceMonitor extends EventEmitter {
           this.emit('error', new Error('Device unresponsive'));
           this.consecutiveFailures = 0;
         }
-        return;
+        // 探活失败 = 无活动（空闲退避；不按“失败 ⇒ 快重试”处理，避免抖动时压垮 adb）
+        return false;
       }
 
       // active 非 null 且 ping 成功 = 通道真正恢复（不重建实例、不重置游标）；
@@ -356,18 +428,25 @@ class DeviceMonitor extends EventEmitter {
       this.consecutiveFailures = 0;
 
       // 读侧同样透传本轮 serial（消除同轮多次取 currentSerial 的不一致）。
-      // Check call state
-      await this.checkCallState(serial);
-
-      // Check SMS state
-      await this.checkSmsState(serial);
-
-      // Check MMS state
-      await this.checkMmsState(serial);
+      //
+      // 性能优化 任务 E（批量查询合并）：三条探测**并发**下发，不再串行 await。
+      // 实测（R5CN90784DH，USB，2026-10-24）单条 adb 调用的固定开销 ≈1.0s（echo ping）
+      // ~2.2s（content query），几乎与返回行数无关；三者并发实测 ≈2.4s，而串行
+      // ≈5.4s ⇒ 每轮省 ~3s。三条命令互不依赖（ping 已在上面单独做过，通道已确认可用），
+      // 各 check 内部自行兜住失败（查询失败只影响本条，不抛）。
+      // 注意：判死仍由上面的 healthCheck 独占（超时预算按 transport 形态），
+      // 并发探测的失败**不**计入 consecutiveFailures ⇒ 不会引入 WiFi 误判死。
+      const [callActive, smsActive, mmsActive] = await Promise.all([
+        this.checkCallState(serial),
+        this.checkSmsState(serial),
+        this.checkMmsState(serial),
+      ]);
+      return callActive === true || smsActive === true || mmsActive === true;
 
     } catch (error) {
       console.error(`[${this.label}] Poll error:`, error);
       this.emit('error', error);
+      return false;
     }
   }
 
@@ -407,6 +486,8 @@ class DeviceMonitor extends EventEmitter {
   /**
    * Check call state via dumpsys telephony.registry
    * @param {string|null} [serial] 本轮已解析的 active serial（缺省才回退到读取瞬间的 currentSerial）
+   * @returns {Promise<boolean>} 本轮是否检测到活动（通话状态翻转 / 通话在途）。
+   *   通话在途（state !== 0）也算活动：此时应保持快节奏，以便尽早拿到挂断后的话单。
    */
   async checkCallState(serial = this.currentSerial) {
     const { success, output } = await runAdbCommand(
@@ -430,17 +511,22 @@ class DeviceMonitor extends EventEmitter {
             this.lastCallState = state;
             this.emit('callStateChanged', state);
           }
+          return true; // 状态翻转 = 活动
         } else {
           // This is the initial state, just set it without emitting
           this.lastCallState = state;
         }
       }
+      // 状态未翻转，但通话仍在进行（非 0）⇒ 仍算活动（保持快节奏等挂断话单）
+      return state !== -1 && state !== 0;
     }
+    return false;
   }
 
   /**
    * Check SMS state via content query
    * @param {string|null} [serial] 本轮已解析的 active serial
+   * @returns {Promise<boolean>} 本轮是否检测到活动（新短信入库 / 通知栏变化）
    */
   async checkSmsState(serial = this.currentSerial) {
     const cmd = this.buildContentQueryCommand('content://sms', '_id', "--sort 'date DESC'", serial);
@@ -461,19 +547,22 @@ class DeviceMonitor extends EventEmitter {
         if (fetchSuccess) {
           this.lastSmsId = latestId; // Only advance ID on successful fetch
           this.emit('smsArrived', this.lastSmsData);
+          return true;
         } else {
           console.error(`[${this.serial}] Failed to fetch/save SMS (id=${latestId}), will retry next poll`);
         }
       }
     } else if (!success || output.includes('Permission Denial')) {
       // Fallback for Android 7: Poll dumpsys notification
-      await this.checkSmsViaNotification(serial);
+      return await this.checkSmsViaNotification(serial);
     }
+    return false;
   }
 
   /**
    * Check SMS via notification dumpsys (fallback for Android 7)
    * @param {string|null} [serial] 本轮已解析的 active serial
+   * @returns {Promise<boolean>} 通知栏短信文本是否发生变化（= 活动）
    */
   async checkSmsViaNotification(serial = this.currentSerial) {
     const { success, output } = await runAdbCommand(
@@ -490,13 +579,16 @@ class DeviceMonitor extends EventEmitter {
         console.log(`[${this.serial}] SMS notification changed`);
         this.lastNotifText = notifTextBlock;
         this.emit('smsArrived', { isNew: true });
+        return true;
       }
     }
+    return false;
   }
 
   /**
    * Check MMS state via content query
    * @param {string|null} [serial] 本轮已解析的 active serial
+   * @returns {Promise<boolean>} 本轮是否写入新彩信（= 活动）
    */
   async checkMmsState(serial = this.currentSerial) {
     const cmd = this.buildContentQueryCommand('content://mms', '_id', "--sort 'date DESC'", serial);
@@ -522,13 +614,15 @@ class DeviceMonitor extends EventEmitter {
             console.log(
               `[${this.label}] 彩信 id=${latestMmsId} 本轮未采集（无可用通道），游标保持在 ${this.lastMmsId}，下轮补采`,
             );
-            return;
+            return false;
           }
           this.lastMmsId = latestMmsId;
           this.emit('mmsArrived', this.lastMmsData || {});
+          return true;
         }
       }
     }
+    return false;
   }
 
   /**
