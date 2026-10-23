@@ -182,7 +182,12 @@ export function applyDomainSchema(db: DB): void {
   for (const sql of COURT_DOCUMENTS_OCR_ADD_INDEXES) db.exec(sql);
   // ⑦-2（2026-09-20 任务书裁决 H）：法院主数据种子（docs/法院信息.xlsx → courtSeedData.ts）。
   // 放在尾部（court 表建表之后）；幂等、手工行不覆盖，详见 seedCourtsFromData。
-  seedCourtsFromData(db);
+  //
+  // 任务 F（2026-10-24，启动序列）：改走 ensureCourtSeed 的**版本门控**——3710 行
+  // INSERT … ON CONFLICT 每次启动实测 49–108 ms（生产 7.2 MB 库冷启 114 ms，
+  // 其中种子是 initDb 最大单项）。版本标记命中后直接跳过，稳态启动零种子开销；
+  // 未命中/无标记/标记不可解析一律照常种子（fail-open，升级用户首启多付一次）。
+  ensureCourtSeed(db);
 }
 
 /* ========================= 法院库种子（⑦-2，裁决 H） ========================= */
@@ -193,6 +198,128 @@ export interface CourtSeedResult {
   nameConflict: number;
   /** 代字与既有**异名**行 standard_code 冲突而预跳过的行数 */
   codeConflict: number;
+}
+
+/**
+ * 法院种子数据版本（任务 F，2026-10-24）。
+ *
+ * 语义：**bump 本常量 = 下一次启动会重跑全量幂等 UPSERT**（ON CONFLICT(name)
+ * DO NOTHING 保证既有行不被覆盖，只补新增行/新代字）。
+ *  - 1 = 首批 3710 行（docs/法院信息.xlsx，2026-09-20 裁决 G/H）。
+ * 改种子内容（courtSeedData.ts）必须同步 +1，否则老库永远拿不到新行。
+ */
+export const COURT_SEED_VERSION = 1;
+
+/** settings 里记种子版本的键（本文件直接读写库，不经 database.js 的 getSetting 缓存） */
+export const COURT_SEED_VERSION_KEY = 'court_seed_version';
+
+/**
+ * settings 里记「上次种子后 court 表里 court_seed 行数」的键。
+ *
+ * 为什么需要它（本卡自查补的防线）：门控前每次启动都跑全量幂等 UPSERT，
+ * 顺带自愈「种子行被部分删除」；纯版本门控会让这种丢失永久隐身。
+ * 记下实际行数后，每次启动做一次点检（3710 行 COUNT 实测 1.4 ms，仍比
+ * 49–108 ms 的全量 UPSERT 便宜两个数量级），行数变少即重跑（幂等，只补缺失行）。
+ * 存**实测值**而非常量：种子行可能与用户手工行同名而落得少（ON CONFLICT(name)
+ * DO NOTHING），存常量会让这类用户每次启动都白跑一遍种子。
+ */
+export const COURT_SEED_ROWS_KEY = 'court_seed_rows';
+
+export interface EnsureCourtSeedResult extends CourtSeedResult {
+  /** true = 版本命中且行数点检通过，本次未执行种子写入 */
+  skipped: boolean;
+  /** 读到的版本（无标记/不可解析 = 0） */
+  version: number;
+  /** 点检到的 court_seed 行数（跳过与重跑都返回实际值） */
+  seedRows: number;
+}
+
+/** 读 settings 表里的种子标记；表缺失/列缺失/值不可解析一律 0（fail-open 重跑种子）。 */
+function readSeedMarker(db: DB, key: string): number {
+  try {
+    const row = db
+      .prepare('SELECT value FROM settings WHERE key = ?')
+      .get(key) as { value: string | null } | undefined;
+    const n = Number(row?.value);
+    return Number.isFinite(n) ? n : 0;
+  } catch {
+    // 测试夹具可能只建领域表、没有 settings 表：当作未种子（fail-open）
+    return 0;
+  }
+}
+
+/** 写种子标记。⚠ 直接 SQL 写库：这两个键**不经** database.js 的 getSetting 缓存读，
+ *  故不需失效那份快照（该缓存的失效纪律见 database.js getSetting 上方注释；
+ *  若将来有人用 getSetting 读它们，必须改为经 setSetting 写入）。 */
+function writeSeedMarker(db: DB, key: string, value: number): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(
+      key,
+      String(value),
+    );
+  } catch (e) {
+    // 标记写不进去不影响数据正确性（下次启动多跑一次幂等种子），只留痕
+    console.warn(
+      '[DB] ⑦ 法院库种子标记写入失败（下次启动将重跑种子）:',
+      e instanceof Error ? e.message : String(e),
+    );
+  }
+}
+
+/**
+ * 启动门控的法院种子：版本命中且行数点检通过才跳过，否则跑 seedCourtsFromData 并落标记。
+ *
+ * 为什么值得门控（任务 F 实测，2026-10-24，7.2 MB 生产库副本）：
+ *  - initDb() 冷启 297 ms / 热启 80 ms，其中 seedCourtsFromData 二跑恒 49–108 ms
+ *    （3710 行逐行 ON CONFLICT 探测）⇒ 稳态启动的最大单项固定开销；
+ *  - 门控后稳态启动降到「一次 settings 读 + 一次 court_seed 行数点检」
+ *    （实测 initDb 热启 80 ms → 27–36 ms）。
+ *
+ * **门控不得掩盖数据丢失**（本卡自查补的防线）：版本标记只证明「曾经种过」，
+ * 不证明「现在还在」。court 表被误清空或部分删除而标记仍在时，纯版本门控会让
+ * 法院库缺行且零告警。故命中版本后仍比对一次实际行数（`court_seed` 来源）：
+ *  - 实际 ≥ 记录值 → 跳过（正常稳态）；
+ *  - 实际 < 记录值 → 视为种子丢失，照常重跑（幂等 UPSERT，只补缺失行；
+ *    手工行与既有种子行都不被覆盖）。
+ *
+ * 失败纪律：读标记失败 → 照常种子（数据正确性优先于启动快）；种子抛错 → 不写
+ * 标记、异常照抛（initDb 的既有崩溃可见性不变）；标记写失败 → 只 warn。
+ */
+export function ensureCourtSeed(db: DB): EnsureCourtSeedResult {
+  const version = readSeedMarker(db, COURT_SEED_VERSION_KEY);
+  const expectedRows = readSeedMarker(db, COURT_SEED_ROWS_KEY);
+  const actualRows = countSeedCourts(db);
+  if (version >= COURT_SEED_VERSION && expectedRows > 0 && actualRows >= expectedRows) {
+    return {
+      skipped: true,
+      version,
+      seedRows: actualRows,
+      inserted: 0,
+      nameConflict: 0,
+      codeConflict: 0,
+    };
+  }
+  const res = seedCourtsFromData(db);
+  const rowsAfter = countSeedCourts(db);
+  writeSeedMarker(db, COURT_SEED_VERSION_KEY, COURT_SEED_VERSION);
+  writeSeedMarker(db, COURT_SEED_ROWS_KEY, rowsAfter);
+  console.log(
+    `[DB] ⑦ 法院库种子版本 ${version} → ${COURT_SEED_VERSION} 已应用` +
+      `（新增 ${res.inserted} 行，court_seed 共 ${rowsAfter} 行）`,
+  );
+  return { skipped: false, version, seedRows: rowsAfter, ...res };
+}
+
+/** court 表中种子来源行数（点检用；表缺失视为 0 ⇒ 触发种子自愈）。 */
+function countSeedCourts(db: DB): number {
+  try {
+    const row = db
+      .prepare("SELECT COUNT(*) AS c FROM court WHERE created_source = 'court_seed'")
+      .get() as { c: number } | undefined;
+    return row?.c ?? 0;
+  } catch {
+    return 0;
+  }
 }
 
 /**

@@ -58,7 +58,7 @@ import { registerAppMediaScheme, setupAppMediaProtocol } from './mediaProtocol';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
-  callAudioState, callAudioList, callAudioGet, callAudioConfirm, callAudioAssignCase,
+  callAudioState, callAudioList, callAudioGet, callAudioGetAsrText, callAudioConfirm, callAudioAssignCase,
   callAudioTranscribe, callAudioDelete, callAudioRelink, callAudioSetNumber,
   callAudioStats, callAudioReadSettings,
   callAudioWriteSettings, callAudioOpen, callAudioTestCapture,
@@ -132,6 +132,34 @@ const monitorManager = new DeviceMonitorManager();
 let mainWindow = null;
 let tray = null;
 
+/**
+ * 延迟服务批（任务 F）：1s 后再初始化设备识别 / 托盘 / 开庭提醒。
+ * 取值理由：晚于首屏 bundle 的主要解析阶段（实测窗口 ready-to-show 在 300–800ms 内），
+ * 又必须早于用户对设备区做出操作（无人会在 1s 内点「刷新识别」）。
+ * 若真出现提前点击，device:* 通道会 await whenDeferredServicesReady() 等它就绪，
+ * 不会返回「尚未初始化」的假故障。
+ */
+const DEFERRED_SERVICES_DELAY_MS = 1000;
+let deferredServicesTimer = null;
+let deferredServicesDone = false;
+const deferredServicesWaiters = [];
+
+/**
+ * 渲染层转发器（主进程 → 窗口的唯一出口）。
+ *
+ * 任务 F（2026-10-24）新增的原因：窗口创建已提前到 initDb 之前，而设备注册中心
+ * （initRegistryHost）改到延迟批里初始化。registryHost 的 `emit` 语义是
+ * `initRegistryHost(emitToRenderer)` **无条件覆盖**（`emit = emitToRenderer ?? null`），
+ * 若延迟批仍按旧写法传 `undefined`，会把 createWindow 里 bindRendererEmitter 装好的
+ * 转发器清成 null ⇒ registry 事件全部不再到渲染层（设备列表静止刷新）。
+ * 统一传本函数（调用期取窗口，天然支持窗口重建/销毁）。
+ */
+const sendToRenderer = (channel, payload) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+};
+
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
   app.quit();
@@ -153,11 +181,15 @@ const createWindow = () => {
 
   // QW-5：正常路径——渲染层首帧就绪即显示。
   mainWindow.once('ready-to-show', () => mainWindow.show());
-  // QW-5：兜底——若 ready-to-show 因加载异常永不触发，800ms 后仍要出窗口
+  // QW-5 兜底——若 ready-to-show 因加载异常永不触发，超时后仍要出窗口
   //（否则打包后表现为“进程驻留但没界面”）。
+  // 任务 F（2026-10-24）：800ms → 3000ms。窗口创建已提到 initDb 之前，首帧要等
+  // 渲染进程加载完主 bundle（产物 1.1 MB，冷盘首次读取更慢）；800ms 会在不少机器上
+  // 先于首次绘制触发，把「隐藏等首帧」退化成「显示一片纯底色」。3s 仍是硬上限，
+  // 超时即强制显示——失败可见性优先于观感。
   setTimeout(() => {
     if (mainWindow && !mainWindow.isVisible()) mainWindow.show();
-  }, 800);
+  }, 3000);
 
   if (!app.isPackaged) {
     // Dev mode: load from Vite dev server
@@ -187,12 +219,9 @@ const createWindow = () => {
     mainWindow = null;
   });
 
-  // T4：registry 事件经 webContents 转发渲染层（窗口重建后重新绑定）
-  bindRendererEmitter((channel, payload) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send(channel, payload);
-    }
-  });
+  // T4：registry 事件经 webContents 转发渲染层（窗口重建后重新绑定）。
+  // 任务 F：改用共享转发器（同一实现，供延迟初始化的 initRegistryHost 复用）。
+  bindRendererEmitter(sendToRenderer);
 
   // The window can be hidden in the tray for a long time. Notify the renderer
   // every time it is shown so dashboard data is refreshed from the database.
@@ -281,10 +310,101 @@ async function getNtpTime() {
   return { epochMs: Date.now(), source: 'local', server: null };
 }
 
+/**
+ * 非关键服务的延迟初始化（任务 F，2026-10-24）。
+ *
+ * 判据：**会不会影响「首屏可见 + 首屏数据」**。
+ *  · 保持同步（createWindow 之前/紧随其后）：setupAppMediaProtocol（协议 handler 必须在
+ *    任何媒体请求之前）、initDb（所有 IPC 都读库；且它同步占住事件循环期间不会有
+ *    handler 抢跑，是「DB 未就绪被读到」的唯一可靠屏障）。
+ *  · 进本批（延迟 1s）：
+ *      - initRegistryHost + onRegistryEvent：同步段很轻，但它会立刻 spawn `adb start-server`
+ *        （10s 预算）并发起首帧发现 tick；这批子进程拉起与首屏 bundle 加载抢 CPU/IO，
+ *        而首屏设备区在渲染层首次 device:list 之前并不需要它。
+ *      - startHearingReminder：只注册一个 60s 间隔定时器，首帧触发在 60s 后。
+ *  · **createTray 不进本批**（与派单原稿的差别，理由）：窗口的 close 事件按
+ *    「tray 存在 ⇒ 隐藏到托盘」判定；托盘若也延迟，用户在首个 1s 内点关闭会直接退出
+ *    应用（旧行为是隐藏）。托盘创建只是读一个 165 KB 图标 + 建菜单，代价远小于
+ *    这条语义回归，故保持同步。
+ *
+ * 推迟的代价必须为零：
+ *  · 渲染层 App.vue onMounted 立刻调 deviceList/deviceAdbStatus → 若此时 registry 还是
+ *    null，registryHost 会返回 `{ok:false, error:'registry 尚未初始化'}`，DeviceListPanel
+ *    会把这条内部错误当告警条弹给用户（假故障）。故 device:* 读通道统一先 await
+ *    whenDeferredServicesReady()（见其上方注释），对渲染层完全透明。
+ *  · 初始化全程 try/catch：任何一步失败只 log，绝不阻断已可见的窗口。
+ */
+function scheduleDeferredServices() {
+  // 必须在 initDb() 之后调用（registry 首帧 tick 会写 devices/device_transports，
+  // persistOwnership 走 setSetting）。
+  deferredServicesTimer = setTimeout(() => {
+    try {
+      // T4（D6）：身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring。
+      // T2-adb-rescan：注入 ADB server 治理适配器——
+      //  · persistOwnership：「server 由本应用拉起」归属落盘（T4 退出受控 kill-server 读）；
+      //  · guards：rescan 禁止触发守卫——callAudio 录音活跃（scrcpy 走 adb 通道）
+      //    或任一设备 syncAllHistory 进行中（重启 server 会打断同步）。
+      initRegistryHost(sendToRenderer, {
+        persistOwnership: (owned) => setSetting(ADB_SERVER_OWNED_SETTING_KEY, owned ? '1' : '0'),
+        guards: () => {
+          let recordingActive = false;
+          try {
+            const active = callAudioState(callAudioHost).active;
+            recordingActive = Array.isArray(active) && active.length > 0;
+          } catch {
+            // 守卫读取失败按无守卫降级（registryHost 同口径），不阻塞自愈路径
+          }
+          return { recordingActive, syncActive: monitorManager.isAnySyncRunning() };
+        },
+      });
+      // T4 r2：设备离线 / 上线 / 故障切换后回收旧 serial 上的僵尸监控（不做热迁移）。
+      // device-pending（未授权/冲突中）不触发：设备可能本来就在线，误停监控。
+      onRegistryEvent((event) => {
+        if (event && (event.type === 'device-offline' || event.type === 'device-online' || event.type === 'transport-changed')) {
+          void reconcileStaleMonitors(event.type);
+        }
+      });
+    } catch (e) {
+      console.error('[Main] 设备识别服务初始化失败:', e && e.message);
+    }
+    // ⑤a（J 裁决）：开庭提醒 08:30 轮询——触发期才读 settings/开庭表；
+    // 开关默认 'false'，未配置即纯空转。before-quit 对称停止（见下方 stopHearingReminder）。
+    try {
+      startHearingReminder();
+    } catch (e) {
+      console.error('[Main] 开庭提醒启动失败:', e && e.message);
+    }
+    deferredServicesDone = true;
+    for (const resolve of deferredServicesWaiters.splice(0)) resolve();
+  }, DEFERRED_SERVICES_DELAY_MS);
+}
+
+/** 等设备注册中心就绪（延迟批落定）。已就绪/从未安排时立即返回。 */
+function whenDeferredServicesReady() {
+  if (deferredServicesDone || !deferredServicesTimer) return Promise.resolve();
+  return new Promise((resolve) => deferredServicesWaiters.push(resolve));
+}
+
 app.whenReady().then(() => {
   // protocol.handle 只能在 ready 后注册（与 ready 前的 registerAppMediaScheme 配对）
   setupAppMediaProtocol();
+  // ── 启动序列（任务 F，2026-10-24）────────────────────────────────────────
+  // 次序硬约束：**窗口创建必须先于 initDb()**。
+  //  · initDb 是同步重活（7.2 MB 生产库实测冷启 297 ms / 热启 80 ms）。先 createWindow
+  //    让渲染进程立刻开始加载 bundle，与主进程的 DB 初始化**并行**——两段耗时从串联
+  //    变重叠（渲染层 bundle 加载才是首屏主要耗时，且它在独立进程里跑）。
+  //  · 但 initDb 仍**紧跟** createWindow 同步执行，中间绝不 yield（不改成 setImmediate）：
+  //    一旦让出事件循环，渲染层首屏发出的查询就会在 schema 落位前被 handler 处理，
+  //    读到半建好的库（真事故形态）。
+  //  · 若 initDb 抛错：下方 catch 弹「启动失败」并退出（对话框压在新窗口上，
+  //    仍满足打包后「失败必须可见」的既有承诺）。
+  createWindow();
   initDb();
+  // 托盘必须紧随窗口（close 事件的「隐藏到托盘」语义依赖 tray 已存在，见
+  // scheduleDeferredServices 注释）；延迟批只放设备识别与提醒轮询。
+  createTray();
+  // 非关键服务延迟批（判据见 scheduleDeferredServices 注释）。
+  scheduleDeferredServices();
   // D11-5: 存量文件迁移——将已分类但未归入归档子目录的文件移动到正确位置。
   // 异步 fire-and-forget，不阻塞启动。
   import('./db/documentService.ts').then(({ migrateFilesToArchiveFolders }) => {
@@ -292,36 +412,6 @@ app.whenReady().then(() => {
       if (moved > 0) console.log(`[DB] D11-5 文件归档迁移完成：${moved} 移动, ${skipped} 跳过, ${errors} 错误`);
     }).catch((e) => console.error('[DB] D11-5 迁移失败:', e?.message));
   }).catch(() => {}); // import 失败静默（测试环境可能无 TS loader）
-  // ⑤a（J 裁决）：开庭提醒 08:30 轮询——initDb 之后启动（触发期才读 settings/开庭表）；
-  // 开关默认 'false'，未配置即纯空转。before-quit 对称停止（见下方 stopHearingReminder）。
-  startHearingReminder();
-  // T4（D6）：app ready 后启动身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring。
-  // T2-adb-rescan：注入 ADB server 治理适配器——
-  //  · persistOwnership：「server 由本应用拉起」归属落盘（T4 退出受控 kill-server 读）；
-  //  · guards：rescan 禁止触发守卫——callAudio 录音活跃（scrcpy 走 adb 通道）
-  //    或任一设备 syncAllHistory 进行中（重启 server 会打断同步）。
-  initRegistryHost(undefined, {
-    persistOwnership: (owned) => setSetting(ADB_SERVER_OWNED_SETTING_KEY, owned ? '1' : '0'),
-    guards: () => {
-      let recordingActive = false;
-      try {
-        const active = callAudioState(callAudioHost).active;
-        recordingActive = Array.isArray(active) && active.length > 0;
-      } catch {
-        // 守卫读取失败按无守卫降级（registryHost 同口径），不阻塞自愈路径
-      }
-      return { recordingActive, syncActive: monitorManager.isAnySyncRunning() };
-    },
-  });
-  // T4 r2：设备离线 / 上线 / 故障切换后回收旧 serial 上的僵尸监控（不做热迁移）。
-  // device-pending（未授权/冲突中）不触发：设备可能本来就在线，误停监控。
-  onRegistryEvent((event) => {
-    if (event && (event.type === 'device-offline' || event.type === 'device-online' || event.type === 'transport-changed')) {
-      void reconcileStaleMonitors(event.type);
-    }
-  });
-  createWindow();
-  createTray();
 
   // 存量迁移（读文件算哈希 + 建案）必须窗口创建之后再跑：
   // 否则老用户升级后首次启动会白屏数秒到数十秒，看起来像应用打不开。
@@ -437,6 +527,15 @@ app.on('before-quit', async (e) => {
   if (quitCleanupDone) return;
   e.preventDefault();
   quitCleanupDone = true;
+  // 任务 F：取消尚未执行的延迟批——否则退出期间可能突然 spawn `adb start-server`、
+  // 装托盘、起 60s 定时器，与下方的 adb 收尾/shutdown 赛跑。
+  // 同时放行等待中的 device:* 调用方（否则它们的 Promise 永久挂起、渲染层 loading 不落）。
+  if (deferredServicesTimer) {
+    clearTimeout(deferredServicesTimer);
+    deferredServicesTimer = null;
+  }
+  deferredServicesDone = true;
+  for (const resolve of deferredServicesWaiters.splice(0)) resolve();
   monitorManager.stopAll();
   // ⑤a：停开庭提醒轮询（与 whenReady 的 startHearingReminder 对称）
   stopHearingReminder();
@@ -568,11 +667,15 @@ ipcMain.handle('device:phoneNumber', async (_e, input) => devicePhoneNumberChann
 
 // T4 设备身份归一 IPC（⑤ parity 后旧 getDevices/监控 IPC 已删净，本段为设备读唯一出口）。
 // 一律返回结构化结果，读库异常由 registryHost 兜底为 { ok:false,error }，不向渲染层抛。
+// 任务 F：registry 已改为延迟初始化 ⇒ 首屏这批读通道先等它落定，避免把内部的
+// 「registry 尚未初始化」当成真实故障弹给用户（判据与代价说明见 scheduleDeferredServices）。
 ipcMain.handle('device:list', async () => {
+  await whenDeferredServicesReady();
   return getPhysicalDevices();
 });
 
 ipcMain.handle('device:refresh', async () => {
+  await whenDeferredServicesReady();
   return await refreshDevices();
 });
 
@@ -584,6 +687,7 @@ ipcMain.handle('device:setRoutePreference', async (_event, canonicalId, preferen
   if (!ROUTE_PREFERENCES.has(preference)) {
     return { ok: false, error: `非法选路偏好: ${String(preference)}` };
   }
+  await whenDeferredServicesReady();
   return setDeviceRoutePreference(canonicalId, preference);
 });
 
@@ -591,10 +695,12 @@ ipcMain.handle('device:setRoutePreference', async (_event, canonicalId, preferen
 // 诊断是结构化事实（文案在渲染层 display.ts）；rescan 含 kill-server+start-server，
 // 守卫（录音/同步进行中）由 registryHost 统一判定，这里只转发。
 ipcMain.handle('device:adbStatus', async () => {
+  await whenDeferredServicesReady();
   return { ok: true, diagnostic: getAdbDiagnostic() };
 });
 
 ipcMain.handle('device:adbRescan', async () => {
+  await whenDeferredServicesReady();
   return await manualRescanAdb();
 });
 
@@ -742,8 +848,16 @@ async function deviceMonitorStopChannel(target) {
   }
 }
 
-ipcMain.handle('device:monitorStart', async (_e, input) => deviceMonitorStartChannel(input && input.target));
-ipcMain.handle('device:monitorStop', async (_e, input) => deviceMonitorStopChannel(input && input.target));
+// 任务 F：这四个通道按 canonical id 分流（isKnownCanonicalId 在 registry 未就绪时恒 false），
+// 过早调用会把 canonical id 误当 legacy 裸 serial 起错监控实例 ⇒ 先等延迟批落定。
+ipcMain.handle('device:monitorStart', async (_e, input) => {
+  await whenDeferredServicesReady();
+  return deviceMonitorStartChannel(input && input.target);
+});
+ipcMain.handle('device:monitorStop', async (_e, input) => {
+  await whenDeferredServicesReady();
+  return deviceMonitorStopChannel(input && input.target);
+});
 
 // T4 r2（M1 止血）→ T5b2 收窄：只回收 **legacy 裸 serial** 僵尸监控
 // （原始调试表格启动的实例仍吃死一个 serial）。canonical 物理设备实例无通道时
@@ -792,6 +906,9 @@ ipcMain.handle('device:monitoredPhysical', async () => ({ rows: monitorManager.g
 ipcMain.handle('callAudio:getState', async () => { try { return { ok: true, ...callAudioState(callAudioHost) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:list', async (_e, opts) => { try { const r = callAudioList(opts || {}); return { ok: true, rows: r.rows, total: r.total }; } catch (e) { return { ok: false, error: String((e && e.message) || e), rows: [], total: 0 }; } });
 ipcMain.handle('callAudio:get', async (_e, id) => { try { return { ok: true, ...callAudioGet(Number(id)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+// 任务 D（IPC 投影裁剪）：callAudio:list 已裁掉 asr_text/asr_dialogue_json/summary_text，
+// 全文按需读这里（bootstrap 薄封装，异常转 { ok:false, error } 而非 rejection）。
+ipcMain.handle('callAudio:getAsrText', async (_e, id) => callAudioGetAsrText(Number(id)));
 ipcMain.handle('callAudio:confirm', async (_e, id, input) => callAudioConfirm(Number(id), input || {}));
 ipcMain.handle('callAudio:assignCase', async (_e, id, caseId) =>
   callAudioAssignCase(Number(id), caseId === null || caseId === undefined ? null : Number(caseId)));
@@ -886,7 +1003,9 @@ async function callAudioSetDeviceEnabledChannel(input) {
   if (!canonicalId && !serial) return { ok: false, error: `设备不存在或 canonical id 非法: ${String(raw)}` };
   return callAudioSetDeviceEnabled(canonicalId, serial, enabled, callAudioHost);
 }
-ipcMain.handle('callAudio:setDeviceEnabled', async (_e, input) => { try { return await callAudioSetDeviceEnabledChannel(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+// 任务 F：本通道同样按 canonical id 分流（isKnownCanonicalId 未就绪时恒 false ⇒ 会把
+// canonical id 误判成 legacy 裸 serial）。
+ipcMain.handle('callAudio:setDeviceEnabled', async (_e, input) => { await whenDeferredServicesReady(); try { return await callAudioSetDeviceEnabledChannel(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 
 // P1 设备自适应：每设备录音档案（settings KV `callAudio.profile.<canonicalId>`，读写都走
 // deviceProfile.normalizeDeviceProfile 同一道闸，判定零分叉；写侧脏形状拒存零触库）。
@@ -973,7 +1092,11 @@ function manualSyncResultToEnvelope(r) {
   return { ok: false, error: reason, message: (r && r.message) || undefined };
 }
 
-ipcMain.handle('device:syncStart', async (_e, input) => manualSyncResultToEnvelope(await manualSyncInternal(input && input.target)));
+// 任务 F：manualSyncInternal 同样按 canonical/legacy 分流（见 monitorStart 上方注释）。
+ipcMain.handle('device:syncStart', async (_e, input) => {
+  await whenDeferredServicesReady();
+  return manualSyncResultToEnvelope(await manualSyncInternal(input && input.target));
+});
 
 function cancelSyncInternal(target) {
   const monitor = resolveSyncMonitor(target);
@@ -989,8 +1112,11 @@ function syncCancelResultToEnvelope(r) {
   return r && r.success ? { ok: true } : { ok: false, error: '目标设备无监控实例，未在同步' };
 }
 
-ipcMain.handle('device:syncCancel', async (_e, input) =>
-  syncCancelResultToEnvelope(cancelSyncInternal(input && input.target)));
+// 任务 F：resolveSyncMonitor 内的 canonical/legacy 分流同样依赖 registry 就绪。
+ipcMain.handle('device:syncCancel', async (_e, input) => {
+  await whenDeferredServicesReady();
+  return syncCancelResultToEnvelope(cancelSyncInternal(input && input.target));
+});
 
 // IPC: MMS
 ipcMain.handle('getMms', async (_event, limit = 100, offset = 0) => {
@@ -2241,6 +2367,13 @@ ipcMain.handle('documents:query', async (_e, opts = {}) => {
 ipcMain.handle('documents:count', async (_e, opts = {}) => {
   const { countDocuments } = await import('./db/documentService');
   return countDocuments(opts);
+});
+
+// 任务 D（IPC 投影裁剪）：列表通道（documents:query/groups）已裁掉 ocr_text，
+// 全文按需读这里。零逻辑：service 出口 getDocumentOcrText 单一实现体。
+ipcMain.handle('documents:getOcrText', async (_e, id) => {
+  const { getDocumentOcrText } = await import('./db/documentService');
+  return getDocumentOcrText(Number(id));
 });
 
 // main 线收尾卡③：文书库按案号分组汇总（任务书 §2-口径 A–D；行读仍唯一走 documents:query）

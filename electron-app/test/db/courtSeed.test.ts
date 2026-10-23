@@ -15,7 +15,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
-import { applyDomainSchema, seedCourtsFromData } from '../../src/db/domainMigration';
+import {
+  applyDomainSchema,
+  ensureCourtSeed,
+  seedCourtsFromData,
+  COURT_SEED_VERSION,
+  COURT_SEED_VERSION_KEY,
+  COURT_SEED_ROWS_KEY,
+} from '../../src/db/domainMigration';
 import { COURT_SEED_DATA } from '../../src/db/courtSeedData';
 import { createLegacyDb } from './legacyFixture';
 
@@ -174,6 +181,123 @@ describe('⑦-2 法院库种子 seedCourtsFromData', () => {
       db.prepare('SELECT id FROM court WHERE name = ?').get(target),
       '被跳过种子行不得被重新插入',
     ).toBeUndefined();
+    db.close();
+  });
+});
+
+/**
+ * 任务 F（2026-10-24，启动序列）：种子版本门控。
+ *
+ * 实测背景（写进派单报告）：7.2 MB 生产库副本上 seedCourtsFromData 二跑恒 49–108 ms，
+ * 是 initDb 稳态启动的最大单项固定开销 ⇒ 命中标记且行数点检通过即整段跳过。
+ *
+ * 门控 = **双标记**（version + 上次实测 court_seed 行数），故意不是单纯版本比较：
+ * 门控前每次启动的全量幂等 UPSERT 顺带自愈「种子行被部分删除」；纯版本门控会让
+ * 这种丢失永久隐身。行数点检（1.4 ms）保住自愈能力，仍比全量 UPSERT 便宜两个数量级。
+ *
+ * 钉六件事：
+ *  (g) 首跑：seed 写入 + 两个标记落 settings；
+ *  (h) 二跑（同一库重开）：skipped=true 且 court 行数零变化（门控真的短路）；
+ *  (i) fail-open：版本标记缺失（老库升级 / 被手工删）⇒ 照常补种子；
+ *  (j) 版本落后（COURT_SEED_VERSION 被 bump）⇒ 重跑幂等 UPSERT，只补缺失行；
+ *  (k) **部分删除 + 标记完好** ⇒ 行数点检发现缺口，重跑自愈（纯版本门控会漏掉这例）；
+ *  (l) 行数标记缺失但版本在 ⇒ fail-open 重跑（标记不成对时不信版本）。
+ */
+describe('任务 F：ensureCourtSeed 版本门控', () => {
+  const markerOf = (db: Database, key: string): string | null => {
+    const row = db
+      .prepare('SELECT value FROM settings WHERE key = ?')
+      .get(key) as { value: string } | undefined;
+    return row?.value ?? null;
+  };
+  const versionOf = (db: Database) => markerOf(db, COURT_SEED_VERSION_KEY);
+  const rowsOf = (db: Database) => markerOf(db, COURT_SEED_ROWS_KEY);
+
+  it('(g) 首跑写种子并落两个标记（版本 = COURT_SEED_VERSION，行数 = 实测值）', () => {
+    const db = upgradedDb(); // applyDomainSchema 尾部已走 ensureCourtSeed
+    expect(countCourt(db)).toBe(COURT_SEED_DATA.length);
+    expect(versionOf(db)).toBe(String(COURT_SEED_VERSION));
+    expect(rowsOf(db)).toBe(String(COURT_SEED_DATA.length));
+    db.close();
+  });
+
+  it('(h) 二跑（重开同一库）跳过种子：skipped=true、零写入、court 行数不变', () => {
+    const db = upgradedDb();
+    db.close();
+    // 重开走一遍生产启动链（applyDomainSchema 幂等），种子应被门控短路
+    const db2 = new Database(dbFile);
+    const result = ensureCourtSeed(db2);
+    expect(result.skipped).toBe(true);
+    expect(result.inserted).toBe(0);
+    expect(result.nameConflict).toBe(0);
+    expect(result.seedRows).toBe(COURT_SEED_DATA.length);
+    expect(countCourt(db2)).toBe(COURT_SEED_DATA.length);
+    db2.close();
+  });
+
+  it('(i) fail-open：版本标记缺失 ⇒ 照常种子（不因缺标记而空库）', () => {
+    const db = upgradedDb();
+    db.prepare('DELETE FROM settings WHERE key = ?').run(COURT_SEED_VERSION_KEY);
+    expect(versionOf(db)).toBeNull();
+    const res = ensureCourtSeed(db);
+    expect(res.skipped).toBe(false);
+    // 行已全在 ⇒ 幂等 UPSERT 全冲突，但门控必须放行（skipped=false 才是证据）
+    expect(res.nameConflict).toBe(COURT_SEED_DATA.length);
+    expect(countCourt(db)).toBe(COURT_SEED_DATA.length);
+    expect(versionOf(db)).toBe(String(COURT_SEED_VERSION));
+    db.close();
+  });
+
+  it('(j) 版本落后（模拟 bump）⇒ 重跑并补回被删的种子行，既有行不被覆盖', () => {
+    const db = upgradedDb();
+    // 模拟「版本 0 的老库 + 用户删过某个种子行」：删一行 + 版本置 0
+    const removed = COURT_SEED_DATA[1][0];
+    db.prepare('DELETE FROM court WHERE name = ?').run(removed);
+    db.prepare('UPDATE settings SET value = ? WHERE key = ?').run('0', COURT_SEED_VERSION_KEY);
+    const before = countCourt(db);
+    const res = ensureCourtSeed(db);
+    expect(res.skipped).toBe(false);
+    expect(res.inserted).toBe(1); // 只补回被删的那一行
+    expect(countCourt(db)).toBe(before + 1);
+    expect(
+      db.prepare('SELECT id FROM court WHERE name = ?').get(removed),
+      '被删的种子行应被补回',
+    ).toBeDefined();
+    expect(versionOf(db)).toBe(String(COURT_SEED_VERSION));
+    db.close();
+  });
+
+  it('(k) 部分删除且标记完好 ⇒ 行数点检发现缺口并自愈（纯版本门控会静默漏掉）', () => {
+    const db = upgradedDb();
+    // 标记完全不动（版本与行数都是"已种好"），只删行——模拟误删/部分还原
+    const removed = [
+      COURT_SEED_DATA[2][0],
+      COURT_SEED_DATA[3][0],
+      COURT_SEED_DATA[4][0],
+    ];
+    for (const name of removed) db.prepare('DELETE FROM court WHERE name = ?').run(name);
+    const before = countCourt(db);
+    const res = ensureCourtSeed(db);
+    expect(res.skipped, '行数掉到记录值以下必须重跑').toBe(false);
+    expect(res.inserted).toBe(3);
+    expect(res.seedRows).toBe(COURT_SEED_DATA.length);
+    for (const name of removed) {
+      expect(db.prepare('SELECT id FROM court WHERE name = ?').get(name), name).toBeDefined();
+    }
+    expect(countCourt(db)).toBe(before + 3);
+    // 自愈后标记回到实测值 ⇒ 下一次又是稳态跳过
+    expect(ensureCourtSeed(db).skipped).toBe(true);
+    db.close();
+  });
+
+  it('(l) 行数标记缺失但版本在 ⇒ 不信半套标记，fail-open 重跑', () => {
+    const db = upgradedDb();
+    db.prepare('DELETE FROM settings WHERE key = ?').run(COURT_SEED_ROWS_KEY);
+    expect(rowsOf(db)).toBeNull();
+    const res = ensureCourtSeed(db);
+    expect(res.skipped).toBe(false);
+    expect(res.nameConflict).toBe(COURT_SEED_DATA.length); // 幂等：全冲突零新增
+    expect(rowsOf(db)).toBe(String(COURT_SEED_DATA.length));
     db.close();
   });
 });
