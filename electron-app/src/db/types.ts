@@ -645,6 +645,21 @@ export interface CallRecordingIntegrity {
   restartAttempts?: number;
 }
 
+/**
+ * 列表行形状（任务 D 投影裁剪）：`CallRecordingRow` 去掉三列大文本 + `asr_brief` 摘要位。
+ *
+ * 大文本三列（asr_text / asr_dialogue_json / summary_text）单条可达 MB–百 MB 级，
+ * 列表通道（`callAudio:list`）不再传输；全文走 `callAudio:getAsrText`，
+ * 详情行仍走 `callAudio:get`（SELECT *）。
+ */
+export type CallRecordingListRow = Omit<
+  CallRecordingRow,
+  'asr_text' | 'asr_dialogue_json' | 'summary_text'
+> & {
+  /** 列表摘要（后端 substr 120 字，永不参与「有效转写」判定——那是详情通道的事） */
+  asr_brief?: string | null;
+};
+
 export interface CallRecordingListOptions {
   deviceSerial?: string;
   caseId?: number | null;

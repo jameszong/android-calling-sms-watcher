@@ -191,9 +191,11 @@
       <el-table-column label="转写" width="260">
         <template #default="{ row }">
           <el-tag size="small" :type="asrTag(row.asr_status)">{{ store.asrStateText(row) }}</el-tag>
-          <!-- 列表给单行摘要（真机反馈“转录成功但找不到文本”的兜底）；全文与逐句在复核工作区 -->
-          <div v-if="row.asr_text" class="cr-sub cr-text-brief" :title="row.asr_text">
-            {{ row.asr_text.slice(0, 60) }}{{ row.asr_text.length > 60 ? '…' : '' }}
+          <!-- 列表给单行摘要（真机反馈“转录成功但找不到文本”的兜底）；全文与逐句在复核工作区。
+               任务 D：列表投影不再带 asr_text，后端只给 substr(…,1,120) 的 asr_brief
+               （全文走 callAudio:getAsrText / 详情行，本列永不当全文用）。 -->
+          <div v-if="row.asr_brief" class="cr-sub cr-text-brief" :title="row.asr_brief">
+            {{ row.asr_brief.slice(0, 60) }}{{ row.asr_brief.length > 60 ? '…' : '' }}
           </div>
           <div v-else-if="row.asr_status === 'failed'" class="cr-sub cr-err">{{ row.asr_error || '转写失败' }}</div>
           <!-- skipped 有两种原因（未开启 / 没采到语音），后端把原因写在 asr_error 里，这里原样说 -->

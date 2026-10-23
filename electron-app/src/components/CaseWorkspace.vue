@@ -477,7 +477,7 @@
                       </el-button>
                     </div>
                     <div v-if="str(r, 'asr_status') === 'done' && openedAsr.includes(num(r, 'id'))" class="asr-text">
-                      {{ str(r, 'asr_text') || '（转写为空）' }}
+                      {{ asrTextOf(r) || '（转写为空）' }}
                     </div>
                   </div>
 
@@ -1355,11 +1355,38 @@ watch(
 
 const openedAsr = ref<number[]>([]);
 const transcribing = ref(0);
+/**
+ * 展开行的转写全文（任务 D：`callAudio:list` 投影不再带 asr_text，
+ * 经 D15-5 归并进来的录音行只有投影字段）。
+ *
+ * 取数单源＝store.loadAsrText（`callAudio:getAsrText`）；本表只缓存已展开过的行，
+ * 折叠不清（同一行反复展开不重复请求）。来自 `getCaseComms` 绑号窗的行**自带**
+ * asr_text（那是后端 comms 投影，不走列表通道），故优先用行内值、缺失才补读——
+ * 两条来源同一呈现位，不产生第二套判定。
+ */
+const asrFullText = reactive<Record<number, string>>({});
+
+function asrTextOf(r: Record<string, unknown>): string {
+  const id = num(r, 'id');
+  const inline = r.asr_text;
+  if (typeof inline === 'string' && inline) return inline;
+  return asrFullText[id] ?? '';
+}
 
 function toggleAsr(id: number): void {
   const i = openedAsr.value.indexOf(id);
-  if (i >= 0) openedAsr.value.splice(i, 1);
-  else openedAsr.value.push(id);
+  if (i >= 0) {
+    openedAsr.value.splice(i, 1);
+    return;
+  }
+  openedAsr.value.push(id);
+  // 首次展开才补读全文（列表投影无 asr_text）；失败静默——呈现为「转写为空」，
+  // 与真正空转写同一空态，不额外造错误面。
+  if (asrFullText[id] === undefined) {
+    void recStore.loadAsrText(id).then((res) => {
+      asrFullText[id] = res.ok ? res.asrText : '';
+    });
+  }
 }
 
 async function doTranscribe(r: Record<string, unknown>): Promise<void> {
@@ -1367,10 +1394,16 @@ async function doTranscribe(r: Record<string, unknown>): Promise<void> {
   transcribing.value = id;
   try {
     const res = await recStore.transcribe(id, { now: true });
+    // 转写完成后旧缓存必然过期：删键 ⇒ 下次展开重新补读（不在这里预取，
+    // 展开动作才是「要全文」的唯一触发点）。
+    delete asrFullText[id];
     if (res.ok) {
       ElMessage.success('转写完成');
-      openedAsr.value.push(id);
+      if (!openedAsr.value.includes(id)) openedAsr.value.push(id);
       await store.loadComms();
+      // 转写完成即已展开：补读一次，否则展开态停在空文本上
+      const after = await recStore.loadAsrText(id);
+      asrFullText[id] = after.ok ? after.asrText : '';
     } else {
       ElMessage.error(res.error || '转写失败');
       await store.loadComms(); // 拉回最新 asr_status（排队/失败都有状态）

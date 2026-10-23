@@ -20,6 +20,12 @@ import type {
   CallAudioSettingsView as DbCallAudioSettingsView,
 } from './db/types';
 import type { CaseNumberParts as DbCaseNumberParts } from './db/caseNumber';
+// 任务 D（IPC 投影裁剪）：列表行/大文本行的形状单一出处＝callRecordingService
+// （列表不含 asr_text/asr_dialogue_json/summary_text），这里只做别名转发。
+import type {
+  CallRecordingListRow as DbCallRecordingListRow,
+  CallRecordingAsrTextRow as DbCallRecordingAsrTextRow,
+} from './db/callRecordingService';
 // P3 设备自适应探针形状：唯一事实源＝src/callAudio/deviceProbe.ts / deviceProfile.ts，
 // 这里只做别名转发（不手抄，防漂移；渲染层也可直接 import 这些模块类型——deviceProbe 零 runtime node 依赖，Vite 图安全）。
 import type {
@@ -79,6 +85,7 @@ import type {
   DocumentCountOptions as _DocumentCountOptions,
   DecoratedDocRow as _DecoratedDocRow,
   DocumentGroupRow as _DocumentGroupRow,
+  DocumentOcrTextRow as _DocumentOcrTextRow,
 } from './db/documentService';
 // ⑤a 转发规则形状（第五红线同口径）：唯一事实源＝src/ruleService.ts，
 // 这里只做别名转发进全局，渲染层不得 import ../ruleService。
@@ -528,6 +535,11 @@ interface ElectronAPI {
   /** 总数唯一出口（unlinked/sourceType 可组合；缺省=全表计数） */
   documentsCount: (opts?: DocumentCountOptions) => Promise<number>;
   /**
+   * 文书 OCR 全文（任务 D：列表通道已裁掉 ocr_text，按需读）。null＝行不存在。
+   * 形状单一出处＝documentService.getDocumentOcrText。
+   */
+  documentsGetOcrText: (id: number) => Promise<DocumentOcrTextRow | null>;
+  /**
    * 按案号分组汇总（main 线收尾卡③；组键＝case_number 原始串，case_number:null＝案号串空未识别组；
    * 排序 last_download=MAX(download_time) DESC；limit 默认 200。组内行读仍走 documentsQuery）
    */
@@ -581,8 +593,13 @@ interface ElectronAPI {
 
   // ===== 通话录音（2026-09-11；字段与 src/db/types.ts、src/callAudio/* 对齐）=====
   callAudioGetState: () => Promise<{ ok: boolean; error?: string } & Partial<CallAudioState>>;
-  callAudioList: (opts?: CallAudioListOpts) => Promise<{ ok: boolean; error?: string; rows: CallRecordingRow[]; total: number }>;
+  callAudioList: (opts?: CallAudioListOpts) => Promise<{ ok: boolean; error?: string; rows: CallRecordingListRow[]; total: number }>;
   callAudioGet: (id: number) => Promise<{ ok: boolean; error?: string; row: CallRecordingRow | null; playable: boolean; path: string | null }>;
+  /**
+   * 录音大文本三列（任务 D：列表已裁剪，按需读）。null＝行不存在。
+   * 形状单一出处＝callRecordingService.getCallRecordingAsrText。
+   */
+  callAudioGetAsrText: (id: number) => Promise<{ ok: boolean; error?: string; row: CallRecordingAsrTextRow | null }>;
   callAudioConfirm: (id: number, input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null; correctionsJson?: string | null }) => Promise<{ ok: boolean; error: string | null }>;
   callAudioAssignCase: (id: number, caseId: number | null) => Promise<{ ok: boolean; error: string | null }>;
   callAudioTranscribe: (id: number, opts?: { now?: boolean }) => Promise<{ ok: boolean; error?: string }>;
@@ -779,6 +796,9 @@ interface ElectronAPI {
 
 
 type CallRecordingRow = DbCallRecordingRow;
+/** 列表行（任务 D 投影）：去掉三列大文本，加 asr_brief 摘要。唯一出处＝db/callRecordingService */
+type CallRecordingListRow = DbCallRecordingListRow;
+type CallRecordingAsrTextRow = DbCallRecordingAsrTextRow;
 type CallRecordingStats = DbCallRecordingStats;
 type CallStorageStats = DbStorageStats;
 type CallAudioListOpts = DbCallRecordingListOptions;
@@ -963,6 +983,7 @@ declare global {
   type DocumentQueryOptions = _DocumentQueryOptions;
   type DocumentQueryResult = _DocumentQueryResult;
   type DocumentGroupRow = _DocumentGroupRow;
+  type DocumentOcrTextRow = _DocumentOcrTextRow;
   // ---- ④a 通信组渲染层全局形状别名（唯一出处 src/db/types.ts，纯转发）----
   type CommCallRow = _CommCallRow;
   type CommSmsRow = _CommSmsRow;

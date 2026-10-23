@@ -82,6 +82,56 @@ export const DOC_ORDER_BY_SQL = 'ORDER BY download_time DESC, id DESC';
 export const DOC_QUERY_DEFAULT_LIMIT = 200;
 
 /**
+ * 文书列表投影（任务 D：IPC 载荷裁剪）——**唯一被排除的列是 `ocr_text`**。
+ *
+ * 为什么只砍这一列：单份扫描件的 OCR 全文常见数十万字符，`documents:query` 的
+ * 默认窗口 200 行 ⇒ 单次 IPC 可达数十 MB（渲染层只是渲染列表，一个字都不读它）。
+ * 其余列（含 ocr_status/ocr_model/ocr_at 三个小字段）保留：列表页/短信页/日历传票
+ * 缓存都是现成消费者，砍掉即静默缺字段。
+ *
+ * 全文按需读：`documents:getOcrText`（getDocumentOcrText）。
+ *
+ * ⚠ 加列纪律：本常量是显式列名，**新增列不会自动出现在列表里**，需在此登记。
+ * 也**不得**登记只在生产库存在的 ALTER 列（fee_deadline / fee_amount /
+ * case_number_id：前两者由 database.js 私有 newDocColumns 建、后者由
+ * DOMAIN_M1_ADD_COLUMNS 建，测试夹具不建）——那会让 `no such column` 在测试库炸开。
+ * 这三列当前零列表消费者（fee 的消费者是 caseDomain 自己发 SQL 的待办投影），
+ * 需要时走详情通道，不要塞回列表。
+ */
+export const DOC_LIST_COLUMNS = `
+    id, sms_id, original_url, document_name, file_path, file_size,
+    download_time, status, case_number, source_type,
+    doc_type, doc_title, archive_item, content_hash, sort_order,
+    classifier_src, case_id,
+    ocr_status, ocr_model, ocr_at`;
+
+/** 文书 OCR 全文（documents:getOcrText 出口；列表投影外的大文本按需读） */
+export interface DocumentOcrTextRow {
+  ocr_text: string | null;
+  ocr_status: string | null;
+  ocr_model: string | null;
+  ocr_at: string | null;
+}
+
+/**
+ * 按 id 取 OCR 全文（`documents:getOcrText` 唯一实现体）。
+ * 不存在返回 null（与 `{error}` 判别：null＝行没了，调用方按空态处理）。
+ */
+export function getDocumentOcrText(id: number, dbPath?: string): DocumentOcrTextRow | null {
+  if (!Number.isInteger(id)) return null;
+  const db = openDb(dbPath);
+  try {
+    return (
+      (db
+        .prepare('SELECT ocr_text, ocr_status, ocr_model, ocr_at FROM court_documents WHERE id = ?')
+        .get(id) as DocumentOcrTextRow | undefined) ?? null
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/**
  * main 线收尾卡③「未识别案号」**分组键** SQL 片段（任务书 §2-口径 B）：
  * NULL 与 '' 归并为 NULL 一组（service 返回该组 case_number: null，显示串归渲染层 documentsDisplay）。
  * ⚠ 对任务书字面值（单参 COALESCE 包 NULLIF）的**规格修正**：SQLite 的 COALESCE 要求 ≥2 参，
@@ -231,7 +281,9 @@ export function queryDocuments(
       .get(...params) as { total: number };
     const rows = db
       .prepare(
-        `SELECT * FROM court_documents${whereSql} ${DOC_ORDER_BY_SQL} LIMIT ? OFFSET ?`,
+        // 任务 D：列表投影走 DOC_LIST_COLUMNS（不含 ocr_text），详情全文按需走
+        // documents:getOcrText。**禁止**在本通道恢复 SELECT *（载荷回归）。
+        `SELECT ${DOC_LIST_COLUMNS} FROM court_documents${whereSql} ${DOC_ORDER_BY_SQL} LIMIT ? OFFSET ?`,
       )
       .all(...params, limit, offset) as DocumentRow[];
 
@@ -360,7 +412,8 @@ export function getDocumentsGroupedByArchiveItem(
   try {
     const rows = db
       .prepare(
-        `SELECT * FROM court_documents
+        // 同 queryDocuments：分组行也是列表面（案件工作区卷宗清单），走同一投影。
+        `SELECT ${DOC_LIST_COLUMNS} FROM court_documents
           WHERE case_number = ?
           ORDER BY COALESCE(sort_order, 0) ASC, document_name ASC, id ASC`,
       )

@@ -288,6 +288,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 写族 7 桥（query/count/smsCounts + upload..pickFiles）；旧方法名保留于上方旧段（内部指新通道）。
   documentsQuery: (opts) => ipcRenderer.invoke('documents:query', opts),
   documentsCount: (opts) => ipcRenderer.invoke('documents:count', opts),
+  // 任务 D（IPC 投影裁剪）：列表通道已裁掉 ocr_text，全文按需读这里（null＝行不存在）
+  documentsGetOcrText: (id) => ipcRenderer.invoke('documents:getOcrText', id),
   // main 线收尾卡③：按案号分组汇总（documents:groups；组内行读仍走 documentsQuery）
   documentsGroups: (opts) => ipcRenderer.invoke('documents:groups', opts),
   documentsSmsCounts: (smsIds) => ipcRenderer.invoke('documents:smsCounts', { smsIds }),
@@ -324,6 +326,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   callAudioGetState: () => ipcRenderer.invoke('callAudio:getState'),
   callAudioList: (opts) => ipcRenderer.invoke('callAudio:list', opts),
   callAudioGet: (id) => ipcRenderer.invoke('callAudio:get', id),
+  // 任务 D（IPC 投影裁剪）：列表已裁掉 asr_text/asr_dialogue_json/summary_text，按需读全文
+  callAudioGetAsrText: (id) => ipcRenderer.invoke('callAudio:getAsrText', id),
   callAudioConfirm: (id, input) => ipcRenderer.invoke('callAudio:confirm', id, input),
   callAudioAssignCase: (id, caseId) => ipcRenderer.invoke('callAudio:assignCase', id, caseId),
   callAudioTranscribe: (id, opts) => ipcRenderer.invoke('callAudio:transcribe', id, opts),

@@ -36,6 +36,7 @@ import {
   finalizeRecording,
   findCallIdNear,
   getCallRecording,
+  getCallRecordingAsrText,
   getCallSnapshot,
   linkedCallIds,
   listUnlinkedForDevice,
@@ -810,6 +811,24 @@ export function callAudioGet(id: number) {
   if (!row) return { row: null, playable: false, path: null };
   const p = getCallAudio().playablePath(id);
   return { row, playable: p !== null, path: p };
+}
+
+/**
+ * 录音大文本三列（任务 D：列表已裁剪，全文按需读）。
+ *
+ * `callAudio:list` 的投影不含 asr_text / asr_dialogue_json / summary_text，
+ * 需要全文/分段的调用方（导出、纪要编辑、逐句校对）走这里。
+ * 与 `callAudio:get` 的区别：不回整行、不判可播性——它是**文本补读**，
+ * 不是详情行的替代品。顺带返回 corrections_json：D7-3A 规定有效转写必须
+ * 经 applyCorrections，单给 asr_text 会拿到未校订文本。
+ */
+export function callAudioGetAsrText(id: number) {
+  try {
+    return { ok: true as const, row: getCallRecordingAsrText(id) };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { ok: false as const, error: msg, row: null };
+  }
 }
 
 export function callAudioConfirm(

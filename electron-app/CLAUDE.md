@@ -53,8 +53,9 @@
 - `db/caseNumber.ts` — 案号纯函数单一出处（T18/M1）：归一/旧口径推断/四要素解析/代字字典+阶段枚举/程序链/代字三态/挂案判定 `matchCaseNumberToCase`（零 IO）
 - `db/partyContact.ts` — 证件号/号码归一与公用号判定纯函数（T18/M1，PRD D1/§2.4）：`normalizeIdNumber`/`normalizePhoneNumber`/`isServiceNumber`/`numberRawVariants`（号码三形态变体，①a 起 comms 预筛窗与 contact 查询共用）
 - `db/domainMigration.ts` — T18/M1：`applyDomainSchema`（initDb：13 表 DDL + 幂等 ALTER + **cases 一次性重建**，PRD D7 例外，检测幂等）+ `migrateCasesToDomain`（boot 存量迁移，幂等可重跑，单行脏数据只计数不抛）+ `insertMergeLog`
-- `db/documentService.ts` — 文书分类/学习规则持久化、内容哈希去重
-- `db/types.ts` — 数据库行类型与共享接口
+- `db/documentService.ts` — 文书分类/学习规则持久化、内容哈希去重。**列表投影**：`DOC_LIST_COLUMNS`（显式列名，**不含 `ocr_text`**）用于 `queryDocuments` / `getDocumentsGroupedByArchiveItem`；全文按需走 `documents:getOcrText`（`getDocumentOcrText`）。加列必须登记进常量（列表不会自动带新列），且**不得**登记只在生产库存在的 ALTER 列（fee_deadline/fee_amount/case_number_id，测试夹具不建）
+- `db/callRecordingService.ts` — 通话录音持久化（读写/统计/ASR 列/清理）。**列表投影**：`CR_LIST_COLUMNS`（不含 `asr_text`/`asr_dialogue_json`/`summary_text`，改带 `substr(asr_text,1,120) AS asr_brief`）返回 `CallRecordingListRow`（= `CallRecordingRow` 去掉三列大文本 + `asr_brief`，形状单一出处 `db/types.ts`）；详情行仍走 `callAudio:get`（`SELECT *`），纯文本补读走 `callAudio:getAsrText`（`getCallRecordingAsrText`，连 `corrections_json` 一起给——有效转写必须经 `applyCorrections`）
+- `db/types.ts` — 数据库行类型与共享接口（`CallRecordingRow` = 完整行；`CallRecordingListRow` = 列表投影行）
 
 ### 法院文书与 AI
 - `courtPdfDownloader.js` — zxfw.court.gov.cn 直连 API 下载（无需鉴权）、案号正则、SPA hash 参数解析、传票文件名检测、`processSmsCourtLinks` 共享后处理（Android+iOS 共用）

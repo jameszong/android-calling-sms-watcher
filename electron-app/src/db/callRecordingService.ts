@@ -38,6 +38,7 @@ import type {
   CallAudioSettings,
   CallRecordingIntegrity,
   CallRecordingListOptions,
+  CallRecordingListRow,
   CallRecordingRow,
   CallRecordingStats,
   CallRecordingStatus,
@@ -277,11 +278,72 @@ export function getCallRecording(id: number, dbPath?: string): CallRecordingRow 
   );
 }
 
+/** 录音大文本三列（`callAudio:getAsrText` 的出口形状；列表投影外按需读） */
+export interface CallRecordingAsrTextRow {
+  asr_text: string | null;
+  asr_dialogue_json: string | null;
+  summary_text: string | null;
+  /** 校订旁路 JSON：有效读必须经 dialogue.applyCorrections，不得直接信 asr_text */
+  corrections_json: string | null;
+}
+
+/**
+ * 按 id 只取大文本三列（+ corrections_json）——列表已裁掉它们，需要全文的调用方走这里。
+ *
+ * 为什么连 corrections_json 一起给：D7-3A 契约规定**有效转写 = applyCorrections(dialogue, corrections)**，
+ * 单独给 asr_text 会让调用方拿着未校订的整片文本出件（静默分叉）。四列同一次短连接读，
+ * 不增加往返。
+ */
+export function getCallRecordingAsrText(
+  id: number,
+  dbPath?: string,
+): CallRecordingAsrTextRow | null {
+  if (!Number.isInteger(id)) return null;
+  return withDb(
+    (db) =>
+      (db
+        .prepare(
+          `SELECT asr_text, asr_dialogue_json, summary_text, corrections_json
+             FROM call_recordings WHERE id = ?`,
+        )
+        .get(id) as CallRecordingAsrTextRow | undefined) ?? null,
+    dbPath,
+  );
+}
+
+/**
+ * 列表投影（任务 D：IPC 载荷裁剪）——排除三类大文本列：
+ *   `asr_text`（整片转写）、`asr_dialogue_json`（分段 JSON，单条可达 94MB 级）、
+ *   `summary_text`（AI 纪要全文）。
+ *
+ * 列表页只需要摘要位：`substr(asr_text,1,120) AS asr_brief`（列名独立，
+ * 不会被误当成全文消费）。全文/分段/纪要走 `callAudio:get`（详情行，SELECT *）。
+ *
+ * ⚠ 本投影与 `CallRecordingRow` 类型的关系：列表行是**部分行**，返回类型因此是
+ * `CallRecordingListRow`（= `CallRecordingRow` **去掉**上面三列 + `asr_brief`），
+ * 运行期确实缺键。渲染层任何「列表行当详情行用」的读法都必须显式回落详情通道。
+ * 新增列表消费的列 → 在此登记（列表不会自动带上新列）。
+ */
+export const CR_LIST_COLUMNS = `
+    id, device_serial, device_name, phone_number_owner, sim_slot, call_id, android_call_id,
+    number, contact_name, direction, call_start_ms, call_end_ms, bill_duration_sec, captured_sec,
+    raw_path, raw_size, raw_sha256, master_path, master_size, master_sha256, raw_expires_ms,
+    sample_rate, channels, audio_source, status, truncated, integrity_json,
+    asr_status, asr_error, asr_provider, asr_model, asr_language, asr_chunks, asr_seconds,
+    asr_tokens, asr_attempts, asr_next_retry_ms, asr_requested_at, asr_completed_at, asr_task_id,
+    summary_status, summary_error, summary_requested_at, summary_completed_at,
+    corrections_json, keep_decision, case_id, note,
+    court_phone_id, court_match_confidence, court_match_reason,
+    substr(IFNULL(asr_text, ''), 1, 120) AS asr_brief`;
+
+/** 列表行形状：`CallRecordingRow` 去掉三列大文本，并加 `asr_brief` 摘要位（唯一出处 = ./types） */
+export type { CallRecordingListRow } from './types';
+
 /** 列表查询：全部条件可选，默认按通话开始时间倒序 */
 export function listCallRecordings(
   opts: CallRecordingListOptions = {},
   dbPath?: string,
-): { rows: CallRecordingRow[]; total: number } {
+): { rows: CallRecordingListRow[]; total: number } {
   const limit = Math.max(1, Math.min(1000, opts.limit ?? 200));
   const offset = Math.max(0, opts.offset ?? 0);
   const order = (opts.order ?? 'desc').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
@@ -333,9 +395,11 @@ export function listCallRecordings(
     ).c;
     const rows = db
       .prepare(
-        `SELECT * FROM call_recordings ${whereSql} ORDER BY call_start_ms ${order}, id ${order} LIMIT ? OFFSET ?`,
+        // 任务 D：列表投影走 CR_LIST_COLUMNS（不含 asr_text/asr_dialogue_json/summary_text）。
+        // 全文/分段/纪要走 callAudio:get 与 callAudio:getAsrText；禁止在本通道恢复 SELECT *。
+        `SELECT ${CR_LIST_COLUMNS} FROM call_recordings ${whereSql} ORDER BY call_start_ms ${order}, id ${order} LIMIT ? OFFSET ?`,
       )
-      .all(...params, limit, offset) as CallRecordingRow[];
+      .all(...params, limit, offset) as CallRecordingListRow[];
     return { rows, total };
   }, dbPath);
 }

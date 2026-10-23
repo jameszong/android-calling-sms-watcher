@@ -43,6 +43,7 @@ const MIRROR_OFF_STATE: MirrorState = {
 };
 import type {
   CallRecordingRow,
+  CallRecordingListRow,
   CallRecordingStats,
   CallRecordingListOptions,
   CallRecordingIntegrity,
@@ -153,8 +154,9 @@ export type TestCaptureEnvelope = Awaited<ReturnType<typeof window.electronAPI.c
 /**
  * 首页「最近 3 条」行类型：从 bridge 签名推导（与原 CallRecordingHomeCard
  * BridgeRow 同源；组件已随 ⑩-0B R6 删除，recent/loadRecent 待 M4 清理卡回收）。
- * 刻意不用 db/types 的 CallRecordingRow：两套声明的
- * asr_status/asr_attempts 可空性不一致，首页消费形状以 bridge 为准。
+ *
+ * 任务 D 起 bridge 返回的是**列表投影行**（无 asr_text/asr_dialogue_json/summary_text，
+ * 带 asr_brief 摘要），故这里自然推导出 `CallRecordingListRow`，不再手抄第二份形状。
  */
 export type CallAudioListRow = Awaited<
   ReturnType<typeof window.electronAPI.callAudioList>
@@ -168,7 +170,8 @@ function api(): any {
 
 export const useCallRecordingsStore = defineStore('callRecordings', () => {
   // ---- 列表 ----
-  const rows = ref<CallRecordingRow[]>([]);
+  /** 列表行＝`CallRecordingListRow`（任务 D 投影：无 asr_text/asr_dialogue_json/summary_text） */
+  const rows = ref<CallRecordingListRow[]>([]);
   const loading = ref(false);
   const filters = reactive<Filters>({
     deviceSerial: '',
@@ -299,13 +302,13 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   });
 
   /** 话单时长与实收时长的差（秒）。返回 null 表示无法比较。 */
-  function mismatchSec(row: CallRecordingRow): number | null {
+  function mismatchSec(row: CallRecordingListRow): number | null {
     if (row.bill_duration_sec == null || row.captured_sec == null) return null;
     return row.bill_duration_sec - row.captured_sec;
   }
 
   /** D13-6: parseIntegrity 已统一从 spliceDisplay 导入（带缓存，单源） */
-  function parseIntegrityRow(row: CallRecordingRow): CallRecordingIntegrity | null {
+  function parseIntegrityRow(row: CallRecordingListRow): CallRecordingIntegrity | null {
     return parseIntegrity(row.integrity_json) as CallRecordingIntegrity | null;
   }
 
@@ -316,7 +319,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
    * 规则本体在 src/callAudio/coverageDisplay.ts（零依赖纯函数，表驱动单测覆盖），
    * 本处只转发：store 这一层没有单测基建，规则写在这里就测不到（评审反复提过）。
    */
-  function coverageDisplayOf(row: CallRecordingRow): CoverageDisplay {
+  function coverageDisplayOf(row: CallRecordingListRow): CoverageDisplay {
     const it = parseIntegrityRow(row);
     return coverageDisplay({
       coverage: it?.coverage ?? null,
@@ -328,12 +331,12 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     });
   }
 
-  function coverageLabel(row: CallRecordingRow): { text: string; type: CoverageTone } {
+  function coverageLabel(row: CallRecordingListRow): { text: string; type: CoverageTone } {
     const d = coverageDisplayOf(row);
     return { text: d.text, type: d.type };
   }
 
-  function coverageNote(row: CallRecordingRow): string {
+  function coverageNote(row: CallRecordingListRow): string {
     return coverageDisplayOf(row).note;
   }
 
@@ -343,7 +346,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
    *  - 门禁未过（没开/没配 key/没勾合规）→ 未开启
    *  - 本条没采到有效语音（静音/未接通）→ 无语音，不该送云端
    */
-  function asrStateText(row: CallRecordingRow): string {
+  function asrStateText(row: CallRecordingListRow): string {
     if (row.asr_status !== 'skipped') {
       return ({ none: '未转写', queued: '排队中', running: '转写中', done: '已完成', failed: '失败' } as Record<string, string>)[row.asr_status] || row.asr_status;
     }
@@ -352,7 +355,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
 
   /** 需要黄警的完整性问题（不含"静音期不出包"这种预期内的差值细节） */
 
-  function integrityHints(row: CallRecordingRow): string[] {
+  function integrityHints(row: CallRecordingListRow): string[] {
     const out: string[] = [];
     const it = parseIntegrityRow(row);
     if (row.truncated) out.push('录音被截断（进程异常退出或未优雅停止）');
@@ -402,7 +405,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
         hasMore.value = false;
         return;
       }
-      const list: CallRecordingRow[] = res?.rows ?? [];
+      const list: CallRecordingListRow[] = res?.rows ?? [];
       hasMore.value = list.length > pageSize.value;
       rows.value = list.slice(0, pageSize.value);
       // 切页后清掉跨页选择，避免"看不见的行被批量操作"
@@ -725,15 +728,33 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
    * 归并去重由调用方（cases store / 工作区）按 id 做：同一录音可能同时命中绑号窗与本案窗，
    * 那属于正常重叠（绑号窗已有 party_name，保留它、只补 via_match 标记即可）。
    */
-  async function listLinkedByCase(caseId: number, limit = 200): Promise<{ ok: boolean; rows: CallRecordingRow[]; error?: string }> {
+  async function listLinkedByCase(caseId: number, limit = 200): Promise<{ ok: boolean; rows: CallRecordingListRow[]; error?: string }> {
     try {
       const res = await api().callAudioList({ caseId, limit });
       if (res?.ok === false) {
         return { ok: false, rows: [], error: (res as { error?: string }).error };
       }
-      return { ok: true, rows: (res?.rows ?? []) as CallRecordingRow[] };
+      return { ok: true, rows: (res?.rows ?? []) as CallRecordingListRow[] };
     } catch (e) {
       return { ok: false, rows: [], error: String((e as { message?: string })?.message ?? e) };
+    }
+  }
+
+  /**
+   * 按需取录音大文本（任务 D：列表投影已裁掉 asr_text/asr_dialogue_json/summary_text）。
+   *
+   * 唯一读出口＝`callAudio:getAsrText`（主进程 getCallRecordingAsrText）。
+   * 用途限定在「手里只有列表行、却要展示/出件全文」的页面（案件工作区通信 tab 的
+   * 经关联归案录音段）：详情行（`current`）一律走 callAudio:get，不经本函数。
+   * 返回空串＝行不存在或文本为空——调用方按「转写为空」呈现，不区分。
+   */
+  async function loadAsrText(id: number): Promise<{ ok: boolean; asrText: string; error?: string }> {
+    try {
+      const res = await api().callAudioGetAsrText(id);
+      if (res?.ok === false) return { ok: false, asrText: '', error: String(res.error ?? '读取转写失败') };
+      return { ok: true, asrText: res?.row?.asr_text ?? '' };
+    } catch (e) {
+      return { ok: false, asrText: '', error: String((e as { message?: string })?.message ?? e) };
     }
   }
 
@@ -1117,7 +1138,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     current, currentPlayable, detailLoading, reviewVisible, reviewId, busyIds,
     // D15-5：法院关联（批量匹配进行中 / 建议取数中 / 三个动作）
     matchBusy, suggestionLoading,
-    matchCourtPhones, loadMatchSuggestion, confirmMatch, listLinkedByCase,
+    matchCourtPhones, loadMatchSuggestion, confirmMatch, listLinkedByCase, loadAsrText,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
     deviceEnabledMap, deviceProfileMap, liveBlind, liveRestart, activeLiveHint, restartLine, restartFailed,
