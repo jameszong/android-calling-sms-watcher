@@ -20,7 +20,9 @@ import {
   wavDurationSec,
   base64Length,
   splitVoicedRuns,
-  channelSliceWav,
+  prepareChannelSource,
+  sliceFromSource,
+  type ChannelSource,
   readPcm16,
   parseWav,
   splitChannels,
@@ -785,6 +787,9 @@ async function transcribeDialogue(
     });
   };
 
+  /** 主档整份解码的结果（惰性：只在真的要切第一段时算一次，之后所有片段共用） */
+  let src: ChannelSource | null = null;
+
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     const key = segmentKey(it.ch, it.startSec, it.endSec);
@@ -795,7 +800,14 @@ async function transcribeDialogue(
     try {
       // 只取"这一个声道的这一段时间"：绝不把两声道一起送（两个人会互相干扰，
       // 而且那正好丢掉"是谁说的"这个唯一价值）
-      piece = channelSliceWav(buf, it.ch, it.startSec, it.endSec);
+      //
+      // **解码一次、切片 N 次**：整份解码（修头→拆声道→重采样）是这条路径唯一的重活，
+      // 旧写法每段都调一次 `channelSliceWav` ⇒ 60 段就把同一份主档拆了 60 遍。
+      // 惰性初始化（而不是循环前无条件解）保持两种情况下的行为不变：
+      // 全部片段都已成功（纯续传补零段）时一次都不解码；解码失败仍落在下面同一个
+      // catch → 记在首个待办片段上，错误文案与改前逐字相同。
+      if (!src) src = prepareChannelSource(buf);
+      piece = sliceFromSource(src, it.ch, it.startSec, it.endSec);
       if (base64Length(piece.length) > MIMO_BASE64_LIMIT) throw new Error('片段超出 base64 上限');
     } catch (e) {
       failedAt = i;

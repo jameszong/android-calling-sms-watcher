@@ -153,7 +153,7 @@ export function parseWav(buf: Buffer): WavInfo {
 export function encodeWav(samples: Int16Array, sampleRate: number, channels = 1): Buffer {
   const align = channels * 2;
   const totalData = samples.length * 2;
-  const out = Buffer.alloc(44 + totalData);
+  const out = Buffer.allocUnsafe(44 + totalData);
   out.write('RIFF', 0);
   out.writeUInt32LE(36 + totalData, 4);
   out.write('WAVE', 8);
@@ -167,9 +167,11 @@ export function encodeWav(samples: Int16Array, sampleRate: number, channels = 1)
   out.writeUInt16LE(16, 34);
   out.write('data', 36);
   out.writeUInt32LE(totalData, 40);
-  for (let i = 0; i < samples.length; i++) {
-    out.writeInt16LE(samples[i], 44 + i * 2);
-  }
+  // 一次 memcpy 替代逐样本 writeInt16LE：Int16Array 的内存布局就是小端 PCM16，
+  // Buffer.from(view) 零拷贝包出同一段内存，.copy 走原生 memcpy。
+  // 头 44 字节已逐字段写满、data 区恰好 totalData 字节全部被 copy 覆盖，
+  // 所以 allocUnsafe 不会漏出未初始化内存。
+  Buffer.from(samples.buffer, samples.byteOffset, totalData).copy(out, 44);
   return out;
 }
 
@@ -317,12 +319,27 @@ export function normalizePeak(samples: Int16Array, targetDbfs = -0.5): Normalize
   return { samples: out, gain, peakBefore: peak, peakAfter };
 }
 
+/**
+ * 运行平台是否小端。Int16Array 按内存序解释字节，而 WAV PCM16 规定小端，
+ * 二者只在 LE 平台上同构——批量 memcpy 路径的前提就是这个常量。
+ * 全平台实测目标（Windows x64 / arm64）恒为 true；BE 保留逐样本回退，不改语义。
+ */
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
 /** 读取为 Int16Array（按实际可用字节，不越界） */
 export function readPcm16(buf: Buffer, info: WavInfo): Int16Array {
   const dataStart = info.dataHeaderOffset + 8;
   const n = Math.floor(info.dataUsable / 2);
   const out = new Int16Array(n);
-  for (let i = 0; i < n; i++) out[i] = buf.readInt16LE(dataStart + i * 2);
+  if (!LITTLE_ENDIAN) {
+    for (let i = 0; i < n; i++) out[i] = buf.readInt16LE(dataStart + i * 2);
+    return out;
+  }
+  // 一次字节级 memcpy 替代逐样本 readInt16LE：目标是自己新建的 Int16Array
+  // （byteOffset 恒 0、长度 n），源是 Buffer 的子视图，两侧都只是 Uint8Array，
+  // 不存在「用非 2 字节对齐的 byteOffset 构造 Int16Array 视图」的 RangeError 风险
+  // （`set` 逐字节拷贝，对齐无关）。小端平台上与 readInt16LE 逐位等价。
+  Buffer.from(out.buffer, 0, n * 2).set(buf.subarray(dataStart, dataStart + n * 2));
   return out;
 }
 
@@ -1110,13 +1127,41 @@ export function splitVoicedRuns(samples: Int16Array, sampleRate: number, opts: V
  * 从（可能是立体声的）WAV 里取**单声道**的某一段时间，产出独立可送的 16bit WAV。
  * 对话式转写就靠它逐句送：不用先拆文件再切时间，也不得把另一声道的内容送进去
  * （混音后两个声道的语音会互相干扰，ASR 会把两边的字捣成一团）。
+ *
+ * 单次调用 = 一次整份解码（`rawToChannelsAtRate`）。**批量切 N 段必须改用
+ * `prepareChannelSource` + `sliceFromSource`**，否则就是 N 次全量解码：
+ * 90 秒 48k 立体声主档 × 60 段，等于把同一份文件拆了 60 遍。
  */
 export function channelSliceWav(buf: Buffer, ch: 0 | 1, startSec: number, endSec: number, targetRate?: number): Buffer {
-  const { channels, sampleRate } = rawToChannelsAtRate(buf, targetRate ?? 16000);
-  const src = channels[ch] ?? channels[0];
-  const from = Math.max(0, Math.floor(startSec * sampleRate));
-  const to = Math.min(src.length, Math.max(from + 1, Math.floor(endSec * sampleRate)));
-  return encodeWav(src.subarray(from, to), sampleRate, 1);
+  return sliceFromSource(prepareChannelSource(buf, targetRate), ch, startSec, endSec);
+}
+
+/** 已解码到目标采样率的**每声道**采样：切片 N 段只解码一次的载体（纯数据，只读不改） */
+export interface ChannelSource {
+  channels: Int16Array[];
+  sampleRate: number;
+}
+
+/**
+ * 主档 → `ChannelSource`（一次解码）。对话式转写 60 段共用同一个 source。
+ * 语义与 `channelSliceWav` 的解析口径完全一致（同一个 `rawToChannelsAtRate`）。
+ */
+export function prepareChannelSource(raw: Buffer, targetRate = 16000): ChannelSource {
+  const { channels, sampleRate } = rawToChannelsAtRate(raw, targetRate);
+  return { channels, sampleRate };
+}
+
+/**
+ * 从已解码的 source 切一段 → 独立可播单声道 WAV。
+ * 边界钳制与 `channelSliceWav` 逐字一致（左端 ≥0、右端 ≥from+1 且不超声道长度），
+ * 因此终点早于起点时仍能切出至少 1 个采样；**但起点本身已越过文件末尾时**
+ * 右端被长度钳住 ⇒ 产出 0 长片段（既有行为，改前改后相同；调用方按 base64 上限兜底）。
+ */
+export function sliceFromSource(src: ChannelSource, ch: 0 | 1, startSec: number, endSec: number): Buffer {
+  const channelData = src.channels[ch] ?? src.channels[0];
+  const from = Math.max(0, Math.floor(startSec * src.sampleRate));
+  const to = Math.min(channelData.length, Math.max(from + 1, Math.floor(endSec * src.sampleRate)));
+  return encodeWav(channelData.subarray(from, to), src.sampleRate, 1);
 }
 
 export interface ChunkPlan {

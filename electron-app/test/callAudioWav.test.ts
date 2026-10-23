@@ -24,6 +24,9 @@ import {
   toMasterWav,
   walkRiffChunks,
   wavDurationSec,
+  channelSliceWav,
+  prepareChannelSource,
+  sliceFromSource,
 } from '../src/callAudio/wavUtil.js';
 
 /** 构造一个 WAV，可选择是否模仿 ffmpeg 在 fmt 后插入 LIST 元数据块、以及故意写错长度 */
@@ -387,5 +390,177 @@ describe('billGapWarns / billGapSentence · 缺口阈值判定与句子单一出
     expect(billGapSentence(12.6)).toBe('实收音频比话单少 13 秒');
     expect(billGapSentence(3)).toBe(''); // 非缺口 → 空串，与 warns 成对
     expect(billGapSentence(null)).toBe('');
+  });
+});
+
+/* ============ 任务 H（2026-10-24）：memcpy 批量路径与逐样本路径的字节等价 ============ */
+
+/**
+ * 改前的逐样本实现，原样保留作参照系。memcpy 版不得改变任何一个字节：
+ * `raw_sha256` / `master_sha256` 是取证账，流水线重写必须字节级可复现。
+ */
+function refReadPcm16(buf: Buffer, info: ReturnType<typeof parseWav>): Int16Array {
+  const dataStart = info.dataHeaderOffset + 8;
+  const n = Math.floor(info.dataUsable / 2);
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) out[i] = buf.readInt16LE(dataStart + i * 2);
+  return out;
+}
+
+function refEncodeWav(samples: Int16Array, sampleRate: number, channels = 1): Buffer {
+  const align = channels * 2;
+  const totalData = samples.length * 2;
+  const out = Buffer.alloc(44 + totalData);
+  out.write('RIFF', 0);
+  out.writeUInt32LE(36 + totalData, 4);
+  out.write('WAVE', 8);
+  out.write('fmt ', 12);
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(channels, 22);
+  out.writeUInt32LE(sampleRate, 24);
+  out.writeUInt32LE(sampleRate * align, 28);
+  out.writeUInt16LE(align, 32);
+  out.writeUInt16LE(16, 34);
+  out.write('data', 36);
+  out.writeUInt32LE(totalData, 40);
+  for (let i = 0; i < samples.length; i++) out.writeInt16LE(samples[i], 44 + i * 2);
+  return out;
+}
+
+describe('readPcm16 / encodeWav：memcpy 与逐样本逐字节等价（任务 H 准入条件）', () => {
+  /** 覆盖全值域的确定性样本：0 / ±1 / 最小 / 最大 / 随机 */
+  const wide = (n: number): Int16Array => {
+    const out = new Int16Array(n);
+    for (let i = 0; i < n; i++) {
+      if (i % 7 === 0) out[i] = 0;
+      else if (i % 7 === 1) out[i] = 1;
+      else if (i % 7 === 2) out[i] = -1;
+      else if (i % 7 === 3) out[i] = 32767;
+      else if (i % 7 === 4) out[i] = -32768;
+      else out[i] = ((i * 2654435761) % 65536) - 32768;
+    }
+    return out;
+  };
+
+  it.each([
+    ['空样本（0 采样）', new Int16Array(0)],
+    ['单采样', new Int16Array([-32768])],
+    ['全值域 1 万采样', wide(10_000)],
+  ])('encodeWav %s 与逐样本写入 bytes 完全相同', (_name, samples) => {
+    for (const channels of [1, 2]) {
+      const got = encodeWav(samples, 16000, channels);
+      const want = refEncodeWav(samples, 16000, channels);
+      expect(got.length).toBe(want.length);
+      expect(got.equals(want)).toBe(true);
+    }
+  });
+
+  it('encodeWav 头 44 字节一字不改（allocUnsafe 不泄漏未初始化内存）', () => {
+    const samples = wide(4096);
+    const got = encodeWav(samples, 48000, 2);
+    // 头部逐字节等于参照实现；data 区又恰好被整段 copy 覆盖 ⇒ 不存在未初始化字节
+    expect(got.subarray(0, 44).equals(refEncodeWav(samples, 48000, 2).subarray(0, 44))).toBe(true);
+    expect(got.length).toBe(44 + samples.length * 2);
+  });
+
+  it.each([
+    ['规范 44 头单声道', { withListChunk: false, channels: 1 }],
+    ['带 LIST 块立体声（data 不在 44）', { withListChunk: true, channels: 2 }],
+    ['占位长度未 finalize', { withListChunk: false, channels: 2, declareDataSize: 0 }],
+  ])('readPcm16 %s 与逐样本读取逐元素相同', (_name, opts) => {
+    const samples = wide(4096 * (opts.channels ?? 1));
+    const buf = makeWav({ samples, sampleRate: 48000, ...opts });
+    const info = parseWav(buf);
+    const got = readPcm16(buf, info);
+    const want = refReadPcm16(buf, info);
+    expect(got.length).toBe(want.length);
+    expect(Array.from(got)).toEqual(Array.from(want));
+  });
+
+  it('源 Buffer 在奇数字节偏移上（readPcm16 用字节级 set，不构造对齐视图）', () => {
+    const samples = wide(1000);
+    const inner = makeWav({ samples, sampleRate: 48000, channels: 1 });
+    // 前置 1 字节 ⇒ 整个 WAV 落在奇地址；Buffer.subarray 的 byteOffset 为奇数
+    const shifted = Buffer.concat([Buffer.from([0]), inner]).subarray(1);
+    expect(shifted.byteOffset % 2).toBe(1);
+    const info = parseWav(shifted);
+    expect(Array.from(readPcm16(shifted, info))).toEqual(Array.from(samples));
+  });
+
+  it('data 区尾部的奇数补位字节不被当成采样（可用量按 2 向下取整）', () => {
+    const samples = wide(101);
+    const buf = makeWav({ samples, sampleRate: 48000, channels: 1 });
+    const info = parseWav(buf);
+    expect(info.dataUsable % 2).toBe(0);
+    expect(readPcm16(buf, info).length).toBe(samples.length);
+  });
+});
+
+describe('prepareChannelSource / sliceFromSource：解码一次、切片 N 次与单段路径字节等价', () => {
+  const stereoRate = 48000;
+  const stereoBuf = (): Buffer => {
+    const n = 3 * stereoRate;
+    const l = new Int16Array(n);
+    const r = new Int16Array(n);
+    for (let i = 0; i < n; i++) {
+      l[i] = Math.round(8000 * Math.sin((2 * Math.PI * i) / 48));
+      r[i] = Math.round(6000 * Math.sin((2 * Math.PI * i) / 96));
+    }
+    const inter = new Int16Array(n * 2);
+    for (let i = 0; i < n; i++) { inter[i * 2] = l[i]; inter[i * 2 + 1] = r[i]; }
+    return encodeWav(inter, stereoRate, 2);
+  };
+
+  it('N 段批量切（共用一次解码）与 N 次 channelSliceWav 每个字节都相同', () => {
+    const buf = stereoBuf();
+    const src = prepareChannelSource(buf);
+    const plans = [
+      { ch: 0 as const, startSec: 0, endSec: 0.5 },
+      { ch: 1 as const, startSec: 0.5, endSec: 1.25 },
+      { ch: 0 as const, startSec: 1.25, endSec: 2.0 },
+      { ch: 1 as const, startSec: 2.0, endSec: 99 },   // 越界裁剪
+      { ch: 0 as const, startSec: 0, endSec: 0.02 },   // 极短段
+    ];
+    for (const p of plans) {
+      const batched = sliceFromSource(src, p.ch, p.startSec, p.endSec);
+      const single = channelSliceWav(buf, p.ch, p.startSec, p.endSec);
+      expect(batched.equals(single)).toBe(true);
+    }
+  });
+
+  it('越界/零长边界与 channelSliceWav 同口径：右端至少 from+1、左端 ≥0', () => {
+    const buf = stereoBuf();
+    const src = prepareChannelSource(buf);
+    // 语义要点（改前改后一致，均为既有行为，不在本卡变更）：
+    //  - 负起点钳到 0；终点早于起点时右端仍取 from+1（至少 1 个采样）；
+    //  - 起点本身已越过文件末尾时 from === length，右端被 length 钳住 ⇒ 0 长片段。
+    for (const [s, e, minSamples] of [
+      [-5, -1, 1], [0, 0, 1], [2.9, 2.1, 1], [3, 3.5, 0],
+    ] as const) {
+      const a = sliceFromSource(src, 0, s, e);
+      const b = channelSliceWav(buf, 0, s, e);
+      expect(a.equals(b)).toBe(true);
+      expect(parseWav(a).dataUsable / 2).toBe(minSamples);
+    }
+  });
+
+  it('source.sampleRate = 目标采样率（默认 16k），切片按它换算帧号', () => {
+    const src = prepareChannelSource(stereoBuf());
+    expect(src.sampleRate).toBe(16000);
+    expect(src.channels.length).toBe(2);
+    const one = sliceFromSource(src, 0, 0, 1);
+    const info = parseWav(one);
+    expect(info.sampleRate).toBe(16000);
+    expect(info.channels).toBe(1);
+    expect(info.dataUsable / 2 / 16000).toBeCloseTo(1, 2);
+  });
+
+  it('只解一次：同一 source 反复切片不改变 source（纯函数，无累积状态）', () => {
+    const src = prepareChannelSource(stereoBuf());
+    const before = Array.from(src.channels[0].slice(0, 64));
+    sliceFromSource(src, 0, 0, 2);
+    sliceFromSource(src, 1, 0, 2);
+    expect(Array.from(src.channels[0].slice(0, 64))).toEqual(before);
   });
 });
