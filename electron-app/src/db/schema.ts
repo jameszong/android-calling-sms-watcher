@@ -43,9 +43,17 @@ CREATE TABLE IF NOT EXISTS archive_rules (
 )
 `;
 
+/**
+ * cases(case_number) 的读路径索引：建库 / 升级重建恢复 / 性能索引三处共用同一条语句。
+ * 单独抽出是因为 cases 表会在升级路径里被 DROP+RENAME 重建（PRD D7 例外），
+ * 索引随之消失——语句写三份就会有「改了其中两份、第三份漏改」的静默分叉。
+ */
+const IDX_CASES_CASE_NUMBER = `CREATE INDEX IF NOT EXISTS idx_cases_case_number ON cases(case_number)`;
+
 export const CREATE_CASES_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status)`,
   `CREATE INDEX IF NOT EXISTS idx_cases_next_hearing ON cases(next_hearing_at)`,
+  IDX_CASES_CASE_NUMBER,
 ];
 
 export const CREATE_ARCHIVE_RULES_INDEXES: string[] = [
@@ -263,10 +271,16 @@ CREATE TABLE cases_m1 (
 )
 `;
 
-/** cases 重建改名后要恢复的两个旧索引（索引随 DROP TABLE 消失，须重建） */
+/**
+ * cases 重建改名后要恢复的索引（索引随 DROP TABLE 消失，须重建）。
+ * ⚠ 凡是加在 cases 表上的索引都必须同时出现在这里：否则升级重建后索引丢失，
+ * 且 `CREATE INDEX IF NOT EXISTS`（PERF_INDEXES）在重建当次启动之后不会再执行，
+ * 只能等下一次版本迭代才补回来。idx_cases_case_number 即属此类（性能索引）。
+ */
 export const CASES_M1_INDEXES: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status)`,
   `CREATE INDEX IF NOT EXISTS idx_cases_next_hearing ON cases(next_hearing_at)`,
+  IDX_CASES_CASE_NUMBER,
 ];
 
 /** 领域 13 表的幂等建表 + 索引（部分唯一索引全部带 WHERE 子句，D1/D7/D8 口径） */
@@ -566,4 +580,49 @@ export const COURT_NUMBERS_ADD_COLUMNS: string[] = [
   `ALTER TABLE court_numbers ADD COLUMN verified INTEGER DEFAULT 0`,
   // 备注（人工标注）
   `ALTER TABLE court_numbers ADD COLUMN note TEXT`,
+];
+
+/* ==========================================================================
+ * 性能索引（任务 C）：18 条读路径索引，覆盖通信/文书/开庭/附件/D15 反查。
+ *
+ * 由 initDb() 末尾（applyDomainSchema 之后）逐条幂等执行——顺序有意义：
+ * case_court / court_numbers / party_membership / call_recordings 的
+ * 列与表都要先由 ensureCallRecordingSchema + applyDomainSchema 落位。
+ *
+ * 为什么是这些列：
+ *  - 通信三表读口一律 `ORDER BY time DESC, id DESC`（COMM_QUERY_ORDER 单一出处），
+ *    故索引列序同口径写死，否则 SQLite 仍要建临时 B 树排序；
+ *    `(number, time DESC, id DESC)` 覆盖「按号码取最近 N 条」的等值+时序双谓词。
+ *  - court_documents 的 (case_number, content_hash, file_size) 三元组是入库去重
+ *    与按案号分组的实际谓词形状（见 documentService.findDocumentByHash）。
+ *  - D15 反查方向与既有索引相反：idx_case_court_case 按 case_id，
+ *    idx_case_court_court 按 court_id 走「这法院有哪些案件」。
+ *
+ * ⚠ cases 上的索引（idx_cases_case_number）必须同时进 CASES_M1_INDEXES：
+ *   升级路径里 cases 表被 DROP+RENAME 重建，索引随之消失。
+ * ⚠ 大库首次建索引耗时 1–3s：本条在 initDb（窗口创建前）执行，
+ *   若用户库极大，可后续挪到 runPostSchemaMigrations；当前实测可接受。
+ * ========================================================================== */
+export const PERF_INDEXES: string[] = [
+  // 通信三表同构：等值+时序 与 纯时序 各一条
+  `CREATE INDEX IF NOT EXISTS idx_sms_number_time ON sms(number, time DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_sms_time ON sms(time DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_sms_device ON sms(device_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_calls_number_time ON calls(number, time DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_calls_time ON calls(time DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_mms_number_time ON mms(number, time DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_mms_time ON mms(time DESC, id DESC)`,
+  // 案号热列
+  `CREATE INDEX IF NOT EXISTS idx_court_documents_case_number ON court_documents(case_number)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_documents_cn_hash ON court_documents(case_number, content_hash, file_size)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_documents_sms ON court_documents(sms_id)`,
+  IDX_CASES_CASE_NUMBER,
+  `CREATE INDEX IF NOT EXISTS idx_court_hearings_case_number ON court_hearings(case_number)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_hearings_time ON court_hearings(hearing_time)`,
+  `CREATE INDEX IF NOT EXISTS idx_mms_attachments_mms ON mms_attachments(mms_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_cr_time ON call_recordings(call_start_ms DESC, id DESC)`,
+  // D15 反向查询（按法院反查）
+  `CREATE INDEX IF NOT EXISTS idx_case_court_court ON case_court(court_id, is_current)`,
+  `CREATE INDEX IF NOT EXISTS idx_court_numbers_court ON court_numbers(court_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_party_membership_party ON party_membership(party_id)`,
 ];
