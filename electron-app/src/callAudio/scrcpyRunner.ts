@@ -413,7 +413,8 @@ async function spawnSession(input: SpawnSessionInput): Promise<CaptureSession> {
   const adbBin = getAdbPathSync();
   const child = spawn(exe, args, {
     windowsHide: true,
-    stdio: ['pipe', 'pipe', 'pipe'],
+    // stdout 无消费者：设为 ignore，避免管道缓冲写满阻塞子进程；stderr 仍 pipe 供诊断日志收集
+    stdio: ['pipe', 'ignore', 'pipe'],
     env: adbBin === 'adb' ? process.env : { ...process.env, ADB: adbBin },
   });
   child.stderr?.on('data', (d: Buffer | string) => {

@@ -100,5 +100,8 @@ export async function encodeMp3FromPcm(input: Mp3EncodeOptions): Promise<Buffer>
   }
   const end = enc.flush();
   if (end.length) chunks.push(end);
-  return Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  // lamejs 返回的是 Int8Array（Buffer.concat 只收 Uint8Array，直接传会 TypeError）；
+  // 用视图包裹免掉一次全量拷贝：concat 会在本语句内立刻把字节复制进结果 Buffer，
+  // 因此不依赖 lamejs 每次是否返回新缓冲区。
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
 }

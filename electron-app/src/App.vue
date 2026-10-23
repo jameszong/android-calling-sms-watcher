@@ -43,18 +43,18 @@
       </div>
       <!-- 通信三页：eventHooks＝App 的到达事件 UI 副作用注入（展示账本） -->
       <div v-show="activeTab === 'calls'">
-        <CallsPage :event-hooks="{ onCallStateChanged: onCallStateChangedUi }" />
+        <CallsPage :event-hooks="callsHooks" />
       </div>
       <div v-show="activeTab === 'sms'">
         <SmsPage
-          :event-hooks="{ onSmsArrived: onSmsArrivedUi }"
+          :event-hooks="smsHooks"
           :claim="smsClaim"
           @claim-handled="smsClaim = null"
           @navigate="onWbNavigate"
         />
       </div>
       <div v-show="activeTab === 'mms'">
-        <MmsPage :event-hooks="{ onMmsArrived: onMmsArrivedUi }" />
+        <MmsPage :event-hooks="mmsHooks" />
       </div>
       <div v-show="activeTab === 'court-docs'">
         <DocumentsPage :visible="activeTab === 'court-docs'" @navigate="onWbNavigate" />
@@ -193,6 +193,13 @@ const onMmsArrivedUi = (data: { serial: string; number?: string; subject?: strin
   const summary = data.number ? `${data.number}${data.subject ? ' [' + data.subject + ']' : ''}` : ''
   physicalDevices.addEvent('彩信到达', data.serial, summary || (data.attachmentCount ? `${data.attachmentCount}个附件` : ''))
 }
+
+// QW-4：eventHooks 常量（稳定身份）。模板内联对象字面量会随 App 每次重渲染（clock.nowEpochMs 每秒
+// 变化）产生新 prop 身份，令 v-show 常驻的三页收到虚假 prop 变更；此处抬成常量后引用恒定。
+// 位置约束：三个 handler 均为 const 箭头函数，常量求值不能早于其声明（TDZ），故紧随其后而非置顶。
+const callsHooks = { onCallStateChanged: onCallStateChangedUi }
+const smsHooks = { onSmsArrived: onSmsArrivedUi }
+const mmsHooks = { onMmsArrived: onMmsArrivedUi }
 
 // --- Sync Operations（T1：后端 resolveSyncMonitor 双支持，进度事件键 = canonicalId||serial） ---
 const startSyncDevice = async (target: string) => {

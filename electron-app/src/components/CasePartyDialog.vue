@@ -179,7 +179,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useCasesStore } from '../stores/cases';
 import {
@@ -273,6 +273,12 @@ async function runSearch(): Promise<void> {
   hits.value = await store.partyList({ keyword: k, limit: 20 });
   searched.value = true;
 }
+
+// 卸载清理：防抖定时器若在途会在组件销毁后触发 IPC 取数（CasesPage.vue:392 同款清理）
+onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer);
+  searchTimer = null;
+});
 
 /** 本案已有主体（代理人候选；后端禁自代，选自己的入口不存在） */
 const caseParties = computed(() => {
