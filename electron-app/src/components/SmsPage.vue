@@ -60,7 +60,10 @@ function openBind(number: string): void {
   bindNumber.value = number;
 }
 
-// 认领深链消费：先落提示与预填号（弹窗自身 open watcher 负责复位+取数），再上抛复位
+// 认领深链消费：先落提示与预填号（弹窗自身 open watcher 负责复位+取数），再上抛复位。
+// **immediate 是惰性挂载（任务 G）的必要条件**：App 在切 tab 的同一 tick 里先置 activeTab
+// 再投递 smsClaim，本页此刻尚未挂载（v-if mountedTabs）——首次挂载时 claim 已非空，
+// 非 immediate 的 watch 只认变化、会把首次深链整条吞掉。空值分支即 return，常规挂载零副作用。
 watch(
   () => props.claim?.number,
   (n) => {
@@ -69,6 +72,7 @@ watch(
     bindNumber.value = n;
     emit('claim-handled');
   },
+  { immediate: true },
 );
 
 function identityFor(number: string) {

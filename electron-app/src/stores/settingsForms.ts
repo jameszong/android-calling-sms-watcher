@@ -36,7 +36,7 @@
  * 转型（非 `(window as any)`），桥去留归 ⑤ parity 取证。
  */
 import { defineStore } from 'pinia';
-import { reactive } from 'vue';
+import { reactive, ref } from 'vue';
 
 /** 旧 DeepSeek 默认值与新火山默认值（迁移规则与主进程 loadVisionApiConfig 逐字一致） */
 const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -184,6 +184,9 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
     wecom_smartsheet_webhook: '',
   });
 
+  /** 是否已**成功**回读过一次（ensureInit 的门；init 自身恒重读、不受它拦截） */
+  const loaded = ref(false);
+
   /**
    * 加载 masked 设置快照并按域回填三表单（S 裁决：settings:get）。
    * 失败（ok:false / 'error' in res / rejection）→ 空表兜底：不抛，各键走
@@ -216,11 +219,34 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
     aiConfigForm.api_key = ai.api_key;
     aiConfigForm.model = ai.model;
     aiConfigForm.wecom_smartsheet_webhook = ai.wecom_smartsheet_webhook;
+    // 失败不置 loaded（表单已落默认值）：让下一次 ensureInit 有机会重读，
+    // 避免一次性读取失败后「保存位置」等跨页只读值永久显示默认值。
+    if (!error) loaded.value = true;
     return error ? { ok: false, error } : { ok: true };
   }
 
-  // ---- 各域 save：只提交本域字段（互不牵连）；envelope 失败不抛 ----
+  /**
+   * 按需初始化（任务 G · 惰性挂载配套）：设置页此前是「App 启动即挂载」，
+   * `court_download_dir` 因此对所有页面可用。改成首访挂载后，文书库的批量下载结果面板
+   * （`settingsForms.courtForm.court_download_dir`）会在从未进过设置页时误显「(默认)」。
+   * 故由需要读设置值的**非设置页**在挂载时调本方法：已加载则 no-op（只读一次），
+   * 设置页仍走 init()（进入即重读，保留「外部改动可见」的既有语义）。
+   * 失败静默（读不到就用默认值；设置页自己会提示）。
+   */
+  let ensureInflight: Promise<void> | null = null;
+  async function ensureInit(): Promise<void> {
+    if (loaded.value) return;
+    if (!ensureInflight) {
+      ensureInflight = init()
+        .then(() => undefined)
+        .finally(() => {
+          ensureInflight = null;
+        });
+    }
+    await ensureInflight;
+  }
 
+  // ---- 各域 save：只提交本域字段（互不牵连）；envelope 失败不抛 ----
   async function saveKv(kv: FormKv): Promise<ActionResult> {
     try {
       const r = await window.electronAPI.settingsSave({ kv });
@@ -328,6 +354,7 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
     courtForm,
     aiConfigForm,
     init,
+    ensureInit,
     savePushForm,
     saveCourtForm,
     saveAiConfigForm,

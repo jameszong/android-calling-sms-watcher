@@ -150,23 +150,30 @@ const selectedDate = ref<string | null>(null)
 const pushingAll = ref(false)
 
 // 进日历即重读单读面 store（承接原 onMenuSelect 'court-calendar' 分支 :488-491，
-// 覆盖其它页新增/删除开庭后的过期快照；事件源同一：tab 可见性变化）
+// 覆盖其它页新增/删除开庭后的过期快照；事件源同一：tab 可见性变化）。
+// **immediate 是惰性挂载（任务 G）的必要条件**：本页改为首次访问才挂载，挂载瞬间
+// visible 已是 true，非 immediate 的 watch 收不到「false→true」，首次进入将不重读。
 watch(
   () => props.visible,
   (v) => {
     if (v) void hearingsStore.refresh()
   },
+  { immediate: true },
 )
 
-// 传票缓存触发点集合不变（§3-4）：rows 身份串 watch，**无 immediate**（初始装载靠
-// App onMounted 首拉 refresh 换 rows 触发）。②b 收口修复（Tom P1-1）口径保持：
-// 行集刷新唯一经 store 换 rows ⇒ 此处一处承接全部刷新点（文书两回调在 App 编排）。
+// 传票缓存触发点集合不变（§3-4）：rows 身份串 watch，**无 immediate 的历史理由**是
+// 「初始装载靠 App onMounted 首拉 refresh 换 rows 触发」——该理由随惰性挂载（任务 G）
+// 失效：本页首次挂载时 App 的首拉早已完成、rows 不会再变，非 immediate 的 watch 永远不
+// 触发 ⇒ 日历传票挂附列静默为空。故改 immediate：挂载即按当前 rows 补一次缓存
+// （loadHearingSubpoenas 幂等：按案号并发重取，重复调用只多一次读）。
+// ②b 收口修复（Tom P1-1）口径保持：行集刷新唯一经 store 换 rows ⇒ 一处承接全部刷新点。
 // watch 源返回拼接串（原始值按值比较），不得返回新建数组/对象（死循环红线）。
 watch(
   () => hearingsStore.rows.map((h) => `${h.id}:${h.case_number ?? ''}`).join(','),
   () => {
     void hearingsStore.loadHearingSubpoenas()
   },
+  { immediate: true },
 )
 
 // Filtered hearings based on current filter（行集来自 stores/hearings 单读面；按日比较走东八区时钟）

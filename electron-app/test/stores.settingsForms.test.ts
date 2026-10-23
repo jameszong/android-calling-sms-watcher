@@ -178,6 +178,48 @@ describe('settingsForms store（⑤b）', () => {
     expect(r.error).toContain('boom');
   });
 
+  /* ---------------- ②b ensureInit（任务 G 惰性挂载配套） ---------------- */
+
+  it('ensureInit：只读一次（并发双调共用同一发），重复调用 no-op', async () => {
+    let gets = 0;
+    mockElectronAPI({ settingsGet: async () => { gets += 1; return { ok: true, settings: { court_download_dir: 'D:\\a' } }; } });
+    const store = useSettingsFormsStore();
+    await Promise.all([store.ensureInit(), store.ensureInit()]);
+    await store.ensureInit();
+    expect(gets).toBe(1);
+    expect(store.courtForm.court_download_dir).toBe('D:\\a');
+  });
+
+  it('ensureInit 失败后不置门：下次调用会重读（一次性失败不得让跨页只读值永久默认）', async () => {
+    let fail = true;
+    let gets = 0;
+    mockElectronAPI({
+      settingsGet: async () => {
+        gets += 1;
+        return fail ? { ok: false, error: 'db locked', settings: {} } : { ok: true, settings: { court_download_dir: 'D:\\b' } };
+      },
+    });
+    const store = useSettingsFormsStore();
+    await store.ensureInit();
+    expect(store.courtForm.court_download_dir).toBe('');
+    fail = false;
+    await store.ensureInit();
+    expect(gets).toBe(2);
+    expect(store.courtForm.court_download_dir).toBe('D:\\b');
+  });
+
+  it('init 恒重读（设置页「进入即刷新外部改动」的既有语义不被 ensureInit 门破坏）', async () => {
+    let dir = 'D:\\first';
+    let gets = 0;
+    mockElectronAPI({ settingsGet: async () => { gets += 1; return { ok: true, settings: { court_download_dir: dir } }; } });
+    const store = useSettingsFormsStore();
+    await store.ensureInit();
+    dir = 'D:\\second';
+    await store.init();
+    expect(gets).toBe(2);
+    expect(store.courtForm.court_download_dir).toBe('D:\\second');
+  });
+
   /* ---------------- ③ DeepSeek→Volcano 归一（表驱动） ---------------- */
 
   const aiCases: Array<{ name: string; kv: Record<string, string>; want: { api_url: string; api_key: string; model: string; wecom_smartsheet_webhook: string } }> = [

@@ -37,6 +37,8 @@ function baseHandlers(over: Record<string, unknown> = {}): MockApi {
     documentsQuery: vi.fn(async () => ({ rows: [], total: 0 })),
     documentsCount: vi.fn(async (opts?: { unlinked?: boolean }) => (opts?.unlinked ? 3 : 10)),
     documentsSuggestions: vi.fn(async () => []),
+    /** 分组视图组头通道（afterWrite/refreshPage 都会重拉；缺桩会让 loadGroups 走静默 catch） */
+    documentsGroups: vi.fn(async () => []),
     docRulesList: vi.fn(async () => []),
     docRulesDelete: vi.fn(async () => ({ deleted: true, recomputedDocs: 0 })),
     docReclassify: vi.fn(async () => ({ success: true })),
@@ -214,6 +216,92 @@ describe('documents store · 计数与 badge 唯一出处', () => {
     await s.refreshCounts();
     expect(s.totalCount).toBe(10);
     expect(s.unlinkedCount).toBe(3);
+  });
+});
+
+describe('documents store · 写后刷新分档（任务 G）', () => {
+  /** 一次写操作后各通道的调用次数快照 */
+  function calls(h: MockApi) {
+    return {
+      query: h.documentsQuery.mock.calls.length,
+      suggestions: h.documentsSuggestions.mock.calls.length,
+      caseNumbers: h.getAllCaseNumbers.mock.calls.length,
+      rules: h.docRulesList.mock.calls.length,
+    };
+  }
+
+  it('single 档（就地改行）：行集/计数/案号候选/规则/建议流全刷，**只省**新到材料缓存', async () => {
+    const h = baseHandlers();
+    mockElectronAPI(h);
+    const s = useDocumentsStore();
+    await s.updateDoc(5, { document_name: '新名字' });
+    expect(h.documentsUpdate).toHaveBeenCalledWith(5, { document_name: '新名字' });
+    // 一次 documentsQuery = load()；refreshArrivals 被省 ⇒ 不是 2
+    expect(calls(h)).toEqual({ query: 1, suggestions: 1, caseNumbers: 1, rules: 1 });
+  });
+
+  it('single 档覆盖四类就地写：改案号 / 重侦 / AI 归案 / 改判（建议流都必须重取）', async () => {
+    // 建议族 1 的输入含 doc.caseNumber/doc.caseId（todoRules），改案号会新增/消解建议
+    for (const run of [
+      (s: ReturnType<typeof useDocumentsStore>) => s.updateDoc(1, { case_number: '（2026）京0105民初1号' }),
+      (s: ReturnType<typeof useDocumentsStore>) => s.refreshCaseNumber(1),
+      (s: ReturnType<typeof useDocumentsStore>) => s.autoArchiveDoc(1, 'p.pdf'),
+      (s: ReturnType<typeof useDocumentsStore>) => s.reclassifyDoc(1, 'p05'),
+    ]) {
+      const h = baseHandlers();
+      mockElectronAPI(h);
+      const s = useDocumentsStore();
+      await run(s);
+      expect(calls(h).suggestions).toBe(1);
+      expect(h.documentsQuery).toHaveBeenCalledTimes(1); // 新到材料缓存仍未刷
+    }
+  });
+
+  it('bulk 档（改集合/关联）：多刷一发新到材料缓存（documentsQuery 2 次）', async () => {
+    const h = baseHandlers();
+    mockElectronAPI(h);
+    const s = useDocumentsStore();
+    await s.assign(7, '（2026）京0105民初9号');
+    // load + refreshArrivals 各一次 documentsQuery；建议流一次
+    expect(calls(h)).toEqual({ query: 2, suggestions: 1, caseNumbers: 1, rules: 1 });
+  });
+
+  it('bulk 档覆盖：删除 / 上传 / 批量下载 / 采纳与忽略建议 / 删规则', async () => {
+    const cases: Array<[string, (s: ReturnType<typeof useDocumentsStore>) => Promise<unknown>, string]> = [
+      ['删除', (s) => s.removeDoc(1), 'documentsDelete'],
+      ['上传', (s) => s.upload([{ sourcePath: 'a.pdf' }]), 'documentsUpload'],
+      ['批量下载', (s) => s.batchDownload('短信正文'), 'batchDownloadCourtPdfs'],
+      ['采纳建议', (s) => s.acceptSuggestion(1), 'linkAccept'],
+      ['忽略建议', (s) => s.dismissSuggestion(1), 'linkDismiss'],
+      ['删规则', (s) => s.deleteRule(1), 'docRulesDelete'],
+    ];
+    for (const [label, run, channel] of cases) {
+      const h = baseHandlers();
+      mockElectronAPI(h);
+      const s = useDocumentsStore();
+      await run(s);
+      // 每条都是集合/关联级写：建议流重取 + 新到材料缓存重取（query 2 次）
+      expect(h.documentsSuggestions, label).toHaveBeenCalledTimes(1);
+      expect(calls(h).query, label).toBe(2);
+      expect(h[channel], label).toHaveBeenCalled();
+    }
+  });
+
+  it('两档都保留 onMutated 钩子与分组视图重置（写后副作用零丢失）', async () => {
+    for (const tier of ['single', 'bulk'] as const) {
+      const onMutated = vi.fn();
+      const h = baseHandlers();
+      mockElectronAPI(h);
+      const s = useDocumentsStore();
+      s.attach({ onMutated });
+      const before = h.documentsGroups.mock.calls.length;
+      if (tier === 'bulk') await s.assign(1, '（2026）京0105民初1号');
+      else await s.updateDoc(1, { document_name: 'x' });
+      expect(onMutated, tier).toHaveBeenCalledTimes(1);
+      // resetGroupView 清空 groups → loadGroups 重拉（组头通道多一发）
+      expect(h.documentsGroups.mock.calls.length, tier).toBeGreaterThan(before);
+      s.detach();
+    }
   });
 });
 

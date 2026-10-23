@@ -32,20 +32,31 @@
       </el-menu>
     </el-aside>
 
-    <!-- 11 页全为独立 SFC + v-show 常驻包装（②b P0 教训：包装留属主 App，visible prop
-         只驱动取数 watch、不控渲染）；本页壳不内联任何业务 UI -->
+    <!-- 11 页全为独立 SFC + 惰性挂载包装（②b P0 教训：包装留属主 App，visible prop
+         只驱动取数 watch、不控渲染）。任务 G：v-if 首访挂载 + v-show 切换显隐——
+         首屏只挂 dashboard，其余页面首次访问才 onMounted 取数，之后常驻（切回不重取、不丢页内态）。
+         `mountedTabs` 是唯一挂载账本；本页壳不内联任何业务 UI。
+
+         ⚠ 已知且**有意接受**的行为变化（惰性挂载的直接后果，非缺陷）：
+         通信三页的 store.attach（通话状态/短信到达/彩信到达三个事件）随页面首访才注册
+         （T15a 页面属主不变量，frontend.commGuards 钉死「App 不得注册这三频道」）。
+         因此**访问短信/通话/彩信页之前**到达的事件不会进入「设备管理 → 实时事件」账本
+         （账本由 App 的 eventHooks 回调写，回调只在页面挂载后才会被 store 调用）。
+         账本是排障用的最近 100 条滚动记录，首个通信页挂载后即恢复记录；
+         各页取数正确性不受影响（各页 onMounted 首拉）。若要恢复「开机即记账」，
+         需要另一张卡把账本改成主进程侧事件源（不能在 App 根重挂这三个频道——那是 T15a 红线）。 -->
     <el-main class="app-main">
-      <div v-show="activeTab === 'dashboard'">
+      <div v-if="mountedTabs.has('dashboard')" v-show="activeTab === 'dashboard'">
         <WorkbenchPage :visible="activeTab === 'dashboard'" :now-epoch-ms="clock.nowEpochMs" :clock-source="clock.ntpSource" @navigate="onWbNavigate" />
       </div>
-      <div v-show="activeTab === 'devices'">
+      <div v-if="mountedTabs.has('devices')" v-show="activeTab === 'devices'">
         <DevicePage @sync="startSyncDevice" @cancel-sync="cancelSyncDevice" />
       </div>
       <!-- 通信三页：eventHooks＝App 的到达事件 UI 副作用注入（展示账本） -->
-      <div v-show="activeTab === 'calls'">
+      <div v-if="mountedTabs.has('calls')" v-show="activeTab === 'calls'">
         <CallsPage :event-hooks="callsHooks" />
       </div>
-      <div v-show="activeTab === 'sms'">
+      <div v-if="mountedTabs.has('sms')" v-show="activeTab === 'sms'">
         <SmsPage
           :event-hooks="smsHooks"
           :claim="smsClaim"
@@ -53,26 +64,26 @@
           @navigate="onWbNavigate"
         />
       </div>
-      <div v-show="activeTab === 'mms'">
+      <div v-if="mountedTabs.has('mms')" v-show="activeTab === 'mms'">
         <MmsPage :event-hooks="mmsHooks" />
       </div>
-      <div v-show="activeTab === 'court-docs'">
+      <div v-if="mountedTabs.has('court-docs')" v-show="activeTab === 'court-docs'">
         <DocumentsPage :visible="activeTab === 'court-docs'" @navigate="onWbNavigate" />
       </div>
-      <div v-show="activeTab === 'cases'">
+      <div v-if="mountedTabs.has('cases')" v-show="activeTab === 'cases'">
         <CasesPage />
       </div>
-      <div v-show="activeTab === 'court-library'">
+      <div v-if="mountedTabs.has('court-library')" v-show="activeTab === 'court-library'">
         <CourtLibrary />
       </div>
-      <div v-show="activeTab === 'call-recordings'">
+      <div v-if="mountedTabs.has('call-recordings')" v-show="activeTab === 'call-recordings'">
         <CallRecordingsPage />
       </div>
       <!-- 开庭日历整屏迁 CourtCalendarPage（§2-A/B：开庭对话框 append-to-body） -->
-      <div v-show="activeTab === 'court-calendar'">
+      <div v-if="mountedTabs.has('court-calendar')" v-show="activeTab === 'court-calendar'">
         <CourtCalendarPage :visible="activeTab === 'court-calendar'" />
       </div>
-      <div v-show="activeTab === 'settings'">
+      <div v-if="mountedTabs.has('settings')" v-show="activeTab === 'settings'">
         <SettingsPage />
       </div>
     </el-main>
@@ -92,7 +103,7 @@
 <script setup lang="ts">
 // 收尾卡（T16-11）App 归壳：lang="ts"、零电子 API 点式直调（§5-2）；保留＝侧栏菜单、
 // 11 页 v-show 包装、同步编排、导航、事件流 UI 钩子、六 store attach/detach + §2-M 两频道登记。
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import CallRecordingsPage from './components/CallRecordingsPage.vue'
 import CasesPage from './components/CasesPage.vue'
@@ -122,6 +133,31 @@ import { describeExtractOutcome, type HearingToast } from './rendererUtil/hearin
 
 // --- State：各域唯一读写面（IPC/事件订阅在属主 store，本文件只编排） ---
 const activeTab = ref('dashboard')
+
+/**
+ * 任务 G（渲染刷新）：惰性挂载账本。首屏只挂 dashboard，其余页面首次成为 activeTab 时才
+ * 挂载（onMounted 取数随之延后），之后一直保留（v-show 只切显隐）——
+ * 切回旧页不重复取数、不丢页内草稿/滚动位；响应式 Set，模板直读 has()。
+ *
+ * `flush: 'sync'`：登记的时机必须早于本次渲染 —— 默认 pre 队列虽也在渲染前，但同 tick 内
+ * 还有别的响应式写入，显式同步登记能把「切页那一帧主区空白」这类竞态彻底排除（登记本身只是
+ * Set.add，零成本）。
+ *
+ * ⚠ 首屏常驻面的接替关系（改挂载策略时必查）：侧栏「文书库」badge 与工作台统计原先由
+ * DocumentsPage 的 `watch(visible, immediate)` 冷启动分支喂（refreshArrivals→refreshCounts）。
+ * 该页改为首访挂载后，**首屏由 dashboard 的 refreshAll 承接**（内含
+ * docStore.refreshArrivals()，同一条 documents:count 通道、同一出处）。因此 dashboard 必须
+ * 留在初始 Set 里；若将来把 dashboard 也改成惰性，需另找一个常驻 trigger 来喂 badge。
+ */
+const mountedTabs = reactive(new Set<string>(['dashboard']))
+watch(
+  activeTab,
+  (tab) => {
+    mountedTabs.add(tab)
+  },
+  { flush: 'sync' },
+)
+
 const callRecordings = useCallRecordingsStore()
 const callsStore = useCallsStore()
 const casesStore = useCasesStore()
@@ -195,7 +231,7 @@ const onMmsArrivedUi = (data: { serial: string; number?: string; subject?: strin
 }
 
 // QW-4：eventHooks 常量（稳定身份）。模板内联对象字面量会随 App 每次重渲染（clock.nowEpochMs 每秒
-// 变化）产生新 prop 身份，令 v-show 常驻的三页收到虚假 prop 变更；此处抬成常量后引用恒定。
+// 变化）产生新 prop 身份，令已挂载的三页收到虚假 prop 变更；此处抬成常量后引用恒定。
 // 位置约束：三个 handler 均为 const 箭头函数，常量求值不能早于其声明（TDZ），故紧随其后而非置顶。
 const callsHooks = { onCallStateChanged: onCallStateChangedUi }
 const smsHooks = { onSmsArrived: onSmsArrivedUi }

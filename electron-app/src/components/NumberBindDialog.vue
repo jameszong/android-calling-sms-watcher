@@ -236,6 +236,10 @@ async function unbindFromCourt(id: number): Promise<void> {
 }
 
 // ---------- 打开时重置（源=原始值 boolean/string，非新建对象）----------
+// **immediate 必需**（任务 G 惰性挂载 + 认领深链）：SmsPage 首次挂载时 claim 已在 setup 里
+// 落成 bindNumber，本弹窗随之**以 modelValue=true 首挂**——非 immediate 的 watch 只认变化，
+// 首开将跳过案件/法院/身份卡的预取（弹窗空白且已绑定号误显「未绑定」）。
+// 关闭态挂载（常规情况）在首行即 return，零副作用。
 watch(
   () => props.modelValue,
   (open) => {
@@ -254,6 +258,7 @@ watch(
     // store 合并语义（T-1）保证不覆写其它号码的既有行。
     if (props.rawNumber) void smsStore.refreshIdentity([props.rawNumber]);
   },
+  { immediate: true },
 );
 </script>
 

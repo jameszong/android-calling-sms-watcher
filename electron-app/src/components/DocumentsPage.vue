@@ -471,6 +471,10 @@ onMounted(() => {
   // 学习规则表与归档清单缓存首拉（旧 CasesPage 同语义；规则管理入口已收敛本页）
   void store.loadRules();
   void casesStore.loadChecklist('practical').then((list) => { checklist.value = list; });
+  // 任务 G（惰性挂载配套）：设置页不再随 App 启动挂载，而「保存位置」等只读值来自
+  // settingsForms（唯一出处）。本页只在**需要时**（批量下载结果面板）读它，
+  // 故在此按需初始化（已加载则 no-op）；不进设置页也能显示真实下载目录。
+  void settingsForms.ensureInit();
 });
 </script>
 

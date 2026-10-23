@@ -352,12 +352,43 @@ export const useDocumentsStore = defineStore('documents', () => {
 
   const pageSize = DOC_PAGE_SIZE;
 
-  // ==================== 写操作（成功即自动刷新行集/计数/建议） ====================
+  // ==================== 写操作（成功后按写档位自动刷新） ====================
 
-  async function afterWrite(): Promise<void> {
-    // 写族（归案/AI识别/上传/采纳建档…）可能产生新案号 → 下拉候选同批重拉（D-4）
-    await Promise.all([load(), refreshCounts(), loadSuggestions(), refreshArrivals(), loadCaseNumbers()]);
-    await loadRules();
+  /**
+   * 写后刷新档位（任务 G · 写后刷新分档）。
+   *
+   * 两档共有的刷新面（**不可再减**，逐项说明为什么它必须留）：
+   * - `load()`：行集。列表行的**权威形态在主进程**——`case_number` 经
+   *   `normalizeCaseNumber` 归一、`doc_type_label`/`archive_item_name` 由 `decorateDocRow`
+   *   生成、`case_id` 关联只在库里。渲染层拿写入入参本地拼一份就是「同一件事实两个出处」
+   *   （全角/半角案号立刻分叉）。真要省掉这一发，得先有按 id 的窄读通道
+   *   （`documents:byId`，五层 IPC 契约）——属另一卡。
+   * - `refreshCounts()`：badge 与页脚「未识别」数（documents:count 唯一口径）。
+   * - `loadCaseNumbers()`：候选列表 union 了「未归案文书的 case_number」，改案号即变。
+   * - `loadRules()`：改判会写学习规则；规则表就在本页。
+   * - `loadSuggestions()`：建议的输入含 `doc.caseId` / `doc.caseNumber`（todoRules 族 1），
+   *   改案号会**新增或消解**建议。少了它，本页「自动归案建议」卡在改案号后停在旧结论——
+   *   同一屏上的两个数字互相矛盾，正是本仓反复出过的那类不一致。
+   * - 分组视图重置 + 重拉：组键就是 case_number，改案号即换组。
+   *
+   * 两档**唯一**的差别是 `refreshArrivals()`（新到材料缓存，另一次 500 行 documents:query）：
+   * - `bulk`（归案/删除/上传/批量下载/删规则/采纳忽略建议）：集合与关联都可能变，必刷。
+   * - `single`（重命名/改案号/重侦/AI 归案/改判）：**此页不消费该缓存**（消费者是工作台
+   *   「新到材料」卡），且回到工作台即 `refreshAll()` 内含 `refreshArrivals()` 全量补齐——
+   *   陈旧窗口只是「切 tab 之前」，用户看不到。省下的是每次单行写一次 500 行 IPC。
+   */
+  type WriteTier = 'single' | 'bulk';
+
+  async function afterWrite(tier: WriteTier): Promise<void> {
+    const fanout: Promise<unknown>[] = [
+      load(),
+      refreshCounts(),
+      loadCaseNumbers(),
+      loadRules(),
+      loadSuggestions(),
+    ];
+    if (tier === 'bulk') fanout.push(refreshArrivals());
+    await Promise.all(fanout);
     const fn = mutateHooks.onMutated;
     try {
       fn?.();
@@ -377,7 +408,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     try {
       const res = await api.documentsAssign(docId, caseNumber);
       if (!res?.success) return { ok: false, error: '归案未生效' };
-      await afterWrite();
+      await afterWrite('bulk');
       return { ok: true };
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
@@ -394,7 +425,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     try {
       const res = await api.documentsUpdate(id, fields);
       if (!res?.success) return { ok: false, error: '保存未生效' };
-      await afterWrite();
+      await afterWrite('single');
       return { ok: true };
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
@@ -407,7 +438,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     try {
       const res = await api.documentsDelete(id, removeFile);
       if (res === null || res === undefined) return { ok: false, error: '删除未生效（记录可能不存在）' };
-      await afterWrite();
+      await afterWrite('bulk');
       return { ok: true, removedFile: res.removed_file };
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
@@ -421,7 +452,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     try {
       const res = await api.documentsRefreshCaseNumber(id);
       if (!res) return { ok: false, error: '重侦失败' };
-      await afterWrite();
+      await afterWrite('single');
       return { ok: true, caseNumber: res.case_number };
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
@@ -438,7 +469,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     try {
       const res = await api.documentsAutoArchive(docId, pdfPath);
       if (res.success) {
-        await afterWrite();
+        await afterWrite('single');
         return { ok: true, caseNumber: res.caseNumber };
       }
       return { ok: false, error: res.message || '未识别到案号，可手动归类' };
@@ -447,14 +478,14 @@ export const useDocumentsStore = defineStore('documents', () => {
     }
   }
 
-  /** 人工改判归档项（写学习规则；规则表随之刷新） */
+  /** 人工改判归档项（写学习规则；规则表随之刷新——single 档已含 loadRules） */
   async function reclassifyDoc(docId: number, itemCode: string): Promise<OpResult> {
     const api = el();
     if (!api) return { ok: false, error: '渲染层未注入 electronAPI' };
     try {
       const res = await api.docReclassify(docId, itemCode);
       if (!res?.success) return { ok: false, error: '改判未生效' };
-      await afterWrite();
+      await afterWrite('single');
       return { ok: true };
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
@@ -467,7 +498,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     try {
       // 主进程实际返回 {deleted, recomputedDocs}（①b stores/cases 同口径，声明待 T 后续收编）
       const res = (await api.docRulesDelete(id)) as { deleted?: boolean; recomputedDocs?: number };
-      await afterWrite();
+      await afterWrite('bulk'); // 删规则会重算全库非人工分类 ⇒ 行集大改
       return res;
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
@@ -482,7 +513,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     if (!api) return { ok: false, error: '渲染层未注入 electronAPI' };
     try {
       const res = await api.documentsUpload(items);
-      await afterWrite();
+      await afterWrite('bulk');
       return { ok: true, res };
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
@@ -536,7 +567,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     if (!api) return { ok: false, error: '渲染层未注入 electronAPI' };
     try {
       const res = await api.batchDownloadCourtPdfs(text);
-      if (res.success) await afterWrite();
+      if (res.success) await afterWrite('bulk'); // 批量下载=新增行族
       return { ok: !!res.success, error: res.success ? undefined : res.message, res };
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
@@ -553,7 +584,7 @@ export const useDocumentsStore = defineStore('documents', () => {
       .linkAccept({ suggestionId, overrides })
       .catch((err) => ({ error: String((err as Error)?.message ?? err) }));
     if (isErr(res)) return { ok: false, error: res.error };
-    await afterWrite();
+    await afterWrite('bulk'); // 采纳建议＝归案（集合/关联变，建议流本身也少一条）
     return { ok: true, effectCaseId: res.effectCaseId };
   }
 
@@ -564,7 +595,7 @@ export const useDocumentsStore = defineStore('documents', () => {
       .linkDismiss({ suggestionId })
       .catch((err) => ({ error: String((err as Error)?.message ?? err) }));
     if (isErr(res)) return { ok: false, error: res.error };
-    await afterWrite();
+    await afterWrite('bulk'); // 忽略建议＝建议流少一条（务必重取，否则被忽略建议仍显示）
     return { ok: true };
   }
 

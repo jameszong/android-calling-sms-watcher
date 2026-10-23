@@ -12,7 +12,7 @@
  *   全在 workbenchDisplay（唯一出口）。
  * - 无轮询：todo:list 服务端带幂等写副作用（②a 遗留 P2），只在可见/交互后取数。
  */
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useWorkbenchStore } from '../stores/workbench';
 import { useHearingsStore } from '../stores/hearings';
@@ -74,11 +74,27 @@ function scrollToTodo(): void {
   document.getElementById('wb-todo-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
+/* ==================== 时钟分层（任务 G） ====================
+ * 头部问候/时钟要秒级精度（template 直用 props.nowEpochMs）；而今日 key 与时间窗统计只需
+ * 「分钟级」精度——它们原本也挂在 1s 时钟上，导致统计卡族每秒重算。
+ * coarseNow = 30s 粗粒度快照，只喂 todayKey / windowHearings / upcomingSix / docsNewInWindow
+ * 及其窗口起点。todayKey 一天只变一次，30s 滞后可忽略；可见性切回时同步对齐一次
+ * （后台 timer 被 Chromium 节流，回窗立即补正，不等下一跳）。
+ * 位置约束：必须早于下面 immediate 的可见性 watch（其回调同步执行，晚声明即 TDZ）。 */
+
+const COARSE_TICK_MS = 30_000;
+const coarseNow = ref(props.nowEpochMs);
+const coarseTimer = setInterval(() => {
+  coarseNow.value = props.nowEpochMs;
+}, COARSE_TICK_MS);
+onBeforeUnmount(() => clearInterval(coarseTimer));
+
 // 可见性刷新：watch 源是原始布尔值；immediate 覆盖「默认页首挂载」场景
 watch(
   () => props.visible,
   (v) => {
     if (v) {
+      coarseNow.value = props.nowEpochMs; // 回窗立即对齐粗粒度时钟（后台 timer 被节流）
       void store.refreshAll(props.nowEpochMs);
       // ⑩-0B：录音回显 state 未取到才补一次（App 根 attach 一般已首拉，不重复打 IPC）
       if (recStore.state === null) void recStore.loadState();
@@ -111,7 +127,7 @@ function manualRefresh(): void {
 
 /* ==================== 统计卡数据 ==================== */
 
-const todayKey = computed(() => cstDateKey(props.nowEpochMs));
+const todayKey = computed(() => cstDateKey(coarseNow.value));
 
 const stageBucketsView = computed(() => stageBuckets(store.activeCaseRows));
 
@@ -119,13 +135,13 @@ const hearingRows = computed(() => store.hearingRows);
 /** 窗内开庭（周一起算，含本周已过日期）；all=全部行——口径唯一出处 hearingsInWindow
  *  （②b 收口修复 Tom P1-2：旧内联 filter 与 workbenchDisplay 逐句同构，双写漂移风险） */
 const windowHearings = computed(() =>
-  hearingsInWindow(hearingRows.value, store.window, props.nowEpochMs),
+  hearingsInWindow(hearingRows.value, store.window, coarseNow.value),
 );
 const todayHearings = computed(() =>
   hearingRows.value.filter((r) => (r.hearing_time || '').startsWith(todayKey.value)),
 );
 /** 今日与近期开庭卡：同一行集派生（stores/hearings.upcoming），不再另查通道 */
-const upcomingSix = computed(() => hearingStore.upcoming(6, props.nowEpochMs));
+const upcomingSix = computed(() => hearingStore.upcoming(6, coarseNow.value));
 /** 统计卡窗内开庭的今日数（todayHearings ∩ 窗内） */
 const todayInWindowCount = computed(() => {
   const ids = new Set(windowHearings.value.map((r) => r.id));
@@ -134,7 +150,7 @@ const todayInWindowCount = computed(() => {
 
 /** 窗内新增文书（缓存内按 download_time 比较；缓存超限风险已在 store 注释留痕） */
 const docsNewInWindow = computed(() => {
-  const at = props.nowEpochMs;
+  const at = coarseNow.value;
   const wDays = store.window === 'all' ? null : store.window === 'week' ? 7 : 30;
   let startMs = 0;
   if (wDays != null) {
