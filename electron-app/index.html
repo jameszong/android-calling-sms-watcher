@@ -3,8 +3,37 @@
   <head>
     <meta charset="UTF-8" />
     <title>Android Phone Monitor</title>
+    <!-- 启动首屏指示器：窗口在 ready-to-show 即显示，此时 Vue 主 bundle 可能尚未执行完
+         （dev 下还要等 Vite 预构建），#app 为空 → 用户看到纯白/纯底色。这里用零依赖的
+         内联 spinner 占位，renderer.js 挂载后移除（见 src/renderer.js 末尾）。
+         关键帧不能写在行内 style 里，故单独一段 <style>；高度/背景与窗口 backgroundColor
+         (#f5f6f8) 对齐，避免显示瞬间的色块跳变。 -->
+    <style>
+      #loading {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #f5f6f8;
+        z-index: 9999;
+        transition: opacity 0.3s ease;
+      }
+      #loading .loading-spinner {
+        width: 40px;
+        height: 40px;
+        border: 4px solid #e0e0e0;
+        border-top-color: #409eff;
+        border-radius: 50%;
+        animation: loading-spin 1s linear infinite;
+      }
+      @keyframes loading-spin {
+        to { transform: rotate(360deg); }
+      }
+    </style>
   </head>
   <body>
+    <div id="loading"><div class="loading-spinner"></div></div>
     <div id="app"></div>
     <script type="module" src="/src/renderer.js"></script>
   </body>

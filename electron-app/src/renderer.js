@@ -32,3 +32,16 @@ app.use(ElMessageBox)
 provideGlobalConfig({ locale: zhCn }, app, true)
 
 app.mount('#app')
+
+// 启动首屏指示器收尾（index.html 内联 spinner）：挂载后先让出一帧，确保应用首帧已绘制，
+// 再渐隐（纯同步 remove 会在同一帧卸载占位，浏览器可能还没画过任何一帧 → 观感上仍是白屏）。
+// 时长与 index.html 的 transition 0.3s 对齐；重复调用安全（元素不存在即跳过）。
+const loadingEl = document.getElementById('loading')
+if (loadingEl) {
+  requestAnimationFrame(() => {
+    // 渐隐期间不再拦截鼠标（占位层是 inset:0 全屏），否则首 300ms 内的点击会落空
+    loadingEl.style.pointerEvents = 'none'
+    loadingEl.style.opacity = '0'
+    setTimeout(() => loadingEl.remove(), 300)
+  })
+}
