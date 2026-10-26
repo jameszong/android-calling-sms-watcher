@@ -1216,7 +1216,7 @@ export function flushDocumentHashQueue(): Promise<unknown> {
 /**
  * 交费通知书缴费期限/金额提取（fire-and-forget 串行队列）。
  *
- * 为什么异步：extractFeeInfoFromPdf 走 mupdf WASM 文本提取，单份 PDF 数百毫秒级
+ * 为什么异步：extractFeeInfoFromPdf 走 pdfjs-dist WASM 文本提取，单份 PDF 数百毫秒级
  * IO+CPU，不得进写入热路径（D8-0 主进程冻结教训）。与 hashQueue 同型**串行**：
  * 批量下载几十上百件并发写同一 WAL 库触发 SQLITE_BUSY 是哈希队列已踩过的坑。
  *

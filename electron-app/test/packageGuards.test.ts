@@ -5,9 +5,10 @@
  * a. resources/scrcpy/ 禁含 adb 全家桶（坑5）——命中 throw、大小写不敏感、嵌套目录；
  * b. win32 进程占用检查——locked 消息必须含 PID+完整路径；非 win32/查询失败→跳过；
  * c. nativeModules 复制清单完备性（2026-10-26 P0：绿色版缺 @napi-rs/canvas 平台子包）。
+ * d. 许可证全文探测（2026-10-26 合规修复：pdf-lib 用 LICENSE.md，旧写法只认 LICENSE ⇒ 产物漏全文）。
  */
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   FORBIDDEN_SCRCPY_FILE_NAMES,
@@ -31,6 +32,8 @@ import {
   buildNativeBinarylessMessage,
   selectBinaryCheckTargets,
   buildNoneInstalledMessage,
+  LICENSE_FILE_CANDIDATES,
+  resolveLicenseFile,
   type Win32ProcessInfo,
   type ExternalModuleMeta,
   type NativeTargetEnv,
@@ -651,5 +654,66 @@ describe('packageGuards · P2-3：postPackage 签名钉 + 平台无关产物目�
     const names = ['Android Phone Monitor-darwin-arm64'];
     const bogus = { platform: {}, arch: [] } as unknown as { platform?: string; arch?: string };
     expect(selectOutputDirName(names, bogus)).toBe('Android Phone Monitor-darwin-arm64');
+  });
+});
+
+describe('packageGuards · 许可证探测（2026-10-26 合规修复：pdf-lib 用 LICENSE.md）', () => {
+  /** 候选顺序的唯一出处（顺序本身也被钉：改动顺序必须让用例红） */
+  it('候选清单与顺序固定：LICENSE → LICENSE.md → LICENSE.txt', () => {
+    expect([...LICENSE_FILE_CANDIDATES]).toEqual(['LICENSE', 'LICENSE.md', 'LICENSE.txt']);
+  });
+
+  it('pdf-lib 形态（只有 LICENSE.md）：命中 LICENSE.md，且命中即停不试 LICENSE.txt', () => {
+    const dir = join('C:', 'app', 'node_modules', 'pdf-lib');
+    const r = resolveLicenseFile(dir, (p) => p === join(dir, 'LICENSE.md'));
+    expect(r.file).toBe(join(dir, 'LICENSE.md'));
+    // 先试过 LICENSE（不存在）再试 LICENSE.md（存在）
+    expect(r.tried).toEqual([join(dir, 'LICENSE'), join(dir, 'LICENSE.md')]);
+  });
+
+  it('缺陷原貌钉：同一 pdf-lib 目录下「只探 LICENSE」的旧写法必然落空', () => {
+    const dir = join('C:', 'app', 'node_modules', 'pdf-lib');
+    const exists = (p: string) => p === join(dir, 'LICENSE.md');
+    expect(exists(join(dir, 'LICENSE'))).toBe(false); // 旧写法
+    expect(resolveLicenseFile(dir, exists).file).toBe(join(dir, 'LICENSE.md')); // 新写法
+  });
+
+  it('LICENSE.txt 兜底命中，且候选三条全被记录', () => {
+    const dir = join('C:', 'app', 'node_modules', 'something');
+    const r = resolveLicenseFile(dir, (p) => p === join(dir, 'LICENSE.txt'));
+    expect(r.file).toBe(join(dir, 'LICENSE.txt'));
+    expect(r.tried).toEqual([
+      join(dir, 'LICENSE'),
+      join(dir, 'LICENSE.md'),
+      join(dir, 'LICENSE.txt'),
+    ]);
+  });
+
+  it('全候选落空返回 null 且 tried 列出全部候选（由调用方写「未找到」行）', () => {
+    const dir = join('C:', 'app', 'node_modules', 'nothing');
+    const r = resolveLicenseFile(dir, () => false);
+    expect(r.file).toBeNull();
+    expect(r.tried).toHaveLength(3);
+    expect(r.tried.every((p) => p.startsWith(dir))).toBe(true);
+  });
+
+  it('真实 node_modules 钉：6 个随包组件都能找到许可证全文（pdf-lib/node-addon-api 命中 LICENSE.md）', () => {
+    const modules = ['pdfjs-dist', '@napi-rs/canvas', 'pdf-lib', 'docx', 'better-sqlite3-multiple-ciphers', 'node-addon-api'];
+    for (const mod of modules) {
+      const dir = join(repoRoot, 'node_modules', ...mod.split('/'));
+      const r = resolveLicenseFile(dir, existsSync);
+      expect(r.file, `${mod} 未找到许可证文件；试过：${r.tried.join(' | ')}`).toBeTruthy();
+      // 除 pdf-lib/node-addon-api 外仍命中精确名 LICENSE ⇒ 候选扩充没有改变既有命中行为
+      const expected = mod === 'pdf-lib' || mod === 'node-addon-api'
+        ? join(dir, 'LICENSE.md')
+        : join(dir, 'LICENSE');
+      expect(r.file, `${mod} 命中的文件不符合预期`).toBe(expected);
+    }
+  });
+
+  it('源码钉：forge.config.js 必须调用纯函数探测，不得回退「只拼 LICENSE」写法', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    expect(src).toContain('packageGuards.resolveLicenseFile');
+    expect(src).not.toContain("'node_modules', mod, 'LICENSE'");
   });
 });

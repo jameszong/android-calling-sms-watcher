@@ -7,7 +7,7 @@
  * callVisionAPI（开庭四要素归一）与 extractFeeInfoByAI（交费字段归一）共消费该管线。
  *
  * 与旧版唯一的能力差异：PDF 首页渲染不再 spawn 外部 `python + PyMuPDF`，
- * 改为纯 JS/WASM 的 pdfKit（mupdf），彻底消除本机 Python 运行时依赖（见 CLAUDE.md 架构宪法）。
+ * 改为纯 JS/WASM 的 pdfKit（pdfjs-dist + @napi-rs/canvas），彻底消除本机 Python 运行时依赖（见 CLAUDE.md 架构宪法）。
  *
  * 出站请求只发往用户在设置中自配 API key 的 AI 服务；未配置 key 直接返回错误，不调用网络。
  */
@@ -393,7 +393,7 @@ export async function extractHearingFromPdf(
 
   console.log(`[AI Extract] Processing: ${pdfPath}`);
   try {
-    console.log('[AI Extract] Rendering PDF first page via mupdf WASM...');
+    console.log('[AI Extract] Rendering PDF first page via pdfjs-dist + @napi-rs/canvas...');
     const base64Image = await pdfPageToBase64(pdfPath, 150);
     console.log(`[AI Extract] Image base64 length: ${base64Image.length}`);
 

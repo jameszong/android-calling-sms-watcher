@@ -18,6 +18,8 @@
  * 在 out/ 目录内 require 会向上回溯命中源码 worktree 的 node_modules，是假绿（2026-10-26 实证）。
  */
 
+import path from 'node:path';
+
 /** 禁止出现在 resources/scrcpy/ 下的文件（坑5：打包 adb.exe 会让 scrcpy 用自带新版重启 adb server，打断用户设备连接） */
 export const FORBIDDEN_SCRCPY_FILE_NAMES: readonly string[] = ['adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll'];
 
@@ -457,4 +459,41 @@ export function selectOutputDirName(
   }
   const shaped = dirNames.find((n) => /-[a-z0-9]+-[a-z0-9]+$/i.test(n));
   return shaped ?? null;
+}
+
+/* ==================== 许可证全文探测（2026-10-26 合规修复） ====================
+ * postPackage 生成 THIRD-PARTY-NOTICES 时，旧写法只 `existsSync(<mod>/LICENSE)`。
+ * 随包分发的 5 个组件里 4 个用精确名 `LICENSE`，**pdf-lib 用的是 `LICENSE.md`** ⇒
+ * 产物里缺 pdf-lib 许可证全文，README 那行显示「未在本机 node_modules 中找到 LICENSE 文件」。
+ * pdf-lib 是 MIT（要求分发物保留版权与许可声明）⇒ 属「干净绿色版」的合规缺口。
+ * 规则唯一出处＝本节的候选列表（forge.config.js 只调用、不自拼候选）。
+ * 注：本模块此前零 import，本节起顶层 `import path from 'node:path'`（拼候选路径用；
+ * Node ≥23.6 的 `require('./build/packageGuards.ts')` 带 import 已实测可用，且不引入 IO）。
+ */
+
+/** 许可证全文候选文件名，按序、**首个存在者胜出** */
+export const LICENSE_FILE_CANDIDATES: readonly string[] = ['LICENSE', 'LICENSE.md', 'LICENSE.txt'];
+
+export interface LicenseFileResolution {
+  /** 命中的许可证文件绝对路径；全候选落空为 null */
+  file: string | null;
+  /** 依序试过的候选路径（诊断用） */
+  tried: string[];
+}
+
+/**
+ * 在模块目录里找许可证全文（零 IO：存在性判定由调用方注入 fs.existsSync）。
+ * 与 src/pdfjsPaths.ts 的 resolvePdfjsDistBase 同一套「多候选 + 首个存在者」形态。
+ */
+export function resolveLicenseFile(
+  moduleDir: string,
+  exists: (p: string) => boolean,
+): LicenseFileResolution {
+  const tried: string[] = [];
+  for (const name of LICENSE_FILE_CANDIDATES) {
+    const p = path.join(moduleDir, name);
+    tried.push(p);
+    if (exists(p)) return { file: p, tried };
+  }
+  return { file: null, tried };
 }

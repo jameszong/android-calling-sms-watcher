@@ -242,11 +242,19 @@ module.exports = {
         ['pdf-lib', 'pdf-lib — MIT'],
         ['docx', 'docx — MIT'],
         ['better-sqlite3-multiple-ciphers', 'better-sqlite3-multiple-ciphers — MIT'],
+        // 不在 vite external 但随包分发（build/packageGuards.ts 的 NATIVE_MODULES_OUTSIDE_EXTERNAL）
+        ['node-addon-api', 'node-addon-api — MIT'],
       ];
       const indexLines = ['# 第三方组件与许可证', '', '本程序为纯本地单机应用，不外发任何用户数据。随包分发的第三方组件：', ''];
       for (const [mod, title] of licenses) {
-        const src = path.join(__dirname, 'node_modules', mod, 'LICENSE');
-        if (fs.existsSync(src)) {
+        // 许可证全文文件名各包不一：4 个组件用 LICENSE，pdf-lib 用 LICENSE.md
+        // （2026-10-26 合规修复：旧写法只 existsSync('LICENSE') ⇒ 产物缺 pdf-lib 全文）。
+        // 候选顺序与探测规则唯一出处 = build/packageGuards.ts 的 resolveLicenseFile。
+        const { file: src } = packageGuards.resolveLicenseFile(
+          path.join(__dirname, 'node_modules', mod),
+          fs.existsSync,
+        );
+        if (src) {
           const safeName = mod.replace(/^@/, '').replace(/\//, '-');
           fs.copySync(src, path.join(noticesDir, safeName + '.LICENSE.txt'));
           indexLines.push(`- **${title}** — 许可证全文见 \`${safeName}.LICENSE.txt\``);
@@ -254,6 +262,15 @@ module.exports = {
           indexLines.push(`- **${title}** —（未在本机 node_modules 中找到 LICENSE 文件）`);
         }
       }
+      // 平台子包显式说明（P2-3）：`@napi-rs/canvas-win32-x64-msvc` 包内**没有任何 LICENSE 文件**
+      // （只有 README.md + sbom.cdx.json），不能进上面的探测循环。James 裁决：不扩
+      // LICENSE_FILE_CANDIDATES（加 COPYING/LICENCE/LICENSE-MIT 属猜测性扩张，会引入
+      // 「哪个才是正式文本」的新歧义）；改为显式条目 + 指向随包 sbom。
+      // 平台名与 targetEnv 的同源形态见下方 nativeModules 推导（本行只写用户可见的说明文字）。
+      const platformNotice =
+        '- **@napi-rs/canvas-win32-x64-msvc** — 许可证同 `@napi-rs/canvas`（MIT），'
+        + '内嵌第三方组件清单见随包 `node_modules/@napi-rs/canvas-win32-x64-msvc/sbom.cdx.json`';
+      indexLines.push(platformNotice);
       fs.writeFileSync(path.join(noticesDir, 'README.md'), indexLines.join('\n'), 'utf8');
       console.log('[postPackage] Wrote THIRD-PARTY-NOTICES');
 

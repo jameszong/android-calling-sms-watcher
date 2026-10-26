@@ -7,6 +7,11 @@
  * D13-1（2026-10-21）：mupdf (AGPL) 替换为 pdfjs-dist + @napi-rs/canvas，消除许可证冲突。
  *
  * 打包注意：pdfjs-dist 的 worker 为 .mjs 文件，需在 Node.js 环境通过 file:// URL 加载。
+ * **包根路径必须走 `pdfjsPaths.resolvePdfjsDistBase` 的多候选探测**（P1，2026-10-26）：
+ * 单层 `../node_modules` 只在 vitest（从 `src/` 导入）成立，dev 与打包态 chunk 都在
+ * `.vite/build/` 下会解析到不存在的 `.vite/node_modules`；见该模块注释的布局表。
+ * 本文件**刻意不在顶层 import electron**（以便纯 Node/Vitest 下可引用）：
+ * `process.resourcesPath` 在运行期守卫式读取（同 adbPath.ts 形态）。
  * @napi-rs/canvas 为 NAPI 原生模块，需加入 forge external 和 postPackage 复制；
  * **它只是 JS 壳、包内没有 .node**，原生二进制在它的平台 optionalDependency
  * （win32-x64 → `@napi-rs/canvas-win32-x64-msvc` 里的 skia.win32-x64-msvc.node + icudtl.dat）。
@@ -19,6 +24,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createCanvas } from '@napi-rs/canvas';
 import { PDFDocument, StandardFonts, rgb, type PDFPage } from 'pdf-lib';
 import { sha256File as sha256FileAsync } from './hashUtil';
+import { pdfjsDataUrls, requirePdfjsDistBase } from './pdfjsPaths';
 
 /* ==================== pdfjs-dist 类型与加载 ==================== */
 
@@ -41,7 +47,7 @@ interface PdfjsDocument {
   loadingTask: { destroy(): Promise<void> };
 }
 interface PdfjsModule {
-  getDocument(params: { data: Uint8Array; password?: string; cMapUrl?: string; cMapPacked?: boolean; standardFontDataUrl?: string }): { promise: Promise<PdfjsDocument> };
+  getDocument(params: { data: Uint8Array; password?: string; cMapUrl?: string; cMapPacked?: boolean; standardFontDataUrl?: string; wasmUrl?: string }): { promise: Promise<PdfjsDocument> };
   GlobalWorkerOptions: { workerSrc: string };
   PasswordException: new (msg: string, code: number) => Error;
   InvalidPDFException: new (msg: string) => Error;
@@ -49,34 +55,74 @@ interface PdfjsModule {
 
 /**
  * 动态加载 pdfjs-dist legacy 构建（ESM .mjs）。
- * 缓存模块实例，避免重复初始化 WASM。
+ * 缓存模块实例，避免重复初始化 WASM；**失败态不缓存**（见下方 catch）。
  */
 let pdfjsPromise: Promise<PdfjsModule> | null = null;
+
+/**
+ * pdfjs-dist 包根目录：worker 路径与 cMaps/standard_fonts 的**唯一出处**。
+ * 解析成功才缓存；失败保持 null ⇒ 下次调用重试（一次瞬时失败不得固化成永久失败）。
+ */
+let pdfjsDistBaseDir: string | null = null;
+
+/**
+ * 取 pdfjs-dist 包根（首次解析后缓存）。
+ *
+ * 入参注入形态：chunkDir 来自 import.meta.url；打包态 `process.resourcesPath` 运行期
+ * 守卫读取（不在模块顶层 import electron）。全候选落空由 requirePdfjsDistBase fail-loud。
+ */
+function resolvePdfjsDistBaseDir(): string {
+  if (pdfjsDistBaseDir) return pdfjsDistBaseDir;
+  const resourcesPath = (process as unknown as { resourcesPath?: string }).resourcesPath;
+  pdfjsDistBaseDir = requirePdfjsDistBase({
+    chunkDir: path.dirname(fileURLToPath(import.meta.url)),
+    resourcesPath: typeof resourcesPath === 'string' && resourcesPath ? resourcesPath : undefined,
+    exists: (p) => fs.existsSync(p),
+  });
+  return pdfjsDistBaseDir;
+}
+
 function loadPdfjs(): Promise<PdfjsModule> {
   if (!pdfjsPromise) {
     pdfjsPromise = (async () => {
+      // 先解析包根再 import：路径缺失时错误直指缺什么，而不是 pdfjs 内部的
+      // "fake worker failed"（后者不告诉用户该把 pdfjs-dist 放在哪）。
+      const baseDir = resolvePdfjsDistBaseDir();
       const mod = await import('pdfjs-dist/legacy/build/pdf.mjs') as unknown as PdfjsModule;
-      // 配置 worker 路径：Node.js 环境需要 file:// URL（Windows 路径不能用裸字符串）
-      const __dirname = path.dirname(fileURLToPath(import.meta.url));
-      const workerPath = path.resolve(__dirname, '../node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs');
-      mod.GlobalWorkerOptions.workerSrc = pathToFileURL(workerPath).href;
+      // 配置 worker 路径：Node.js 环境需要 file:// URL（fake worker 走 import(workerSrc)，
+      // ESM 需要 URL）。**这是唯一必须用 file:// 的路径**：cMapUrl/standardFontDataUrl/wasmUrl
+      // 走 pdfjsDataUrls 的正斜杠 fs 形态（NodeBinaryDataFactory 把它们直接交给 fs.readFile，
+      // file:// 会 ENOENT）——勿把本行「统一」成同一形态（2026-10-26 Tom 评审实测）。
+      mod.GlobalWorkerOptions.workerSrc = pathToFileURL(
+        path.join(baseDir, 'legacy', 'build', 'pdf.worker.mjs'),
+      ).href;
       return mod;
-    })();
+    })().catch((e: unknown) => {
+      // 失败态不固化：清掉缓存，让后续调用重试（否则本进程生命周期内 PDF 能力永久失效）。
+      pdfjsPromise = null;
+      throw e;
+    });
   }
   return pdfjsPromise;
 }
 
-/** pdfjs-dist 字体数据目录（cMap + standardFonts），CJK 文本提取必需 */
-let fontDataBasePath: string | null = null;
+/**
+ * pdfjs-dist 数据目录（cMap + standardFonts + wasm），CJK 文本提取与扫描件解码必需。
+ *
+ * **形态是「正斜杠 fs 路径 + 尾斜杠」，不是 file:// URL**（2026-10-26 Tom 评审实测）：
+ * Node/Electron 主进程下 pdfjs 走 `NodeBinaryDataFactory._fetch(url, kind)` →
+ * `node_utils_fetchData(url)` → **`fs.promises.readFile(url)`**，url 字符串直接当文件路径；
+ * `file:///D:/…` ⇒ ENOENT（实测），裸 fs 路径 ⇒ 正常读取（43366 B）。
+ * 反斜杠 + 尾斜杠会被 pdfjs `getFactoryUrlProp` 判 `Invalid factory url`（必须尾斜杠）。
+ * 形态唯一出处 = `pdfjsPaths.pdfjsDataUrls`，本函数只转发（勿在此自拼第二份）。
+ * `workerSrc` 是**唯一例外**：fake worker 走 `import()`，ESM 需要 file:// URL（见 loadPdfjs）。
+ *
+ * 缺 wasmUrl 的后果（实测）：CCITT/JBIG2 扫描件两条路同时断（WASM 报未提供，
+ * JS 回退又去同一 baseUrl 找 `*_nowasm_fallback.js`）⇒ 渲染纯白、无文本。
+ */
 function getFontDataPaths() {
-  if (!fontDataBasePath) {
-    const __dirname = path.dirname(fileURLToPath(import.meta.url));
-    fontDataBasePath = path.resolve(__dirname, '../node_modules/pdfjs-dist');
-  }
-  return {
-    cMapUrl: pathToFileURL(path.join(fontDataBasePath, 'cmaps/')).href,
-    standardFontDataUrl: pathToFileURL(path.join(fontDataBasePath, 'standard_fonts/')).href,
-  };
+  // 与 loadPdfjs 共用同一次解析结果（pdfjsDistBaseDir 缓存）——一件事一个出处。
+  return pdfjsDataUrls(resolvePdfjsDistBaseDir());
 }
 
 /**
@@ -122,6 +168,7 @@ async function openPdfDoc(pdfPath: string): Promise<PdfjsDocument> {
       cMapUrl: fontPaths.cMapUrl,
       cMapPacked: true,
       standardFontDataUrl: fontPaths.standardFontDataUrl,
+      wasmUrl: fontPaths.wasmUrl,
     });
     return await task.promise;
   } catch (e) {
