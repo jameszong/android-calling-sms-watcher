@@ -203,6 +203,11 @@ export function platformPackageCandidates(
 /**
  * 守卫c 主体（纯函数）：external 模块的「平台子包」必须出现在 nativeModules 复制清单里。
  * 返回缺失项（空数组＝通过）。linux gnu/musl 双候选时「命中任一」即通过（libc 无法静态判定）。
+ *
+ * ⚠ 2026-10-26（P2-1）：本函数已**从生产路径移除**，仅测试消费（规则资产）。
+ * 生产清单由 `buildNativeModuleCopyList` 从**同一批** externalMeta 推导，而本函数检查的正是
+ * 那批推导出来的名字 ⇒ 对生产清单数学上恒为 []（死闸＝假元件等价物）。它对**手工清单**
+ * （D13-1 修复前的形态）仍能精确报缺，故保留为回归钉，不得再接线回 forge.config.js。
  */
 export function findMissingNativeModules(
   externalMeta: ExternalModuleMeta[],
@@ -261,8 +266,40 @@ export function requiredPlatformPackages(
 }
 
 /**
- * 构造 postPackage 的**复制清单**：调用方手维护的模块本体清单 + 各 external 模块对当前平台的
- * 平台子包（从 optionalDependencies 推导，**不手抄 11 个平台名**）。
+ * 不在 vite external 里、但必须随包的模块——**唯一允许手写的 native 复制项**。
+ *
+ * 为什么不能也推导：
+ * - external 的语义是「Vite 不打包、运行时从 node_modules 加载」；`node-addon-api` 不在其中；
+ * - 它是 better-sqlite3-multiple-ciphers 在自己 package.json 的 `dependencies` 里声明的包
+ *   （binding.gyp 构建期引用其 include 头文件），**没有 optionalDependencies / 平台命名规则**
+ *   可供推导，也不属于任何 external 模块的平台子包；
+ * - 既有出件一直随包分发它（P0 修复只加平台子包、未改本体清单），本卡不改变产物内容。
+ *
+ * 若将来新增同类「不在 external 但必须随包」的模块，加在这里；**external 本身永不在此手抄**
+ * ——手抄 = 第二出处，改一处忘一处就会产出缺壳的包而守卫全绿（P2-8 取证）。
+ */
+export const NATIVE_MODULES_OUTSIDE_EXTERNAL: readonly string[] = ['node-addon-api'];
+
+/**
+ * 构造 nativeModules 的**本体清单**：external 清单为唯一出处，仅追加
+ * `NATIVE_MODULES_OUTSIDE_EXTERNAL` 这一手写例外（去重保序）。
+ *
+ * 反例（本函数要消灭的第二出处）：在 forge.config.js 里直接手写
+ * `['better-sqlite3-multiple-ciphers', 'node-addon-api', '@napi-rs/canvas', 'pdfjs-dist']`。
+ * 手写清单与 external 之间没有任何守卫钉关系：external 将来新增模块时，平台子包守卫只推
+ * 平台包、不会把**壳**补进清单 ⇒ 仍可产出缺壳的包且守卫全绿。
+ * 由 external 推导后，「external 每一项都在最终复制清单里」由构造保证（接线钉见测试）。
+ */
+export function buildNativeModuleBaseList(
+  externalModules: string[],
+  modulesOutsideExternal: readonly string[],
+): string[] {
+  return [...new Set([...externalModules, ...modulesOutsideExternal])];
+}
+
+/**
+ * 构造 postPackage 的**复制清单**：本体清单（由 buildNativeModuleBaseList 从 external 推导）
+ * + 各 external 模块对当前平台的平台子包（从 optionalDependencies 推导，**不手抄 11 个平台名**）。
  *
  * 为什么按元数据推导而不是把 `@napi-rs/canvas-win32-x64-msvc` 硬编码进去：
  * 平台名的唯一出处是 `@napi-rs/canvas` 自己的 package.json（optionalDependencies 的 11 个键）。
@@ -385,4 +422,39 @@ export function buildNativeBinarylessMessage(modules: string[], appDir: string):
     '请检查 node_modules/<包> 是否完整（npm ci 后重试）。注意：不要靠在 out/ 内 require 这些包来验证——' +
       '产物位于源码 worktree 内，Node 会向上回溯命中源码 node_modules 而假绿，用户机没有这个后门。',
   ].join('\n');
+}
+
+/* ==================== postPackage 产物目录兜底（P2-3） ==================== */
+
+/** 产物目录兜底选择的平台提示（来自 postPackage hook 回传的 platform/arch；可能缺失） */
+export interface OutputDirTargetHint {
+  platform?: string;
+  arch?: string;
+}
+
+/**
+ * 从 out/ 下的目录名清单里选本次产物目录（纯函数；`packageResult.outputPaths` 缺失时的兜底）。
+ *
+ * 缺陷来历（P2-3 放大器）：旧兜底只筛 `e.name.includes('win32')`。postPackage 签名一旦退回
+ * 单参 `(packageResult)`（实收 forgeConfig），`outputPaths` 恒 undefined ⇒ 必走兜底；darwin
+ * 构建（makers 已声明支持）找不到目录 ⇒ appDir=null ⇒ 提前 return，渲染层/许可证/原生模块
+ * 全不复制却 exit 0 —— 「产出坏包却报成功」。故兜底改为**平台无关**：
+ * 1. 有目标 platform+arch 时按 `-<platform>-<arch>` 后缀精确匹配（多平台目录并存不选错）；
+ * 2. 否则（或精确匹配落空）按产物目录形态 `-<word>-<word>` 兜底。
+ * 只接受字符串提示：hook 实参若退化成配置对象，其 platform/arch 不是字符串，不得参与拼接。
+ * 返回 null ＝ out/ 里没有像产物目录的项，由调用方决定报错/提前返回。
+ */
+export function selectOutputDirName(
+  dirNames: string[],
+  target?: OutputDirTargetHint,
+): string | null {
+  const platform = target && typeof target.platform === 'string' ? target.platform : '';
+  const arch = target && typeof target.arch === 'string' ? target.arch : '';
+  if (platform && arch) {
+    const suffix = ('-' + platform + '-' + arch).toLowerCase();
+    const exact = dirNames.find((n) => n.toLowerCase().endsWith(suffix));
+    if (exact) return exact;
+  }
+  const shaped = dirNames.find((n) => /-[a-z0-9]+-[a-z0-9]+$/i.test(n));
+  return shaped ?? null;
 }

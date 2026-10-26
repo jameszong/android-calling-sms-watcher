@@ -22,6 +22,9 @@ import {
   findMissingNativeModules,
   buildMissingNativeModuleErrorMessage,
   buildNativeModuleCopyList,
+  buildNativeModuleBaseList,
+  NATIVE_MODULES_OUTSIDE_EXTERNAL,
+  selectOutputDirName,
   findUnresolvableExternalModules,
   buildUnresolvableMessage,
   findNativeBinarylessCopies,
@@ -34,6 +37,8 @@ import {
 } from '../build/packageGuards';
 
 const PREFIXES = ['D:\\proj\\electron-app\\out', 'D:\\proj\\electron-app\\resources\\scrcpy'];
+/** 仓内 electron-app 根（源码钉与真实元数据钉共用，单一出处） */
+const repoRoot = join(__dirname, '..');
 
 describe('packageGuards · 守卫a：resources/scrcpy 禁含 adb 文件', () => {
   it('禁止清单固定为坑5三件套', () => {
@@ -465,7 +470,6 @@ describe('packageGuards · 守卫c：linux gnu/musl 双候选的检查目标选�
 });
 
 describe('packageGuards · 守卫c：真实元数据钉（防上游改名导致守卫静默失效）', () => {
-  const repoRoot = join(__dirname, '..');
   const readPkg = (mod: string) =>
     JSON.parse(readFileSync(join(repoRoot, 'node_modules', mod, 'package.json'), 'utf8')) as {
       optionalDependencies?: Record<string, string>;
@@ -514,13 +518,30 @@ describe('packageGuards · 守卫c：真实元数据钉（防上游改名导致�
   /**
    * 接线钉（防「纯函数写好了但 forge.config.js 没调用」的孤儿守卫）：
    * 本仓有过「守卫只存在于测试、生产路径零调用」的先例，故断言 forge.config.js 的
-   * postPackage 分支确实调用了三个守卫函数名。
+   * postPackage 分支确实调用了生产防线函数名。
+   *
+   * P2-1（2026-10-26）起 `findMissingNativeModules` **不再**要求生产接线：它的检查对象与
+   * `buildNativeModuleCopyList` 的追加对象同源，对推导清单恒为 []（死闸＝假元件等价物），
+   * 已从 forge.config.js 删除。纯函数与回归钉保留（对修复前的手工清单能精确报缺），
+   * 改为「仅测试消费」——下面的反向钉断言它不得再被接线回去，防死闸复活。
    */
-  it('forge.config.js 的 postPackage 实际调用守卫c 三个函数（非孤儿守卫）', () => {
+  it('forge.config.js 的 postPackage 实际调用生产防线函数（非孤儿守卫）', () => {
     const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
-    for (const fn of ['buildNativeModuleCopyList', 'findMissingNativeModules', 'findNativeBinarylessCopies', 'findUnresolvableExternalModules']) {
+    for (const fn of [
+      'buildNativeModuleBaseList',
+      'buildNativeModuleCopyList',
+      'findNativeBinarylessCopies',
+      'findUnresolvableExternalModules',
+      'selectOutputDirName',
+    ]) {
       expect(src).toContain('packageGuards.' + fn);
     }
+  });
+
+  it('findMissingNativeModules 不得接线回生产路径（恒真死闸，仅测试消费）', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    expect(src).not.toContain('packageGuards.findMissingNativeModules');
+    expect(src).not.toContain('packageGuards.buildMissingNativeModuleErrorMessage');
   });
 
   it('vite.main.config.mjs 的 external 由 forge.config.js 动态读取，未在 forge 里手抄第二份', () => {
@@ -528,5 +549,107 @@ describe('packageGuards · 守卫c：真实元数据钉（防上游改名导致�
     expect(src).toContain('vite.main.config.mjs');
     // 反向钉：forge.config.js 不得再出现一份写死的 external 三项数组
     expect(src).not.toMatch(/external\s*:\s*\[.*@napi-rs\/canvas.*\]/);
+  });
+});
+
+/* ==================== P2-8：本体清单单一出处（external 推导 + 唯一手写例外） ==================== */
+
+/** vite.main.config.mjs 当前的 external 三项（与守卫取数同源；漂移由上面的真实元数据钉把守） */
+const REAL_EXTERNAL = ['better-sqlite3-multiple-ciphers', '@napi-rs/canvas', 'pdfjs-dist'];
+
+describe('packageGuards · P2-8：本体清单由 external 推导（消灭第二出处）', () => {
+  it('集合等价性：推导结果与旧手写清单完全同集（4 项，不多不少）', () => {
+    const base = buildNativeModuleBaseList(REAL_EXTERNAL, NATIVE_MODULES_OUTSIDE_EXTERNAL);
+    expect(base).toHaveLength(4);
+    expect([...base].sort()).toEqual([...DEFECTIVE_LIST].sort());
+  });
+
+  it('唯一手写例外就是 node-addon-api（新增例外必须同步改测试）', () => {
+    expect([...NATIVE_MODULES_OUTSIDE_EXTERNAL]).toEqual(['node-addon-api']);
+  });
+
+  it('【壳必须随包】external 的每一项都进入最终 nativeModules 清单（win32-x64）', () => {
+    const base = buildNativeModuleBaseList(REAL_EXTERNAL, NATIVE_MODULES_OUTSIDE_EXTERNAL);
+    const list = buildNativeModuleCopyList(EXTERNAL_META, base, WIN32_X64);
+    for (const mod of REAL_EXTERNAL) expect(list).toContain(mod);
+    expect(list).toContain('@napi-rs/canvas-win32-x64-msvc');
+    // 集合与 P0 修复后的出件清单一致（顺序无关，内容不得回退）
+    expect([...list].sort()).toEqual([...FIXED_LIST].sort());
+  });
+
+  it('去重保序：external 自己已含手写例外时不重复追加', () => {
+    expect(buildNativeModuleBaseList([...REAL_EXTERNAL, 'node-addon-api'], NATIVE_MODULES_OUTSIDE_EXTERNAL)).toEqual([
+      ...REAL_EXTERNAL,
+      'node-addon-api',
+    ]);
+  });
+
+  it('纯函数：不修改入参', () => {
+    const external = [...REAL_EXTERNAL];
+    const extra = [...NATIVE_MODULES_OUTSIDE_EXTERNAL];
+    buildNativeModuleBaseList(external, extra);
+    expect(external).toEqual(REAL_EXTERNAL);
+    expect(extra).toEqual(['node-addon-api']);
+  });
+
+  it('源码钉：forge.config.js 从 external 推导本体清单，不得手抄模块名数组', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    // 正向：构建调用必须直接吃 externalModules 全量 + 唯一手写例外
+    expect(src).toMatch(
+      /packageGuards\.buildNativeModuleBaseList\(\s*externalModules\s*,\s*packageGuards\.NATIVE_MODULES_OUTSIDE_EXTERNAL\s*,?\s*\)/,
+    );
+    // 反向：不得再有 `baseNativeModules = [...]` 形态的手写清单（漏 external 任一项的子集写法也在此被咬）
+    expect(src).not.toMatch(/baseNativeModules\s*=\s*\[/);
+  });
+});
+
+/* ==================== P2-3：postPackage hook 签名与产物目录兜底 ==================== */
+
+describe('packageGuards · P2-3：postPackage 签名钉 + 平台无关产物目录兜底', () => {
+  /**
+   * Forge hook 约定是 `hooks[name](forgeConfig, ...hookArgs)`。签名退回单参 `(packageResult)`
+   * ⇒ 实收 forgeConfig ⇒ outputPaths 恒 undefined ⇒ 必走 out/ 兜底；旧兜底只筛 win32
+   * ⇒ darwin 构建 appDir=null 提前 return，渲染层/许可证/原生模块全不复制却 exit 0。
+   */
+  it('postPackage 必须声明 (forgeConfig, packageResult) 两个形参（回退单参即红）', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    const m = /postPackage\s*:\s*async\s*\(([^)]*)\)\s*=>/.exec(src);
+    expect(m).not.toBeNull();
+    const params = (m as RegExpExecArray)[1]
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    expect(params).toHaveLength(2);
+    expect(params[0]).toBe('forgeConfig');
+    expect(params[1]).toBe('packageResult');
+  });
+
+  it('out/ 扫描兜底不得只筛 win32，且必须走平台无关纯函数', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    expect(src).toContain('packageGuards.selectOutputDirName');
+    expect(src).not.toContain(".includes('win32')");
+  });
+
+  it('selectOutputDirName：按目标 platform-arch 精确选目录（darwin 不再落空）', () => {
+    const names = ['Android Phone Monitor-win32-x64', 'Android Phone Monitor-darwin-arm64'];
+    expect(selectOutputDirName(names, { platform: 'darwin', arch: 'arm64' })).toBe(
+      'Android Phone Monitor-darwin-arm64',
+    );
+    expect(selectOutputDirName(names, { platform: 'win32', arch: 'x64' })).toBe(
+      'Android Phone Monitor-win32-x64',
+    );
+  });
+
+  it('selectOutputDirName：拿不到目标平台时按产物目录形态兜底（签名退化场景也不空手）', () => {
+    const names = ['resources', 'Android Phone Monitor-darwin-arm64'];
+    expect(selectOutputDirName(names, {})).toBe('Android Phone Monitor-darwin-arm64');
+    expect(selectOutputDirName(['resources'], {})).toBeNull();
+    expect(selectOutputDirName([], { platform: 'win32', arch: 'x64' })).toBeNull();
+  });
+
+  it('selectOutputDirName：非字符串 hint（hook 实参退化成配置对象）不参与拼接', () => {
+    const names = ['Android Phone Monitor-darwin-arm64'];
+    const bogus = { platform: {}, arch: [] } as unknown as { platform?: string; arch?: string };
+    expect(selectOutputDirName(names, bogus)).toBe('Android Phone Monitor-darwin-arm64');
   });
 });

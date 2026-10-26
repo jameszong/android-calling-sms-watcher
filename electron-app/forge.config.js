@@ -195,8 +195,9 @@ module.exports = {
 
     // Forge 的 hook 调用约定是 `hooks[name](forgeConfig, ...hookArgs)`（见 @electron-forge/core
     // util/hook.js），所以第二个参数才是 { platform, arch, outputPaths }。
-    // 旧签名写成 (packageResult) 实收 forgeConfig ⇒ 一直靠下面 out/ 目录扫描的兜底分支工作；
-    // 2026-10-26 修正（守卫c 需要可靠的 platform/arch）。
+    // 旧签名写成 (packageResult) 实收 forgeConfig ⇒ outputPaths 恒 undefined、一直靠下面 out/
+    // 目录扫描兜底工作；2026-10-26 修正（防线需要可靠的 platform/arch）。签名形态由
+    // test/packageGuards.test.ts 的源码钉把守（P2-3：回退为单参必须测试红）。
     postPackage: async (forgeConfig, packageResult) => {
       const fs = require('fs-extra');
       const path = require('path');
@@ -207,13 +208,17 @@ module.exports = {
       if (packageResult && packageResult.outputPaths && packageResult.outputPaths.length > 0) {
         appDir = packageResult.outputPaths[0];
       } else if (fs.existsSync(outDir)) {
-        const entries = fs.readdirSync(outDir, { withFileTypes: true });
-        for (const e of entries) {
-          if (e.isDirectory() && e.name.includes('win32')) {
-            appDir = path.join(outDir, e.name);
-            break;
-          }
-        }
+        // 兜底（P2-3）：旧写法只保留目录名含 win32 的项 ⇒ 签名退化时 darwin 构建找不到
+        // 产物目录、提前 return 却 exit 0（坏包报成功）。选择规则是纯函数、平台无关，可单测。
+        const dirNames = fs
+          .readdirSync(outDir, { withFileTypes: true })
+          .filter((e) => e.isDirectory())
+          .map((e) => e.name);
+        const picked = packageGuards.selectOutputDirName(dirNames, {
+          platform: packageResult && packageResult.platform,
+          arch: packageResult && packageResult.arch,
+        });
+        if (picked) appDir = path.join(outDir, picked);
       }
       if (!appDir) { console.log('[postPackage] No output app dir found'); return; }
 
@@ -270,8 +275,21 @@ module.exports = {
       //
       //   平台子包名一律由 build/packageGuards.ts 从各模块自己的 optionalDependencies 推导
       //   （平台名唯一出处，不在此手抄一份 11 项清单；同时覆盖 makers 声明的 darwin）。
-      const baseNativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', '@napi-rs/canvas', 'pdfjs-dist'];
+      //   防线 = ① fail-closed 推导闸（findUnresolvableExternalModules，先于复制）
+      //          + ② 复制后二进制自检（平台子包目录里必须真的出现 .node）。
+      //   原「先算后复制」的 findMissingNativeModules 闸已删除（P2-1）：生产清单由
+      //   buildNativeModuleCopyList 从同一批元数据推导，它检查的正是那批名字 ⇒ 数学上恒为 []
+      //   （死闸＝假元件等价物）。纯函数与回归钉保留在 test/packageGuards.test.ts（仅测试消费）。
+      //
+      //   本体清单唯一出处 = vite.main.config.mjs 的 external（loadExternalModules 动态读取）。
+      //   只在推导结果上追加 NATIVE_MODULES_OUTSIDE_EXTERNAL（node-addon-api，理由见
+      //   build/packageGuards.ts 该常量注释）——**不得在此手写模块名清单**（P2-8：手写清单与
+      //   external 无守卫钉关系，改一处忘一处就会产出缺壳的包而守卫全绿）。
       const externalModules = await loadExternalModules();
+      const baseNativeModules = packageGuards.buildNativeModuleBaseList(
+        externalModules,
+        packageGuards.NATIVE_MODULES_OUTSIDE_EXTERNAL
+      );
       const externalMeta = readExternalModuleMeta(externalModules);
       const targetEnv = resolveTargetEnv(packageResult, appDir);
       const nativeModules = packageGuards.buildNativeModuleCopyList(externalMeta, baseNativeModules, targetEnv);
@@ -279,12 +297,8 @@ module.exports = {
       // 硬编码进本体清单，下面的复制后二进制自检就会把它当本体跳过，闸门静默失效）。
       const platformPackages = packageGuards.requiredPlatformPackages(externalMeta, targetEnv);
 
-      // 守卫c（先算后复制）：external 模块的平台子包必须在清单里，否则中断打包。
-      const missing = packageGuards.findMissingNativeModules(externalMeta, nativeModules, targetEnv);
-      if (missing.length > 0) {
-        throw new Error(packageGuards.buildMissingNativeModuleErrorMessage(missing, targetEnv, nativeModules));
-      }
-      // 守卫c 前置闸：推导根本失效（上游改命名/该平台不被支持）时上面查不出缺失，必须单独拦。
+      // 防线一（fail-closed 推导闸，先于复制）：推导根本失效（上游改命名/该平台不被支持）时，
+      // 模板化推导会静默返回空、复制后自检也无候选可查，必须在这里单独拦。
       const unresolvable = packageGuards.findUnresolvableExternalModules(externalMeta, targetEnv);
       if (unresolvable.length > 0) {
         throw new Error(packageGuards.buildUnresolvableMessage(unresolvable, targetEnv));
@@ -307,7 +321,7 @@ module.exports = {
         }
       }
 
-      // 守卫c 第二道闸（复制后）：平台子包目录里必须真的出现 .node。
+      // 防线二（复制后自检）：平台子包目录里必须真的出现 .node。
       // 防「清单对了但目录没安装/被 prune」——那种情况上面只打 WARN，产物照样缺二进制。
       // linux 的 gnu/musl 双候选只查本机真实装上的那一个（否则必然假红）；win32/darwin 各只有一个候选，恒等。
       const installedCandidates = platformPackages.filter((mod) =>
