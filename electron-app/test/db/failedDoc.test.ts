@@ -7,7 +7,8 @@
  *
  * 覆盖：落行形状（status/file_path/file_size/document_name/sms_id/original_url/case_number 归一）、
  * 幂等（同 sms_id+original_url 二次调用返回同 id 且不新增行、sms_id 为 NULL 时同样幂等）、
- * 案号非空 → 沿既有 enrichDocumentOnInsert 链自动建案并关联、无案号 → 不建档、
+ * 案号非空 → 沿既有 enrichDocumentOnInsert 链建案并关联（D15/D11 起该链走异步串行队列，
+ * 断言前须 flushEnrichQueue）、无案号 → 不建档（同样在 flush 后断言，避免「排空前假绿」）、
  * getMissingCourtDocuments 排除 failed 占位行（修复轮 R1：维修语义射程只含「曾下载、
  * 文件后来丢失」，占位行永不匹配 ⇒ 每轮白重试的永久噪音）。
  */
@@ -38,6 +39,9 @@ type DbMod = {
 };
 // @ts-expect-error TS7016 database.js 无类型声明（import 与注解同行，指令才能命中错误位置）
 const dbMod: DbMod = await import('../../src/database.js');
+// 富化队列排干句柄（形态同 test/db/enrichQueue.test.ts；模块顶层无副作用——
+// 只有 `let enrichQueue = Promise.resolve()`，连接是 openDb() 惰性开，故不干扰 setTestDbPath 时序）
+const ds = await import('../../src/db/documentService');
 const conn = await import('../../src/db/connection');
 conn.setTestDbPath(dbFile);
 
@@ -91,7 +95,12 @@ beforeAll(() => {
   dbMod.initDb();
 });
 
-afterEach(() => {
+// 先排干异步富化队列再清库：在途任务若跨例落库，会把 case_id/cases 写进下一个用例的干净状态
+// （D15 起 addCourtDocument 的建案/分类/OCR 全在 setImmediate 宏任务后执行）。写法同
+// test/db/enrichQueue.test.ts / migrateArchiveFolders.test.ts：flush → DELETE。
+afterEach(async () => {
+  await ds.flushEnrichQueue();
+  await ds.flushOcrExtractionQueue();
   const db = open();
   try {
     db.exec('BEGIN');
@@ -147,8 +156,11 @@ describe('addFailedCourtDocument：占位行落库', () => {
     );
   });
 
-  it('案号非空 → 沿 enrichDocumentOnInsert 既有链自动建案并回写 case_id（与显式建案互为冗余保险）', () => {
+  it('案号非空 → 沿 enrichDocumentOnInsert 既有链建案并回写 case_id（与显式建案互为冗余保险；D15 起富化异步，flush 后断言）', async () => {
     const id = dbMod.addFailedCourtDocument({ sms_id: 3, original_url: DXQM_URL, case_number: CASE_NUMBER });
+
+    // 写入即返回（不占同步栈）⇒ 富化仍在队列里；等队列排空后断言最终形态
+    await ds.flushEnrichQueue();
 
     const row = g<DocRow>('SELECT * FROM court_documents WHERE id = ?', id)!;
     expect(row.case_id).toBeTypeOf('number');
@@ -156,8 +168,10 @@ describe('addFailedCourtDocument：占位行落库', () => {
     expect(caseRow.case_number, '双写缓存不变量：cases.case_number = 主案号串').toBe(CASE_NUMBER);
   });
 
-  it('无案号 → 不建档（cases 零行），占位行仍落库（未识别案号路径）', () => {
+  it('无案号 → 不建档（cases 零行），占位行仍落库（未识别案号路径）', async () => {
     const id = dbMod.addFailedCourtDocument({ sms_id: 4, original_url: 'https://zxfw.court.gov.cn/x/4' });
+    // 同样 flush：否则「零行」可能只是富化没排到，属排空前假绿
+    await ds.flushEnrichQueue();
     const row = g<DocRow>('SELECT * FROM court_documents WHERE id = ?', id)!;
     expect(row.case_number).toBeNull();
     expect(row.case_id).toBeNull();
