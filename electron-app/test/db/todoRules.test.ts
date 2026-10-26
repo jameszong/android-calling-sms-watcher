@@ -48,6 +48,8 @@ function doc(over: Partial<TodoRulesInput['docs'][number]> = {}): TodoRulesInput
     sourceSms: false,
     isSubpoena: false,
     docType: null,
+    // court_documents.status；'failed' = 下载失败占位行（驱动 doc_download_failed）
+    status: null,
     feeDeadline: null,
     feeAmount: null,
     fallbackDueAt: null,
@@ -133,6 +135,56 @@ describe('computeDerivedTodos：派生类口径（§4.3 + 2026-10-08 fee_payment
         { nowMs: NOW_MS },
       );
       expect(out.filter((i) => i.kind === 'doc_unlinked').map((i) => i.todoKey)).toEqual(['doc_unlinked:66']);
+    });
+  });
+
+  // 2026-10-12（12368 dxqm 卡）：法院链接下载失败占位行 → 派生待办
+  describe('doc_download_failed', () => {
+    it('注册位：紧随 doc_unlinked（TODO_KINDS/PRIORITY 单一出处，两表同为唯一来源）', () => {
+      expect(TODO_KINDS.indexOf('doc_download_failed')).toBe(TODO_KINDS.indexOf('doc_unlinked') + 1);
+      expect(TODO_KIND_PRIORITY.indexOf('doc_download_failed')).toBe(TODO_KIND_PRIORITY.indexOf('doc_unlinked') + 1);
+      expect(TODO_KIND_PRIORITY.indexOf('doc_download_failed')).toBeLessThan(TODO_KIND_PRIORITY.indexOf('rec_pending'));
+    });
+
+    const table: Array<{
+      name: string;
+      d: ReturnType<typeof doc>;
+      hit: boolean;
+      title: string;
+      caseId: number | null;
+    }> = [
+      {
+        name: 'failed + 已归案（占位行典型形态：建案后 case_id 非空）',
+        d: doc({ id: 71, caseId: 5, caseNumber: '（2026）云0111民初1号', status: 'failed' }),
+        hit: true,
+        title: '文书下载失败：（2026）云0111民初1号',
+        caseId: 5,
+      },
+      {
+        name: 'failed + 无案号（未识别案号分支文案）',
+        d: doc({ id: 72, caseId: null, caseNumber: null, status: 'failed', sourceSms: true }),
+        hit: true,
+        title: '文书下载失败（未识别案号）',
+        caseId: null,
+      },
+      { name: 'completed → 不产（负例：正常入库文书）', d: doc({ id: 73, caseId: 5, status: 'completed' }), hit: false, title: '', caseId: null },
+      { name: 'status=NULL（旧行）→ 不产', d: doc({ id: 74, caseId: 5, status: null }), hit: false, title: '', caseId: null },
+    ];
+    it.each(table)('$name', ({ d, hit, title, caseId }) => {
+      const out = computeDerivedTodos(baseInput({ docs: [d] }), { nowMs: NOW_MS });
+      const items = out.filter((i) => i.kind === 'doc_download_failed');
+      expect(items.length).toBe(hit ? 1 : 0);
+      if (!hit) return;
+      expect(items[0]).toEqual({
+        todoKey: `doc_download_failed:${d.id}`,
+        kind: 'doc_download_failed',
+        caseId,
+        refKind: 'document',
+        refId: d.id,
+        title,
+        detail: '法院链接无法自动下载（可能已过期），请查看短信手动获取',
+        dueAt: null,
+      });
     });
   });
 

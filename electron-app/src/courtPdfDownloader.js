@@ -7,6 +7,11 @@
 import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
+// P1-1（2026-10-12 修复轮 2）：短信时效判定复用 toEpochMs 单一出处（禁自造第二份
+// 解析器；先例：pusher.js 同款 .js→.ts 静态 import）。环说明：本文件 ⇄ caseService
+// ⇄ caseDomain（caseDomain 静态 import 本文件 isSubpoenaFile）——三方顶层都只有声明
+// 与常量、不求值对方导出，与 caseService⇄caseDomain 既有环同一安全论证（ESM 提升）。
+import { toEpochMs } from './db/caseService';
 import { matchBuiltin } from './classifier/rules.ts';
 import { getArchiveItemFolder } from './classifier/checklist.ts';
 import { sanitizePathSegment } from './pathUtil';
@@ -184,6 +189,57 @@ function extractUrlParams(url) {
 }
 
 /**
+ * dxqm（短信签名/签字确认）两步取件端点（2026-10-12 12368 新链接兼容）。
+ * 只读 GET，无鉴权、无 cookie，仅需 UA+Referer（复用 API_HEADERS）。
+ * 红线：**只允许这两个端点**，严禁 submitDxqm / signPdf* 等任何变更/签署端点。
+ */
+const DXQM_DATA_URL = 'https://zxfw.court.gov.cn/yzw/yzw-qrcode/api/v1/dxqm/getDxqmData';
+const DXQM_PDF_URL = 'https://zxfw.court.gov.cn/yzw/yzw-qrcode/qrcode/pub/openapi/v1/downloadDxqmPdf';
+
+/**
+ * id 尾部连续「标点/空白」字符集（2026-10-12 修复轮 R3）。
+ * 中文短信里链接后常**无空格直接跟「。」**，而 COURT_URL_PATTERN 的 `[^\s]+`
+ * 会把标点吞进 URL ⇒ id 带脏尾 ⇒ 取件端 success=false ⇒ 72h 窗口一过，
+ * 文书因一个标点永久丢失。
+ * 口径：只剥**尾部**（首尾空白另有 trim 兜底，前缀不动）；剥离后为空 → null
+ * （fail-loud，由调用方落失败占位行）。字符集 = 空白 + 全角
+ * `。，、；：！？）】」』…“”‘’` + 半角 `" ' , . ; : ! ? ) ]`。
+ * **不做 hex 白名单**（服务端权威、格式演化不猜——James 裁决，勿加）。
+ */
+const DXQM_ID_TRAILING_JUNK_RE = /[\s。，、；：！？）】」』…“”‘’"'.,;:!?)\]]+$/;
+
+/**
+ * Extract the dsrid of a dxqm（签字确认）SPA link.
+ * The link shape is `…/zxfw/index.html#/pagesOther/pc/dxqm/index?id=<hex>`：
+ * the route + query live in the **hash fragment**, so `URL.searchParams` never
+ * sees them (Same trap as extractUrlParams, kept as a separate exported function
+ * so the list-link contract of extractUrlParams stays untouched).
+ * @param {string} url - Full court URL
+ * @returns {{ id: string } | null} `{ id }`（已剥尾部标点/空白）when the route matches and the
+ * cleaned id is non-empty, else null
+ */
+function extractDxqmParams(url) {
+  try {
+    const parsed = new URL(url);
+    const frag = parsed.hash || '';
+    const qIdx = frag.indexOf('?');
+    if (qIdx === -1) return null;
+    if (!frag.slice(0, qIdx).includes('pagesOther/pc/dxqm/index')) return null;
+    const rawId = new URLSearchParams(frag.slice(qIdx + 1)).get('id');
+    if (!rawId || !rawId.trim()) return null;
+    // 去首尾空白 + 剥离尾部标点（见 DXQM_ID_TRAILING_JUNK_RE 口径注释）；
+    // 其余字符原样透传：真脏 id 仍由取件端 success=false + 失败占位行兜底，
+    // 这里不做格式猜测。
+    const cleanId = rawId.trim().replace(DXQM_ID_TRAILING_JUNK_RE, '');
+    if (!cleanId) return null;
+    return { id: cleanId };
+  } catch (e) {
+    console.warn(`[CourtPDF] Error parsing dxqm params from ${url}:`, e.message);
+    return null;
+  }
+}
+
+/**
  * Fetch document list from court API.
  * @param {{ sdbh: string, qdbh: string, sdsin: string }} params - URL parameters
  * @returns {Promise<Array<{ name: string, url: string }>>} Array of documents
@@ -353,6 +409,13 @@ function splitIntoSmsMessages(text) {
  * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
  */
 async function processCourtLink(url, downloadDir, caseNumber = null, smsId = null) {
+  // dxqm（短信签名/签字确认）是单文件两步取件的另一条链路，与 sdbh/qdbh/sdsin
+  // 列表链路无关：命中即整条走专用实现，列表逻辑零改动。
+  const dxqm = extractDxqmParams(url);
+  if (dxqm) {
+    return processDxqmLink(url, downloadDir, caseNumber, smsId, dxqm.id);
+  }
+
   const params = extractUrlParams(url);
   if (!params) {
     console.error(`[CourtPDF] Failed to extract parameters from URL: ${url}`);
@@ -401,6 +464,98 @@ async function processCourtLink(url, downloadDir, caseNumber = null, smsId = nul
 
   console.log(`[CourtPDF] Downloaded ${downloadedFiles.length} of ${documents.length} documents`);
   return downloadedFiles;
+}
+
+/**
+ * Download the single PDF behind a dxqm（短信签名/签字确认）link — two steps:
+ *   1. GET getDxqmData?dsrid=<id>  → { success, createId, sfyqm, message }
+ *   2. GET downloadDxqmPdf?id=<createId>&random=<float> → raw PDF bytes
+ * `sfyqm === true`（已签）时 createId 仍然返回，照常下载（不做签署状态分支）。
+ * 硬约束：PDF 只在 72h 签字窗口内可取；窗口关闭时 success=false ⇒ 返回 []，
+ * 由调用方的失败占位行兜底（取不到属预期，不是缺陷）。
+ * @param {string} url - Original dxqm court URL (记录为 originalUrl，供失败占位/去重比对)
+ * @param {string} downloadDir - Base directory to save the file
+ * @param {string|null} [caseNumber=null] - Optional case number for subfolder
+ * @param {number|null} [smsId=null] - Optional filename suffix (duplicate-case guard)
+ * @param {string} id - dsrid extracted by extractDxqmParams
+ * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
+ */
+async function processDxqmLink(url, downloadDir, caseNumber = null, smsId = null, id) {
+  if (!id) {
+    console.error(`[CourtPDF] processDxqmLink called without dsrid: ${url}`);
+    return [];
+  }
+
+  const detailUrl = `${DXQM_DATA_URL}?dsrid=${encodeURIComponent(id)}`;
+  let data;
+  try {
+    const response = await httpsRequest(new URL(detailUrl), { headers: API_HEADERS, timeout: 30000 });
+    if (response.statusCode !== 200) {
+      console.warn(`[CourtPDF] dxqm getDxqmData HTTP ${response.statusCode} for ${url}`);
+      return [];
+    }
+    data = JSON.parse(response.data.toString('utf-8'));
+  } catch (e) {
+    console.warn(`[CourtPDF] dxqm getDxqmData failed for ${url}:`, e.message);
+    return [];
+  }
+
+  if (!data || !data.success || !data.createId) {
+    // 窗口已关/链接失效的正常路径：message 是法院侧原因，如实记日志
+    console.warn(
+      `[CourtPDF] dxqm link not retrievable for ${url}: success=${data ? data.success : 'n/a'}` +
+        (data && data.message ? `, message=${data.message}` : ''),
+    );
+    return [];
+  }
+
+  const targetDir = caseNumber ? path.join(downloadDir, caseNumber) : downloadDir;
+  const fileSuffix = smsId != null ? String(smsId) : null;
+  const baseName = caseNumber ? `${caseNumber}-签字确认` : '签字确认文书';
+  const pdfUrl = `${DXQM_PDF_URL}?id=${encodeURIComponent(data.createId)}&random=${Math.random()}`;
+  console.log(`[CourtPDF] dxqm PDF: ${baseName} -> ${targetDir}${caseNumber ? ' (case: ' + caseNumber + ')' : ''}`);
+
+  const filepath = await downloadPdf(pdfUrl, baseName, targetDir, fileSuffix);
+  if (!filepath) return [];
+
+  // P2-5（修复轮 2）：%PDF 魔数校验——downloadDxqmPdf 若对失效 createId 返
+  // 200 错误页（HTML/JSON），现状会被记 completed 绕过失败占位兜底（列表链路
+  // 同源旧习，本卡只对 dxqm 分支收口，不碰 downloadPdf 本体）。
+  // 只读头 5 字节（勿整文件 readFileSync——文书可达数十 MB）。
+  // 读失败（罕见 IO 异常）保文件不删：判不了≠不是 PDF，维持旧行为。
+  let notPdf = false;
+  try {
+    const fd = fs.openSync(filepath, 'r');
+    try {
+      const head = Buffer.alloc(5);
+      const read = fs.readSync(fd, head, 0, 5, 0);
+      notPdf = read < 5 || head.toString('latin1') !== '%PDF-';
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (e) {
+    console.warn(`[CourtPDF] dxqm magic-check read failed for ${filepath} (keep file):`, e.message);
+  }
+  if (notPdf) {
+    console.warn(
+      `[CourtPDF] dxqm download is not a PDF (missing %PDF magic) for ${url} — discarding ${filepath}`,
+    );
+    try {
+      fs.unlinkSync(filepath);
+    } catch (e) {
+      console.warn(`[CourtPDF] dxqm magic-check unlink failed for ${filepath}:`, e.message);
+    }
+    return []; // → 调用方失败占位兜底
+  }
+
+  try {
+    const fileSize = fs.statSync(filepath).size;
+    // name 记展示名（不含 smsId 落盘后缀），与列表链路 record doc.name 的既有口径一致
+    return [{ name: `${baseName}.pdf`, filePath: filepath, fileSize, originalUrl: url }];
+  } catch (e) {
+    console.error(`[CourtPDF] Stat error for ${filepath}:`, e.message);
+    return [];
+  }
 }
 
 /**
@@ -458,13 +613,43 @@ export {
   extractCaseNumber,
   splitIntoSmsMessages,
   extractUrlParams,
+  extractDxqmParams,
   fetchDocumentList,
   downloadPdf,
   processCourtLink,
+  processDxqmLink,
   checkAndProcessCourtLinks,
+  shouldTrackDownloadFailure,
+  FAILURE_TRACK_MAX_AGE_DAYS,
   isSubpoenaFile,
   findSubpoenaFiles,
 };
+
+/**
+ * 下载失败占位行/待办/通知的短信时效上限（天）。
+ * P1-1 裁决（2026-10-12 修复轮 2）：首轮全量同步/新设备/iOS 全量导入会把全部
+ * 历史法院短信一次性派发，陈年死链接逐条落占位行+派生待办+本地通知＝通知风暴
+ * +工作台被假紧急待办灌满（syncManager.js:407「历史批量必然刷屏」先例，当年
+ * 因此显式跳过 pushNotification，本卡本地通知继承同一抑制口径）。
+ * **与工作台待办到达窗默认 7 天口径同参**（caseDomain.collectWorkbenchSnapshot
+ * windowDays 缺省 7）。
+ */
+const FAILURE_TRACK_MAX_AGE_DAYS = 7;
+
+/**
+ * 该短信的下载失败是否值得落占位行/派生待办/弹通知（纯函数，可单测）。
+ * 时效内（距今 ≤ FAILURE_TRACK_MAX_AGE_DAYS 天）→ true；
+ * 时间缺失/不可解析 → **fail-open 视为新鲜**（宁多占位不漏报近期链接；
+ * 与 caseDomain 到达窗「为空/不可解析按窗内处理」同一口径）。
+ * @param {string|null|undefined} smsTime - 短信时间串（ISO-Z 或 naive-CST，双格式经 toEpochMs）
+ * @param {number} [nowMs] - 注入的「现在」（测试用；生产走 Date.now()）
+ * @returns {boolean}
+ */
+function shouldTrackDownloadFailure(smsTime, nowMs = Date.now()) {
+  const ms = toEpochMs(smsTime == null ? null : String(smsTime));
+  if (ms === null) return true;
+  return nowMs - ms <= FAILURE_TRACK_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+}
 
 /**
  * Shared court-link post-processing for a freshly saved SMS.
@@ -476,10 +661,14 @@ export {
  * @param {string} smsContent - SMS text content
  * @param {string} deviceId - serial (Android) or UDID (iOS) for logs
  * @param {(event: object) => void} [onCourtDocsArrived] - optional UI event sink
+ * @param {{ notify?: boolean, smsTime?: string|null }} [opts] - P1-1 门控参数：
+ *   `smsTime` = 短信时间（缺省/不可解析 = 视为新鲜）；仅时效内才落失败占位行。
+ *   `notify` = 本地通知开关（缺省开）；批量路径（同步增量/iOS 导入）传
+ *   `{ notify: false, smsTime }`——失败静默回落旧行为（仅 console log）。
  */
-export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtDocsArrived) {
-  const { getSetting, addCourtDocument } = await import('./database.js');
-  const { sendWecomWebhook, sendTelegramDocument } = await import('./pusher.js');
+export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtDocsArrived, opts = {}) {
+  const { getSetting, addCourtDocument, addFailedCourtDocument } = await import('./database.js');
+  const { sendWecomWebhook, sendTelegramDocument, showLocalNotification } = await import('./pusher.js');
   // T10：下载目录解析收敛到 settingsService（口径不变：设置值或 <userData>/court_downloads）
   const { resolveCourtDownloadDir } = await import('./settingsService');
 
@@ -488,9 +677,63 @@ export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtD
   const downloadDir = resolveCourtDownloadDir();
   const caseNumber = extractCaseNumber(smsContent);
   if (caseNumber) console.log(`[${deviceId}] Case number detected: ${caseNumber}`);
+  const courtUrls = extractCourtUrls(smsContent);
+  // 建案不再只靠「下载成功入库」这一副作用：法院短信（带链接）只要有案号就建档，
+  // 下载成败与建案解耦（链接过期/窗口关闭也要能见到案件）。幂等单一建档入口，
+  // 失败只记日志、绝不阻断下载主流程。
+  // ⚠ P1-1 裁决明确**建案不加时效门控**（勿后人「顺手」补）：历史法院短信的案号
+  // 是真实案件，归档是 ⑧ 同批继承回填的先行语义；案号去重幂等，非逐链接噪音。
+  if (caseNumber && courtUrls.length > 0) {
+    try {
+      const { upsertCaseFromCaseNumber } = await import('./db/caseService');
+      upsertCaseFromCaseNumber(caseNumber);
+      console.log(`[${deviceId}] Case ensured from SMS case number: ${caseNumber}`);
+    } catch (e) {
+      console.error(`[${deviceId}] Ensure case from case number failed:`, e.message);
+    }
+  }
   console.log(`[${deviceId}] Checking for court PDF links in SMS #${smsId}...`);
   try {
     const downloadedFiles = await checkAndProcessCourtLinks(smsContent, downloadDir, caseNumber, smsId);
+    // 失败兜底：链接没产出任何文件（链接过期/72h 窗口关闭/端点变更）时落一条
+    // status='failed' 占位行——用户可见（文书库红 tag）+ 派生待办 doc_download_failed。
+    // addFailedCourtDocument 自身幂等（同 sms_id+url），重复同步不重复占位。
+    // P1-1（修复轮 2）：占位块整体按短信时效门控（四路统一：实时/历史同步/增量/
+    // iOS 导入都经本函数）；陈旧短信只 console log 静默回落旧行为——
+    // syncManager.js:407「历史批量必然刷屏」先例同款抑制。
+    // 通知（仅时效命中时才有）额外要 opts.notify !== false；「已记入待办」
+    // 文案真值由门控结构保证（通知在占位块内，块内即已建行）。
+    const succeededUrls = new Set(downloadedFiles.map(f => f.originalUrl));
+    const failedUrls = courtUrls.filter(u => !succeededUrls.has(u));
+    if (failedUrls.length > 0) {
+      console.log(`[${deviceId}] ${failedUrls.length} court link(s) not downloaded from SMS #${smsId}`);
+    }
+    if (failedUrls.length > 0 && shouldTrackDownloadFailure(opts.smsTime)) {
+      for (const failedUrl of failedUrls) {
+        try {
+          addFailedCourtDocument({
+            sms_id: smsId,
+            original_url: failedUrl,
+            case_number: caseNumber || null,
+          });
+        } catch (e) {
+          console.error(`[${deviceId}] Failed to record failed court document:`, e.message);
+        }
+      }
+      if (opts.notify !== false) {
+        try {
+          // T11-D 同口径：通知正文「设备」行走别名（deviceId 可能是 serial 或 iOS udid）
+          const { resolveDeviceLabel } = await import('./deviceIdentity/deviceLabels');
+          const deviceLabel = resolveDeviceLabel(deviceId) || deviceId;
+          showLocalNotification(
+            '⚖️ 法院文书下载失败',
+            `设备: ${deviceLabel}\n${failedUrls.length} 个法院链接未能自动下载，已记入待办`,
+          );
+        } catch (e) {
+          console.error(`[${deviceId}] Failed to show download-failure notification:`, e.message);
+        }
+      }
+    }
     if (downloadedFiles.length === 0) {
       console.log(`[${deviceId}] No court PDFs found/downloaded from SMS #${smsId}`);
       return;

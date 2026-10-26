@@ -14,7 +14,10 @@
  *    负例＝需先建档 / 多候选需指定 / 他案持有冲突 / 已处理二次采纳；效果原子性
  *    （错误路径零写入）；
  *  ⑥ documents:suggestions 子集（形状与 todo:list.suggestions 同一装配、完全同形）；
- *  ⑦ §9 性能冒烟（计时打印，超 2s 须回报，不做硬断言）。
+ *  ⑦ §9 性能冒烟（计时打印，超 2s 须回报，不做硬断言）；
+ *  ⑧ fee_payment_due 快照装配（doc_type/fee_* 列 + LEFT JOIN sms 兜底 due_at）；
+ *  ⑨ doc_download_failed 快照装配（2026-10-12 12368 dxqm 卡：court_documents.status 列
+ *     + 到达窗豁免，与 fee_notice 同口径）。
  */
 import { describe, it, expect, beforeAll, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -657,5 +660,78 @@ describe('fee_payment_due 快照装配（doc_type/fee_* 列 + LEFT JOIN sms 时�
     const d2 = addDoc('old-70.pdf', { case_number: '（2026）青6670民初70号', download_time: oldIso(30) });
     expect(byKey(list().todos, `doc_unlinked:${d2}`), 'doc_type NULL 窗外仍过滤').toBeUndefined();
     expect(byKey(list(0).todos, `doc_unlinked:${d2}`), 'windowDays=0 可见（窗口语义未全局失效）').toBeDefined();
+  });
+});
+
+/* ==================== ⑨ doc_download_failed 服务装配（2026-10-12 12368 dxqm 卡） ==================== */
+
+describe('doc_download_failed 快照装配（court_documents.status 列 + 到达窗豁免）', () => {
+  const NUM = '（2026）桂0721执1675号';
+
+  /** 下载失败占位行（file_path 空、status='failed'） */
+  function addFailedDoc(over: { case_number?: string | null; case_id?: number | null; download_time?: string | null } = {}): number {
+    return insert(
+      `INSERT INTO court_documents (document_name, case_number, case_id, download_time, status, file_path, file_size)
+       VALUES ('下载失败（法院链接）', ?, ?, ?, 'failed', '', 0)`,
+      over.case_number ?? null,
+      over.case_id ?? null,
+      over.download_time === undefined ? recentIso() : over.download_time,
+    );
+  }
+
+  it('已归案的 failed 占位行 → 产出（title/detail/refKind/refId/caseId 精确装配；不重复产 doc_unlinked）', () => {
+    const ca = upsertCaseFromCaseNumber(NUM, {}, dbFile);
+    const docId = addFailedDoc({ case_number: NUM, case_id: ca.id });
+
+    const t = byKey(list().todos, `doc_download_failed:${docId}`);
+    expect(t).toBeDefined();
+    expect(t).toMatchObject({
+      kind: 'doc_download_failed',
+      source: 'derived',
+      status: 'open',
+      caseId: ca.id,
+      refKind: 'document',
+      refId: docId,
+      title: `文书下载失败：${NUM}`,
+      detail: '法院链接无法自动下载（可能已过期），请查看短信手动获取',
+      dueAt: null,
+    });
+    expect(byKey(list().todos, `doc_unlinked:${docId}`), '已归案 → 归案载体不重叠（一因一行）').toBeUndefined();
+  });
+
+  it('completed 行不出（负例：status 列进快照但只有 failed 产本类）', () => {
+    const ca = upsertCaseFromCaseNumber(NUM, {}, dbFile);
+    const docId = insert(
+      `INSERT INTO court_documents (document_name, case_number, case_id, download_time, status)
+       VALUES ('签字确认文书.pdf', ?, ?, ?, 'completed')`,
+      NUM, ca.id, recentIso(),
+    );
+    expect(byKey(list().todos, `doc_download_failed:${docId}`)).toBeUndefined();
+  });
+
+  it('无案号的 failed 行 → 产「文书下载失败（未识别案号）」，caseId 为 null', () => {
+    const docId = addFailedDoc({ case_number: null, download_time: recentIso() });
+    const t = byKey(list().todos, `doc_download_failed:${docId}`);
+    expect(t).toBeDefined();
+    expect(t!.title).toBe('文书下载失败（未识别案号）');
+    expect(t!.caseId).toBeNull();
+  });
+
+  it('窗外（30 天前）failed 行仍产——到达窗对下载失败事实豁免（与 fee_notice 同口径）', () => {
+    const ca = upsertCaseFromCaseNumber(NUM, {}, dbFile);
+    const oldFailed = addFailedDoc({ case_number: NUM, case_id: ca.id, download_time: oldIso(30) });
+    // 对照组：窗外 completed 行仍被窗过滤（窗口语义未全局失效）
+    const oldCompleted = insert(
+      `INSERT INTO court_documents (document_name, case_number, case_id, download_time, status)
+       VALUES ('旧判决.pdf', ?, ?, ?, 'completed')`,
+      NUM, ca.id, oldIso(30),
+    );
+
+    const rows = list().todos;
+    const t = byKey(rows, `doc_download_failed:${oldFailed}`);
+    expect(t, 'SQL 粗筛与 JS 精判同步豁免：download_time 30 天前（超默认 7 天窗）仍产行').toBeDefined();
+    expect(t!.caseId).toBe(ca.id);
+    expect(byKey(rows, `doc_download_failed:${oldCompleted}`), 'completed 行不产本类（对照组意义在于形状而非窗）').toBeUndefined();
+    expect(byKey(list(0).todos, `doc_download_failed:${oldFailed}`), 'windowDays=0 同样可见').toBeDefined();
   });
 });

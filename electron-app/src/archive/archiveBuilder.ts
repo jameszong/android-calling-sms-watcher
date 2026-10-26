@@ -397,6 +397,7 @@ export async function buildArchive(
                   COALESCE(sort_order,0) AS sort_order
              FROM court_documents
             WHERE case_number = ?
+              AND status != 'failed'
             ORDER BY sort_order, document_name, id`,
         )
         .all(options.caseNumber) as DbRow[];

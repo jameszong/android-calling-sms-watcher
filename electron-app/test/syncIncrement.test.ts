@@ -47,10 +47,11 @@ describe('planSmsIncrementTasks', () => {
     const cases: Array<{ name: string; rows: SmsIncrementRow[]; expectTasks: IncrementTask[] }> = [
       {
         name: '普通新行',
+        // P1-1（修复轮 2）：sms-court 增 smsTime（行缺 time ⇒ null，fail-open 语义在管线侧）
         rows: [{ id: 7, number: '13800000000', content: '开庭通知' }],
         expectTasks: [
           { kind: 'sms-forward', smsId: 7, number: '13800000000', body: '开庭通知' },
-          { kind: 'sms-court', smsId: 7, body: '开庭通知' },
+          { kind: 'sms-court', smsId: 7, body: '开庭通知', smsTime: null },
         ],
       },
       {
@@ -58,7 +59,23 @@ describe('planSmsIncrementTasks', () => {
         rows: [{ id: 8, number: null, content: null }],
         expectTasks: [
           { kind: 'sms-forward', smsId: 8, number: '', body: '' },
-          { kind: 'sms-court', smsId: 8, body: '' },
+          { kind: 'sms-court', smsId: 8, body: '', smsTime: null },
+        ],
+      },
+      {
+        name: 'P1-1：time 原样透传进 sms-court.smsTime（不归一、forward 任务不吃 time）',
+        rows: [{ id: 12, number: 'A', content: 'c', time: '2026-10-05 16:00:00' }],
+        expectTasks: [
+          { kind: 'sms-forward', smsId: 12, number: 'A', body: 'c' },
+          { kind: 'sms-court', smsId: 12, body: 'c', smsTime: '2026-10-05 16:00:00' },
+        ],
+      },
+      {
+        name: 'P1-1：time 为 null ⇒ smsTime null（缺省=管线内视为新鲜 fail-open）',
+        rows: [{ id: 13, number: 'A', content: 'c', time: null }],
+        expectTasks: [
+          { kind: 'sms-forward', smsId: 13, number: 'A', body: 'c' },
+          { kind: 'sms-court', smsId: 13, body: 'c', smsTime: null },
         ],
       },
       {
@@ -74,7 +91,7 @@ describe('planSmsIncrementTasks', () => {
         ],
         expectTasks: [
           { kind: 'sms-forward', smsId: 9, number: 'A', body: 'x' },
-          { kind: 'sms-court', smsId: 9, body: 'x' },
+          { kind: 'sms-court', smsId: 9, body: 'x', smsTime: null },
         ],
       },
       {
@@ -86,9 +103,9 @@ describe('planSmsIncrementTasks', () => {
         ],
         expectTasks: [
           { kind: 'sms-forward', smsId: 10, number: 'B', body: 'p' },
-          { kind: 'sms-court', smsId: 10, body: 'p' },
+          { kind: 'sms-court', smsId: 10, body: 'p', smsTime: null },
           { kind: 'sms-forward', smsId: '11', number: 'C', body: 'q' },
-          { kind: 'sms-court', smsId: '11', body: 'q' },
+          { kind: 'sms-court', smsId: '11', body: 'q', smsTime: null },
         ],
       },
     ];
@@ -173,6 +190,20 @@ describe('dispatchIncrementTasks', () => {
     expect(court.mock.calls[0][0]).toBe(7);
     expect(court.mock.calls[0][1]).toBe('b');
     expect(court.mock.calls[0][2]).toBe('R5CN90784DH');
+  });
+
+  it('P1-1：court 第 5 参 = { notify: false, smsTime: 行时间透传 }（批量路径不通知、按时效门控占位）', async () => {
+    const { deps, court } = makeDeps();
+    await dispatchIncrementTasks(
+      planSmsIncrementTasks([
+        { id: 7, number: 'A', content: 'b', time: '2026-10-05 16:00:00' },
+        { id: 8, number: 'A', content: 'c' },
+      ]),
+      deps,
+    );
+    expect(court).toHaveBeenCalledTimes(2);
+    expect(court.mock.calls[0][4]).toEqual({ notify: false, smsTime: '2026-10-05 16:00:00' });
+    expect(court.mock.calls[1][4]).toEqual({ notify: false, smsTime: null });
   });
 
   it('单条任务 reject 不影响其余任务（fire-and-forget 同口径：失败只 log 不中断）', async () => {

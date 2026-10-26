@@ -1,6 +1,6 @@
 # 项目架构（CLAUDE.md）
 
-> 最近更新：2026-09-10。本文件是给 AI 编码助手的事实基线，描述代码**现状与强制规范**；与代码冲突时以代码为准并顺手更新本文件。
+> 最近更新：2026-10-12（D11 法院签字确认链接兼容与下载失败兜底；本文件其余节仍滞后于 M4/⑩/D7-D10 各波次，接手前先读对应 docs/ 交接文档）。本文件是给 AI 编码助手的事实基线，描述代码**现状与强制规范**；与代码冲突时以代码为准并顺手更新本文件。
 
 ## 1. 产品定位与不可违反的架构宪法
 
@@ -58,7 +58,7 @@
 - `db/types.ts` — 数据库行类型与共享接口（`CallRecordingRow` = 完整行；`CallRecordingListRow` = 列表投影行）
 
 ### 法院文书与 AI
-- `courtPdfDownloader.js` — zxfw.court.gov.cn 直连 API 下载（无需鉴权）、案号正则、SPA hash 参数解析、传票文件名检测、`processSmsCourtLinks` 共享后处理（Android+iOS 共用）
+- `courtPdfDownloader.js` — zxfw.court.gov.cn 直连 API 下载（无需鉴权）、案号正则、SPA hash 参数解析、传票文件名检测、`processSmsCourtLinks` 共享后处理（Android 实时/同步/iOS 导入共用）。**两类链接**：① 文书送达列表（`sdbh/qdbh/sdsin` → `getWsListBySdbhNew` POST，多文件）；② 签字确认 `#/pagesOther/pc/dxqm/index?id=`（2026-10-12 D11）→ 两步取件 `getDxqmData?dsrid=`（换 `createId`）→ `downloadDxqmPdf?id=createId`（整份 PDF）——**红线：只许这两个只读 GET，严禁 submitDxqm/signPdf* 等变更/签署端点**；PDF 仅 72h 签字窗口内可取（`sfyqm=true` 已签照取）；`extractDxqmParams` 纯函数，id 尾部标点剥离（中文短信「。」紧贴链接），不做 hex 白名单（服务端权威，剥空→null fail-loud）。**下载失败兜底（D11）**：链接未产出文件 → `court_documents` 占位行（`status='failed'`、`file_path=''`、`addFailedCourtDocument` 幂等 `sms_id IS ?`，占位行豁免到达窗与 `doc_unlinked` 互斥）→ 派生待办 `doc_download_failed`（`todoRules` 注册、文案单源；前端 `workbenchDisplay.todoNavTarget` → 文书库、`documentsDisplay.isFailedPlaceholder` 门控无文件操作）；占位行按短信时效门控 `shouldTrackDownloadFailure`（≤7 天与待办到达窗同参，缺失/不可解析 fail-open，四路统一；同步/iOS 路径 `notify:false` 仅实时弹本地通知＝syncManager:407「历史批量不刷屏」先例继承）；**建案不受时效门控**（案号+有链接即 `upsertCaseFromCaseNumber` 唯一建档入口，与下载成败解耦）；`%PDF` 魔数校验仅 dxqm 分支（肯定非 PDF 才删文件走占位）；`repairMissingCourtDocuments`/归档取料均排除 failed 行（占位＝从未下载到，非文件丢失）。
 - `legalDocUpload.js` — 手动上传（拖拽/选择/批量）、按案号归档、未识别案号目录
 - `pdfKit.ts` — 纯 JS/WASM PDF 能力：首页渲染 PNG（供视觉模型）、文本提取、页数、合并与页码、文件 SHA-256
 - `aiPdf.ts` — 豆包/OpenAI 兼容视觉模型调用（开庭四要素、案号、文书标题）；配置全部来自 settings 中用户自填的 key（替代旧的 `aiPdfExtractor.js` Python 方案）

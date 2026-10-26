@@ -391,8 +391,11 @@ export type WorkbenchNav =
 export function todoNavTarget(t: TodoRow): WorkbenchNav | null {
   const openCase = (id: number): WorkbenchNav => ({ tab: 'cases', openCaseId: id });
   switch (t.kind) {
+    // 2026-10-12：doc_download_failed（下载失败占位行 status='failed'）与未归案同目的地——
+    // 跳文书库（占位行在那里可见/可删/可手动归案），此处不另开页面。
     case 'doc_unlinked':
     case 'summons_unscheduled':
+    case 'doc_download_failed':
       return { tab: 'court-docs' };
     case 'rec_pending':
       return { tab: 'call-recordings', preset: 'pending' };

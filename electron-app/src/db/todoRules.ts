@@ -2,8 +2,9 @@
  * M4 待办规则纯函数（五切片②a 后端契约卡，2026-09-18，任务书 §3.3/§4.3/§4.4）。
  *
  * 职责（全部零 IO、可表驱动单测；SQL 取快照与覆盖读写在 caseDomain）：
- *  - computeDerivedTodos：十类待办中派生九类的实时计算（D6：派生不入库；
- *    2026-10-08 起含 fee_payment_due 交费通知书缴费待办）；
+ *  - computeDerivedTodos：十一类待办中派生十类的实时计算（D6：派生不入库；
+ *    2026-10-08 起含 fee_payment_due 交费通知书缴费待办；
+ *    2026-10-12 起含 doc_download_failed 法院链接下载失败占位待办）；
  *  - computeSuggestions：A 层规则建议两族（文书归案多候选/无案、代字法院缺失），
  *    engine='rule'、零网络；幂等由调用方以 suppressedSubjects 传入抑制窗口主题（open+dismissed；
  *    三态契约唯一出处 = caseDomain.persistRuleSuggestions JSDoc）；
@@ -31,6 +32,8 @@ export type TodoRefKind = 'document' | 'recording' | 'hearing' | 'case_number' |
 
 export const TODO_KINDS = [
   'doc_unlinked',
+  // 2026-10-12：法院链接下载失败占位行（court_documents.status='failed'）派生待办
+  'doc_download_failed',
   'rec_pending',
   'rec_asr_failed',
   'checklist_missing',
@@ -52,6 +55,7 @@ export const TODO_KIND_PRIORITY: readonly TodoKind[] = [
   'fee_payment_due',
   'summons_unscheduled',
   'doc_unlinked',
+  'doc_download_failed',
   'rec_pending',
   'rec_asr_failed',
   'court_pending',
@@ -83,6 +87,11 @@ export interface RuleDocRow {
   isSubpoena: boolean;
   /** 文书种类列（court_documents.doc_type）；'fee_notice' 驱动 fee_payment_due */
   docType: string | null;
+  /**
+   * 入库状态列（court_documents.status）；'failed' = 法院链接下载失败占位行
+   * （file_path 为空、无实际文件），驱动 doc_download_failed。
+   */
+  status: string | null;
   /** 缴费截止日 `YYYY-MM-DD`（装配侧把 '' 哨兵归一为 null：''=扫描过未提取到，NULL=未扫描） */
   feeDeadline: string | null;
   /** 缴费金额含单位串（如 `520元`；'' 哨兵同上归一为 null） */
@@ -209,7 +218,7 @@ function missingChecklistItems(c: RuleCaseRow): string[] {
 }
 
 /**
- * 派生八类实时计算（manual 不在此，由 caseDomain 读物化表行）。
+ * 派生十类实时计算（manual 不在此，由 caseDomain 读物化表行）。
  * 输入快照已由服务侧完成窗口预筛；规则内不再做时间窗二次过滤
  * （hearing_soon/新号计数等口径以 nowMs 注入为准，保证测试可复现）。
  */
@@ -249,6 +258,24 @@ export function computeDerivedTodos(
       refId: d.id,
       title: `文书未归案：${docDisplayName(d)}`,
       detail: d.caseNumber ? `案号：${d.caseNumber}` : '未识别案号',
+      dueAt: null,
+    });
+  }
+
+  // 1.5) doc_download_failed：法院链接下载失败占位行（status='failed'）。
+  //    独立于 doc_unlinked——占位行通常在建案后 case_id 非空，后者要求 case_id IS NULL。
+  //    文案模板是本类展示口径的唯一出处（组件不另写映射）；无 due_at：不做时效承诺，
+  //    靠用户忽略/延后覆盖，故服务侧对它同样豁免到达窗（与 fee_notice 同口径）。
+  for (const d of input.docs) {
+    if (d.status !== 'failed') continue;
+    out.push({
+      todoKey: `doc_download_failed:${d.id}`,
+      kind: 'doc_download_failed',
+      caseId: d.caseId,
+      refKind: 'document',
+      refId: d.id,
+      title: d.caseNumber ? `文书下载失败：${d.caseNumber}` : '文书下载失败（未识别案号）',
+      detail: '法院链接无法自动下载（可能已过期），请查看短信手动获取',
       dueAt: null,
     });
   }

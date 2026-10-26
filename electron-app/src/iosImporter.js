@@ -247,7 +247,8 @@ export class IosImporter extends EventEmitter {
             const smsByAndroid = new Map(slice.map(r => [r.android_id, r]));
             for (const nr of res.newRecords) {
               const src = smsByAndroid.get(nr.androidId);
-              if (src) newSmsRecords.push({ id: nr.id, content: src.content, number: src.number });
+              // P1-1（修复轮 2）：携带 time（= src.time，msg.dateIso ISO 串）供文书任务时效门控
+              if (src) newSmsRecords.push({ id: nr.id, content: src.content, number: src.number, time: src.time ?? null });
             }
             emitProgress('sms', Math.min(i + BATCH, smsRows.length), smsRows.length);
           }
@@ -290,7 +291,8 @@ export class IosImporter extends EventEmitter {
                 attCount++;
               }
               report.mms.attachments += attCount;
-              newMmsRecords.push({ id: saved.id, content: src.content, number: src.number });
+              // P1-1（修复轮 2）：同 SMS 增量行，携带 time 供时效门控
+              newMmsRecords.push({ id: saved.id, content: src.content, number: src.number, time: src.time ?? null });
             }
             emitProgress('mms', Math.min(i + BATCH, mmsRows.length), mmsRows.length);
           }
@@ -341,11 +343,13 @@ export class IosImporter extends EventEmitter {
           }
           const docCount = await new Promise((resolve) => {
             let count = 0;
+            // P1-1（修复轮 2）：iOS 全量导入＝批量路径——notify:false + smsTime
+            // 时效门控（陈年链接静默回落旧行为＝仅 console log，不落占位/不发通知）
             processSmsCourtLinks(rec.id, rec.content, udid, (evt) => {
               count = evt.count || 0;
               this.emit('courtDocsArrived', { ...evt, deviceId: udid });
               resolve(count);
-            }).catch(() => resolve(0));
+            }, { notify: false, smsTime: rec.time ?? null }).catch(() => resolve(0));
           });
           done++;
           emitProgress('court', done, allNew.length);

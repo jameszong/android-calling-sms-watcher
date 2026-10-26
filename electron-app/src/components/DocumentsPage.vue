@@ -27,15 +27,18 @@ import type { ChecklistItem } from '../classifier/checklist';
 // DecoratedDocRow / SuggestionRow 为全局形状别名（types.d.ts 声明，第五红线：组件零 ../db/* import）
 import {
   DOC_TYPE_OPTIONS,
+  FAILED_PLACEHOLDER_TIP,
   SOURCE_OPTIONS,
   UNLINKED_GROUP_KEY,
   caseCellText,
   docCellTitle,
   docDirOf,
+  firstLocatedRow,
   formatDocSize,
   formatDocTime,
   groupHeaderLabel,
   groupKeyOf,
+  isFailedPlaceholder,
   lastDocNameOf,
   learnedTagVisible,
   linkStateRadioLabel,
@@ -45,6 +48,7 @@ import {
   sourceTagLabel,
   splitGroups,
   stagePathsToRows,
+  statusTagText,
   typeArchiveLines,
   uploadItemsFromPending,
   verifySummary,
@@ -108,10 +112,19 @@ function loadUnlinkedRows(): void {
   void store.loadGroupDocs(UNLINKED_GROUP_KEY);
 }
 
-/** 组卡头「所在文件夹」（口径 I）：定位该组已加载首行文件（revealRow 单一 shell 出口） */
+/**
+ * 组卡头「所在文件夹」定位源（口径 I + 2026-10-12 P2-3）：组内首个**有本地文件**的行。
+ * 组内行按 download_time DESC 排序，失败占位行（file_path=''）常是首行 ⇒ 取首行会定位空路径；
+ * 全组无文件行 → null（按钮禁用 + FAILED_PLACEHOLDER_TIP tooltip）。谓词单一出处＝documentsDisplay。
+ */
+function groupHeadTarget(key: string): DecoratedDocRow | null {
+  return firstLocatedRow(store.groupDocs[key]);
+}
+
+/** 组卡头「所在文件夹」（口径 I）：定位该组已加载首个有文件行（revealRow 单一 shell 出口） */
 function revealGroupHead(key: string): void {
-  const docs = store.groupDocs[key];
-  if (docs && docs.length > 0) void revealRow(docs[0]);
+  const target = groupHeadTarget(key);
+  if (target) void revealRow(target);
 }
 
 /* ==================== 归档项选项（清单值唯一出处=主进程，经 cases store 缓存） ==================== */
@@ -601,14 +614,25 @@ onMounted(() => {
                     <span class="court-case-last-label">最近文书：</span>
                     <span class="court-case-last-name">{{ lastDocNameOf(store.groupDocs[groupKeyOf(g)] || []) }}</span>
                   </div>
-                  <!-- 口径 I：组卡头「所在文件夹」＝定位已加载首行；未加载时隐藏 -->
+                  <!-- 口径 I：组卡头「所在文件夹」＝定位已加载首个有文件行；未加载时隐藏；
+                       全组无文件行（失败占位）→ 禁用 + tooltip（与行级 8 点同门，P2-3） -->
                   <div class="court-case-actions" @click.stop>
-                    <el-button
+                    <el-tooltip
                       v-if="(store.groupDocs[groupKeyOf(g)] || []).length > 0"
-                      size="small"
-                      :title="docDirOf((store.groupDocs[groupKeyOf(g)] || [])[0]?.file_path)"
-                      @click="revealGroupHead(groupKeyOf(g))"
-                    >所在文件夹</el-button>
+                      effect="dark"
+                      placement="top"
+                      :content="FAILED_PLACEHOLDER_TIP"
+                      :disabled="!!groupHeadTarget(groupKeyOf(g))"
+                    >
+                      <span>
+                        <el-button
+                          size="small"
+                          :title="docDirOf(groupHeadTarget(groupKeyOf(g))?.file_path)"
+                          :disabled="!groupHeadTarget(groupKeyOf(g))"
+                          @click="revealGroupHead(groupKeyOf(g))"
+                        >所在文件夹</el-button>
+                      </span>
+                    </el-tooltip>
                   </div>
                 </div>
                 <el-collapse-transition>
@@ -622,14 +646,24 @@ onMounted(() => {
                       <div class="court-case-doc-info">
                         <div class="court-case-doc-name">
                           {{ docCellTitle(d) }}
-                          <el-tag v-if="d.status !== 'completed'" size="small" type="danger" style="margin-left:6px;">{{ d.status }}</el-tag>
+                          <el-tag v-if="d.status !== 'completed'" size="small" type="danger" style="margin-left:6px;">{{ statusTagText(d.status) }}</el-tag>
                         </div>
                         <div class="court-case-doc-meta">{{ formatDocSize(d.file_size) }} · {{ formatDocTime(d.download_time) }}</div>
                       </div>
-                      <!-- 口径 J：行操作全部复用既有 handler -->
+                      <!-- 口径 J：行操作全部复用既有 handler；
+                           下载失败占位行（status='failed'）无本地文件：打开/所在文件夹禁用（tooltip 说明），
+                           编辑/删除保持可用（行本身仍可见，红 tag 由 status !== 'completed' 分支显示） -->
                       <div class="court-case-doc-actions">
-                        <el-button size="small" @click="openRow(d)">打开</el-button>
-                        <el-button size="small" @click="revealRow(d)">所在文件夹</el-button>
+                        <el-tooltip effect="dark" placement="top" :content="FAILED_PLACEHOLDER_TIP" :disabled="!isFailedPlaceholder(d)">
+                          <span>
+                            <el-button size="small" :disabled="isFailedPlaceholder(d)" @click="openRow(d)">打开</el-button>
+                          </span>
+                        </el-tooltip>
+                        <el-tooltip effect="dark" placement="top" :content="FAILED_PLACEHOLDER_TIP" :disabled="!isFailedPlaceholder(d)">
+                          <span>
+                            <el-button size="small" :disabled="isFailedPlaceholder(d)" @click="revealRow(d)">所在文件夹</el-button>
+                          </span>
+                        </el-tooltip>
                         <el-button size="small" @click="openEditDialog(d)">编辑</el-button>
                         <el-button size="small" type="danger" @click="removeRow(d)">删除</el-button>
                       </div>
@@ -653,11 +687,24 @@ onMounted(() => {
                     {{ docCellTitle(d) }}<el-tag v-if="d.doc_type_label" size="small" style="margin-left:6px;">{{ d.doc_type_label }}</el-tag>
                   </div>
                   <div class="court-doc-meta">{{ formatDocSize(d.file_size) }} · {{ formatDocTime(d.download_time) }}</div>
-                  <!-- 口径 J：未识别卡片操作集（AI识别带 loading / 手动归案） -->
+                  <!-- 口径 J：未识别卡片操作集（AI识别带 loading / 手动归案）；
+                       失败占位行（无本地文件）：打开/所在文件夹/AI识别 禁用，手动归案/编辑/删除保持可用 -->
                   <div class="court-doc-actions">
-                    <el-button size="small" @click="openRow(d)">打开</el-button>
-                    <el-button size="small" @click="revealRow(d)">所在文件夹</el-button>
-                    <el-button size="small" type="primary" :loading="autoArchivingId === d.id" @click="autoArchiveRow(d)">AI识别</el-button>
+                    <el-tooltip effect="dark" placement="top" :content="FAILED_PLACEHOLDER_TIP" :disabled="!isFailedPlaceholder(d)">
+                      <span>
+                        <el-button size="small" :disabled="isFailedPlaceholder(d)" @click="openRow(d)">打开</el-button>
+                      </span>
+                    </el-tooltip>
+                    <el-tooltip effect="dark" placement="top" :content="FAILED_PLACEHOLDER_TIP" :disabled="!isFailedPlaceholder(d)">
+                      <span>
+                        <el-button size="small" :disabled="isFailedPlaceholder(d)" @click="revealRow(d)">所在文件夹</el-button>
+                      </span>
+                    </el-tooltip>
+                    <el-tooltip effect="dark" placement="top" :content="FAILED_PLACEHOLDER_TIP" :disabled="!isFailedPlaceholder(d)">
+                      <span>
+                        <el-button size="small" type="primary" :disabled="isFailedPlaceholder(d)" :loading="autoArchivingId === d.id" @click="autoArchiveRow(d)">AI识别</el-button>
+                      </span>
+                    </el-tooltip>
                     <el-button size="small" @click="openAssignDialog(d)">手动归案</el-button>
                     <el-button size="small" @click="openEditDialog(d)">编辑</el-button>
                     <el-button size="small" type="danger" @click="removeRow(d)">删除</el-button>
@@ -684,7 +731,7 @@ onMounted(() => {
       <el-table-column label="文书" min-width="260">
         <template #default="{ row }">
           <span :title="row.document_name">{{ docCellTitle(row as DecoratedDocRow) }}</span>
-          <el-tag v-if="row.status !== 'completed'" size="small" type="danger" style="margin-left:6px;">{{ row.status }}</el-tag>
+          <el-tag v-if="row.status !== 'completed'" size="small" type="danger" style="margin-left:6px;">{{ statusTagText(row.status) }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="案号" width="220">
@@ -721,16 +768,35 @@ onMounted(() => {
       </el-table-column>
       <el-table-column label="操作" min-width="280" align="center">
         <template #default="{ row }">
-          <el-button size="small" link @click="openRow(row as DecoratedDocRow)">打开</el-button>
-          <el-button size="small" link @click="revealRow(row as DecoratedDocRow)">定位</el-button>
-          <el-button
+          <!-- 失败占位行（无本地文件）：打开/定位/AI识别 禁用（tooltip 说明）；手动归案/更多菜单保持可用 -->
+          <el-tooltip effect="dark" placement="top" :content="FAILED_PLACEHOLDER_TIP" :disabled="!isFailedPlaceholder(row)">
+            <span>
+              <el-button size="small" link :disabled="isFailedPlaceholder(row)" @click="openRow(row as DecoratedDocRow)">打开</el-button>
+            </span>
+          </el-tooltip>
+          <el-tooltip effect="dark" placement="top" :content="FAILED_PLACEHOLDER_TIP" :disabled="!isFailedPlaceholder(row)">
+            <span>
+              <el-button size="small" link :disabled="isFailedPlaceholder(row)" @click="revealRow(row as DecoratedDocRow)">定位</el-button>
+            </span>
+          </el-tooltip>
+          <el-tooltip
             v-if="row.case_id == null"
-            size="small"
-            link
-            type="primary"
-            :loading="autoArchivingId === row.id"
-            @click="autoArchiveRow(row as DecoratedDocRow)"
-          >AI识别</el-button>
+            effect="dark"
+            placement="top"
+            :content="FAILED_PLACEHOLDER_TIP"
+            :disabled="!isFailedPlaceholder(row)"
+          >
+            <span>
+              <el-button
+                size="small"
+                link
+                type="primary"
+                :disabled="isFailedPlaceholder(row)"
+                :loading="autoArchivingId === row.id"
+                @click="autoArchiveRow(row as DecoratedDocRow)"
+              >AI识别</el-button>
+            </span>
+          </el-tooltip>
           <el-button v-if="row.case_id == null" size="small" link type="primary" @click="openAssignDialog(row as DecoratedDocRow)">手动归案</el-button>
           <el-dropdown size="small" trigger="click">
             <el-button size="small" link style="margin-left:8px;">更多</el-button>

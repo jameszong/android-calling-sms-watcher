@@ -151,6 +151,32 @@ export function learnedTagVisible(row: DecoratedDocRow): boolean {
   return row.classifier_src === 'learned';
 }
 
+/**
+ * 「下载失败占位行」谓词（2026-10-12 12368 dxqm 卡）：court_documents.status='failed'
+ * 的占位行 file_path 为空、无实文件 → 依赖本地文件的**无文件前提**操作
+ * （打开 / 定位·所在文件夹 / AI 识别）必须禁用；编辑、删除、手动归案保持可用
+ * （删除＝清掉占位的主出口，手动归案＝无案号占位可挂案）。
+ * 行本身**必须仍可见**（红 tag 由组件 status !== 'completed' 分支显示，本谓词不控可见性）。
+ * 单一出处：组件模板只调本函数，不就地判 status 字面量（与后端写入侧 'failed' 两面）。
+ */
+export function isFailedPlaceholder(row: { status: string | null }): boolean {
+  return row.status === 'failed';
+}
+
+/** 失败占位行无文件操作的统一 tooltip 文案（组件三处禁用按钮共用，单串）。 */
+export const FAILED_PLACEHOLDER_TIP = '下载失败占位行：无本地文件，请先手动归案或删除后重新下载';
+
+/**
+ * 红 tag（`status !== 'completed'`）文案唯一出处（2026-10-12 P2-4 修复轮 2）。
+ * 后端 status 枚举 → 中文：只映射已知的 'failed' → '下载失败'；
+ * 其它非 completed 值**原样透传**（未来后端新增枚举不静默吞成空白，保留可诊断性）。
+ * null 防御：返回 ''——与旧模板 `{{ row.status }}` 渲染 null 的行为逐字一致，不改既有边界。
+ */
+export function statusTagText(status: string | null): string {
+  if (status === 'failed') return '下载失败';
+  return status ?? '';
+}
+
 export function linkStateRadioLabel(state: LinkState, unlinkedCount: number): string {
   if (state === 'unlinked') return `未识别案号 ${unlinkedCount}`;
   return state === 'linked' ? '已归案' : '全部';
@@ -216,6 +242,18 @@ export function groupHeaderLabel(g: DocumentGroupRow): string {
  */
 export function lastDocNameOf(docs: DecoratedDocRow[]): string {
   return docs[0] ? docCellTitle(docs[0]) : '-';
+}
+
+/**
+ * 组头「所在文件夹」定位源（2026-10-12 P2-3 修复轮 2 唯一出处）：组内**首个有本地文件**的行。
+ * 组内行按 DOC_ORDER_BY_SQL（download_time DESC）排序，失败占位行 download_time＝当下
+ * ⇒ 常是组内首行但 file_path=''：直接取首行会 revealRow('') 弹「无法定位文件：路径为空」。
+ * 故组头定位源必须跳过无文件行；全组无文件行时返回 null（调用方据此禁用按钮 + tooltip）。
+ */
+export function firstLocatedRow(docs: DecoratedDocRow[] | null | undefined): DecoratedDocRow | null {
+  if (!docs) return null;
+  for (const d of docs) if (d.file_path) return d;
+  return null;
 }
 
 /** 剥末段取目录（老版本 dirOf 同形：'/' 与 '\' 均处理；无分隔符原样返回；空值 ''） */

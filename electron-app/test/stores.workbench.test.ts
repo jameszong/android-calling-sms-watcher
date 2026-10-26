@@ -303,6 +303,10 @@ describe('workbenchDisplay：todoNavTarget / arrivalNav 跳转目的地', () => 
   it('todoNavTarget：各 kind 既定目的地；无案号上下文时 manual/checklist 等无目的地（按钮不渲染）', () => {
     expect(todoNavTarget(todo({ kind: 'doc_unlinked' }))).toEqual({ tab: 'court-docs' });
     expect(todoNavTarget(todo({ kind: 'summons_unscheduled' }))).toEqual({ tab: 'court-docs' });
+    // 2026-10-12：下载失败占位行（court_documents.status='failed'）→ 文书库
+    // （失败行在那里可见/可删/可手动归案）；即便挂了案号也走文书库，不进 default 的开案分支。
+    expect(todoNavTarget(todo({ kind: 'doc_download_failed' }))).toEqual({ tab: 'court-docs' });
+    expect(todoNavTarget(todo({ kind: 'doc_download_failed', caseId: 4 }))).toEqual({ tab: 'court-docs' });
     expect(todoNavTarget(todo({ kind: 'rec_pending' }))).toEqual({ tab: 'call-recordings', preset: 'pending' });
     expect(todoNavTarget(todo({ kind: 'rec_asr_failed' }))).toEqual({ tab: 'call-recordings' });
     // ⑩c-1B：todoKey 可提取号码（生产形态 new_number:<归一>）→ 认领深链预填；

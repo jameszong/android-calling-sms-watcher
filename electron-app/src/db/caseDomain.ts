@@ -3267,12 +3267,15 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
   // 修复轮 P1-3：fee_notice 豁免到达窗（SQL 粗筛与下方 JS 精判同步放行，两处口径一致）。
   // 理由：缴费期限待办自带 due_at（提取值或到达+7d 兜底），7 天到达窗会把到期待办在
   // 恰该看见时过滤掉；期限类文书的时间约束由 due_at 承担，不重复吃到达窗。
+  // 2026-10-12（12368 dxqm 卡）：status='failed' 的下载失败占位行同口径豁免到达窗——
+  // 「这个文件没拿到」恒可见直到用户忽略/延后，不因超窗静默消失。
   const docRowsRaw = db
     .prepare(
       `SELECT cd.id, cd.document_name, cd.doc_title, cd.case_number, cd.case_id, cd.case_number_id,
-              cd.sms_id, cd.download_time, cd.doc_type, cd.fee_deadline, cd.fee_amount, s.time AS sms_time
+              cd.sms_id, cd.download_time, cd.doc_type, cd.fee_deadline, cd.fee_amount, cd.status,
+              s.time AS sms_time
          FROM court_documents cd
-         LEFT JOIN sms s ON s.id = cd.sms_id${coarseLower ? " WHERE cd.download_time IS NULL OR cd.download_time >= ? OR cd.doc_type = 'fee_notice'" : ''}`,
+         LEFT JOIN sms s ON s.id = cd.sms_id${coarseLower ? " WHERE cd.download_time IS NULL OR cd.download_time >= ? OR cd.doc_type = 'fee_notice' OR cd.status = 'failed'" : ''}`,
     )
     .all(...(coarseLower ? [coarseLower] : [])) as Array<{
     id: number;
@@ -3286,6 +3289,7 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
     doc_type: string | null;
     fee_deadline: string | null;
     fee_amount: string | null;
+    status: string | null;
     sms_time: string | null;
   }>;
   const docs: RuleDocRow[] = [];
@@ -3293,7 +3297,8 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
   for (const r of docRowsRaw) {
     docTitleById.set(r.id, r.doc_title || r.document_name || null);
     // 修复轮 P1-3：fee_notice 豁免到达窗（与上方 SQL 粗筛同一口径，期限待办自带 due_at）
-    if (!inWindow(r.download_time) && r.doc_type !== 'fee_notice') continue;
+    // 2026-10-12：status='failed' 占位行同上豁免（下载失败事实恒可见）
+    if (!inWindow(r.download_time) && r.doc_type !== 'fee_notice' && r.status !== 'failed') continue;
     docs.push({
       id: r.id,
       documentName: r.document_name,
@@ -3305,6 +3310,7 @@ function collectWorkbenchSnapshot(db: DB, windowDays: number | null | undefined,
       sourceSms: r.sms_id != null,
       isSubpoena: isSubpoenaFile(r.document_name),
       docType: r.doc_type ?? null,
+      status: r.status ?? null,
       // '' 收敛哨兵（扫描过未提取到，出处 documentService.runFeeExtraction）→ 读侧归一 null
       feeDeadline: r.fee_deadline || null,
       feeAmount: r.fee_amount || null,
