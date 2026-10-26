@@ -84,6 +84,10 @@ describe('stores/documents · 分组读面接线守卫（收尾卡③b）', () =
     const after = src.slice(src.indexOf('async function afterWrite'), src.indexOf('/** 手动归案'));
     expect(after).toContain('resetGroupView()');
     expect(after).toContain('void loadGroups()');
+    // 任务 G 分档：建议流/新到材料改为仅 bulk 档，行集/计数两档恒有（此处不重复钉档位
+    // 明细——那是 test/stores.documents.test.ts「写后刷新分档」的属主，本处只钉不丢失）
+    expect(after).toMatch(/tier === 'bulk'/);
+    for (const fn of ['load()', 'refreshCounts()']) expect(after).toContain(fn);
   });
 
   it('loadGroups 默认展开第一组即拉其行（口径 H 落点：默认展开＝首次展开，防空壳组）', () => {

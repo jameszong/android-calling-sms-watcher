@@ -2297,7 +2297,8 @@ ipcMain.handle('archive:build', async (_e, opts = {}) => {
       caseNumber: opts.caseNumber,
       template: opts.template || 'practical',
       outRoot,
-      // 卷宗合并为同步重 IO/CPU 任务，向渲染层报进度，避免大卷宗时界面像卡死
+      // 卷宗合并是长耗时的 CPU/IO 任务（IO 已于任务 I 全部异步化，但 pdf-lib 解析本身在
+      // 事件循环上跑），向渲染层报进度，避免大卷宗时界面像卡死
       onProgress: (phase, done, total) => {
         if (_e.sender && !_e.sender.isDestroyed()) {
           _e.sender.send('archive-progress', { caseNumber: opts.caseNumber, phase, done, total });

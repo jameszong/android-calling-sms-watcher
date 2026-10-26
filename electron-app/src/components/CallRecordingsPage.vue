@@ -427,7 +427,7 @@ const emptyText = computed(() => {
 });
 
 onMounted(async () => {
-  ensureTick(); // 只在真的有录音在跑时才起 1s 计时器（本组件是 v-show 常驻）
+  ensureTick(); // 只在真的有录音在跑时才起 1s 计时器（本组件挂载后常驻，v-show 只切显隐）
   await Promise.all([store.refresh(), loadCaseOptions()]);
 });
 
