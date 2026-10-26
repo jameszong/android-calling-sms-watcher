@@ -12,6 +12,10 @@
  * （asar:false 散文件，打包要覆写它们）；旧 package.ps1 用 `*Android*` 通配杀进程
  * 会误杀 Android Studio。守卫按 **ExecutablePath 前缀** 精确识别，绝不通配。
  * 另按坑5（docs/交接文档-通话录音.md §5.1）拦截 resources/scrcpy/ 混入 adb.exe 全家桶。
+ *
+ * 守卫c（2026-10-26）：nativeModules 复制清单完备性——external 模块若靠平台 optionalDependency
+ * 提供原生二进制，该平台子包必须在清单里。本文件只做**元数据集合运算**，绝不 require 任何产物：
+ * 在 out/ 目录内 require 会向上回溯命中源码 worktree 的 node_modules，是假绿（2026-10-26 实证）。
  */
 
 /** 禁止出现在 resources/scrcpy/ 下的文件（坑5：打包 adb.exe 会让 scrcpy 用自带新版重启 adb server，打断用户设备连接） */
@@ -120,5 +124,265 @@ export function buildOccupancyErrorMessage(hits: LockedProcess[], prefixes: stri
     ...hits.map((h) => '  - PID ' + h.pid + '  ' + (h.name || '(无名)') + '  ' + h.executablePath),
     '检查前缀：' + prefixes.join('；'),
     '请先关闭 Android Phone Monitor/scrcpy（正在运行的打包版 app），或运行 npm run package:clean（只按 ExecutablePath 前缀精确结束 out\\ 下的进程，绝不通配）。',
+  ].join('\n');
+}
+
+/* ==================== 守卫c：nativeModules 复制清单完备性 ==================== */
+
+/**
+ * 缺陷来历（2026-10-26 隔离态实证，P0）：
+ * D13-1（eb3ebc1）把 mupdf(AGPL) 换成 pdfjs-dist + @napi-rs/canvas 时，只把 `@napi-rs/canvas`
+ * 加进 postPackage 的 nativeModules 清单，**漏了平台子包**。`@napi-rs/canvas` 只是 JS 壳
+ * （包内无 .node），真正的原生二进制 skia.win32-x64-msvc.node(27MB) + icudtl.dat(10MB)
+ * 住在它的 optionalDependency `@napi-rs/canvas-win32-x64-msvc`；@electron/packager 的 prune
+ * 不复制 optional 平台包 ⇒ 绿色版解压后启动即崩——src/pdfKit.ts 顶层 import canvas，
+ * 主进程一 require 就抛 `Cannot find native binding`，不是「PDF 功能坏」而是**应用起不来**。
+ *
+ * 为什么守卫必须是**纯元数据运算**、绝不能 require 产物：
+ * 产物 out/ 位于源码 worktree 内部，Node 的模块解析会向上回溯命中源码目录的 node_modules，
+ * 于是「在 out/ 里 require('@napi-rs/canvas')」会**假绿**通过（2026-10-26 首次探针即如此）；
+ * 用户机解压到任意位置没有这个后门。故本守卫只做「名字集合运算」，与产物运行环境无关。
+ */
+
+/** 单个 external 模块的元数据投影（由调用方读 node_modules/<mod>/package.json 后注入；本模块零 IO） */
+export interface ExternalModuleMeta {
+  /** 模块名，与 vite.main.config.mjs 的 external 项一致 */
+  module: string;
+  /** 该模块 package.json 的 optionalDependencies **键集合**（无则 []） */
+  optionalDependencies: string[];
+  /**
+   * 模块自身包内是否含 `.node`（自带二进制 ⇒ 不依赖平台子包）。例：
+   * better-sqlite3-multiple-ciphers 的 prebuilds/<platform>-<arch>.node 随包目录整份复制。
+   * 为 true 时该模块整条豁免（不再看 optionalDependencies）。
+   */
+  hasOwnNativeBinary?: boolean;
+}
+
+/** 目标平台元数据（Electron Forge postPackage 回传的 platform/arch） */
+export interface NativeTargetEnv {
+  platform: string;
+  arch: string;
+}
+
+/** 缺失项：某 external 模块在当前平台本应随包的平台子包一个都不在 nativeModules 里 */
+export interface MissingNativeModule {
+  module: string;
+  /** 该模块对当前平台的候选平台子包（linux 有 gnu/musl 两个候选，命中任一即算通过） */
+  candidates: string[];
+}
+
+/**
+ * 从 optionalDependencies 键集合里挑出「对应 platform-arch 的平台子包」候选名。
+ *
+ * 判定规则（**不手抄平台清单**，单一出处＝各包自己的 package.json）：
+ * 1. 依赖名末段须以 `<模块末段>-` 开头（`@napi-rs/canvas` → `@napi-rs/canvas-win32-x64-msvc`）；
+ * 2. 前缀之后按 `-` 切词，必须**同时**出现与 platform、arch 两词整词相等的 token
+ *    （整词相等 ⇒ `arm` 不会误中 `arm64`）。
+ * 于是 win32+x64 只命中 msvc 包，linux+x64 命中 gnu/musl 两个（调用方按「命中任一」处理），
+ * darwin 不会命中任何 win32 包。
+ */
+export function platformPackageCandidates(
+  moduleName: string,
+  optionalDependencies: string[],
+  env: NativeTargetEnv,
+): string[] {
+  const moduleBase = moduleName.split('/').pop() ?? moduleName;
+  const prefix = moduleBase + '-';
+  const out: string[] = [];
+  for (const dep of optionalDependencies) {
+    const depBase = dep.split('/').pop() ?? dep;
+    if (!depBase.startsWith(prefix)) continue;
+    const tokens = depBase.slice(prefix.length).split('-');
+    if (!tokens.includes(env.platform)) continue;
+    if (!tokens.includes(env.arch)) continue;
+    out.push(dep);
+  }
+  return out;
+}
+
+/**
+ * 守卫c 主体（纯函数）：external 模块的「平台子包」必须出现在 nativeModules 复制清单里。
+ * 返回缺失项（空数组＝通过）。linux gnu/musl 双候选时「命中任一」即通过（libc 无法静态判定）。
+ */
+export function findMissingNativeModules(
+  externalMeta: ExternalModuleMeta[],
+  nativeModules: string[],
+  env: NativeTargetEnv,
+): MissingNativeModule[] {
+  const present = new Set(nativeModules);
+  const missing: MissingNativeModule[] = [];
+  for (const meta of externalMeta) {
+    if (meta.hasOwnNativeBinary) continue;
+    const candidates = platformPackageCandidates(meta.module, meta.optionalDependencies, env);
+    if (candidates.length === 0) continue; // 纯 JS/WASM 模块（pdfjs-dist）→ 无平台包，不适用
+    if (candidates.some((c) => present.has(c))) continue;
+    missing.push({ module: meta.module, candidates });
+  }
+  return missing;
+}
+
+export function buildMissingNativeModuleErrorMessage(
+  missing: MissingNativeModule[],
+  env: NativeTargetEnv,
+  nativeModules: string[],
+): string {
+  return [
+    '[postPackage] 打包被拒绝：以下 external 模块的平台原生子包未进入 nativeModules 复制清单（共 ' +
+      missing.length + ' 个模块），产物缺原生二进制、解压后启动即崩：',
+    ...missing.flatMap((m) => m.candidates.map((c) => '  - ' + m.module + ' → 缺少 ' + c)),
+    '目标平台：' + env.platform + '-' + env.arch + '；当前清单：' +
+      (nativeModules.length ? nativeModules.join(', ') : '(空)'),
+    '这些包只是 JS 壳，原生 .node 住在 optionalDependency 里（@electron/packager 的 prune 不复制 optional 平台包），' +
+      '必须显式列入 forge.config.js 的 nativeModules。既有先例：D13-1（eb3ebc1）漏 @napi-rs/canvas-win32-x64-msvc，' +
+      '2026-10-26 绿色版启动即崩（Cannot find native binding）。',
+  ].join('\n');
+}
+
+/**
+ * 计算 external 模块对当前平台**必须随包**的平台子包名（供复制与复制后自检独立取用）。
+ * 自带原生二进制的模块（hasOwnNativeBinary）与纯 JS/WASM 模块（无平台候选）不产出任何名字。
+ *
+ * 为什么单独导出而不是从 buildNativeModuleCopyList 的结果里「减去本体清单」：
+ * 那样一旦将来有人把平台包硬编码进本体清单，复制后自检就会把它当成本体跳过，
+ * 二进制闸静默失效。本函数只看元数据，与清单内容无关。
+ */
+export function requiredPlatformPackages(
+  externalMeta: ExternalModuleMeta[],
+  env: NativeTargetEnv,
+): string[] {
+  const required: string[] = [];
+  for (const meta of externalMeta) {
+    if (meta.hasOwnNativeBinary) continue;
+    for (const name of platformPackageCandidates(meta.module, meta.optionalDependencies, env)) {
+      if (!required.includes(name)) required.push(name);
+    }
+  }
+  return required;
+}
+
+/**
+ * 构造 postPackage 的**复制清单**：调用方手维护的模块本体清单 + 各 external 模块对当前平台的
+ * 平台子包（从 optionalDependencies 推导，**不手抄 11 个平台名**）。
+ *
+ * 为什么按元数据推导而不是把 `@napi-rs/canvas-win32-x64-msvc` 硬编码进去：
+ * 平台名的唯一出处是 `@napi-rs/canvas` 自己的 package.json（optionalDependencies 的 11 个键）。
+ * 在 forge.config.js 里再抄一份平台名清单 = 第二出处，本仓已有「同一条规则写两遍必然不一致」的
+ * 两次实证。硬编码还漏掉 makers 声明支持的 darwin（darwin-x64 / darwin-arm64）。
+ */
+export function buildNativeModuleCopyList(
+  externalMeta: ExternalModuleMeta[],
+  baseModules: string[],
+  env: NativeTargetEnv,
+): string[] {
+  const out = [...baseModules];
+  for (const name of requiredPlatformPackages(externalMeta, env)) {
+    if (!out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/**
+ * 推导失效的 fail-closed 闸（纯函数）：某模块的 optionalDependencies **明显遵循平台包命名**
+ * （依赖名以 `<模块末段>-` 开头），却一个都与当前 platform-arch 匹配 ⇒ 要么上游改了命名规则
+ * （`-msvc` → 别的方言），要么该平台不被支持。此时模板化推导会静默返回空、`findMissingNativeModules`
+ * 也不会报（无候选可断言），打包照过而产出缺二进制的绿色版 —— 这就是本守卫唯一的假绿窗口，
+ * 由本函数关掉：命中即中断打包。
+ *
+ * 反向不误报（重要）：pdfjs-dist 的 optionalDependency 是 `@napi-rs/canvas` 本身（与平台命名无关），
+ * 前缀不命中 ⇒ 不算异常；自带 `.node` 的模块（better-sqlite3-multiple-ciphers）整条豁免。
+ */
+export function findUnresolvableExternalModules(
+  externalMeta: ExternalModuleMeta[],
+  env: NativeTargetEnv,
+): string[] {
+  const unresolvable: string[] = [];
+  for (const meta of externalMeta) {
+    if (meta.hasOwnNativeBinary) continue;
+    const moduleBase = meta.module.split('/').pop() ?? meta.module;
+    const prefix = moduleBase + '-';
+    const followsPlatformNaming = meta.optionalDependencies.some((dep) => {
+      const depBase = dep.split('/').pop() ?? dep;
+      return depBase.startsWith(prefix);
+    });
+    if (!followsPlatformNaming) continue;
+    if (platformPackageCandidates(meta.module, meta.optionalDependencies, env).length === 0) {
+      unresolvable.push(meta.module);
+    }
+  }
+  return unresolvable;
+}
+
+export function buildUnresolvableMessage(modules: string[], env: NativeTargetEnv): string {
+  return [
+    '[postPackage] 打包被拒绝：以下模块的平台 optionalDependency 无法被守卫推导（共 ' + modules.length + ' 个）：',
+    ...modules.map((m) => '  - ' + m),
+    '目标平台：' + env.platform + '-' + env.arch + '。',
+    '这些模块的 optionalDependencies 看起来仍是「<模块>-<platform>-<arch>」形态，但没有一项与当前平台匹配：' +
+      '要么上游改了平台包命名（需更新 build/packageGuards.ts 的 platformPackageCandidates 规则并补测试），' +
+      '要么该平台本就不被这些模块支持（此时不该打该平台包）。' +
+      '守卫宁可中断，也不产出缺原生二进制、解压即崩的绿色版。',
+  ].join('\n');
+}
+
+/** 已复制目录的文件清单（相对路径，由调用方递归列出；本函数零 IO） */
+export interface CopiedModuleFiles {
+  module: string;
+  files: string[];
+}
+
+/**
+ * 「复制后二进制自检」该检查哪些包（纯函数）。
+ *
+ * 为什么不能直接把 requiredPlatformPackages 的结果全拿去查：
+ * linux 按 libc 有 gnu/musl 两个候选，而 npm 只会装其中**一个**（本机 libc 决定）。
+ * 若把没装的那个也拿去查 `.node`，linux 打包必然假红。故只查**源 node_modules 里真实存在**
+ * 的候选；一个都不存在 ⇒ 环境本身就坏了（dev 也跑不起来），返回 noneInstalled 由调用方中断。
+ *
+ * win32-x64 与 darwin 各只有一个候选，此处的过滤对其是恒等变换（不改变实测路径行为）。
+ */
+export function selectBinaryCheckTargets(
+  candidates: string[],
+  installedInSource: string[],
+): { toCheck: string[]; noneInstalled: string[] } {
+  const installed = new Set(installedInSource);
+  const toCheck = candidates.filter((c) => installed.has(c));
+  if (candidates.length > 0 && toCheck.length === 0) {
+    return { toCheck: [], noneInstalled: candidates };
+  }
+  return { toCheck, noneInstalled: [] };
+}
+
+export function buildNoneInstalledMessage(
+  modules: string[],
+  env: NativeTargetEnv,
+  appDir: string,
+): string {
+  return [
+    '[postPackage] 打包被拒绝：以下平台子包在源 node_modules 里一个都没安装（共 ' + modules.length + ' 个）：',
+    ...modules.map((m) => '  - ' + m),
+    '目标平台：' + env.platform + '-' + env.arch + '；产物目录：' + appDir,
+    '这通常意味着构建机缺包（npm ci 未完成/平台包未安装到本机 libc），' +
+      '此时既无法复制也谈不上自检——先修环境再打包，不要在缺原生二进制的状态下出件。',
+  ].join('\n');
+}
+
+/**
+ * 复制后自检（纯函数）：必须随包的平台子包里至少要有 `.node`。
+ * 「清单对了但目录没复制/没安装」的第二道闸（files 为空即不合格）。
+ * 只套平台子包——`@napi-rs/canvas` 本体是 JS 壳、包内本来就没有 .node，不能拿它套这条规则。
+ */
+export function findNativeBinarylessCopies(copies: CopiedModuleFiles[]): string[] {
+  return copies
+    .filter((c) => !c.files.some((f) => f.toLowerCase().endsWith('.node')))
+    .map((c) => c.module);
+}
+
+export function buildNativeBinarylessMessage(modules: string[], appDir: string): string {
+  return [
+    '[postPackage] 打包被拒绝：以下平台原生子包已复制但目录内没有 .node（共 ' + modules.length + ' 个）：',
+    ...modules.map((m) => '  - ' + m),
+    '产物目录：' + appDir,
+    '请检查 node_modules/<包> 是否完整（npm ci 后重试）。注意：不要靠在 out/ 内 require 这些包来验证——' +
+      '产物位于源码 worktree 内，Node 会向上回溯命中源码 node_modules 而假绿，用户机没有这个后门。',
   ].join('\n');
 }

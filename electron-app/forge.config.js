@@ -55,6 +55,83 @@ function queryWin32Processes() {
   }
 }
 
+/**
+ * 取 Vite 主进程 external 清单的**唯一出处**（vite.main.config.mjs）。
+ * 不在此处手抄第二份：守卫若自带一份清单，改了一处忘另一处就变成假绿。
+ * external 出现非字符串项（生成式配置）时直接抛错——守卫无法推理，宁停不猜。
+ */
+async function loadExternalModules() {
+  const path = require('path');
+  const { pathToFileURL } = require('node:url');
+  const configUrl = pathToFileURL(path.join(__dirname, 'vite.main.config.mjs')).href;
+  const mod = await import(configUrl);
+  const external = mod && mod.default && mod.default.build && mod.default.build.rollupOptions
+    ? mod.default.build.rollupOptions.external
+    : undefined;
+  if (!Array.isArray(external) || external.length === 0) {
+    throw new Error('[forge.config] 无法从 vite.main.config.mjs 读出 external 数组，nativeModules 守卫拒绝继续。');
+  }
+  const nonString = external.filter((x) => typeof x !== 'string');
+  if (nonString.length > 0) {
+    throw new Error('[forge.config] vite.main.config.mjs 的 external 含非字符串项，守卫无法推理，请保持字符串清单。');
+  }
+  return external;
+}
+
+/** 模块目录内是否存在原生二进制（只看目录本身与一级子目录如 prebuilds/，够用且绝不深扫） */
+function moduleHasOwnNativeBinary(modDir) {
+  const fs = require('fs-extra');
+  const path = require('path');
+  const hasNode = (dir) => {
+    try {
+      return fs.readdirSync(dir).some((n) => n.toLowerCase().endsWith('.node'));
+    } catch {
+      return false;
+    }
+  };
+  if (hasNode(modDir)) return true;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(modDir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  return entries.some((e) => e.isDirectory() && hasNode(path.join(modDir, e.name)));
+}
+
+/**
+ * 读各 external 模块的 package.json 元数据（optionalDependencies 键集合），供纯函数守卫计算。
+ * 读不到 package.json 一律**抛错**（fail-closed）：模块没装好时，守卫会因「无 optional 依赖」
+ * 而算出零平台包并静默放过，产出缺二进制的绿色版 —— 这正是本卡要堵的假绿形态。
+ */
+function readExternalModuleMeta(externalModules) {
+  const fs = require('fs-extra');
+  const path = require('path');
+  return externalModules.map((name) => {
+    const modDir = path.join(__dirname, 'node_modules', name);
+    const pkgPath = path.join(modDir, 'package.json');
+    if (!fs.existsSync(pkgPath)) {
+      throw new Error(
+        '[postPackage] 打包被拒绝：external 模块 ' + name + ' 未安装（找不到 ' + pkgPath + '）。' +
+          '请先在主仓 worktree 跑 npm ci 并同步 node_modules；守卫无法在缺元数据时判断平台子包，宁停不猜。'
+      );
+    }
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const optionalDependencies = Object.keys(pkg.optionalDependencies || {});
+    return { module: name, optionalDependencies, hasOwnNativeBinary: moduleHasOwnNativeBinary(modDir) };
+  });
+}
+
+/** 当前打包目标（postPackage 回传的 platform/arch；缺失时从产物目录名 win32-x64 兜底解析） */
+function resolveTargetEnv(packageResult, appDir) {
+  const target = packageResult || {};
+  if (target.platform && target.arch) return { platform: String(target.platform), arch: String(target.arch) };
+  const base = appDir ? require('path').basename(appDir) : '';
+  const m = /-([a-z0-9]+)-([a-z0-9]+)$/i.exec(base);
+  if (m) return { platform: m[1], arch: m[2] };
+  return { platform: process.platform, arch: process.arch };
+}
+
 module.exports = {
   packagerConfig: {
     asar: false,
@@ -116,14 +193,18 @@ module.exports = {
       }
     },
 
-    postPackage: async (packageResult) => {
+    // Forge 的 hook 调用约定是 `hooks[name](forgeConfig, ...hookArgs)`（见 @electron-forge/core
+    // util/hook.js），所以第二个参数才是 { platform, arch, outputPaths }。
+    // 旧签名写成 (packageResult) 实收 forgeConfig ⇒ 一直靠下面 out/ 目录扫描的兜底分支工作；
+    // 2026-10-26 修正（守卫c 需要可靠的 platform/arch）。
+    postPackage: async (forgeConfig, packageResult) => {
       const fs = require('fs-extra');
       const path = require('path');
 
       // Find the output app directory
       const outDir = path.join(__dirname, 'out');
       let appDir = null;
-      if (packageResult.outputPaths && packageResult.outputPaths.length > 0) {
+      if (packageResult && packageResult.outputPaths && packageResult.outputPaths.length > 0) {
         appDir = packageResult.outputPaths[0];
       } else if (fs.existsSync(outDir)) {
         const entries = fs.readdirSync(outDir, { withFileTypes: true });
@@ -176,7 +257,43 @@ module.exports = {
       // 的 binding.js 直接相对路径 require prebuilds/<target>.node，不走 bindings 加载器；
       // 两者已非顶层依赖，保留在清单里只会每次打包打 WARN 噪音。
       // D13-1（2026-10-21）：mupdf 替换为 pdfjs-dist + @napi-rs/canvas
-      const nativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', '@napi-rs/canvas', 'pdfjs-dist'];
+      //
+      // ⚠ 平台子包（2026-10-26 修复，P0）：
+      //   `@napi-rs/canvas` 只是 JS 壳，包内没有任何 .node；真正的原生二进制
+      //   skia.win32-x64-msvc.node(27MB) + icudtl.dat(10MB) 住在它的 **optionalDependency**
+      //   `@napi-rs/canvas-win32-x64-msvc` 里。`@electron/packager` 的 prune 不复制
+      //   optional 平台包，所以只列 `@napi-rs/canvas` 会漏掉二进制 —— D13-1 正是漏了这一项，
+      //   2026-10-26 绿色版 zip 解压后启动即崩（src/pdfKit.ts 顶层 import canvas ⇒
+      //   Cannot find native binding ⇒ 应用起不来，不是「只有 PDF 功能坏」）。
+      //   ⚠ 验证时不要在 out/ 里 require：产物位于源码 worktree 内，Node 会向上回溯命中源码
+      //   node_modules 而**假绿**（2026-10-26 实证）；用户机解压后没有这个后门。
+      //
+      //   平台子包名一律由 build/packageGuards.ts 从各模块自己的 optionalDependencies 推导
+      //   （平台名唯一出处，不在此手抄一份 11 项清单；同时覆盖 makers 声明的 darwin）。
+      const baseNativeModules = ['better-sqlite3-multiple-ciphers', 'node-addon-api', '@napi-rs/canvas', 'pdfjs-dist'];
+      const externalModules = await loadExternalModules();
+      const externalMeta = readExternalModuleMeta(externalModules);
+      const targetEnv = resolveTargetEnv(packageResult, appDir);
+      const nativeModules = packageGuards.buildNativeModuleCopyList(externalMeta, baseNativeModules, targetEnv);
+      // 平台子包一律由元数据推导（不从 nativeModules 里「减去本体清单」反推：那样一旦有人把平台包
+      // 硬编码进本体清单，下面的复制后二进制自检就会把它当本体跳过，闸门静默失效）。
+      const platformPackages = packageGuards.requiredPlatformPackages(externalMeta, targetEnv);
+
+      // 守卫c（先算后复制）：external 模块的平台子包必须在清单里，否则中断打包。
+      const missing = packageGuards.findMissingNativeModules(externalMeta, nativeModules, targetEnv);
+      if (missing.length > 0) {
+        throw new Error(packageGuards.buildMissingNativeModuleErrorMessage(missing, targetEnv, nativeModules));
+      }
+      // 守卫c 前置闸：推导根本失效（上游改命名/该平台不被支持）时上面查不出缺失，必须单独拦。
+      const unresolvable = packageGuards.findUnresolvableExternalModules(externalMeta, targetEnv);
+      if (unresolvable.length > 0) {
+        throw new Error(packageGuards.buildUnresolvableMessage(unresolvable, targetEnv));
+      }
+      console.log(
+        '[postPackage] nativeModules 清单（' + targetEnv.platform + '-' + targetEnv.arch + '）：' +
+          nativeModules.join(', ')
+      );
+
       const nodeModulesDest = path.join(appDir, 'resources', 'app', 'node_modules');
       fs.ensureDirSync(nodeModulesDest);
       for (const mod of nativeModules) {
@@ -188,6 +305,34 @@ module.exports = {
         } else {
           console.warn('[postPackage] WARN: module not found: ' + mod);
         }
+      }
+
+      // 守卫c 第二道闸（复制后）：平台子包目录里必须真的出现 .node。
+      // 防「清单对了但目录没安装/被 prune」——那种情况上面只打 WARN，产物照样缺二进制。
+      // linux 的 gnu/musl 双候选只查本机真实装上的那一个（否则必然假红）；win32/darwin 各只有一个候选，恒等。
+      const installedCandidates = platformPackages.filter((mod) =>
+        fs.existsSync(path.join(__dirname, 'node_modules', mod))
+      );
+      const selection = packageGuards.selectBinaryCheckTargets(platformPackages, installedCandidates);
+      if (selection.noneInstalled.length > 0) {
+        throw new Error(packageGuards.buildNoneInstalledMessage(selection.noneInstalled, targetEnv, appDir));
+      }
+      const copied = selection.toCheck.map((mod) => {
+        const dir = path.join(nodeModulesDest, mod);
+        let files = [];
+        try {
+          files = listFilesRecursive(dir, dir);
+        } catch {
+          files = [];
+        }
+        return { module: mod, files };
+      });
+      const binaryless = packageGuards.findNativeBinarylessCopies(copied);
+      if (binaryless.length > 0) {
+        throw new Error(packageGuards.buildNativeBinarylessMessage(binaryless, appDir));
+      }
+      if (copied.length > 0) {
+        console.log('[postPackage] 平台原生子包二进制自检通过（' + copied.map((c) => c.module).join(', ') + '）');
       }
     },
   },

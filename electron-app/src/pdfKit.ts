@@ -7,7 +7,11 @@
  * D13-1（2026-10-21）：mupdf (AGPL) 替换为 pdfjs-dist + @napi-rs/canvas，消除许可证冲突。
  *
  * 打包注意：pdfjs-dist 的 worker 为 .mjs 文件，需在 Node.js 环境通过 file:// URL 加载。
- * @napi-rs/canvas 为 NAPI 原生模块，需加入 forge external 和 postPackage 复制。
+ * @napi-rs/canvas 为 NAPI 原生模块，需加入 forge external 和 postPackage 复制；
+ * **它只是 JS 壳、包内没有 .node**，原生二进制在它的平台 optionalDependency
+ * （win32-x64 → `@napi-rs/canvas-win32-x64-msvc` 里的 skia.win32-x64-msvc.node + icudtl.dat）。
+ * 只列壳不列平台子包 ⇒ 绿色版启动即崩（D13-1 漏项，2026-10-26 隔离态实证）；
+ * 平台子包名由 build/packageGuards.ts 从各包 optionalDependencies 推导，勿手抄清单。
  */
 import fs from 'node:fs';
 import path from 'node:path';

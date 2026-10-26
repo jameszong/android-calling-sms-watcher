@@ -3,9 +3,12 @@
  *
  * 覆盖两个需求口径：
  * a. resources/scrcpy/ 禁含 adb 全家桶（坑5）——命中 throw、大小写不敏感、嵌套目录；
- * b. win32 进程占用检查——locked 消息必须含 PID+完整路径；非 win32/查询失败→跳过。
+ * b. win32 进程占用检查——locked 消息必须含 PID+完整路径；非 win32/查询失败→跳过；
+ * c. nativeModules 复制清单完备性（2026-10-26 P0：绿色版缺 @napi-rs/canvas 平台子包）。
  */
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   FORBIDDEN_SCRCPY_FILE_NAMES,
   findForbiddenScrcpyFiles,
@@ -14,7 +17,20 @@ import {
   findProcessesUnderPrefixes,
   evaluateOccupancy,
   buildOccupancyErrorMessage,
+  platformPackageCandidates,
+  requiredPlatformPackages,
+  findMissingNativeModules,
+  buildMissingNativeModuleErrorMessage,
+  buildNativeModuleCopyList,
+  findUnresolvableExternalModules,
+  buildUnresolvableMessage,
+  findNativeBinarylessCopies,
+  buildNativeBinarylessMessage,
+  selectBinaryCheckTargets,
+  buildNoneInstalledMessage,
   type Win32ProcessInfo,
+  type ExternalModuleMeta,
+  type NativeTargetEnv,
 } from '../build/packageGuards';
 
 const PREFIXES = ['D:\\proj\\electron-app\\out', 'D:\\proj\\electron-app\\resources\\scrcpy'];
@@ -140,5 +156,377 @@ describe('packageGuards · 守卫b：win32 进程占用检查', () => {
     expect(msg).toContain('共 2 个');
     expect(msg).toContain('package:clean');
     expect(msg).toContain('关闭');
+  });
+});
+
+/* ==================== 守卫c：nativeModules 平台子包完备性 ==================== */
+
+/**
+ * 为什么这组用例不能靠「在 out/ 里 require」验证（2026-10-26 假绿陷阱）：
+ * 产物 out/ 在源码 worktree 内部，Node 解析会向上回溯命中源码 node_modules；用户机解压后没有
+ * 这个后门。所以守卫全程只做**名字集合运算**，用例也只喂元数据，零 require、零产物访问。
+ */
+
+/** @napi-rs/canvas 1.0.12 的真实 optionalDependencies 键集合（11 个平台，见其 package.json） */
+const CANVAS_OPTIONAL_DEPS = [
+  '@napi-rs/canvas-linux-x64-gnu',
+  '@napi-rs/canvas-darwin-x64',
+  '@napi-rs/canvas-win32-x64-msvc',
+  '@napi-rs/canvas-win32-arm64-msvc',
+  '@napi-rs/canvas-linux-arm-gnueabihf',
+  '@napi-rs/canvas-linux-x64-musl',
+  '@napi-rs/canvas-linux-arm64-gnu',
+  '@napi-rs/canvas-linux-arm64-musl',
+  '@napi-rs/canvas-darwin-arm64',
+  '@napi-rs/canvas-android-arm64',
+  '@napi-rs/canvas-linux-riscv64-gnu',
+];
+
+/** 与 vite.main.config.mjs 的 external 三项同形的元数据（同步义务见文件末尾的真实元数据钉） */
+const EXTERNAL_META: ExternalModuleMeta[] = [
+  // better-sqlite3-multiple-ciphers 自带 prebuilds/<platform>-<arch>.node（整包复制）⇒ 豁免
+  { module: 'better-sqlite3-multiple-ciphers', optionalDependencies: [], hasOwnNativeBinary: true },
+  // @napi-rs/canvas 是 JS 壳，包内无 .node，二进制在 optionalDependency 里
+  { module: '@napi-rs/canvas', optionalDependencies: CANVAS_OPTIONAL_DEPS, hasOwnNativeBinary: false },
+  // pdfjs-dist 纯 JS + WASM，无 .node；它的 optionalDependency 是 @napi-rs/canvas 本身（非平台包）
+  { module: 'pdfjs-dist', optionalDependencies: ['@napi-rs/canvas'], hasOwnNativeBinary: false },
+];
+
+const WIN32_X64: NativeTargetEnv = { platform: 'win32', arch: 'x64' };
+
+/** D13-1 漏项时的历史清单（缺陷原貌，守卫回归钉） */
+const DEFECTIVE_LIST = ['better-sqlite3-multiple-ciphers', 'node-addon-api', '@napi-rs/canvas', 'pdfjs-dist'];
+/** 修复后的清单（推导产物） */
+const FIXED_LIST = [...DEFECTIVE_LIST, '@napi-rs/canvas-win32-x64-msvc'];
+
+describe('packageGuards · 守卫c：平台子包推导（platformPackageCandidates）', () => {
+  it.each<[string, NativeTargetEnv, string[]]>([
+    ['win32-x64 → msvc 包（gnu 变体不误中）', WIN32_X64, ['@napi-rs/canvas-win32-x64-msvc']],
+    ['win32-arm64', { platform: 'win32', arch: 'arm64' }, ['@napi-rs/canvas-win32-arm64-msvc']],
+    ['darwin-x64', { platform: 'darwin', arch: 'x64' }, ['@napi-rs/canvas-darwin-x64']],
+    ['darwin-arm64（不得命中 win32 清单）', { platform: 'darwin', arch: 'arm64' }, ['@napi-rs/canvas-darwin-arm64']],
+    ['linux-x64 → gnu/musl 双候选（命中任一即通过）', { platform: 'linux', arch: 'x64' }, [
+      '@napi-rs/canvas-linux-x64-gnu',
+      '@napi-rs/canvas-linux-x64-musl',
+    ]],
+    ['android-arm64', { platform: 'android', arch: 'arm64' }, ['@napi-rs/canvas-android-arm64']],
+    // 整词相等：arch 'arm' 不得误中 'arm64' / 'arm-gnueabihf' 之外的 linux-arm64
+    ['arch 整词匹配（arm 不误中 arm64）', { platform: 'linux', arch: 'arm64' }, [
+      '@napi-rs/canvas-linux-arm64-gnu',
+      '@napi-rs/canvas-linux-arm64-musl',
+    ]],
+    ['未知平台 → 无候选', { platform: 'freebsd', arch: 'x64' }, []],
+  ])('platformPackageCandidates · %s', (_n, env, expected) => {
+    expect(platformPackageCandidates('@napi-rs/canvas', CANVAS_OPTIONAL_DEPS, env)).toEqual(expected);
+  });
+
+  it('无 optionalDependencies 的模块 → 无候选（不抛）', () => {
+    expect(platformPackageCandidates('better-sqlite3-multiple-ciphers', [], WIN32_X64)).toEqual([]);
+    expect(platformPackageCandidates('node-addon-api', [], WIN32_X64)).toEqual([]);
+  });
+
+  it('同 scope 前缀是真前缀匹配，不是通配（canvasx- 不命中 canvas-）', () => {
+    expect(
+      platformPackageCandidates('@napi-rs/canvas', ['@napi-rs/canvasx-win32-x64-msvc'], WIN32_X64),
+    ).toEqual([]);
+  });
+});
+
+describe('packageGuards · 守卫c：缺失检出（D13-1 回归钉）', () => {
+  it('【本缺陷回归钉】修复前清单（只列 JS 壳）→ 必须报缺 @napi-rs/canvas-win32-x64-msvc', () => {
+    const missing = findMissingNativeModules(EXTERNAL_META, DEFECTIVE_LIST, WIN32_X64);
+    expect(missing).toEqual([
+      { module: '@napi-rs/canvas', candidates: ['@napi-rs/canvas-win32-x64-msvc'] },
+    ]);
+  });
+
+  it('修复后清单 → 通过（零缺失）', () => {
+    expect(findMissingNativeModules(EXTERNAL_META, FIXED_LIST, WIN32_X64)).toEqual([]);
+  });
+
+  it('better-sqlite3 自带 prebuilds、pdfjs-dist 纯 JS/WASM 均不误报', () => {
+    const modules = findMissingNativeModules(
+      EXTERNAL_META.filter((m) => m.module !== '@napi-rs/canvas'),
+      DEFECTIVE_LIST,
+      WIN32_X64,
+    );
+    expect(modules).toEqual([]);
+  });
+
+  it('非当前平台的平台包不得顶替（darwin 清单不能冒充 win32 通过）', () => {
+    const darwinOnly = [...DEFECTIVE_LIST, '@napi-rs/canvas-darwin-arm64'];
+    expect(findMissingNativeModules(EXTERNAL_META, darwinOnly, WIN32_X64)).toHaveLength(1);
+    // 反向：win32 清单不能冒充 darwin-arm64
+    expect(findMissingNativeModules(EXTERNAL_META, FIXED_LIST, { platform: 'darwin', arch: 'arm64' })).toEqual([
+      { module: '@napi-rs/canvas', candidates: ['@napi-rs/canvas-darwin-arm64'] },
+    ]);
+  });
+
+  it('linux gnu/musl 双候选：命中任一即通过', () => {
+    const env: NativeTargetEnv = { platform: 'linux', arch: 'x64' };
+    expect(findMissingNativeModules(EXTERNAL_META, [...DEFECTIVE_LIST, '@napi-rs/canvas-linux-x64-musl'], env)).toEqual([]);
+    expect(
+      findMissingNativeModules(EXTERNAL_META, [...DEFECTIVE_LIST, '@napi-rs/canvas-linux-x64-gnu'], env),
+    ).toEqual([]);
+  });
+
+  it('hasOwnNativeBinary 为真时整条豁免（即使它有平台风格 optional 依赖）', () => {
+    const meta: ExternalModuleMeta[] = [
+      { module: 'sharp', optionalDependencies: ['@img/sharp-win32-x64'], hasOwnNativeBinary: true },
+    ];
+    expect(findMissingNativeModules(meta, [], WIN32_X64)).toEqual([]);
+  });
+
+  it('缺失消息点名模块 + 缺的平台包 + 目标平台 + 指向 D13-1 先例', () => {
+    const missing = findMissingNativeModules(EXTERNAL_META, DEFECTIVE_LIST, WIN32_X64);
+    const msg = buildMissingNativeModuleErrorMessage(missing, WIN32_X64, DEFECTIVE_LIST);
+    expect(msg).toContain('@napi-rs/canvas');
+    expect(msg).toContain('@napi-rs/canvas-win32-x64-msvc');
+    expect(msg).toContain('win32-x64');
+    expect(msg).toContain('D13-1');
+    expect(msg).toContain('Cannot find native binding');
+  });
+});
+
+describe('packageGuards · 守卫c：复制清单构造（buildNativeModuleCopyList）', () => {
+  it('本体清单原序保留 + 追加平台子包', () => {
+    expect(buildNativeModuleCopyList(EXTERNAL_META, DEFECTIVE_LIST, WIN32_X64)).toEqual(FIXED_LIST);
+  });
+
+  it('幂等：已在清单里的平台包不重复追加', () => {
+    const once = buildNativeModuleCopyList(EXTERNAL_META, DEFECTIVE_LIST, WIN32_X64);
+    expect(buildNativeModuleCopyList(EXTERNAL_META, once, WIN32_X64)).toEqual(once);
+  });
+
+  it('不修改入参（纯函数）', () => {
+    const base = [...DEFECTIVE_LIST];
+    buildNativeModuleCopyList(EXTERNAL_META, base, WIN32_X64);
+    expect(base).toEqual(DEFECTIVE_LIST);
+  });
+
+  it('darwin 目标推出 darwin 平台包，不会混入 win32 包', () => {
+    const list = buildNativeModuleCopyList(EXTERNAL_META, DEFECTIVE_LIST, { platform: 'darwin', arch: 'arm64' });
+    expect(list).toContain('@napi-rs/canvas-darwin-arm64');
+    expect(list.some((m) => m.includes('win32'))).toBe(false);
+  });
+
+  it('构造出的清单必然通过缺失检查（自洽钉）', () => {
+    for (const env of [
+      WIN32_X64,
+      { platform: 'darwin', arch: 'arm64' },
+      { platform: 'linux', arch: 'x64' },
+    ] as NativeTargetEnv[]) {
+      const list = buildNativeModuleCopyList(EXTERNAL_META, DEFECTIVE_LIST, env);
+      expect(findMissingNativeModules(EXTERNAL_META, list, env)).toEqual([]);
+    }
+  });
+
+  it('requiredPlatformPackages 与清单的「本体之外」部分一致（两者同源，不靠差值反推）', () => {
+    expect(requiredPlatformPackages(EXTERNAL_META, WIN32_X64)).toEqual(['@napi-rs/canvas-win32-x64-msvc']);
+    expect(requiredPlatformPackages(EXTERNAL_META, { platform: 'linux', arch: 'x64' })).toEqual([
+      '@napi-rs/canvas-linux-x64-gnu',
+      '@napi-rs/canvas-linux-x64-musl',
+    ]);
+    expect(requiredPlatformPackages(EXTERNAL_META, { platform: 'freebsd', arch: 'x64' })).toEqual([]);
+  });
+
+  it('requiredPlatformPackages 不受「平台包已被硬编码进本体清单」影响（复制后自检不会漏）', () => {
+    // 即使有人把平台包塞进 baseModules，自检取数仍以元数据为准
+    const pollutedBase = [...DEFECTIVE_LIST, '@napi-rs/canvas-win32-x64-msvc'];
+    const list = buildNativeModuleCopyList(EXTERNAL_META, pollutedBase, WIN32_X64);
+    expect(list).toEqual(pollutedBase); // 不重复追加
+    expect(requiredPlatformPackages(EXTERNAL_META, WIN32_X64)).toEqual(['@napi-rs/canvas-win32-x64-msvc']);
+  });
+});
+
+describe('packageGuards · 守卫c：推导失效 fail-closed（假绿窗口封堵）', () => {
+  it('上游改平台包命名（前缀仍是本模块，但 platform 词不再匹配）→ 报不可推导', () => {
+    const meta: ExternalModuleMeta[] = [
+      // 上游把 win32 改成 windows：platform 整词不再匹配 ⇒ 守卫推不出任何候选
+      { module: '@napi-rs/canvas', optionalDependencies: ['@napi-rs/canvas-windows-x64-msvc', '@napi-rs/canvas-darwin-arm64'] },
+    ];
+    expect(findUnresolvableExternalModules(meta, WIN32_X64)).toEqual(['@napi-rs/canvas']);
+    const msg = buildUnresolvableMessage(['@napi-rs/canvas'], WIN32_X64);
+    expect(msg).toContain('@napi-rs/canvas');
+    expect(msg).toContain('win32-x64');
+    expect(msg).toContain('platformPackageCandidates');
+  });
+
+  it('abi 后缀不同不算失效（win32-x64-clang 仍被推导出来，交由复制后 .node 自检把关）', () => {
+    const meta: ExternalModuleMeta[] = [
+      { module: '@napi-rs/canvas', optionalDependencies: ['@napi-rs/canvas-win32-x64-clang'] },
+    ];
+    expect(findUnresolvableExternalModules(meta, WIN32_X64)).toEqual([]);
+    expect(findMissingNativeModules(meta, [], WIN32_X64)).toEqual([
+      { module: '@napi-rs/canvas', candidates: ['@napi-rs/canvas-win32-x64-clang'] },
+    ]);
+  });
+
+  it('当前平台恰好有匹配项 → 不报（即使同名模块还有别的平台键）', () => {
+    expect(findUnresolvableExternalModules(EXTERNAL_META, WIN32_X64)).toEqual([]);
+    expect(findUnresolvableExternalModules(EXTERNAL_META, { platform: 'darwin', arch: 'arm64' })).toEqual([]);
+  });
+
+  it('pdfjs-dist（optional 依赖是 @napi-rs/canvas 本体，非平台命名）不误报', () => {
+    const meta: ExternalModuleMeta[] = [{ module: 'pdfjs-dist', optionalDependencies: ['@napi-rs/canvas'] }];
+    expect(findUnresolvableExternalModules(meta, WIN32_X64)).toEqual([]);
+  });
+
+  it('无 optionalDependencies 的纯 JS 模块不误报', () => {
+    expect(findUnresolvableExternalModules([{ module: 'node-addon-api', optionalDependencies: [] }], WIN32_X64)).toEqual([]);
+  });
+
+  it('自带 .node 的模块豁免（即便它有平台命名 optional 依赖）', () => {
+    const meta: ExternalModuleMeta[] = [
+      { module: 'sharp', optionalDependencies: ['@img/sharp-darwin-arm64'], hasOwnNativeBinary: true },
+    ];
+    expect(findUnresolvableExternalModules(meta, WIN32_X64)).toEqual([]);
+  });
+
+  it('未知平台 + 平台命名依赖 → 报不可推导（宁停不产缺二进制的包）', () => {
+    expect(findUnresolvableExternalModules(EXTERNAL_META, { platform: 'freebsd', arch: 'x64' })).toEqual([
+      '@napi-rs/canvas',
+    ]);
+  });
+});
+
+describe('packageGuards · 守卫c：复制后二进制自检（findNativeBinarylessCopies）', () => {
+  it.each<[string, { module: string; files: string[] }[], string[]]>([
+    ['有 .node → 合格', [{ module: '@napi-rs/canvas-win32-x64-msvc', files: ['package.json', 'skia.win32-x64-msvc.node', 'icudtl.dat'] }], []],
+    ['目录为空（未安装/被 prune）→ 不合格', [{ module: '@napi-rs/canvas-win32-x64-msvc', files: [] }], ['@napi-rs/canvas-win32-x64-msvc']],
+    ['只有 icudtl.dat 没有 .node → 不合格', [{ module: 'x', files: ['icudtl.dat', 'package.json'] }], ['x']],
+    ['嵌套子目录的 .node 也算（prebuilds 形态）', [{ module: 'b', files: ['prebuilds/win32-x64.node'] }], []],
+    ['大小写不敏感（.NODE）', [{ module: 'c', files: ['SKIA.NODE'] }], []],
+    ['多项混检 → 只报不合格项', [
+      { module: 'ok', files: ['a.node'] },
+      { module: 'bad', files: ['README.md'] },
+    ], ['bad']],
+  ])('%s', (_n, copies, expected) => {
+    expect(findNativeBinarylessCopies(copies)).toEqual(expected);
+  });
+
+  it('消息含产物目录 + 假绿陷阱提示（不要在 out/ 内 require）', () => {
+    const msg = buildNativeBinarylessMessage(['@napi-rs/canvas-win32-x64-msvc'], 'D:\\proj\\out\\app-win32-x64');
+    expect(msg).toContain('@napi-rs/canvas-win32-x64-msvc');
+    expect(msg).toContain('D:\\proj\\out\\app-win32-x64');
+    expect(msg).toContain('向上回溯');
+    expect(msg).toContain('假绿');
+  });
+});
+
+describe('packageGuards · 守卫c：linux gnu/musl 双候选的检查目标选择', () => {
+  const LINUX_CANDIDATES = ['@napi-rs/canvas-linux-x64-gnu', '@napi-rs/canvas-linux-x64-musl'];
+
+  it('只装 gnu（glibc 机）→ 只查 gnu，不因 musl 未装而假红', () => {
+    expect(selectBinaryCheckTargets(LINUX_CANDIDATES, ['@napi-rs/canvas-linux-x64-gnu'])).toEqual({
+      toCheck: ['@napi-rs/canvas-linux-x64-gnu'],
+      noneInstalled: [],
+    });
+  });
+
+  it('只装 musl（alpine 机）→ 只查 musl', () => {
+    expect(selectBinaryCheckTargets(LINUX_CANDIDATES, ['@napi-rs/canvas-linux-x64-musl'])).toEqual({
+      toCheck: ['@napi-rs/canvas-linux-x64-musl'],
+      noneInstalled: [],
+    });
+  });
+
+  it('两个都装了 → 都查（不静默跳过）', () => {
+    expect(selectBinaryCheckTargets(LINUX_CANDIDATES, LINUX_CANDIDATES)).toEqual({
+      toCheck: LINUX_CANDIDATES,
+      noneInstalled: [],
+    });
+  });
+
+  it('一个都没装 → noneInstalled 报出全部候选（环境坏了，中断打包）', () => {
+    expect(selectBinaryCheckTargets(LINUX_CANDIDATES, [])).toEqual({
+      toCheck: [],
+      noneInstalled: LINUX_CANDIDATES,
+    });
+  });
+
+  it('单候选平台（win32-x64）在装/未装两态下与旧行为等价', () => {
+    const win = ['@napi-rs/canvas-win32-x64-msvc'];
+    expect(selectBinaryCheckTargets(win, win)).toEqual({ toCheck: win, noneInstalled: [] });
+    expect(selectBinaryCheckTargets(win, [])).toEqual({ toCheck: [], noneInstalled: win });
+  });
+
+  it('无候选（纯 JS 平台）→ 两空，不报错也不假红', () => {
+    expect(selectBinaryCheckTargets([], [])).toEqual({ toCheck: [], noneInstalled: [] });
+  });
+
+  it('noneInstalled 消息含包名 + 目标平台 + 产物目录 + 指向环境（npm ci）', () => {
+    const msg = buildNoneInstalledMessage(LINUX_CANDIDATES, { platform: 'linux', arch: 'x64' }, 'D:\\proj\\out\\app');
+    expect(msg).toContain('@napi-rs/canvas-linux-x64-gnu');
+    expect(msg).toContain('linux-x64');
+    expect(msg).toContain('D:\\proj\\out\\app');
+    expect(msg).toContain('npm ci');
+  });
+});
+
+describe('packageGuards · 守卫c：真实元数据钉（防上游改名导致守卫静默失效）', () => {
+  const repoRoot = join(__dirname, '..');
+  const readPkg = (mod: string) =>
+    JSON.parse(readFileSync(join(repoRoot, 'node_modules', mod, 'package.json'), 'utf8')) as {
+      optionalDependencies?: Record<string, string>;
+    };
+  const readPackageJsonRoot = () =>
+    JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+
+  it('真实 @napi-rs/canvas 的 optionalDependencies 能推出 win32-x64 平台包（推导规则未漂移）', () => {
+    const deps = Object.keys(readPkg('@napi-rs/canvas').optionalDependencies || {});
+    expect(platformPackageCandidates('@napi-rs/canvas', deps, WIN32_X64)).toEqual([
+      '@napi-rs/canvas-win32-x64-msvc',
+    ]);
+  });
+
+  it('真实 better-sqlite3-multiple-ciphers 无 optionalDependencies（仍走自带 prebuilds 口径）', () => {
+    const deps = Object.keys(readPkg('better-sqlite3-multiple-ciphers').optionalDependencies || {});
+    expect(platformPackageCandidates('better-sqlite3-multiple-ciphers', deps, WIN32_X64)).toEqual([]);
+  });
+
+  it('真实 pdfjs-dist 无平台风格 optionalDependency（不引入第二个 native 需求）', () => {
+    const deps = Object.keys(readPkg('pdfjs-dist').optionalDependencies || {});
+    expect(platformPackageCandidates('pdfjs-dist', deps, WIN32_X64)).toEqual([]);
+  });
+
+  /**
+   * external 清单的**单一出处**是 vite.main.config.mjs，这里不手抄一份：
+   * 直接读该文件源码断言三个包名都在，作为「守卫取数与真实配置同步」的最小漂移钉。
+   * （刻意不做正则解析配置——脆守卫；配置真取数由 forge.config.js 的动态 import 完成。）
+   */
+  it('vite.main.config.mjs 的 external 仍含三个必需包（与 forge 守卫取数同步义务）', () => {
+    const src = readFileSync(join(repoRoot, 'vite.main.config.mjs'), 'utf8');
+    for (const mod of ['better-sqlite3-multiple-ciphers', '@napi-rs/canvas', 'pdfjs-dist']) {
+      expect(src).toContain(`'${mod}'`);
+    }
+  });
+
+  it('@napi-rs/canvas 仍是直接依赖（否则平台子包安装不到本机）', () => {
+    const root = readPackageJsonRoot();
+    const deps = { ...(root.dependencies || {}), ...(root.devDependencies || {}) };
+    expect(deps['@napi-rs/canvas']).toBeTruthy();
+  });
+
+  /**
+   * 接线钉（防「纯函数写好了但 forge.config.js 没调用」的孤儿守卫）：
+   * 本仓有过「守卫只存在于测试、生产路径零调用」的先例，故断言 forge.config.js 的
+   * postPackage 分支确实调用了三个守卫函数名。
+   */
+  it('forge.config.js 的 postPackage 实际调用守卫c 三个函数（非孤儿守卫）', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    for (const fn of ['buildNativeModuleCopyList', 'findMissingNativeModules', 'findNativeBinarylessCopies', 'findUnresolvableExternalModules']) {
+      expect(src).toContain('packageGuards.' + fn);
+    }
+  });
+
+  it('vite.main.config.mjs 的 external 由 forge.config.js 动态读取，未在 forge 里手抄第二份', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    expect(src).toContain('vite.main.config.mjs');
+    // 反向钉：forge.config.js 不得再出现一份写死的 external 三项数组
+    expect(src).not.toMatch(/external\s*:\s*\[.*@napi-rs\/canvas.*\]/);
   });
 });
