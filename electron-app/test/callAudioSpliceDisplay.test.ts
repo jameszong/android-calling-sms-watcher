@@ -761,11 +761,22 @@ describe('D7-6B 接线守卫（readSrc；零 IO、不起组件）', () => {
     expect(page).toMatch(/cr-banner[\s\S]*?liveHint\(a\)[\s\S]*?store\.restartLine/);
   });
 
-  it('F-5 红线：重启上限常量不下沉到渲染层（giveUp 只能来自后端，不许就地推导）', () => {
-    // 上限常量本体只在后端模块；渲染层（含呈现唯一出口、store、组件）的**代码面**一律不得出现
+  it('F-5 红线：重启上限常量定义唯一 + 渲染层组件面禁名 + 全渲染层禁数字就地推导', () => {
+    // a56ee05（D13-6 白屏修复）起常量**刻意**住在 `spliceDisplay`：纯函数、零 Node 依赖，
+    // 渲染层 store 可安全 import（从 callAudioService 引会带上 node:path，vite 外部化后白屏）。
+    // 故红线改对象、意图不变——防的始终是「渲染层复制数字就地推导额度」：
+    //   ① 定义唯一：`export const RESTART_MAX_ATTEMPTS = <数字>` 在模块内恰好 1 次（第二份定义即第二出处）；
+    //   ② store：允许 import/使用，但不得自声明第二份定义，且不得用数字字面量判额度；
+    //   ③ page/ws/timeline 三个组件：常量名连代码面都不许出现（它们只消费后端派生的 giveUp），
+    //      且同样不得用数字字面量就地推导。
     // （用 plain 去注释：注释里点名该常量是「指路」，不是第二出处——本文件同款先例）
-    expect(plain(mod)).not.toContain('RESTART_MAX_ATTEMPTS');
-    for (const [name, src] of [['store', store], ['page', page], ['workspace', ws], ['timeline', timeline]] as const) {
+    expect(plain(mod).match(/export const RESTART_MAX_ATTEMPTS = \d+/g)).toHaveLength(1);
+
+    const storePlain = plain(store);
+    expect(storePlain).not.toContain('const RESTART_MAX_ATTEMPTS'); // 禁自声明第二定义
+    expect(storePlain).not.toMatch(/restartAttempts\s*(?:>=|>|===|==)\s*\d/); // 禁数字就地推导
+
+    for (const [name, src] of [['page', page], ['workspace', ws], ['timeline', timeline]] as const) {
       expect(plain(src), name).not.toContain('RESTART_MAX_ATTEMPTS');
       // 不得用「重启次数 ≥ 数字」自己判额度用尽（数字即第二出处）
       expect(plain(src), name).not.toMatch(/restartAttempts\s*(?:>=|>|===|==)\s*\d/);

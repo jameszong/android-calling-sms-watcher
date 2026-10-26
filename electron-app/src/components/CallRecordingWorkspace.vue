@@ -449,7 +449,7 @@ const spliceInfo = computed<SpliceDisplay | null>(() =>
  * row 不存在 / 无 integrity / 解析失败 ⇒ '' ⇒ 模板整块隐藏（渲染层零判定）。
  */
 const integrityRaw = computed<string>(() => {
-  const parsed = row.value ? store.parseIntegrity(row.value) : null;
+  const parsed = row.value ? store.parseIntegrity(row.value.integrity_json) : null;
   return parsed ? JSON.stringify(parsed, null, 2) : '';
 });
 

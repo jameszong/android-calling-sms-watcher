@@ -206,7 +206,7 @@ describe('D8-1 修复轮 · F-6/F-7（完整性原始账找回 + 折叠钮去 no
     // 解析单源在 store（parseIntegrity 唯一出口），本组件只 stringify 排版；
     // JSON.parse 若在此代码面复苏＝第二份解析路径（旧弹窗原始账的病家法；注释里提这个病名合法）
     expect(plain(WS)).not.toMatch(/JSON\.parse/);
-    expect(WS).toContain('store.parseIntegrity(row.value)');
+    expect(WS).toContain('store.parseIntegrity(row.value.integrity_json)');
     // N-5 出件纪律：原始账不上纸。侧栏整列已隐藏是兜底，块本身必须独立点名
     //（防未来把块挪出侧栏时悄悄上纸——同 ttl-tomb 显式点名的出处纪律）
     expect(WS).toContain('body.print-timeline .crw-integrity-raw');

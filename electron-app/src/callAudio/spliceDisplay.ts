@@ -38,6 +38,9 @@ export type { CallRecordingSegmentEndReason };
  * 重启上限（D7-6 / D13-6）：采集自动重启次数上限。
  * 放在本模块（纯函数、零 Node 依赖），渲染层 store 和主进程 service 均从此处取——
  * 避免渲染层 import callAudioService（含 node:path 等，vite 外部化后白屏）。
+ *
+ * 本常量对渲染层 store 可见是 a56ee05 的刻意决定（白屏修复），F-5 守卫已随之改对象
+ * （定义唯一＋组件面禁名＋全渲染层禁数字就地推导），勿按旧字面改回「渲染层不得出现此名」。
  */
 export const RESTART_MAX_ATTEMPTS = 3;
 

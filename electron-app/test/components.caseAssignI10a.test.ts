@@ -5,7 +5,9 @@
  * 背景两类回归都要钉死：
  *  - 「选既有案件+就地新建」块曾在复核弹窗与录音页去归案各写一份、其一未升级
  *    （P4 一个出处）——收敛后正向钉共用组件、负向钉两份内联块不再回来；
- *  - 统计条五项可点若被改回纯 span，用户反馈的原始 bug 即复活。
+ *  - 统计条五项可点若被改回纯 span（或退回不可点的假 tab），用户反馈的原始 bug 即复活。
+ *    2026-10-26 改钉：D13-4（main 0dbe367）已把五项 el-link 换成 el-radio-group +
+ *    el-radio-button，改对象保意图（五项可点各归各的筛选；两项只读仍不可点）。
  *
  * 行为面（pendingOnly 查询参数、showPending 口径）另有
  * test/stores.callRecordings.test.ts「⑩a pendingOnly 口径」动态用例，这里不重复。
@@ -22,18 +24,28 @@ describe('CallRecordingsPage · 统计条五项可点（⑩a §3）', () => {
   const src = readSrc('src/components/CallRecordingsPage.vue');
   const statsBlock = src.slice(src.indexOf('class="cr-stats"'), src.indexOf('<!-- 批量操作 -->'));
 
-  it('总计/今日/待确认/已保存/失败 = 五个 el-link，各挂自己的 handler', () => {
-    const links = statsBlock.match(/<el-link/g) ?? [];
-    expect(links).toHaveLength(5);
-    for (const fn of ['filterAll', 'filterToday', 'pendingFilter', 'filterKept', 'filterAsrFailed']) {
-      expect(statsBlock).toContain(`@click="${fn}"`);
-    }
+  it('总计/今日/待确认/已保存/失败 = 五个 el-radio-button，统一走 onStatsFilterChange 分派', () => {
+    // D13-4（main 0dbe367）假 tab 修复后的新形态：钉「五钮在场 + 分派不断线」
+    expect(statsBlock.match(/<el-radio-button/g) ?? []).toHaveLength(5);
+    expect(statsBlock).toContain('<el-radio-group v-model="activeFilter"');
+    expect(statsBlock).toContain('@change="onStatsFilterChange"');
+    for (const v of ['all', 'today', 'pending', 'kept', 'failed']) expect(statsBlock).toContain(`value="${v}"`);
+    // 分派体：五个目标必须都被引用（组件在、分派断线＝假元件）
+    const from = src.indexOf('function onStatsFilterChange');
+    const to = src.indexOf('function filterAll');
+    expect(from).toBeGreaterThan(-1);
+    expect(to).toBeGreaterThan(from);
+    const dispatch = src.slice(from, to);
+    for (const fn of ['filterAll', 'filterToday', 'pendingFilter', 'filterKept', 'filterAsrFailed']) expect(dispatch).toContain(`${fn}()`);
   });
 
-  it('Q5 拍板：「转写中/排队」「占用」保持纯统计（span，不可点）', () => {
-    expect(statsBlock).toContain('<span>转写中/排队');
-    expect(statsBlock).toContain('<span>占用');
-    expect(statsBlock).not.toMatch(/转写中\/排队[\s\S]{0,40}?el-link/);
+  it('Q5 拍板：「转写中/排队」「占用」保持纯统计（只读 span，不可点）', () => {
+    expect(statsBlock).toContain('<span class="cr-stat-readonly">转写中/排队');
+    expect(statsBlock).toContain('<span class="cr-stat-readonly">占用');
+    // 负向钉：五个按钮元素体（含子内容）里都不得出现这两处字样＝没被包进可点组件
+    const els = statsBlock.match(/<el-radio-button[\s\S]*?<\/el-radio-button>/g) ?? [];
+    expect(els).toHaveLength(5);
+    for (const el of els) expect(el).not.toMatch(/转写中\/排队|占用/);
   });
 
   it('五个 handler 都在脚本层存在且先清筛选（resetFilters / showPending）', () => {
