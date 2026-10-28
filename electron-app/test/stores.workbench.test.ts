@@ -25,6 +25,7 @@ import {
   docArrivals,
   mergeArrivals,
   mmsArrivals,
+  recordingArrivals,
   recordingStatsView,
   singletonSuggestions,
   stageBuckets,
@@ -130,6 +131,131 @@ describe('workbenchDisplay：新到材料（近 24h）', () => {
       ({ key: k, kind: 'doc', title: k, meta: '', linkState: 'linked', caseId: null, atMs }) as never;
     const merged = mergeArrivals([[mk('b', NOW - 1000), mk('a', NOW - 2000)], [mk('c', NOW - 3000)]], 2);
     expect(merged.map((m) => m.key)).toEqual(['b', 'a']);
+  });
+});
+
+/* ==================== 2b. 新到材料：录音支排除「呼入且未接通」 ==================== */
+
+/**
+ * 2026-10-28 用户报修：未接来电也起录（振铃即录），finalize 后留下近静音 wav 行，
+ * 被工作台「新到材料」当新材料刷屏。用户裁决＝**到达流排除「呼入 且 未接听」**，
+ * 其他触发源（documents/mms 两支、呼出未接、案件时间线）一律不变。
+ *
+ * 判据权威＝录音行自身的 `integrity.noConnect`（finalize 写，ADB 实报整程未 promote 到
+ * OFFHOOK），本用例集钉死值集、fail-open、以及「呼出未接不排除」的边界。
+ */
+describe('workbenchDisplay：recordingArrivals 排除呼入未接通', () => {
+  const NOW = cstMs('2026-10-28 12:30:00');
+
+  /** 行工厂：默认一条「已接通的呼入」；被测因子按需覆盖 */
+  const rec = (over: Record<string, unknown> = {}) =>
+    ({
+      id: 1,
+      number: '19164845062',
+      contact_name: null,
+      call_start_ms: NOW - 10 * 60_000,
+      case_id: null,
+      master_size: 175_104,
+      direction: 'in',
+      integrity_json: JSON.stringify({
+        wallSec: 8.2,
+        packetSec: 7.9,
+        voicedSec: 0.3,
+        coverage: 'mono-far',
+        ungracefulStop: true,
+        repaired: true,
+        verdict: 'silent',
+      }),
+      ...over,
+    }) as never;
+
+  const noConnectJson = () =>
+    JSON.stringify({
+      wallSec: 8.2,
+      packetSec: 7.9,
+      voicedSec: 0.3,
+      coverage: 'mono-far',
+      noConnect: true,
+      ungracefulStop: true,
+      repaired: true,
+      verdict: 'silent',
+    });
+
+  it('① 呼入 + noConnect:true ⇒ 剔除（用户报修的两条未接来电）', () => {
+    const rows = [rec({ id: 1, integrity_json: noConnectJson() }), rec({ id: 2, integrity_json: noConnectJson() })];
+    expect(recordingArrivals(rows)).toEqual([]);
+  });
+
+  it('② 呼入但已接通（noConnect 缺键 / false）⇒ 保留（不误伤真录音）', () => {
+    const rows = [
+      rec({ id: 1, integrity_json: JSON.stringify({ wallSec: 484, packetSec: 483, coverage: 'mono-far' }) }),
+      rec({ id: 2, integrity_json: JSON.stringify({ wallSec: 60, noConnect: false }) }),
+    ];
+    const items = recordingArrivals(rows);
+    expect(items.map((i) => i.key)).toEqual(['rec:1', 'rec:2']);
+    // 投影形状不变：标题/大小/归属仍按原口径
+    expect(items[0].title).toBe('19164845062');
+    expect(items[0].meta).toBe('171 KB');
+    expect(items[0].linkState).toBe('unlinked');
+    expect(items[0].atMs).toBe(NOW - 10 * 60_000);
+  });
+
+  it('③ 呼出 + noConnect:true ⇒ 保留（钉死「呼出未接不排除」保险边界）', () => {
+    // 假设态：写入器目前只对来电行写 noConnect（promote 才撤销预启动标志），
+    // 但即便未来呼出侧出现同键，到达流也不得因方向不同而改变裁决口径——用户裁决只排除呼入。
+    const rows = [rec({ id: 7, direction: 'out', integrity_json: noConnectJson() })];
+    expect(recordingArrivals(rows).map((i) => i.key)).toEqual(['rec:7']);
+  });
+
+  it('④ fail-open：integrity_json 为 null / 坏 JSON / 非对象 / 缺键 ⇒ 一律保留', () => {
+    const rows = [
+      rec({ id: 1, integrity_json: null }),
+      rec({ id: 2, integrity_json: '{"noConnect":true' }), // 半截 JSON
+      rec({ id: 3, integrity_json: 'not json at all' }),
+      rec({ id: 4, integrity_json: '[]' }), // 合法 JSON 但不是对象（parseIntegrity → null）
+      rec({ id: 5, integrity_json: '{}' }),
+    ];
+    expect(recordingArrivals(rows).map((i) => i.key)).toEqual([
+      'rec:1', 'rec:2', 'rec:3', 'rec:4', 'rec:5',
+    ]);
+  });
+
+  it('④b noConnect 非布尔真值（字符串/数字）⇒ 不剔除（严格 === true，不猜）', () => {
+    const rows = [
+      rec({ id: 1, integrity_json: JSON.stringify({ noConnect: 'true' }) }),
+      rec({ id: 2, integrity_json: JSON.stringify({ noConnect: 1 }) }),
+      rec({ id: 3, integrity_json: JSON.stringify({ noConnect: null }) }),
+    ];
+    expect(recordingArrivals(rows)).toHaveLength(3);
+  });
+
+  it('⑤ 值集：incoming 视为呼入（别名钉）；missed/呼入 等历史变体 fail-open 保留', () => {
+    expect(
+      recordingArrivals([rec({ id: 1, direction: 'incoming', integrity_json: noConnectJson() })]),
+    ).toEqual([]);
+    // 未接听事实面权威是 noConnect，方向串只作门控：认不出的方向不猜，保留行
+    expect(
+      recordingArrivals([
+        rec({ id: 2, direction: 'missed', integrity_json: noConnectJson() }),
+        rec({ id: 3, direction: '呼入', integrity_json: noConnectJson() }),
+        rec({ id: 4, direction: null, integrity_json: noConnectJson() }),
+      ]).map((i) => i.key),
+    ).toEqual(['rec:2', 'rec:3', 'rec:4']);
+  });
+
+  it('⑥ 合流口径不受影响：过滤后仍按 atMs 倒序 + limit 截断', () => {
+    const rows = [
+      rec({ id: 1, call_start_ms: NOW - 1000, integrity_json: noConnectJson() }), // 最新但被剔除
+      rec({ id: 2, call_start_ms: NOW - 2000 }),
+      rec({ id: 3, call_start_ms: NOW - 3000 }),
+      rec({ id: 4, call_start_ms: NOW - 4000 }),
+    ];
+    const docs = [
+      { id: 9, document_name: '传票A', case_number: null, case_id: null, file_size: 0, download_time: new Date(NOW - 1500).toISOString() },
+    ];
+    const merged = mergeArrivals([docArrivals(docs as never, NOW), recordingArrivals(rows), mmsArrivals([], NOW)], 3);
+    // 剔除 rec:1 后：doc:9(1500) 最前，然后 rec:2(2000) / rec:3(3000)；rec:4 被 limit 截断
+    expect(merged.map((m) => m.key)).toEqual(['doc:9', 'rec:2', 'rec:3']);
   });
 });
 

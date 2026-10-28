@@ -11,6 +11,7 @@
  * - 东八区墙钟口径与 App.vue NTP 时钟（nowEpochMs）同一时间源：组件把 nowEpochMs 传进来，
  *   本模块只做纯换算，不自取 Date.now()。
  */
+import { parseIntegrity } from '../callAudio/spliceDisplay';
 import { STAGE_OPTIONS, stageLabel } from './caseDisplay';
 
 /* ==================== 时间窗 ==================== */
@@ -470,11 +471,61 @@ export interface RecArrivalLike {
   call_start_ms: number;
   case_id: number | null;
   master_size: number | null;
+  /**
+   * 呼叫方向。写入器只产 `'in'` / `'out'`（callAudioService 的 startLeg 两处）；
+   * 历史/导入行可能有 `'incoming'` / `'missed'` 等变体（读侧 dirLabel 兼容列）。
+   * 可空（DDL 未设 NOT NULL，存量脏行可能为 NULL）——本卡只把它当**排除依据**用。
+   */
+  direction: string | null;
+  /**
+   * 采集完整性账（JSON 串）。本卡只消费 `noConnect` 一键；
+   * 值为 NULL/坏 JSON/缺键的顺序语义见 `recordingArrivalDropped` 的 fail-open 说明。
+   */
+  integrity_json: string | null;
 }
 
-/** 录音段近 24h（行本身由 callAudioList.fromMs 服务端筛，这里只做形状投影） */
+/**
+ * 「呼入」方向值集（**全仓唯一一处**，不得在组件/store 里就地再写一遍）。
+ *
+ * 取舍（2026-10-28 用户裁决 + James 终裁）：
+ *  - 只收 `'in'` 与 `'incoming'`。`'in'` 是当前写入器的产出（callAudioService:1372/1388
+ *    两个 startLeg 分支）；`'incoming'` 是 iOS 导入/历史变体的同义写法（caseDisplay 的
+ *    `incoming → 呼入` 与 CallRecordingsPage 的 dirLabel 同口径）。
+ *  - **刻意不收** `'missed'` / `'呼入'` 之类历史变体：未接听的事实面权威是录音行的
+ *    `integrity.noConnect`（ADB 实报「整程未 promote 到 OFFHOOK」），方向串只是它的门控；
+ *    认不出的方向串一律当**非呼入**（fail-open 保留行），不去猜。
+ *  - 历史脏值 `'呼出'`（存量 id=1，已 discarded）属呼出侧，与本谓词无关。
+ */
+const INCOMING_DIRECTIONS: ReadonlyArray<string> = ['in', 'incoming'];
+
+/**
+ * 到达流是否剔除该录音行：**呼入 且 实报未接通**（两条件同时成立才剔除）。
+ *
+ * 为什么剔除：振铃即起录，未接来电 finalize 后留下近静音 wav 行，会把「新到材料」刷屏
+ * （用户截图：两条 19164845062 / 171KB·256KB）。到达流是展示面，展示「值得看的材料」。
+ *
+ * 四条口径纪律：
+ *  1. **方向值集唯一出处**＝上面的 `INCOMING_DIRECTIONS`；本函数不做第二份判断。
+ *  2. **fail-open**：`integrity_json` 为 NULL / 坏 JSON / 无 `noConnect` 键一律**保留该行**——
+ *     到达流漏显一条真录音，比多显一条未接更伤（宁多勿漏）。
+ *  3. **`noConnect` 语义比「未接听」略宽**：类型注释即「整程从未 promote 到 OFFHOOK
+ *     （未接/拒接/忙音）」。用户裁决以「是否接通」为准（原话：「只要是 ADB 实报未接听，
+ *     程序认为就是未接听」），故**刻意不收窄**成「仅未接」，勿把本谓词当「仅未接」复用。
+ *  4. **呼出未接不排除**（`direction='out'` 一律保留）——用户裁决的保险边界：
+ *     「其他触发源暂时不变」。documents/mms 两支与本案无关，零触碰。
+ */
+function recordingArrivalDropped(r: RecArrivalLike): boolean {
+  const dir = r.direction ?? '';
+  if (!INCOMING_DIRECTIONS.includes(dir)) return false;
+  return parseIntegrity(r.integrity_json)?.noConnect === true;
+}
+
+/**
+ * 录音段近 24h（行本身由 callAudioList.fromMs 服务端筛，这里只做形状投影）。
+ * 剔除「呼入 且 实报未接通」的近静音行（判据与理由见 `recordingArrivalDropped`）。
+ */
 export function recordingArrivals(rows: RecArrivalLike[]): NewArrivalItem[] {
-  return rows.map((r) => ({
+  return rows.filter((r) => !recordingArrivalDropped(r)).map((r) => ({
     key: `rec:${r.id}`,
     kind: 'recording' as const,
     title: r.contact_name || r.number || '未知号码',
