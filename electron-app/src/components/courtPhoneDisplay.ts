@@ -63,3 +63,17 @@ export function hasUnverifiedPhone(rows: Array<{ verified?: number | boolean | n
 export function unverifiedPhoneCount(rows: Array<{ verified?: number | boolean | null }> | null | undefined): number {
   return (rows ?? []).filter((r) => !r.verified).length;
 }
+
+/**
+ * 头部「待确认」计数短语（M3，措辞唯一出处）：条数口径复用 unverifiedPhoneCount，
+ * 组件模板不得再各写一份计数文案字面。
+ */
+export function unverifiedCountText(rows: Array<{ verified?: number | boolean | null }> | null | undefined): string {
+  return `${unverifiedPhoneCount(rows)} 个待确认`;
+}
+
+/**
+ * 未核实 ⚠ 图标 tooltip（M3）：必须与实际交互一致——点头部计数按钮或「管理电话」
+ * 都能进管理弹窗标记已核实，不再用指不到路的「请确认后标记」措辞。
+ */
+export const UNVERIFIED_PHONE_TOOLTIP = '未核实电话：点「待确认」提示或「管理电话」均可标记已核实';

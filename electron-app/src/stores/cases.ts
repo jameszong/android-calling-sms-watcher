@@ -733,6 +733,34 @@ export const useCasesStore = defineStore('cases', () => {
   }
 
   /**
+   * 法院电话「标记已核实」单一动作（M3，2026-10-28 用户报修「我在哪里点确认」的刷新链收口）。
+   *
+   * 为什么核实后必须刷新时间轴（口径出处＝src/db/caseDomain.ts:2801-2811 时间轴法院电话
+   * 事件谓词 `source_doc_id IS NOT NULL OR verified = 1`，本卡不在前端重写该谓词，只解释
+   * 为什么刷新是核实语义的一部分）：手动添加（无来源文书）的行只有被标「已核实」后才进
+   * 时间轴——已核实＝用户确认过的事实，应当上轴（kind=court_phone「发现法院电话：…」）。
+   * 旧缺陷：管理弹窗 verify 只重取电话列表，工作区时间轴停在旧数据，核实完事件不上轴、
+   * 要切案重进才看得到。所以「时间轴刷新」只在本动作做这一次（唯一编排口），组件不再
+   * 借 @changed 补丁式重取。
+   *
+   * 失败语义（test/components.courtPhoneM3.test.ts 钉住）：
+   *  - 写失败 → 原样返回 {ok:false,error}，不重取列表、不刷时间轴（库里没变，无事实可刷）；
+   *  - loadCourtPhones 内部吞错回 [] 属既有语义（缓存置空，头部暂显示「暂无电话」）——
+   *    核实已落库是成功事实，照常继续刷新并返回 ok:true；
+   *  - refreshWorkspace 失败 → 仍返回 ok:true：刷新错误由 workspaceError 自呈现，
+   *    不得因为刷新侧出错翻转「核实成功」的结果。
+   */
+  async function courtVerifyPhone(phoneId: number, courtId: number): Promise<OpResult> {
+    const r = await courtUpdatePhone(phoneId, { verified: true });
+    if (!r.ok) return r;
+    await loadCourtPhones(courtId);
+    if (workspaceVisible.value && currentCaseId.value != null) {
+      await refreshWorkspace();
+    }
+    return { ok: true };
+  }
+
+  /**
    * 批量填缓存（法院库表格一页 50 行用）：并发取各法院电话，每法院一次 IPC。
    * 已缓存且非 force 的键跳过——翻页/搜索不重复打库；写操作后调用方传 force=true。
    * 单法院失败按空列表记（不整批中断：3710 行法院里个别行缺电话不该拖白整页）。
@@ -929,7 +957,7 @@ export const useCasesStore = defineStore('cases', () => {
     courtList, courtSave, courtAliasAdd,
     // 法院电话（D14-5/6；组件零直调 IPC；三处展示面共用 courtPhonesByCourt 缓存）
     courtPhonesByCourt, loadCourtPhones, loadCourtPhonesFor,
-    courtAddPhone, courtUpdatePhone, courtDeletePhone,
+    courtAddPhone, courtUpdatePhone, courtDeletePhone, courtVerifyPhone,
     // 文书 / 卷宗（学习规则 ③b 起归 documents store，本 store 不再暴露 rules/loadRules/deleteRule）
     reclassify, loadChecklist, buildArchive, subscribeArchiveProgress, classifyAll,
     // shell 薄转发

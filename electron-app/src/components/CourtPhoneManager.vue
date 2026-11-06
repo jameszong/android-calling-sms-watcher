@@ -2,9 +2,10 @@
   法院电话管理弹窗（D14-5 + D14-6 共用实现，不做第二份）
   - 消费面两处：案件工作区头部「管理电话」（D14-5）、法院库编辑对话框内嵌电话管理区（D14-6）。
     两处一律挂本组件：列表/核实/增改删逻辑只写一遍，避免「两边口径各写一遍必不一致」。
-  - 职责：读（store.loadCourtPhones）、标记已核实（courtUpdatePhone）、增/改（courtAddPhone/
-    courtUpdatePhone）、删（courtDeletePhone）。写后一律重取列表，绝不在前端就地改行
-    （排序与来源列口径在后端，本地改会与后端排名分叉）。
+  - 职责：读（store.loadCourtPhones）、标记已核实（store.courtVerifyPhone，M3 起核实后
+    列表重取与案件工作区时间轴刷新都在该动作内完成，本组件不再自己 reload）、
+    增/改（courtAddPhone/courtUpdatePhone）、删（courtDeletePhone）。写后列表一律以后端
+    重取为准，绝不在前端就地改行（排序与来源列口径在后端，本地改会与后端排名分叉）。
   - 组件零直调 IPC：一律走 stores/cases（案件域唯一取数口）。
   - 号码本身不可改（后端契约：courtUpdatePhone 只收 department/confidence/verified/note），
     故编辑弹窗里号码输入框在编辑态只读，改号请「删除后重加」。
@@ -166,6 +167,9 @@ function onVisible(v: boolean): void {
 
 /* ==================== 编辑 / 新增 ==================== */
 
+/** courtId=null（未关联法院）时的警告文案（openEdit 与 verify 共用，本文件内单源） */
+const NO_COURT_WARNING = '当前案件未关联法院，无法管理电话';
+
 const editVisible = ref(false);
 const editErr = ref('');
 const editId = ref<number | null>(null);
@@ -173,7 +177,7 @@ const editForm = reactive({ number: '', department: '', note: '' });
 
 function openEdit(row: CourtNumberRow | null): void {
   if (props.courtId == null) {
-    ElMessage.warning('当前案件未关联法院，无法管理电话');
+    ElMessage.warning(NO_COURT_WARNING);
     return;
   }
   editErr.value = '';
@@ -223,15 +227,21 @@ async function submitEdit(): Promise<void> {
 /* ==================== 核实 / 删除 ==================== */
 
 async function verify(row: CourtNumberRow): Promise<void> {
+  const courtId = props.courtId;
+  if (courtId == null) {
+    ElMessage.warning(NO_COURT_WARNING);
+    return;
+  }
   busyId.value = row.id;
   try {
-    const r = await store.courtUpdatePhone(row.id, { verified: true });
+    // M3：核实走 store 单一动作——列表重取与时间轴刷新都在 courtVerifyPhone 内部完成
+    // （上轴谓词口径在 caseDomain 后端），组件侧不再重复取列表。
+    const r = await store.courtVerifyPhone(row.id, courtId);
     if (!r.ok) {
       ElMessage.error(r.error || '标记失败');
       return;
     }
     ElMessage.success(`${row.normalized_number} 已标记为已核实`);
-    await reload();
     emit('changed');
   } finally {
     busyId.value = null;

@@ -105,15 +105,21 @@
               :type="phoneTagType(phone.verified)"
             >
               {{ phone.normalized_number }}<span v-if="phone.department">{{ phoneDepartmentText(phone.department) }}</span>
-              <el-tooltip v-if="!phone.verified" content="未核实电话，请确认后标记" placement="top">
+              <el-tooltip v-if="!phone.verified" :content="UNVERIFIED_PHONE_TOOLTIP" placement="top">
                 <el-icon class="phone-warn"><Warning /></el-icon>
               </el-tooltip>
             </el-tag>
           </template>
           <el-tag v-else size="small" type="info" effect="plain">暂无电话</el-tag>
-          <span v-if="hasUnverifiedPhone(courtPhones)" class="mini muted">
-            {{ unverifiedPhoneCount(courtPhones) }} 个待确认
-          </span>
+          <el-button
+            v-if="hasUnverifiedPhone(courtPhones)"
+            link
+            type="warning"
+            size="small"
+            @click="phoneDlgVisible = true"
+          >
+            {{ unverifiedCountText(courtPhones) }}
+          </el-button>
           <el-button size="small" plain @click="phoneDlgVisible = true">管理电话</el-button>
         </div>
 
@@ -746,10 +752,11 @@ import {
 import CasePartyDialog from './CasePartyDialog.vue';
 import CourtPhoneManager from './CourtPhoneManager.vue';
 import {
+  UNVERIFIED_PHONE_TOOLTIP,
   hasUnverifiedPhone,
   phoneDepartmentText,
   phoneTagType,
-  unverifiedPhoneCount,
+  unverifiedCountText,
 } from './courtPhoneDisplay';
 import PartyLibraryDialog from './PartyLibraryDialog.vue';
 import ArchiveDialog from './ArchiveDialog.vue';

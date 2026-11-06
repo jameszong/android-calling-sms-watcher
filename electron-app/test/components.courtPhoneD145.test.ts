@@ -169,8 +169,10 @@ describe('D14-5/6 源守卫', () => {
   });
 
   it('写动作一律重取列表（不在前端就地改行，防与后端排序分叉）', () => {
-    // 三处 await reload() 均紧跟成功提示之后；组件内不得出现对行的原地赋值
-    expect(MANAGER.match(/await reload\(\)/g)?.length).toBeGreaterThanOrEqual(3);
+    // M3 起 verify 的重取收编进 store.courtVerifyPhone（动作内部 loadCourtPhones +
+    // refreshWorkspace），组件内直接 await reload() 只剩增改/删除两处；
+    // 核实路径改钉「verify 片断调 store.courtVerifyPhone」（见 test/components.courtPhoneM3.test.ts）。
+    expect(MANAGER.match(/await reload\(\)/g)?.length).toBeGreaterThanOrEqual(2);
     expect(MANAGER).not.toMatch(/row\.verified\s*=/);
     expect(MANAGER).not.toMatch(/rows\.value\s*=[^=]/);
   });
