@@ -313,4 +313,41 @@ describe('cases store（V2）：列表错误态 / 工作区 / 时间线 / 案号
     expect(wsCalls).toBe(0); // 冲突是纯提示路径：不得刷新工作区
     expect(listCalls).toBe(0);
   });
+
+  /* ------------------------------------------------------------------ */
+  /* 2026-11-06 用户报修 b 项：timelineKind 筛选跨案泄漏 */
+  /* ------------------------------------------------------------------ */
+
+  it('timelineKind 不跨案泄漏：先选「文书」再 openWorkspace ⇒ 时间线取数不带 objectType（全新视图）', async () => {
+    const tlOpts: Record<string, unknown>[] = [];
+    mockElectronAPI({
+      caseWorkspace: async () => wsFixture([{ id: 11, case_number: 'A号', is_primary: 1 }]),
+      caseTimelineV2: async (input: Record<string, unknown>) => {
+        tlOpts.push(input);
+        return [];
+      },
+      docGroupsByCase: async () => [],
+    });
+    const store = useCasesStore();
+    store.timelineKind = 'document'; // 模拟在 A 案筛过「文书」后离开
+    await store.openWorkspace(5);
+    expect(store.timelineKind).toBe(''); // 状态位先复位，取数才可能不带 kind
+    expect(tlOpts[0].objectType).toBeUndefined(); // 新案件的时间轴不得沿用旧案 kind
+    // 复位在 refreshWorkspace 之前生效：显式设 kind 后重取仍按 kind 过滤（setTimelineKind 语义未变）
+    await store.setTimelineKind('document');
+    expect(tlOpts[1].objectType).toBe('document');
+  });
+
+  it('closeWorkspace 复位 timelineKind（关了再开不留陈旧筛选位）', async () => {
+    mockElectronAPI({
+      caseWorkspace: async () => wsFixture([{ id: 11, case_number: 'A号', is_primary: 1 }]),
+      caseTimelineV2: async () => [],
+      docGroupsByCase: async () => [],
+    });
+    const store = useCasesStore();
+    await store.openWorkspace(5);
+    store.timelineKind = 'hearing';
+    store.closeWorkspace();
+    expect(store.timelineKind).toBe('');
+  });
 });

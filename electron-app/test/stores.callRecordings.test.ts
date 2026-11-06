@@ -212,6 +212,68 @@ describe('callRecordings store：⑩a pendingOnly 口径', () => {
 });
 
 /**
+ * 2026-11-06「已丢弃 = 回收箱」：buildOpts 对所有活动视图（decision ≠ 'discarded'）
+ * 一律带 excludeDiscarded:true，只有显式回收箱视图放开该键（省略＝不限，后端语义）。
+ * 谓词 `(keep_decision IS NULL OR keep_decision = 1)` 单源在后端 listCallRecordings，
+ * 本文件只钉渲染层传参形状——与 keepDecision 精确过滤 AND 叠加、互不覆盖。
+ */
+describe('callRecordings store：2026-11-06 excludeDiscarded 回收箱放开', () => {
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+  });
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  /** 捕获一次 load() 实际下发的查询参数 */
+  async function captureOpts(mutate?: (f: ReturnType<typeof useCallRecordingsStore>['filters']) => void) {
+    let opts: Record<string, unknown> | null = null;
+    mockElectronAPI({
+      callAudioList: async (o: Record<string, unknown>) => {
+        opts = o;
+        return { ok: true, rows: [], total: 0 };
+      },
+    });
+    const store = useCallRecordingsStore();
+    mutate?.(store.filters);
+    await store.load();
+    return opts!;
+  }
+
+  it('默认 filters（总计视图）⇒ 下发 excludeDiscarded:true', async () => {
+    const opts = await captureOpts();
+    expect(opts.excludeDiscarded).toBe(true);
+  });
+
+  it('回收箱视图 decision=discarded ⇒ 不下发 excludeDiscarded（放开；keepDecision:0 保留）', async () => {
+    const opts = await captureOpts((f) => { f.decision = 'discarded'; });
+    expect('excludeDiscarded' in opts).toBe(false);
+    expect(opts.keepDecision).toBe(0);
+  });
+
+  it('活动视图 decision=kept ⇒ 仍带 excludeDiscarded:true（与 keepDecision:1 AND 叠加）', async () => {
+    const opts = await captureOpts((f) => { f.decision = 'kept'; });
+    expect(opts.excludeDiscarded).toBe(true);
+    expect(opts.keepDecision).toBe(1);
+  });
+
+  it('待确认深链 showPending ⇒ pendingOnly 与 excludeDiscarded 同发（待确认属活动视图）', async () => {
+    let opts: Record<string, unknown> | null = null;
+    mockElectronAPI({
+      callAudioList: async (o: Record<string, unknown>) => {
+        opts = o;
+        return { ok: true, rows: [], total: 0 };
+      },
+    });
+    const store = useCallRecordingsStore();
+    await store.showPending();
+    expect(opts!.pendingOnly).toBe(true);
+    expect(opts!.excludeDiscarded).toBe(true);
+  });
+});
+
+/**
  * ⑩-0B：每设备录音开关写出口（首页设备行开关经 store，组件零直调 IPC）。
  * F-1 收口（契约单一出处 types.d.ts:511-512）：persisted=false ⇔ 设备身份未识别
  * （legacy 裸 serial 且 registry 查无 canonical）= 未落 KV、仅运行态 no-op——

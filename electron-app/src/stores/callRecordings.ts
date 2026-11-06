@@ -402,6 +402,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     if (filters.decision === 'pending') opts.keepDecision = null;
     else if (filters.decision === 'kept') opts.keepDecision = 1;
     else if (filters.decision === 'discarded') opts.keepDecision = 0;
+    // 2026-11-06「已丢弃=回收箱」：所有活动视图（总计/今日/待确认/已保存/失败）不返回丢弃行；
+    // 只有显式 decision='discarded' 的回收箱视图才放开。谓词/计数口径在后端单源。
+    if (filters.decision !== 'discarded') opts.excludeDiscarded = true;
     if (filters.pendingOnly) opts.pendingOnly = true;
     if (filters.range?.[0]) opts.fromMs = new Date(`${filters.range[0]}T00:00:00`).getTime();
     if (filters.range?.[1]) opts.toMs = new Date(`${filters.range[1]}T23:59:59.999`).getTime();
@@ -720,8 +723,11 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
    * 人工确认关联（第三层兜底）：写 case_id + court_phone_id + confidence=1.0 +
    * reason='manual_confirm'（让「这通电话是谁找到的」可复盘）。
    *
-   * 与 `assignCase` 的分工见后端 JSDoc：assignCase 只动 case_id（手工分案），
-   * 本通道同时落匹配元数据 —— UI 上「确认关联」必须走这个，否则列表的
+   * 与 `assignCase` 的分工见后端 JSDoc（2026-11-06 语义更新）：assignCase 是**人工归案**通道，
+   * 归案同时置 keep_decision=1 并恢复 'discarded'→'finalized'（撤销丢弃），
+   * 移出案件（caseId=null）只清 case_id；本通道连同 case_id 一并落匹配元数据，
+   * 与自动路径一样刻意**不写 keep_decision**（写 keep 只属于列表/工作区的归案与保存动作）——
+   * UI 上「确认关联」必须走这个，否则列表的
    * 「已关联」徽标虽然亮了，匹配元数据却仍是上一轮的 ambiguous。
    *
    * 成功后刷新列表（徽标/建议按钮随之收敛）；失败不乐观回显（行不动，由调用方报错）。

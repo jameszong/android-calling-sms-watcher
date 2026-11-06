@@ -98,6 +98,9 @@
         <el-radio-button value="today">今日 <b>{{ store.stats?.today ?? 0 }}</b></el-radio-button>
         <el-radio-button value="pending">待确认 <b>{{ store.pendingCount }}</b></el-radio-button>
         <el-radio-button value="kept">已保存 <b>{{ store.stats?.kept ?? 0 }}</b></el-radio-button>
+        <!-- 2026-11-06「已丢弃=回收箱」：丢弃件从「总计」等活动视图分离，独立 tab 呈现；
+             discarded 计数后端单源（statsCallRecordings），不计入 total/today/asrFailed -->
+        <el-radio-button value="discarded">已丢弃 <b>{{ store.stats?.discarded ?? 0 }}</b></el-radio-button>
         <el-radio-button value="failed">失败 <b>{{ store.stats?.asrFailed ?? 0 }}</b></el-radio-button>
       </el-radio-group>
       <span class="cr-stat-readonly">转写中/排队 <b>{{ store.asrBusy }}</b></span>
@@ -371,6 +374,8 @@ import {
 } from './courtMatchDisplay';
 // T15c：#15 点名手抄口径收编进 rendererUtil/format（本组件只转发）
 import { formatDateTime, formatElapsedMmSs, formatDateDay, formatMb, ASR_SKIPPED_HINT } from '../rendererUtil/format';
+// 2026-11-06 跨页刷新唯一编排口：录音决策/归案写库后重取已打开的案件工作区（时间轴+通信）
+import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspace';
 // D7-6：分段拼接/缺口/在采实时态的**判据与文案唯一出处**（零依赖纯函数，表驱动单测钉；
 // 与后端 callAudioService 的拼接记账同源形状——见 spliceDisplay.ts 头注三条口径纪律）
 import { spliceDisplayOf } from '../callAudio/spliceDisplay';
@@ -488,6 +493,7 @@ function onStatsFilterChange(value: string | number | boolean | undefined) {
     case 'today': filterToday(); break;
     case 'pending': pendingFilter(); break;
     case 'kept': filterKept(); break;
+    case 'discarded': filterDiscarded(); break;
     case 'failed': filterAsrFailed(); break;
   }
 }
@@ -516,6 +522,14 @@ function filterKept() {
   void store.load();
 }
 
+/** 2026-11-06「已丢弃=回收箱」：唯一能列出丢弃行的视图（buildOpts 对活动视图
+ *  一律 excludeDiscarded；decision='discarded' 时放开——谓词单源在后端）。 */
+function filterDiscarded() {
+  store.resetFilters();
+  filters.decision = 'discarded';
+  void store.load();
+}
+
 function filterAsrFailed() {
   store.resetFilters();
   filters.asrStatus = 'failed';
@@ -532,14 +546,21 @@ async function doKeep(row: CallRecordingRow) {
         distinguishCancelAndClose: true, confirmButtonText: '直接保存', cancelButtonText: '去归案',
       });
       const r = await store.confirm(row.id, { keep: true });
-      if (r.ok) ElMessage.success('已保存');
+      if (r.ok) {
+        ElMessage.success('已保存');
+        // 2026-11-06 跨页刷新：保存=决策落库（含丢弃撤销恢复 finalized），开着的工作区时间轴要跟上
+        await refreshOpenCaseWorkspace();
+      }
     } catch {
       openCaseAssign(row);
     }
     return;
   }
   const r = await store.confirm(row.id, { keep: true });
-  if (r.ok) ElMessage.success('已保存');
+  if (r.ok) {
+    ElMessage.success('已保存');
+    await refreshOpenCaseWorkspace();
+  }
 }
 
 async function doDiscard(row: CallRecordingRow) {
@@ -549,7 +570,11 @@ async function doDiscard(row: CallRecordingRow) {
     return;
   }
   const r = await store.confirm(row.id, { keep: false });
-  if (r.ok) ElMessage.success('已标记丢弃');
+  if (r.ok) {
+    ElMessage.success('已标记丢弃');
+    // 丢弃行进回收箱：时间轴「已丢弃」灰显/录音事件增减随决策变化，跨页写后一律重取
+    await refreshOpenCaseWorkspace();
+  }
 }
 
 /* ---- 归案对话框（⑩a §4）----
@@ -576,7 +601,11 @@ async function onRowCommand(row: CallRecordingRow, cmd: string) {
   if (cmd === 'case') return void openCaseAssign(row);
   if (cmd === 'uncase') {
     const r = await store.assignCase(row.id, null);
-    if (r.ok) ElMessage.success('已移出案件');
+    if (r.ok) {
+      ElMessage.success('已移出案件');
+      // 移出与对话框的「移出」是同一写路径（2026-11-06 跨页刷新覆盖到下拉入口，见报告偏差①）
+      await refreshOpenCaseWorkspace();
+    }
   }
   // D8-1：R1/R4 回收入口从「对方」列行内链接降进本下拉（动作函数逐字未动）
   if (cmd === 'relink') return void (await onRelink(row));
@@ -603,6 +632,10 @@ async function runMatchCourtPhones(): Promise<void> {
   } else {
     ElMessage.success(base);
   }
+  // F-1（2026-11-06 评审轮）：matched>0＝关联引擎实写了 case_id（自动/低置信直落），
+  // 开着的工作区时间轴/通信 tab 必须重取；ambiguous 只产建议不写 case_id、不产生新时间轴
+  // 事件故不刷。放 toast 之后：反馈先落屏，刷新 IPC 往返不拖慢用户看到的完成提示。
+  if (r.matched > 0) await refreshOpenCaseWorkspace();
 }
 
 /* 建议对话框：目标行 + 后端建议（权威读） + 用户选案草稿。
@@ -652,6 +685,8 @@ async function confirmMatchSuggestion(): Promise<void> {
     ElMessage.success('已关联到案件');
     matchDlgVisible.value = false;
     // 列表由 store.confirmMatch 刷新（内部 load）；案号列读现成的 caseOptions 映射即时更新
+    // F-1（2026-11-06 评审轮）：确认关联=写 case_id 的跨域写，开着的工作区时间轴/通信 tab 必须重取
+    await refreshOpenCaseWorkspace();
   } finally {
     matchConfirming.value = false;
   }
@@ -668,6 +703,9 @@ async function doBatch(kind: 'transcribe' | 'assign' | 'keep' | 'discard') {
     const failed = res?.failed?.length ?? 0;
     if (failed) ElMessage.warning(`成功 ${res.done} 条，失败 ${failed} 条（详见列表状态）`);
     else ElMessage.success(`已处理 ${res?.done ?? 0} 条`);
+    // 2026-11-06 跨页刷新：批量归案/批量 keep/discard 都写案件侧投影，done>0 才重取
+    // （全失败＝库未变，不发无谓取数；批量 assign 是用户报修主场景，必须覆盖）
+    if ((res?.done ?? 0) > 0) await refreshOpenCaseWorkspace();
     store.selectedIds = [];
     batchCaseId.value = null;
   } finally {

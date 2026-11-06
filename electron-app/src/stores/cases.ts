@@ -211,6 +211,9 @@ export const useCasesStore = defineStore('cases', () => {
     currentNumberId.value = null;
     // 屏 2 注 1：点案号标记进工作区 → 时间线按该案号预筛选；整行进 → 全部
     timelineNumber.value = opts?.numberId ?? 'all';
+    // 2026-11-06：打开案件=全新视图，kind 筛选不得跨案泄漏（旧缺陷：A 案选了「文书」，
+    // 进 B 案时间轴仍按 document 过滤——筛选条上却无选中态，数据与界面互相打脸）。
+    timelineKind.value = '';
     await refreshWorkspace(opts?.numberId);
     // tab 标签上的计数（通信 commsTotal / 开庭 hearings.length）读的就是这两个投影，
     // 而它们原本只在切到对应 tab 时取数（懒加载）⇒ 打开工作区时两个角标恒显示 0。
@@ -255,6 +258,9 @@ export const useCasesStore = defineStore('cases', () => {
     currentNumberId.value = null;
     timeline.value = [];
     timelineError.value = null;
+    // 2026-11-06：kind 筛选随工作区一同复位（openWorkspace 也已复位，双保险：
+    // 关了再开同行、或外部直接读 timelineKind 的场合都不留陈旧值）
+    timelineKind.value = '';
     comms.value = null;
     hearings.value = [];
     groups.value = [];

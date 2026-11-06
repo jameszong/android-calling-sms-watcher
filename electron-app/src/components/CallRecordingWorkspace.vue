@@ -400,6 +400,8 @@ import { caseNumberCellLabel, type CaseOptionRow } from './caseOptionDisplay';
 import { commDirectionLabel } from './caseDisplay';
 // 展示文案走纯函数出口：skipped 兜底文案唯一出处 rendererUtil/format；日期格式化同（不手抄）
 import { ASR_SKIPPED_HINT, formatDateTime } from '../rendererUtil/format';
+// 2026-11-06 跨页刷新唯一编排口：保存/丢弃成功后重取已打开的案件工作区（时间轴+通信）
+import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspace';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -890,6 +892,9 @@ async function save(): Promise<void> {
     if (res.ok) {
       ElMessage.success(caseId.value ? '已保存并归入案件' : '已保存（未归案）');
       back();
+      // 2026-11-06 跨页刷新：保存=keep 确认（含回收箱恢复 discarded→finalized）+ 归案/清案，
+      // 案件侧时间轴与通信 tab 都要跟；放 back() 之后＝先回列表（观感不卡），再重取已打开工作区。
+      await refreshOpenCaseWorkspace();
     } else ElMessage.error(res.error || '保存失败');
   } finally {
     busy.value = false;
@@ -921,6 +926,9 @@ async function discard(): Promise<void> {
     if (res.ok) {
       ElMessage.success('已标记丢弃');
       back();
+      // 2026-11-06 跨页刷新：丢弃行进回收箱，案件时间轴上该录音事件随 keep=0 灰显/出窗，
+      // 与 save 同一编排口、同一时序（back 之后重取）。
+      await refreshOpenCaseWorkspace();
     } else ElMessage.error(res.error || '操作失败');
   } finally {
     busy.value = false;

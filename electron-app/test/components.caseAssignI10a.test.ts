@@ -5,9 +5,11 @@
  * 背景两类回归都要钉死：
  *  - 「选既有案件+就地新建」块曾在复核弹窗与录音页去归案各写一份、其一未升级
  *    （P4 一个出处）——收敛后正向钉共用组件、负向钉两份内联块不再回来；
- *  - 统计条五项可点若被改回纯 span（或退回不可点的假 tab），用户反馈的原始 bug 即复活。
+ *  - 统计条可点项若被改回纯 span（或退回不可点的假 tab），用户反馈的原始 bug 即复活。
  *    2026-10-26 改钉：D13-4（main 0dbe367）已把五项 el-link 换成 el-radio-group +
  *    el-radio-button，改对象保意图（五项可点各归各的筛选；两项只读仍不可点）。
+ *    2026-11-06 扩为六项：「已丢弃=回收箱」独立 tab（丢弃行退出总计等活动视图，
+ *    stats.discarded 单列计数），第六钮同族钉法。
  *
  * 行为面（pendingOnly 查询参数、showPending 口径）另有
  * test/stores.callRecordings.test.ts「⑩a pendingOnly 口径」动态用例，这里不重复。
@@ -20,46 +22,52 @@ import { fileURLToPath } from 'node:url';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const readSrc = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
-describe('CallRecordingsPage · 统计条五项可点（⑩a §3）', () => {
+describe('CallRecordingsPage · 统计条六项可点（⑩a §3 + 2026-11-06 回收箱）', () => {
   const src = readSrc('src/components/CallRecordingsPage.vue');
   const statsBlock = src.slice(src.indexOf('class="cr-stats"'), src.indexOf('<!-- 批量操作 -->'));
 
-  it('总计/今日/待确认/已保存/失败 = 五个 el-radio-button，统一走 onStatsFilterChange 分派', () => {
-    // D13-4（main 0dbe367）假 tab 修复后的新形态：钉「五钮在场 + 分派不断线」
-    expect(statsBlock.match(/<el-radio-button/g) ?? []).toHaveLength(5);
+  it('总计/今日/待确认/已保存/已丢弃/失败 = 六个 el-radio-button，统一走 onStatsFilterChange 分派', () => {
+    // D13-4（main 0dbe367）假 tab 修复后的新形态：钉「六钮在场 + 分派不断线」
+    // 2026-11-06「已丢弃=回收箱」加第六钮（放「已保存」之后，与统计条口径同序）
+    expect(statsBlock.match(/<el-radio-button/g) ?? []).toHaveLength(6);
     expect(statsBlock).toContain('<el-radio-group v-model="activeFilter"');
     expect(statsBlock).toContain('@change="onStatsFilterChange"');
-    for (const v of ['all', 'today', 'pending', 'kept', 'failed']) expect(statsBlock).toContain(`value="${v}"`);
-    // 分派体：五个目标必须都被引用（组件在、分派断线＝假元件）
+    for (const v of ['all', 'today', 'pending', 'kept', 'discarded', 'failed']) expect(statsBlock).toContain(`value="${v}"`);
+    // 回收箱角标必须吃 store.stats.discarded（后端单列计数），不得复用 total 减出来的本地推算
+    expect(statsBlock).toContain('store.stats?.discarded');
+    // 分派体：六个目标必须都被引用（组件在、分派断线＝假元件）
     const from = src.indexOf('function onStatsFilterChange');
     const to = src.indexOf('function filterAll');
     expect(from).toBeGreaterThan(-1);
     expect(to).toBeGreaterThan(from);
     const dispatch = src.slice(from, to);
-    for (const fn of ['filterAll', 'filterToday', 'pendingFilter', 'filterKept', 'filterAsrFailed']) expect(dispatch).toContain(`${fn}()`);
+    for (const fn of ['filterAll', 'filterToday', 'pendingFilter', 'filterKept', 'filterDiscarded', 'filterAsrFailed']) expect(dispatch).toContain(`${fn}()`);
   });
 
   it('Q5 拍板：「转写中/排队」「占用」保持纯统计（只读 span，不可点）', () => {
     expect(statsBlock).toContain('<span class="cr-stat-readonly">转写中/排队');
     expect(statsBlock).toContain('<span class="cr-stat-readonly">占用');
-    // 负向钉：五个按钮元素体（含子内容）里都不得出现这两处字样＝没被包进可点组件
+    // 负向钉：六个按钮元素体（含子内容）里都不得出现这两处字样＝没被包进可点组件
     const els = statsBlock.match(/<el-radio-button[\s\S]*?<\/el-radio-button>/g) ?? [];
-    expect(els).toHaveLength(5);
+    expect(els).toHaveLength(6);
     for (const el of els) expect(el).not.toMatch(/转写中\/排队|占用/);
   });
 
-  it('五个 handler 都在脚本层存在且先清筛选（resetFilters / showPending）', () => {
-    for (const fn of ['function filterAll', 'function filterToday', 'function filterKept', 'function filterAsrFailed']) {
+  it('六个 handler 都在脚本层存在且先清筛选（resetFilters / showPending）', () => {
+    for (const fn of ['function filterAll', 'function filterToday', 'function filterKept', 'function filterDiscarded', 'function filterAsrFailed']) {
       expect(src).toContain(fn);
     }
-    // ⑩-0B 收口注记：旧终点锚 'async function toggleEnabled' 随全局录音开关面删除，
-    // 终点改钉下一个存活函数 doTranscribe（切片语义不变：统计条可点项函数段）
-    const fns = src.slice(src.indexOf('/* ---- 统计条可点项'), src.indexOf('async function doTranscribe'));
-    // 除 pendingFilter 转 store.showPending 外，其余四个清筛选调用齐备
+    // ⑩-0B 收口注记：旧终点锚 'async function toggleEnabled' 随全局录音开关面删除；
+    // 第二终点锚 'async function doTranscribe' 亦随 D8-1 失效（indexOf=-1 ⇒ slice 到文件尾、
+    // 失去局部性，2026-11-06 评审轮 F-3 抓获）——改钉现存稳定锚 'async function doKeep'：
+    // 统计条六个 handler 全部落在「统计条可点项」段与 doKeep 之间，切片恢复为精确函数段。
+    const fns = src.slice(src.indexOf('/* ---- 统计条可点项'), src.indexOf('async function doKeep'));
+    expect(src.indexOf('async function doKeep')).toBeGreaterThan(src.indexOf('/* ---- 统计条可点项'));
+    // 除 pendingFilter 转 store.showPending 外，其余五个清筛选调用齐备
     expect(fns.match(/store\.resetFilters\(\)/g)?.length).toBeGreaterThanOrEqual(3);
     expect(fns).toContain('store.showPending()');
-    expect(fns).toContain('filters.decision = ');
-    expect(fns).toContain('filters.asrStatus = ');
+    expect(fns).toContain("filters.decision = ");
+    expect(fns).toContain("filters.asrStatus = ");
     expect(fns).toContain('filters.range = [day, day]');
   });
 

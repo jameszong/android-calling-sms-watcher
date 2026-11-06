@@ -2,8 +2,11 @@
   归案对话框（⑩a §4）：替换录音页旧的「ElMessageBox.prompt 输完整案号」自由文本路径。
   旧形态只在本地 300 行缓存里逐字全等匹配（大库搜不到），未命中还提示「请先在案件页创建」（断链）；
   本对话框 = 关联优先（CasePickerField 远程搜索）+ 新增次之（就地建案），写路径不变：
-  确认仅经 store.assignCase(id, caseId|null)（callAudio:assignCase，只写 call_recordings.case_id）。
+  确认仅经 store.assignCase(id, caseId|null)（callAudio:assignCase；2026-11-06 语义：
+  归案=确认保留，同时置 keep_decision=1 并恢复 'discarded'→'finalized'；
+  移出案件（caseId=null）只清 case_id，不改此前的人工保留决策）。
   清空 = 移出案件（保留旧 prompt「留空以移出」语义）。
+  写成功后经 rendererUtil/refreshOpenCaseWorkspace 唯一编排口重取已打开的案件工作区。
 -->
 <template>
   <el-dialog
@@ -33,6 +36,8 @@
 import { computed, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useCallRecordingsStore } from '../stores/callRecordings';
+// 2026-11-06 跨页刷新唯一编排口（时间轴/通信 tab 随归案落库重取）
+import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspace';
 import { caseOptionFullLabel, type CaseOptionRow } from './caseOptionDisplay';
 import CasePickerField from './CasePickerField.vue';
 
@@ -89,6 +94,9 @@ async function submit(): Promise<void> {
     if (r.ok) {
       ElMessage.success(target == null ? '已移出案件' : '已归入案件');
       close();
+      // 2026-11-06 跨页刷新：归案/移出（target 任意）都改案件侧投影，
+      // 已打开的案件工作区经唯一编排口重取（未写库的空操作分支在上方已提前返回，不刷）。
+      await refreshOpenCaseWorkspace();
     } else {
       ElMessage.error(r.error || '归案失败');
     }
