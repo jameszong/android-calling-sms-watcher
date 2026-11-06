@@ -339,6 +339,14 @@ export const CR_LIST_COLUMNS = `
 /** 列表行形状：`CallRecordingRow` 去掉三列大文本，并加 `asr_brief` 摘要位（唯一出处 = ./types） */
 export type { CallRecordingListRow } from './types';
 
+/**
+ * N1（2026-10-28）：`callIds` 反查维度的 id 数上限。
+ * 话单页一屏最多几百通；超出的是调用方 bug（例如把整个 calls 表 id 灌进来），
+ * 截断而不是让 SQL 生成上万占位符（SQLITE_MAX_VARIABLE_NUMBER 会直接抛）。
+ * 与 `limit` 的 clamp（1..1000）同族形态：**不静默**——每次调用 console.warn 一次。
+ */
+const CALL_IDS_MAX = 500;
+
 /** 列表查询：全部条件可选，默认按通话开始时间倒序 */
 export function listCallRecordings(
   opts: CallRecordingListOptions = {},
@@ -347,6 +355,26 @@ export function listCallRecordings(
   const limit = Math.max(1, Math.min(1000, opts.limit ?? 200));
   const offset = Math.max(0, opts.offset ?? 0);
   const order = (opts.order ?? 'desc').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+  // N1：callIds 维度。空数组 = 空集（**不得**退化成「不过滤」：调用方明确说了
+  // 「这些话单」，一条都没有时全库录音都不是答案）；去重后超 500 截断 + 警告一次。
+  // 非数组/非 null 的脏入参同样 fail-closed 成空集（契约外形态绝不能滑成「全库」）。
+  let callIds: number[] | null = null;
+  if (opts.callIds != null) {
+    if (!Array.isArray(opts.callIds)) {
+      console.warn('[callAudio] listCallRecordings：callIds 不是数组，按空集处理（fail-closed）');
+      return { rows: [], total: 0 };
+    }
+    const uniq = [...new Set(opts.callIds.filter((n) => Number.isInteger(n)))];
+    if (uniq.length === 0) return { rows: [], total: 0 };
+    if (uniq.length > CALL_IDS_MAX) {
+      console.warn(
+        `[callAudio] listCallRecordings：callIds ${uniq.length} 个超出上限 ${CALL_IDS_MAX}，已截断`,
+      );
+      callIds = uniq.slice(0, CALL_IDS_MAX);
+    } else {
+      callIds = uniq;
+    }
+  }
   return withDb((db) => {
     const where: string[] = [];
     const params: unknown[] = [];
@@ -357,6 +385,12 @@ export function listCallRecordings(
     if (opts.caseId !== undefined && opts.caseId !== null) {
       where.push('case_id = ?');
       params.push(opts.caseId);
+    }
+    // N1：call_id IN (…)——占位符参数化（不拼串）；命中 idx_cr_call；
+    // 与既有条件 AND 叠加。空数组已在上方提前返回空集，此处 callIds 必非空。
+    if (callIds) {
+      where.push(`call_id IN (${callIds.map(() => '?').join(',')})`);
+      params.push(...callIds);
     }
     if (opts.keepDecision === null) {
       where.push('keep_decision IS NULL');

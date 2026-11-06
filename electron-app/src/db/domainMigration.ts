@@ -22,6 +22,8 @@ import {
   DOMAIN_M1_ADD_COLUMNS,
   DOMAIN_M2_ADD_COLUMNS,
   DOMAIN_M2_INDEXES,
+  DOMAIN_CASES_ADD_COLUMNS,
+  CASES_MIGRATION_BATCH_END,
   CREATE_TODO_TABLE,
   TODO_INDEXES,
   CREATE_COURT_NUMBERS_TABLE,
@@ -147,6 +149,24 @@ export function applyDomainSchema(db: DB): void {
     }
   }
   for (const sql of DOMAIN_M2_INDEXES) db.exec(sql);
+  // N1（2026-10-28）：cases.created_source 追加列（只 ALTER，**不重建表**——
+  // cases 重建是 PRD D7 一次性例外，严禁复用）。同 duplicate 纪律。
+  for (const sql of DOMAIN_CASES_ADD_COLUMNS) {
+    try {
+      db.exec(sql);
+    } catch (e) {
+      const msg = e && typeof e === 'object' && 'message' in e ? String((e as Error).message) : '';
+      if (!/duplicate column name|already exists/i.test(msg)) throw e;
+    }
+  }
+  // N1：存量三档回填（manual / auto / unknown），幂等（`created_source IS NULL` 闸），
+  // 紧随列就位执行；每 boot 跑，首跑后恒 0 行。
+  const createdSrcRows = backfillCaseCreatedSource(db).filter((r) => r.rows > 0);
+  if (createdSrcRows.length) {
+    console.log(
+      `[DB] cases.created_source 回填：${createdSrcRows.map((r) => `${r.source}=${r.rows}`).join(' ')}`,
+    );
+  }
   // M4（五切片②a）：todo 物化表（D6：只承载派生待办的 ignore/defer 覆盖 + 手动待办；
   // 派生计算不落缓存）。读写唯一出处 caseDomain.ts（todo:* / link:* / documents:suggestions）。
   db.exec(CREATE_TODO_TABLE);
@@ -408,6 +428,48 @@ export function backfillSuggestionSuppression(db: DB): number {
           )`,
     )
     .run().changes;
+}
+
+/**
+ * N1（2026-10-28）：存量 cases 的 created_source 一次性幂等回填。
+ *
+ * 三档判定（顺序即优先级，全部用 `created_source IS NULL` 幂等闸）：
+ *  1. `folder_path IS NULL` ⇒ `manual`——生产 40 行中恰 1 行（用户 2026-10-28 手动建档）。
+ *     **该代理谓词只用于本次回填**：folder_path 是 caseService.UPDATABLE_FIELDS 里
+ *     可被用户改写的人工字段，运行期判别一律读 created_source 列本身（卡文口径）。
+ *  2. `created_at > CASES_MIGRATION_BATCH_END` ⇒ `auto`——晚于迁移批的行是真·自动归案
+ *     （迁移批之后的 created_at 由 insertCaseRowOnDb/legacyUpsertCase 写 nowIso）。
+ *  3. 其余 ⇒ `unknown`——迁移批内 30 行：真实建案时刻不可恢复，宁缺勿谎
+ *     （时间线 case_created 事件对 unknown 不出，见 caseDomain.collectCaseEvents）。
+ *
+ * 幂等：三条 UPDATE 都带 `created_source IS NULL`，第二遍 0 行（migrate 重跑零变化）。
+ * 返回 [{档位, 行数}]，boot 层据此打一行日志。
+ */
+export function backfillCaseCreatedSource(db: DB): Array<{ source: string; rows: number }> {
+  const manual = db
+    .prepare(
+      `UPDATE cases SET created_source = 'manual'
+        WHERE created_source IS NULL AND folder_path IS NULL`,
+    )
+    .run().changes;
+  const auto = db
+    .prepare(
+      `UPDATE cases SET created_source = 'auto'
+        WHERE created_source IS NULL
+          AND created_at > ?`,
+    )
+    .run(CASES_MIGRATION_BATCH_END).changes;
+  const unknown = db
+    .prepare(
+      `UPDATE cases SET created_source = 'unknown'
+        WHERE created_source IS NULL`,
+    )
+    .run().changes;
+  return [
+    { source: 'manual', rows: manual },
+    { source: 'auto', rows: auto },
+    { source: 'unknown', rows: unknown },
+  ];
 }
 
 /* ========================= 存量迁移 migrateCasesToDomain ========================= */

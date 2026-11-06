@@ -499,6 +499,43 @@ export const DOMAIN_M2_INDEXES: string[] = [
 ];
 
 /* ==========================================================================
+ * N1（2026-10-28）：cases.created_source —— 建案来源判别列。
+ *
+ * 为什么需要它：时间线的 `case_created` 事件要区分「用户手动建档」与「系统自动归案」，
+ * 而 cases 表此前**没有任何**判别列（folder_path 是用户可改的业务字段，不能当代理）。
+ * 既有先例：party.created_source / court.created_source（本文件 :302/:389）。
+ *
+ * 取值集：`manual | auto | unknown`
+ *  - manual  = createCase（用户在「新建案件」里手填）
+ *  - auto    = 自动归案（insertCaseRowOnDb / legacyUpsertCase 两条建档路径）
+ *  - unknown = **仅存量回填**产生（迁移批 30 行，真实建案时刻不可恢复）；
+ *              新写路径**不得**产 unknown。
+ *
+ * ⚠ 只 ALTER 不重建表：cases 重建是 PRD D7 的一次性宪法例外（domainMigration.ts
+ * rebuildCasesTableIfLegacy），**严禁**复用来加列。执行点＝applyDomainSchema 的
+ * 既有 ALTER 序列之后（与 DOMAIN_M2_ADD_COLUMNS 同族位置）。
+ * ========================================================================== */
+export const DOMAIN_CASES_ADD_COLUMNS: string[] = [
+  'ALTER TABLE cases ADD COLUMN created_source TEXT',
+];
+
+/**
+ * N1 存量回填分档锚点：T18 migrateCasesToDomain 写 created_at 的时刻。
+ *
+ * 来历（Jerry 取证 2026-10-28）：生产 40 行 cases 中 30 行的 created_at 落在
+ * **2026-09-10T12:16:02.8xx** 同一批——那是迁移函数执行的墙钟时刻，不是真实建案时刻
+ * （反证：case 14 的文书早到 2026-06-23）。故该时刻及之前一律 `unknown`。
+ *
+ * 上界取「批内最后一毫秒 + 1s」的整秒串 `2026-09-10T12:16:03`，比较用串字典序。
+ * ⚠ 比较边界：cases.created_at 有两种历史形态——ISO-Z（`new Date().toISOString()`，
+ * 建案写路径）与 naive CST（`datetime('now')`，旧 DDL 默认值）。两者在**日期不同**时
+ * 字典序 ≡ 时间序（前缀即日期）；同一日期内 `' '`(0x20) < `'T'`(0x54) 会让 naive 串
+ * 偏小 ⇒ 落到 unknown。这是安全方向（宁缺勿谎），且同批行本就该是 unknown。
+ * 改本值等于改存量判别口径，必须重新取证，不得凭印象调整。
+ */
+export const CASES_MIGRATION_BATCH_END = '2026-09-10T12:16:03';
+
+/* ==========================================================================
  * M4（五切片② 工作台待办中心，2026-09-18）：todo 物化表。
  *
  * D6 不变量：**只承载**派生待办的 ignore/defer 状态覆盖行 + 手动待办实体；

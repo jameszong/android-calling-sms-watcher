@@ -15,6 +15,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
 import {
   applyDomainSchema,
+  backfillCaseCreatedSource,
   backfillSuggestionSuppression,
   rebuildCasesTableIfLegacy,
   migrateCasesToDomain,
@@ -169,6 +170,101 @@ describe('cases 一次性重建：等价断言 + 检测幂等', () => {
     const inserted = (db.prepare('SELECT MAX(id) AS m FROM cases').get() as { m: number }).m;
     expect(inserted).toBeGreaterThan(maxBefore);
     db.close();
+  });
+});
+
+/* ==================== N1（2026-10-28）：cases.created_source 列 + 回填 ==================== */
+
+describe('N1 cases.created_source：幂等 ALTER + 存量三档回填', () => {
+  /** 造旧库并写三档样例行（批内 / 批后 / folder_path NULL），再跑 applyDomainSchema */
+  function seedCreatedSourceFixture(): Database {
+    const legacy = createLegacyDb(dbFile);
+    const ins = legacy.prepare(
+      `INSERT INTO cases (case_number, folder_path, created_at) VALUES (?, ?, ?)`,
+    );
+    // 1) 迁移批内（30 行类）：created_at = 批时刻 → unknown
+    ins.run('（2026）云0111民初9001号', 'D:/案卷/9001', '2026-09-10T12:16:02.813Z');
+    // 2) 批后（真·自动归案，nowIso 形态） → auto
+    ins.run('（2026）云0111民初9002号', 'D:/案卷/9002', '2026-10-01T03:00:00.000Z');
+    // 3) folder_path NULL（用户手动建档代理谓词） → manual
+    ins.run('（2026）云0111民初9003号', null, '2026-10-01T03:00:00.000Z');
+    legacy.close();
+    const db = new Database(dbFile);
+    applyDomainSchema(db);
+    return db;
+  }
+
+  it('列就位（幂等 ALTER），且 cases 未被重建（表形状仍是新形状）', () => {
+    const db = upgradeLegacyDb(false);
+    const cols = allRows(db, 'PRAGMA table_info(cases)').map((r) => String(r.name));
+    expect(cols).toContain('created_source');
+    // 重跑 applyDomainSchema 不抛（duplicate column 被吞）
+    expect(() => applyDomainSchema(db)).not.toThrow();
+    db.close();
+  });
+
+  it('三档回填：批内=unknown / 批后=auto / folder_path NULL=manual', () => {
+    const db = seedCreatedSourceFixture();
+    const rows = allRows(db, 'SELECT case_number, created_source FROM cases ORDER BY id');
+    expect(rows).toEqual([
+      { case_number: '（2026）云0111民初9001号', created_source: 'unknown' },
+      { case_number: '（2026）云0111民初9002号', created_source: 'auto' },
+      { case_number: '（2026）云0111民初9003号', created_source: 'manual' },
+    ]);
+    db.close();
+  });
+
+  it('幂等：applyDomainSchema 跑两遍 created_source 逐行不变、零新增写入', () => {
+    const db = seedCreatedSourceFixture();
+    const before = allRows(db, 'SELECT id, created_source FROM cases ORDER BY id');
+    applyDomainSchema(db);
+    applyDomainSchema(db);
+    const after = allRows(db, 'SELECT id, created_source FROM cases ORDER BY id');
+    expect(after).toEqual(before);
+    // 直接调回填也零变化（`created_source IS NULL` 闸）
+    expect(backfillCaseCreatedSource(db).every((r) => r.rows === 0)).toBe(true);
+    db.close();
+  });
+
+  it('批界精确：恰等于 CASES_MIGRATION_BATCH_END 的行落 unknown（`>` 而非 `>=`）', () => {
+    const legacy = createLegacyDb(dbFile);
+    const ins = legacy.prepare(`INSERT INTO cases (case_number, folder_path, created_at) VALUES (?, ?, ?)`);
+    ins.run('（2026）云0111民初9011号', 'D:/案卷/9011', '2026-09-10T12:16:03'); // 恰等于上界 → 不算「晚于」→ unknown
+    ins.run('（2026）云0111民初9012号', 'D:/案卷/9012', '2026-09-10T12:16:03.001Z'); // 晚 1ms → auto
+    legacy.close();
+    const db = new Database(dbFile);
+    applyDomainSchema(db);
+    const rows = allRows(db, 'SELECT case_number, created_source FROM cases ORDER BY id');
+    expect(rows).toEqual([
+      { case_number: '（2026）云0111民初9011号', created_source: 'unknown' },
+      { case_number: '（2026）云0111民初9012号', created_source: 'auto' },
+    ]);
+    db.close();
+  });
+
+  it('回填只认 `created_source IS NULL`：已有值的行不被覆盖（幂等闸的直接钉）', () => {
+    const db = seedCreatedSourceFixture();
+    // 人工改写一行（模拟用户手工订正）→ 再跑回填必须保持
+    db.prepare("UPDATE cases SET created_source = 'manual' WHERE case_number = '（2026）云0111民初9001号'").run();
+    applyDomainSchema(db);
+    const row = allRows(
+      db,
+      "SELECT created_source FROM cases WHERE case_number = '（2026）云0111民初9001号'",
+    )[0];
+    expect(row.created_source).toBe('manual');
+    db.close();
+  });
+
+  it('写路径取值：ensureCaseFromCaseNumber ⇒ auto（新写绝不产 unknown）', () => {
+    const db = upgradeLegacyDb(false);
+    db.close();
+    const created = upsertCaseFromCaseNumber('（2026）云0111民初9021号', {}, dbFile);
+    const db2 = new Database(dbFile);
+    const row = db2
+      .prepare('SELECT created_source FROM cases WHERE id = ?')
+      .get(created.id) as { created_source: string | null };
+    db2.close();
+    expect(row.created_source).toBe('auto');
   });
 });
 

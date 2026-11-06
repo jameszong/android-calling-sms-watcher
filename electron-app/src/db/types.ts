@@ -69,6 +69,19 @@ export interface CaseRow {
   close_method?: string | null;
   /** 案件别名（D12-1：用户自定义简短好记的名字） */
   alias?: string | null;
+  /**
+   * N1（2026-10-28）：建案来源判别列（幂等 ALTER 追加，不是表重建）。
+   *
+   * 取值集 `manual | auto | unknown`（**新写不得产 unknown**——它只来自存量回填）：
+   *  - `manual` = 用户在「新建案件」里手填（createCase）；
+   *  - `auto`   = 短信/文书自动归案（insertCaseRowOnDb / legacyUpsertCase）；
+   *  - `unknown`= T18 迁移批的存量行，真实建案时刻不可恢复，宁缺勿谎。
+   * 旧形状库无此列 ⇒ 可选 undefined（读面按列是否存在取用）。
+   *
+   * ⚠ 运行期判别**一律读本列**，不得再用 `folder_path IS NULL` 之类的代理谓词：
+   * folder_path 在 caseService.UPDATABLE_FIELDS 里，用户可随时改写（N1 卡文口径）。
+   */
+  created_source?: string | null;
 }
 
 export interface CaseListOptions {
@@ -663,6 +676,20 @@ export type CallRecordingListRow = Omit<
 export interface CallRecordingListOptions {
   deviceSerial?: string;
   caseId?: number | null;
+  /**
+   * N1（2026-10-28）：按话单 id 批量反查录音行——话单页 / 案件时间线的
+   * 「这通电话有没有录音、录音 id 是多少」用（渲染层拿不到录音 id 的唯一补口）。
+   *
+   * 语义：
+   *  - `undefined`/省略 = 不限；
+   *  - **空数组 = 空集**（不是「不过滤」——调用方没话单可查时不该拿到全库录音）；
+   *  - 长度上限 500（超出截断 + console.warn 一次，仿 limit clamp 形态）；
+   *  - 与其余条件 **AND** 叠加。
+   *
+   * 命中 `idx_cr_call`（call_recordings(call_id)）；与 `cases.recording_file` 反向
+   * 路径串无关——后者无索引无 FK 可悬空，**不得作判据**（Jerry 取证 2026-10-28）。
+   */
+  callIds?: number[];
   /** undefined = 不限；null = 仅要待确认（keep_decision IS NULL） */
   keepDecision?: KeepDecision;
   asrStatus?: AsrStatus | '';

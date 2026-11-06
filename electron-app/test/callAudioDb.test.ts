@@ -2,7 +2,7 @@
  * call_recordings 持久层单测：临时 SQLite + 注入删文件回调，
  * 不依赖 electron / 网络 / 真实设备。
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -319,6 +319,129 @@ describe('列表查询', () => {
     expect(listCallRecordings({ limit: 1, offset: 2, order: 'asc' }, dbFile).rows.map((r) => r.id)).toEqual([c]);
     // DESC 下 offset=2 拿到的是最旧一条
     expect(listCallRecordings({ limit: 1, offset: 2 }, dbFile).rows.map((r) => r.call_start_ms)).toEqual([1000]);
+  });
+
+  /*
+   * N1（2026-10-28）：callIds 反查维度（话单页「这通电话有没有录音/录音 id」）。
+   * 语义四条：单值命中 / 多值 IN / **空数组=空集（不得退化成不过滤）** / 超 500 截断+警告；
+   * 另钉「与 caseId 等既有条件 AND 叠加」与 idx_cr_call 真的被用上。
+   */
+  describe('N1 callIds 反查', () => {
+    /** 造一条带 call_id 的已封存录音（call_id 只由 finalize 写，直接 UPDATE 会绕过记账） */
+    function seedWithCallId(callId: number, over: { startMs?: number; caseId?: number | null } = {}) {
+      const id = seedFinalized({ startMs: over.startMs ?? 1789090927969 });
+      finalizeRecording(id, { status: 'finalized', call_id: callId }, dbFile);
+      // 归案走 assignCase（seedFinalized 的 caseId 只在同时给 keep 时才写）
+      if (over.caseId != null) assignCase(id, over.caseId, dbFile);
+      return id;
+    }
+
+    it('单值 / 多值：命中行按 call_start_ms DESC 返回，total 同步收窄', () => {
+      const a = seedWithCallId(101, { startMs: 1000 });
+      const b = seedWithCallId(102, { startMs: 2000 });
+      const c = seedWithCallId(103, { startMs: 3000 });
+      expect(listCallRecordings({ callIds: [101] }, dbFile).rows.map((r) => r.id)).toEqual([a]);
+      const multi = listCallRecordings({ callIds: [101, 103] }, dbFile);
+      expect(multi.rows.map((r) => r.id)).toEqual([c, a]);
+      expect(multi.total).toBe(2);
+      expect(multi.rows.map((r) => r.id)).not.toContain(b);
+    });
+
+    it('空数组 = 空集（钉死「不得退化成不过滤」——全库有 2 行也必须返 0）', () => {
+      seedWithCallId(201);
+      seedWithCallId(202);
+      expect(listCallRecordings({}, dbFile).total).toBe(2); // 前提：库里有行
+      const empty = listCallRecordings({ callIds: [] }, dbFile);
+      expect(empty.rows).toEqual([]);
+      expect(empty.total).toBe(0);
+    });
+
+    it('无命中 id（合法但库里没有）：空集，非报错', () => {
+      seedWithCallId(301);
+      const r = listCallRecordings({ callIds: [999, 998] }, dbFile);
+      expect(r.rows).toEqual([]);
+      expect(r.total).toBe(0);
+    });
+
+    it('去重 + 非整数过滤：重复/脏值不进 SQL 占位符', () => {
+      const a = seedWithCallId(401);
+      const r = listCallRecordings(
+        { callIds: [401, 401, 401] as number[] },
+        dbFile,
+      );
+      expect(r.rows.map((x) => x.id)).toEqual([a]);
+      // 全是非整数 ⇒ 有效集为空 ⇒ 空集（同空数组语义，不是不过滤）
+      expect(listCallRecordings({ callIds: [1.5, NaN] as number[] }, dbFile).total).toBe(0);
+    });
+
+    it('契约外形态 fail-closed：callIds 非数组 ⇒ 空集（绝不滑成「全库」）', () => {
+      seedWithCallId(451);
+      expect(listCallRecordings({}, dbFile).total).toBe(1); // 前提：库里有行
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const r = listCallRecordings({ callIds: '451' as unknown as number[] }, dbFile);
+        expect(r.rows).toEqual([]);
+        expect(r.total).toBe(0);
+        expect(warn).toHaveBeenCalledTimes(1);
+      } finally {
+        warn.mockRestore();
+      }
+      // null = 不限（与其它可选筛选项同约定；只有 Array 分支才收窄）
+      expect(listCallRecordings({ callIds: null as unknown as number[] }, dbFile).total).toBe(1);
+    });
+
+    it('超 500 截断 + console.warn 一次（不静默、不抛 SQL 变量上限）', () => {
+      const a = seedWithCallId(500);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const ids = Array.from({ length: 600 }, (_, i) => 1000 + i);
+        ids[0] = 500; // 被截断保留的第一个恰好是命中行
+        const r = listCallRecordings({ callIds: ids }, dbFile);
+        expect(r.rows.map((x) => x.id)).toEqual([a]);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0][0])).toContain('500');
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('与 caseId 等既有条件 AND 叠加（不是 OR）', () => {
+      const db = new Database(dbFile);
+      let caseA = 0;
+      let caseB = 0;
+      try {
+        caseA = Number(db.prepare("INSERT INTO cases (case_number, title) VALUES ('（2026）云0111民初1001号','甲')").run().lastInsertRowid);
+        caseB = Number(db.prepare("INSERT INTO cases (case_number, title) VALUES ('（2026）云0111民初1002号','乙')").run().lastInsertRowid);
+      } finally {
+        db.close();
+      }
+      const inA = seedWithCallId(601, { caseId: caseA });
+      const inB = seedWithCallId(602, { caseId: caseB });
+      const noCase = seedWithCallId(603);
+      // call_id 命中但案不同 ⇒ 被 caseId 排除
+      expect(listCallRecordings({ caseId: caseA, callIds: [601, 602] }, dbFile).rows.map((r) => r.id)).toEqual([inA]);
+      // caseId 命中但 call_id 不在请求集 ⇒ 被 callIds 排除
+      expect(listCallRecordings({ caseId: caseA, callIds: [602] }, dbFile).rows).toEqual([]);
+      // 不带 caseId 时两条都在（证明上一条不是「什么都没返回」的假绿）
+      expect(listCallRecordings({ callIds: [601, 602] }, dbFile).rows.map((r) => r.id).sort()).toEqual([inA, inB].sort());
+      expect(listCallRecordings({ callIds: [603] }, dbFile).rows.map((r) => r.id)).toEqual([noCase]);
+    });
+
+    it('走 idx_cr_call（EXPLAIN QUERY PLAN 不出现全表扫 call_recordings 的 SCAN）', () => {
+      seedWithCallId(701);
+      const db = new Database(dbFile);
+      try {
+        const plan = db
+          .prepare('EXPLAIN QUERY PLAN SELECT id FROM call_recordings WHERE call_id IN (?, ?)')
+          .all(701, 702) as Array<{ detail: string }>;
+        const detail = plan.map((p) => p.detail).join(' | ');
+        // 允许 "SEARCH call_recordings USING INDEX idx_cr_call"，不允许裸 "SCAN call_recordings"
+        expect(detail).toContain('idx_cr_call');
+        expect(detail).not.toMatch(/SCAN call_recordings(?! USING)/);
+      } finally {
+        db.close();
+      }
+    });
   });
 
   it('pendingOnly 排除未封存与已决策', () => {

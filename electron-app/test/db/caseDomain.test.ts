@@ -212,7 +212,9 @@ describe('case:listV2', () => {
     expect(row.party_summary).toMatchObject({ plaintiff: 1, defendant: 1, third_party: 0, agents: 1 });
     expect(row.party_summary.label).toBe('张三 → 王五公司');
     expect(row.latest_events).toHaveLength(2);
-    expect(row.latest_events[0].kind).toBe('document');
+    // N1（2026-10-28 用户裁决：建案事件为时间线首事件）：建案时刻 = now（自动归案），
+    // 晚于本案全部文书（最晚 2026-03-03）⇒ case_created 居首，文书次之。
+    expect(row.latest_events.map((e) => e.kind)).toEqual(['case_created', 'document']);
     expect(row.latest_events[0].at >= row.latest_events[1].at).toBe(true); // 时间 DESC
     expect(row.case_numbers[0]).toMatchObject({ case_number: NUM_A, is_primary: 1, type_code: '民初' });
   });
@@ -956,9 +958,11 @@ describe('case:timelineV2', () => {
     x("INSERT INTO court_hearings (case_number, case_number_id, court_name, hearing_time) VALUES (?, ?, '宣威市人民法院', '2026-03-05 09:30:00')", NUM_A, nA);
     const events = cd.getCaseTimelineV2({ caseId: ca.id }, dbFile) as Array<{ kind: string; at: string }>;
     // DESC（从近到远）：09:30 开庭在头，09:00 文书在后
-    expect(events.map((e) => e.kind)).toEqual(['hearing', 'document']);
-    expect(events[0].at).toBe('2026-03-05 09:30:00');
-    expect(events[1].at).toBe('2026-03-05 09:00:00');
+    // N1（2026-10-28 用户裁决：建案事件为时间线首事件）：本案 created_at=now 晚于
+    // 2026-03-05 的两条 ⇒ case_created 追加在首位，时区口径断言随之后移一位。
+    expect(events.map((e) => e.kind)).toEqual(['case_created', 'hearing', 'document']);
+    expect(events[1].at).toBe('2026-03-05 09:30:00');
+    expect(events[2].at).toBe('2026-03-05 09:00:00');
   });
 
   it('卡⑨ 裁决 H：DESC 下无时间事件（epoch null）仍垫尾，null 之间按 ref_id 保序', () => {
@@ -968,16 +972,19 @@ describe('case:timelineV2', () => {
     x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (301, 'timed.pdf', ?, ?, ?, '2026-03-05T01:00:00.000Z')", NUM_A, ca.id, nA);
     x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (302, 'nullA.pdf', ?, ?, ?, NULL)", NUM_A, ca.id, nA);
     x("INSERT INTO court_documents (id, document_name, case_number, case_id, case_number_id, download_time) VALUES (303, 'nullB.pdf', ?, ?, ?, NULL)", NUM_A, ca.id, nA);
-    const events = cd.getCaseTimelineV2({ caseId: ca.id }, dbFile) as Array<{ text: string; at: string; epoch_ms: number | null }>;
-    expect(events).toHaveLength(3);
-    // 头 = 有时间的最近事件；尾部两条 null 垫后且按 ref_id 升序（确定性保序，不霸占头部）
-    expect(events[0].text).toContain('timed.pdf');
-    expect(events[0].at).toBe('2026-03-05 09:00:00');
-    expect(events[1].text).toContain('nullA.pdf');
-    expect(events[1].epoch_ms).toBeNull();
-    expect(events[1].at).toBe('');
-    expect(events[2].text).toContain('nullB.pdf');
+    const events = cd.getCaseTimelineV2({ caseId: ca.id }, dbFile) as Array<{ kind: string; text: string; at: string; epoch_ms: number | null }>;
+    // N1（2026-10-28 用户裁决：建案事件为时间线首事件）：3 条文书 + 1 条 case_created。
+    // created_at=now 有值 ⇒ 站在头部；本用例的「无时间垫尾」语义由后 3 位承接。
+    expect(events).toHaveLength(4);
+    expect(events[0].kind).toBe('case_created');
+    // 头 = 有时间的最近事件（文书 timed.pdf）；尾部两条 null 垫后且按 ref_id 升序（确定性保序，不霸占头部）
+    expect(events[1].text).toContain('timed.pdf');
+    expect(events[1].at).toBe('2026-03-05 09:00:00');
+    expect(events[2].text).toContain('nullA.pdf');
     expect(events[2].epoch_ms).toBeNull();
+    expect(events[2].at).toBe('');
+    expect(events[3].text).toContain('nullB.pdf');
+    expect(events[3].epoch_ms).toBeNull();
   });
 
   /* ---------------- D14-4：法院电话上轴 ---------------- */
@@ -1089,6 +1096,149 @@ describe('case:timelineV2', () => {
     // 白名单仍拒未知类型
     expect(cd.getCaseTimelineV2({ caseId, objectType: 'court_number' }, dbFile)).toHaveProperty('error');
     expect(cd.getCaseTimelineV2({ caseId, objectType: 'call' }, dbFile)).toHaveProperty('error');
+  });
+
+  /* ---------------- N1（2026-10-28）：recording / case_created 上轴 ---------------- */
+
+  function insRecordingRow(over: {
+    id?: number;
+    caseId: number | null;
+    startMs?: number;
+    number?: string | null;
+    direction?: string | null;
+    bill?: number | null;
+    status?: string;
+    keep?: number | null;
+  }): number {
+    const db = open();
+    try {
+      const cols = ['device_serial', 'number', 'call_start_ms', 'status', 'keep_decision', 'case_id', 'direction', 'bill_duration_sec'];
+      const vals = [
+        'S1',
+        over.number === undefined ? '13800000001' : over.number,
+        over.startMs ?? 1772000000000,
+        over.status ?? 'finalized',
+        over.keep === undefined ? null : over.keep,
+        over.caseId,
+        over.direction === undefined ? 'out' : over.direction,
+        over.bill === undefined ? 120 : over.bill,
+      ];
+      if (over.id != null) {
+        cols.unshift('id');
+        vals.unshift(over.id);
+      }
+      const info = db
+        .prepare(
+          `INSERT INTO call_recordings (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+        )
+        .run(...vals);
+      return Number(info.lastInsertRowid);
+    } finally {
+      db.close();
+    }
+  }
+
+  it('N1 recording：归案录音上轴；epoch_ms 直取 call_start_ms（不过 toEpochMs）；text 只给最小事实串', () => {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    const rid = insRecordingRow({ id: 801, caseId: ca.id, startMs: 1772000000000 });
+    const events = cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'recording' }, dbFile) as TimelineEventV2[];
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      kind: 'recording',
+      ref_kind: 'recording',
+      ref_id: rid,
+      // 案件级事实：不归属任何单个案号行（与 court_phone 同构）
+      case_number_id: null,
+      case_number_label: '诉前',
+      court_name: null,
+      // 文字只有最小事实串——方向/时长不在后端拼词（词表单一出处在前端）
+      text: '通话录音 13800000001',
+      // epoch 直取数值：任何 toEpochMs 往返都不可能无损得到这个 13 位数
+      epoch_ms: 1772000000000,
+      // 展示串由 :2771 统一回填（东八区 = UTC+8）
+      at: '2026-02-25 14:13:20',
+    });
+    expect(events[0].direction).toBe('out');
+    expect(events[0].bill_duration_sec).toBe(120);
+    expect(events[0].recording_status).toBe('finalized');
+    expect(events[0].keep_decision).toBeNull();
+  });
+
+  it('N1 recording：不加 status / keep_decision 过滤（丢弃、失败仍上轴——⑩c 同口径）', () => {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    const kept = insRecordingRow({ caseId: ca.id, startMs: 3000, keep: 1 });
+    const dropped = insRecordingRow({ caseId: ca.id, startMs: 2000, keep: 0, status: 'discarded' });
+    const failed = insRecordingRow({ caseId: ca.id, startMs: 1000, status: 'failed' });
+    const events = cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'recording' }, dbFile) as TimelineEventV2[];
+    expect(events.map((e) => e.ref_id).sort((a, b) => a - b)).toEqual([kept, dropped, failed].sort((a, b) => a - b));
+    // 携带字段让前端自行灰显（后端不做过滤也不做文案）
+    expect(events.find((e) => e.ref_id === dropped)).toMatchObject({ keep_decision: 0, recording_status: 'discarded' });
+    expect(events.find((e) => e.ref_id === failed)).toMatchObject({ keep_decision: null, recording_status: 'failed' });
+  });
+
+  it('N1 recording：只出本案归案行（他案/未归案不上轴）', () => {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    const cb = upsertCaseFromCaseNumber(NUM_C, {}, dbFile);
+    const mine = insRecordingRow({ caseId: ca.id, startMs: 3000 });
+    insRecordingRow({ caseId: cb.id, startMs: 2000 });
+    insRecordingRow({ caseId: null, startMs: 1000 });
+    const events = cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'recording' }, dbFile) as TimelineEventV2[];
+    expect(events.map((e) => e.ref_id)).toEqual([mine]);
+  });
+
+  it('N1 recording：number 为 NULL 时 text 不留尾空格（fail-loud 的最小事实串）', () => {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    insRecordingRow({ caseId: ca.id, number: null });
+    const events = cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'recording' }, dbFile) as TimelineEventV2[];
+    // 「未知」是写路径的兜底值；NULL 是历史脏行 ⇒ 只留「通话录音」，不拼 null
+    expect(events[0].text).toBe('通话录音');
+  });
+
+  it('N1 case_created：手动建档（manual）上轴，文本带案件名', () => {
+    const r = cd.createCase({ title: 'N1 手动案' }, dbFile);
+    const caseId = (r as { caseId: number }).caseId;
+    const events = cd.getCaseTimelineV2({ caseId, objectType: 'case_created' }, dbFile) as TimelineEventV2[];
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      kind: 'case_created',
+      ref_kind: 'case',
+      ref_id: caseId,
+      case_number_id: null,
+      case_number_label: '诉前',
+      court_name: null,
+      text: '建案（手动建档）：N1 手动案',
+    });
+    expect(events[0].epoch_ms).not.toBeNull();
+  });
+
+  it('N1 case_created：自动归案（auto）上轴，文本为「自动归案」；title 为空时不留尾冒号', () => {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    const db = open();
+    try {
+      db.prepare("UPDATE cases SET title = NULL WHERE id = ?").run(ca.id);
+    } finally {
+      db.close();
+    }
+    expect(g<{ created_source: string }>('SELECT created_source FROM cases WHERE id = ?', ca.id)?.created_source).toBe('auto');
+    const events = cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'case_created' }, dbFile) as TimelineEventV2[];
+    expect(events).toHaveLength(1);
+    expect(events[0].text).toBe('建案（自动归案）');
+  });
+
+  it('N1 case_created：created_source=unknown 与 NULL 都不上轴（迁移批存量「宁缺勿谎」）', () => {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    const cb = upsertCaseFromCaseNumber(NUM_C, {}, dbFile);
+    x("UPDATE cases SET created_source = 'unknown' WHERE id = ?", ca.id);
+    x('UPDATE cases SET created_source = NULL WHERE id = ?', cb.id);
+    expect(cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'case_created' }, dbFile)).toEqual([]);
+    expect(cd.getCaseTimelineV2({ caseId: cb.id, objectType: 'case_created' }, dbFile)).toEqual([]);
+  });
+
+  it('N1 objectType 白名单扩 recording / case_created；call 仍非法', () => {
+    const ca = upsertCaseFromCaseNumber(NUM_A, {}, dbFile);
+    expect(cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'recording' }, dbFile)).toEqual([]);
+    expect(Array.isArray(cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'case_created' }, dbFile))).toBe(true);
+    expect(cd.getCaseTimelineV2({ caseId: ca.id, objectType: 'call' }, dbFile)).toHaveProperty('error');
   });
 });
 

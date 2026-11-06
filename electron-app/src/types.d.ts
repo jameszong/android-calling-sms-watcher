@@ -489,7 +489,10 @@ interface ElectronAPI {
   courtDeletePhone: (phoneId: number) => Promise<CourtPhoneWriteResult>;
   // D14-4：objectType 白名单与后端 TimelineEventV2['kind'] 同步扩 'court_phone'
   // （只做契约声明；筛选下拉/图标等 UI 面归 D14-5）。
-  caseTimelineV2: (input: { caseId: number; objectType?: 'document' | 'hearing' | 'sms' | 'court_phone'; caseNumberId?: number }) => Promise<TimelineEventV2[] | CaseDomainError>;
+  // N1（2026-10-28）：再同步扩 'recording'（归案录音上轴）与 'case_created'（建案事件）。
+  // 编译期护栏：后端 kind 联合扩了而这里漏扩，store/组件传新值即 tsc 红。
+  // 'call' 仍**不在**白名单（通话上轴属 M3 §7）。
+  caseTimelineV2: (input: { caseId: number; objectType?: 'document' | 'hearing' | 'sms' | 'court_phone' | 'recording' | 'case_created'; caseNumberId?: number }) => Promise<TimelineEventV2[] | CaseDomainError>;
   caseComms: (input: { caseId: number; limit?: number }) => Promise<CaseCommsResult | CaseDomainError>;
   caseHearings: (input: { caseId: number }) => Promise<Record<string, unknown>[] | CaseDomainError>;
   /**

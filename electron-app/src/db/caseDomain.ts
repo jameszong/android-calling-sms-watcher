@@ -225,8 +225,12 @@ export interface TimelineEventV2 {
   /** 东八区展示串（无时间则空串） */
   at: string;
   epoch_ms: number | null;
-  /** court_phone（D14-4）：从文书 OCR 自动提取的法院部门电话上轴 */
-  kind: 'document' | 'hearing' | 'sms' | 'court_phone';
+  /**
+   * court_phone（D14-4）：从文书 OCR 自动提取的法院部门电话上轴；
+   * recording（N1，2026-10-28 用户裁决）：归案录音上轴；
+   * case_created（N1）：建案事件（仅 created_source !== 'unknown' 时出）。
+   */
+  kind: 'document' | 'hearing' | 'sms' | 'court_phone' | 'recording' | 'case_created';
   /** null = 诉前材料 */
   case_number_id: number | null;
   /** 「民初2841」或「诉前」 */
@@ -235,6 +239,21 @@ export interface TimelineEventV2 {
   text: string;
   ref_kind: string;
   ref_id: number;
+  /*
+   * —— N1（2026-10-28）：以下四个可选字段**仅 `kind === 'recording'` 携带**。
+   * 后端只给最小事实串（`通话录音 <号码>`）+ 这些裸字段，**方向词/时长词不在此拼**：
+   * 方向词表单一出处是渲染层 `caseDisplay.ts`（commDirectionLabel 认 in/out），
+   * 后端拼词会造第二出处（CLAUDE.md「一件事只允许一个出处」）。
+   * 渲染层按需组合（灰显等由前端按字段自行判定，后端不做 keep_decision 过滤）。
+   */
+  /** 'in' | 'out' | 其它历史裸值（写路径零归一，见 partyContact 注释同源） */
+  direction?: string | null;
+  /** 话单时长（秒）——**计费口径**，与采集到的音频时长正交 */
+  bill_duration_sec?: number | null;
+  /** call_recordings.status（capturing/finalized/ready/failed/discarded…） */
+  recording_status?: string | null;
+  /** 人工确认结果：1=保存、0=丢弃、null=待确认 */
+  keep_decision?: number | null;
 }
 
 export interface CaseCommsResult {
@@ -352,12 +371,21 @@ function caseExists(db: DB, caseId: number): boolean {
 }
 
 /**
- * cases 新列（T18 四列 + M2 close_method）按**实际表结构**取用。
+ * cases 新列（T18 四列 + M2 close_method + N1 created_source）按**实际表结构**取用。
  * 不能假设「域表在 ⇒ 新列必在」：既有测试库（getAllCaseNumbers T14 损坏回退用例）
- * 会在域表健在时把 cases 手动还原成 M1 裸形状；生产库 applyDomainSchema 保证五列齐。
+ * 会在域表健在时把 cases 手动还原成 M1 裸形状；生产库 applyDomainSchema 保证齐。
  * 列清单缓存挂在连接上（openDb 每操作短连接，一次 PRAGMA 开销可忽略）。
  */
-const CASE_M2_EXTRA_COLS = ['our_role', 'cause', 'subject_amount', 'current_stage', 'close_method', 'alias'] as const;
+const CASE_M2_EXTRA_COLS = [
+  'our_role',
+  'cause',
+  'subject_amount',
+  'current_stage',
+  'close_method',
+  'alias',
+  // N1（2026-10-28）：建案来源（manual|auto|unknown），时间线 case_created 事件依据
+  'created_source',
+] as const;
 const caseColCache = new WeakMap<DB, Set<string>>();
 
 function caseColumnsPresent(db: DB): Set<string> {
@@ -640,6 +668,10 @@ function legacyUpsertCase(db: DB, num: string, extras: Partial<CaseRow>): CaseRo
   const inf = inferLegacyTypeAndStage(num);
   const folder = getDownloadDir(db);
   const nowIso = new Date().toISOString();
+  // N1：legacy 降级路径（无域表的旧形状库）同样是**自动归案**——它是
+  // 「短信/文书带案号 ⇒ 建案」的旧行为移植，非用户手填。
+  // 只在列存在时写（旧形状测试库无 created_source 列，硬写会 SQL 报错）。
+  const hasSource = caseHasColumn(db, 'created_source');
   const row: Record<string, unknown> = {
     case_number: num,
     court_name: extras.court_name ?? null,
@@ -653,15 +685,17 @@ function legacyUpsertCase(db: DB, num: string, extras: Partial<CaseRow>): CaseRo
     created_at: nowIso,
     updated_at: nowIso,
     closed_at: extras.closed_at ?? null,
+    ...(hasSource ? { created_source: 'auto' } : {}),
   };
+  const cols = [
+    'case_number', 'court_name', 'case_type', 'stage', 'title', 'parties_json', 'status',
+    'folder_path', 'next_hearing_at', 'created_at', 'updated_at', 'closed_at',
+    ...(hasSource ? ['created_source'] : []),
+  ];
   const info = db
     .prepare(
-      `INSERT INTO cases
-        (case_number, court_name, case_type, stage, title, parties_json, status,
-         folder_path, next_hearing_at, created_at, updated_at, closed_at)
-       VALUES
-        (@case_number, @court_name, @case_type, @stage, @title, @parties_json, @status,
-         @folder_path, @next_hearing_at, @created_at, @updated_at, @closed_at)`,
+      `INSERT INTO cases (${cols.join(', ')})
+       VALUES (${cols.map((c) => `@${c}`).join(', ')})`,
     )
     .run(row);
   return db.prepare(`SELECT ${CASE_COLS_13} FROM cases WHERE id = ?`).get(info.lastInsertRowid) as CaseRow;
@@ -672,6 +706,9 @@ function insertCaseRowOnDb(db: DB, num: string, extras: Partial<CaseRow>): numbe
   const inf = inferLegacyTypeAndStage(num);
   const folder = getDownloadDir(db);
   const nowIso = new Date().toISOString();
+  // N1（2026-10-28）：本函数是「短信/文书带案号 ⇒ 自动建案」的唯一落点 ⇒ created_source='auto'。
+  // 只在列存在时写（半迁移库/旧形状库无此列；主库由 applyDomainSchema 保证有）。
+  const hasSource = caseHasColumn(db, 'created_source');
   const row: Record<string, unknown> = {
     case_number: num,
     court_name: extras.court_name ?? null,
@@ -685,15 +722,17 @@ function insertCaseRowOnDb(db: DB, num: string, extras: Partial<CaseRow>): numbe
     created_at: nowIso,
     updated_at: nowIso,
     closed_at: extras.closed_at ?? null,
+    ...(hasSource ? { created_source: 'auto' } : {}),
   };
+  const cols = [
+    'case_number', 'court_name', 'case_type', 'stage', 'title', 'parties_json', 'status',
+    'folder_path', 'next_hearing_at', 'created_at', 'updated_at', 'closed_at',
+    ...(hasSource ? ['created_source'] : []),
+  ];
   const info = db
     .prepare(
-      `INSERT INTO cases
-        (case_number, court_name, case_type, stage, title, parties_json, status,
-         folder_path, next_hearing_at, created_at, updated_at, closed_at)
-       VALUES
-        (@case_number, @court_name, @case_type, @stage, @title, @parties_json, @status,
-         @folder_path, @next_hearing_at, @created_at, @updated_at, @closed_at)`,
+      `INSERT INTO cases (${cols.join(', ')})
+       VALUES (${cols.map((c) => `@${c}`).join(', ')})`,
     )
     .run(row);
   return Number(info.lastInsertRowid);
@@ -826,10 +865,13 @@ export function listCasesV2(
       else if (r.status === 'closed') closedCount = r.c;
     }
     // M2/T18 新列按实际表结构取用（半迁移库不炸；缺列时行内值为 undefined → null）
+    // N1：created_source 已并入 CASE_M2_EXTRA_COLS（缺列时不出现在 SELECT 里）；
+    // created_at 是 13 列基线自带的，显式带出供 case_created 事件用（下方传 caseMeta，
+    // 避免 collectCaseEvents 再查一次 cases 行）。
     const extraCols = CASE_M2_EXTRA_COLS.filter((c) => caseColumnsPresent(db).has(c)).map((c) => `c.${c}`);
     const base = db
       .prepare(
-        `SELECT c.id, c.title, c.status, c.case_type, c.next_hearing_at, c.folder_path, c.updated_at${
+        `SELECT c.id, c.title, c.status, c.case_type, c.next_hearing_at, c.folder_path, c.updated_at, c.created_at${
           extraCols.length ? `, ${extraCols.join(', ')}` : ''
         }
            FROM cases c ${whereSql}
@@ -961,7 +1003,12 @@ function assembleListRows(
       label: buildPartyLabel(a),
     };
     // 最新动态：统一时间线最近 2 条（时间 DESC，无时间的事件不入选）
-    const events = collectCaseEvents(db, caseId, numbers)
+    // N1：传 caseMeta（base 行已读到的三列）避免 collectCaseEvents 再查一次 cases。
+    const events = collectCaseEvents(db, caseId, numbers, {
+      createdAt: (b.created_at as string | null) ?? null,
+      createdSource: (b.created_source as string | null | undefined) ?? null,
+      title: (b.title as string | null) ?? null,
+    })
       .filter((e) => e.epoch_ms != null)
       .sort((x, y) => (y.epoch_ms as number) - (x.epoch_ms as number))
       .slice(0, 2);
@@ -1191,17 +1238,20 @@ export function createCase(
     // P2-6 统一口径：新建案件尚无案号行 =「无主案号」⇒ current_stage 直接置 pre_litigation
     // （半迁移库无此列则跳过，与文件内其余 current_stage 写入口径一致）。
     const hasStage = caseHasColumn(db, 'current_stage');
+    // N1（2026-10-28）：createCase 是**用户手填**建案的唯一入口 ⇒ created_source='manual'。
+    // 同 hasStage 的形态：半迁移库无该列则跳过（生产库 applyDomainSchema 保证有）。
+    const hasSource = caseHasColumn(db, 'created_source');
     const info = db
       .prepare(
         `INSERT INTO cases
            (case_number, court_name, case_type, stage, title, parties_json, status,
             folder_path, next_hearing_at, created_at, updated_at, our_role, cause, subject_amount${
               hasStage ? ', current_stage' : ''
-            })
+            }${hasSource ? ', created_source' : ''})
          VALUES (NULL, NULL, 'unknown', 'unknown', @title, '[]', 'active',
                  NULL, NULL, @created_at, @updated_at, @our_role, @cause, @subject_amount${
                    hasStage ? ", 'pre_litigation'" : ''
-                 })`,
+                 }${hasSource ? ", 'manual'" : ''})`,
       )
       .run({
         title,
@@ -2561,7 +2611,24 @@ export function addCourtAlias(
 /* ==================== 读投影：统一时间线 ==================== */
 
 /**
- * 本案统一时间线四源事件（§4 口径，从近到远返回（2026-09-20 卡⑨ 裁决 H 翻序）；
+ * N1（2026-10-28）：`collectCaseEvents` 的案件级元信息（`case_created` 事件源）。
+ *
+ * 为什么要传参：`collectCaseEvents` 被 `listCasesV2` 每行调用一次（N+1 既有形态），
+ * 若函数内再 `SELECT … FROM cases WHERE id = ?` 就是**第二条**读 cases 行的查询。
+ * 调用方（listCasesV2 的 base 行 / getCaseTimelineV2 的 readCaseRow）本来就把
+ * 这些列读出来了，传进来即可。未传时函数内兜底查一次（注释见实现处）。
+ *
+ * 三个字段都可为 null：半迁移库缺列、created_at 为脏值等。
+ */
+export interface CaseTimelineMeta {
+  createdAt: string | null;
+  /** `manual | auto | unknown`（存量行可能仍是 null = 本次迁移前未回填） */
+  createdSource: string | null;
+  title: string | null;
+}
+
+/**
+ * 本案统一时间线事件源（§4 口径，从近到远返回（2026-09-20 卡⑨ 裁决 H 翻序）；
  * 无时间的事件仍排末尾）：
  *  - documents：case_id 直挂 OR case_number_id IN 本案号 OR 旧串匹配（未回填行兜底）；
  *  - hearings：case_number_id IN OR 旧串匹配；
@@ -2570,9 +2637,16 @@ export function addCourtAlias(
  *  - court_phone（D14-4）：当前法院下的 **自动提取**（source_doc_id IS NOT NULL）
  *    或 **人工已核实**（verified = 1）court_numbers 行；未核实的手动添加行不上轴
  *    （D15：旧口径漏了 verified 支，手动核实过的号码在时间轴看不见，见下方 4) 块注释）。
- * 通话/录音/彩信上轴 = M3（§7），此函数零引用。
+ *  - recording（N1，2026-10-28 用户裁决）：`call_recordings.case_id` 直挂的归案录音；
+ *  - case_created（N1）：建案事件，`created_source !== 'unknown'` 才出（见 6) 块）。
+ * 通话/彩信上轴仍是 M3（§7）范围，本函数零引用。
  */
-function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]): TimelineEventV2[] {
+function collectCaseEvents(
+  db: DB,
+  caseId: number,
+  numbers?: CaseNumberBrief[],
+  caseMeta?: CaseTimelineMeta,
+): TimelineEventV2[] {
   const nums =
     numbers ??
     db
@@ -2760,6 +2834,97 @@ function collectCaseEvents(db: DB, caseId: number, numbers?: CaseNumberBrief[]):
     });
   }
 
+  // 5) 录音（N1，2026-10-28 用户裁决：设计文档 M2:171「通话/录音/彩信不上轴」在此变更）
+  //
+  // 谓词 = `case_id = 本案` **不加 status / keep_decision 过滤**：与 getCaseComms 的
+  // ⑩c 派生集（注释「录音归案⇒通话传导」处）同口径「丢弃、失败仍传导」——录音一旦
+  // 归案就是本案发生过的事实，「要不要采用这段录音」是前端按携带字段灰显的事，
+  // 不是隐藏事件的理由。
+  //
+  // ⚠ epoch_ms **直接取 call_start_ms 数值**，禁止过 toEpochMs：该列是 13 位
+  // epoch 毫秒（INTEGER），过 toEpochMs 会走 Date.parse 的未知语义
+  // （new Date(1772000000000) 之外还有"是字符串还是数字"的形态分支），纯属自作聪明。
+  // 函数末尾的回填循环对非 null 值统一写 `at`，本分支无需自己拼展示串。
+  //
+  // ⚠ text 只给最小事实串（号码裸串，写路径零归一），**方向/时长不在后端拼词**：
+  // 方向词表单一出处是渲染层 caseDisplay.ts（commDirectionLabel 认 in/out），
+  // 后端另拼一份必然与前端分叉（CLAUDE.md 第 4 节）。
+  // case_number_id=null + 标「诉前」与 court_phone 同构：录音是**案件级**事实，
+  // 不归属任何单个案号行（"诉前筛选会筛出案件级事件"的既有语义偏差本卡不扩面）。
+  const recRows = db
+    .prepare(
+      `SELECT id, call_start_ms, direction, number, bill_duration_sec, status, keep_decision
+         FROM call_recordings WHERE case_id = ? ORDER BY call_start_ms DESC`,
+    )
+    .all(caseId) as Array<{
+    id: number;
+    call_start_ms: number;
+    direction: string | null;
+    number: string | null;
+    bill_duration_sec: number | null;
+    status: string;
+    keep_decision: number | null;
+  }>;
+  for (const r of recRows) {
+    events.push({
+      at: '',
+      epoch_ms: r.call_start_ms,
+      kind: 'recording',
+      case_number_id: null,
+      case_number_label: '诉前',
+      court_name: null,
+      text: `通话录音 ${r.number ?? ''}`.trimEnd(),
+      ref_kind: 'recording',
+      ref_id: r.id,
+      direction: r.direction,
+      bill_duration_sec: r.bill_duration_sec,
+      recording_status: r.status,
+      keep_decision: r.keep_decision,
+    });
+  }
+
+  // 6) 建案事件（N1，2026-10-28 用户裁决：所有来源已知的建案都显示）
+  //
+  // 为什么排除 'unknown'：T18 migrateCasesToDomain 的 30 行存量案 created_at 被写成
+  // 同一个迁移时刻（2026-09-10T12:16:02.8xx），**不是真实建案时刻**（生产 case 14
+  // 的文书早到 2026-06-23）。给它们造一个"建案"事件就是编造时间线事实——宁缺勿谎。
+  // created_source 为 null（迁移未跑/半迁移库）同样不出：无判别依据即当 unknown 处理。
+  //
+  // 时间口径 created_at 走 toEpochMs（ISO-Z，caseService.ts:50-70 单一出处），
+  // 与 recording 的裸 epoch 数值不同源、不冲突。
+  if (caseMeta === undefined) {
+    // 兜底：调用方未传 ⇒ 自读一次。正常路径（listV2 / getCaseTimelineV2）都会传，
+    // 这里只为「新增调用方忘了传」时不静默丢事件（多一次短查询，代价可忽略）。
+    // created_source 按实际表结构取（半迁移库无该列 ⇒ 视作 unknown，不炸 SQL）。
+    const hasSrc = caseHasColumn(db, 'created_source');
+    const row = db
+      .prepare(`SELECT created_at, title${hasSrc ? ', created_source' : ''} FROM cases WHERE id = ?`)
+      .get(caseId) as
+      | { created_at: string | null; title: string | null; created_source?: string | null }
+      | undefined;
+    caseMeta = {
+      createdAt: row?.created_at ?? null,
+      createdSource: row?.created_source ?? null,
+      title: row?.title ?? null,
+    };
+  }
+  const createdSrc = caseMeta.createdSource;
+  if (createdSrc === 'manual' || createdSrc === 'auto') {
+    const kindText = createdSrc === 'manual' ? '手动建档' : '自动归案';
+    const title = caseMeta.title;
+    events.push({
+      at: '',
+      epoch_ms: toEpochMs(caseMeta.createdAt),
+      kind: 'case_created',
+      case_number_id: null,
+      case_number_label: '诉前',
+      court_name: null,
+      text: `建案（${kindText}）${title ? `：${title}` : ''}`,
+      ref_kind: 'case',
+      ref_id: caseId,
+    });
+  }
+
   events.sort((a, b) => {
     // 从近到远（2026-09-20 用户指令）；无时间事件仍垫尾（null 分支与
     // 同 epoch tie-break 均不动=未知时间不霸占头部、确定性保序）。
@@ -2781,10 +2946,24 @@ export function getCaseTimelineV2(
     const caseId = Number(input?.caseId);
     if (!caseExists(db, caseId)) return err('案件不存在');
     if (!domainTablesReady(db)) return err('领域数据层未就位（请先完成启动迁移）');
-    let events = collectCaseEvents(db, caseId);
+    // N1：案号集与案件元信息一次读出传参（避免 collectCaseEvents 内二次查询）。
+    const row = readCaseRow(db, caseId);
+    let events = collectCaseEvents(db, caseId, undefined, {
+      createdAt: row?.created_at ?? null,
+      createdSource: row?.created_source ?? null,
+      title: row?.title ?? null,
+    });
     if (input?.objectType) {
       const kind = input.objectType as TimelineEventV2['kind'];
-      if (kind !== 'document' && kind !== 'hearing' && kind !== 'sms' && kind !== 'court_phone') {
+      // 'call' 仍非法（通话上轴属 M3 §7，本卡只收 recording）；未知值一律报错。
+      if (
+        kind !== 'document' &&
+        kind !== 'hearing' &&
+        kind !== 'sms' &&
+        kind !== 'court_phone' &&
+        kind !== 'recording' &&
+        kind !== 'case_created'
+      ) {
         return err('objectType 非法');
       }
       events = events.filter((e) => e.kind === kind);
