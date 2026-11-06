@@ -665,7 +665,8 @@ interface ElectronAPI {
   /**
    * D15-2：人工确认关联（第三层兜底）。写 case_id + court_phone_id + confidence=1.0 +
    * reason='manual_confirm'（让「这通电话是谁找到的」可复盘）。
-   * 与 callAudioAssignCase 的区别：assignCase 只动 case_id（手工分案），本通道同时落匹配元数据。
+   * 与 callAudioAssignCase 的区别：assignCase 归案时同时置 keep_decision=1 并恢复
+   * status 'discarded'→'finalized'（移出案件只清 case_id），本通道同时落匹配元数据、不写 keep。
    */
   callAudioConfirmMatch: (recordingId: number, caseId: number) => Promise<{ ok: boolean; error?: string }>;
   /**

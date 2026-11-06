@@ -692,6 +692,16 @@ export interface CallRecordingListOptions {
   callIds?: number[];
   /** undefined = 不限；null = 仅要待确认（keep_decision IS NULL） */
   keepDecision?: KeepDecision;
+  /**
+   * 「已丢弃 = 回收箱」分离位（2026-11-06 需求）。
+   * `true` ⇒ 只返回 `keep_decision IS NULL OR keep_decision = 1`（未决策 + 已保存），
+   * 供活动视图（主列表/统计条同口径）与回收箱 tab 分离；省略/`false` = 不限。
+   * 谓词与 `statsCallRecordings` 的 total/today/asrFailed（`keep_decision IS NOT 0`）、
+   * `pendingAsrIds` 的取数条件同族——判定只此一套，别在渲染层再抄一遍。
+   * 与 `keepDecision` 精确过滤**并存且互不覆盖**：两者 AND 叠加
+   * （例如 `keepDecision: null` + `excludeDiscarded: true` = 未决策行，等价于待确认视图）。
+   */
+  excludeDiscarded?: boolean;
   asrStatus?: AsrStatus | '';
   status?: CallRecordingStatus | '';
   /** 号码 / 转写文本关键词 */

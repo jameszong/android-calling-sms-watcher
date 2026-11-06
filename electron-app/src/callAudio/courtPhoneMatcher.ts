@@ -674,10 +674,13 @@ export function getMatchSuggestion(recordingId: number, dbPath?: string): MatchS
 /**
  * 人工确认（第三层兜底）：把录音直接挂到用户指定的案件，confidence=1.0、reason=manual_confirm。
  *
- * 与 `callAudio:assignCase` 的区别（两者都写 case_id，刻意的职责划分）：
- *  - assignCase = 录音列表/工作区的「归案」动作，只动 case_id（用户手工分案）；
- *  - confirmMatch = 关联引擎的建议确认，连同 court_phone_id/confidence/reason 一并落库，
- *    让「这通电话是谁找到的」可复盘（设计 §七 UI 要显示置信度）。
+ * 与 `callAudio:assignCase` 的区别（刻意的职责划分）：
+ *  - assignCase = 录音列表/工作区的「归案」动作：归案时同时置 keep_decision=1 并恢复
+ *    status 'discarded'→'finalized'（离开回收箱、恢复可播/可转写），移出案件只清 case_id；
+ *  - confirmMatch = 关联引擎的建议确认，连同 case_id 一并落 court_phone_id/confidence/reason，
+ *    让「这通电话是谁找到的」可复盘（设计 §七 UI 要显示置信度）；与本引擎第一、二层的
+ *    **自动** applyCourtPhoneLink 一样**不写 keep_decision**（写 keep 只属于列表/工作区的
+ *    归案与保存动作：assignCase / confirmCallRecording 两条人工路径）。
  *
  * @returns 成功 { ok:true }；案件不存在/参数非法 { ok:false, error }
  */

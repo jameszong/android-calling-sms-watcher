@@ -13,6 +13,7 @@ import {
   applySettingsDefaults,
   normalizeUplinkMode,
   assignCase,
+  backfillLegacyKeepSemantics,
   clearCallLink,
   callRecordingsForCase,
   confirmCallRecording,
@@ -48,6 +49,8 @@ import {
 } from '../src/db/callRecordingService.js';
 // D7-5：会话日志命名推导的单一出处（断言与清理共用同名函数=同口径守卫，不另写字面量）
 import { sessionLogFileName } from '../src/callAudio/sessionLog.js';
+// F-1 修复轮：可播判读直接断主进程单一出处 isPlayable（测试侧不另抄条件，同 caseDisplay 对齐纪律）
+import { isPlayable } from '../src/callAudio/callAudioService.js';
 
 let tmpDir: string;
 let dbFile: string;
@@ -168,6 +171,75 @@ describe('建表与幂等', () => {
       expect(normalizeUplinkMode(dirty)).toBe('off');
     }
   });
+
+  /*
+   * F-2c（2026-11-06，James 裁决「做」）：存量矛盾行幂等回填。
+   * 两类矛盾：① keep=1 + status='discarded' 且有主档（旧两态写法遗留，生产 id=14）；
+   * ② case_id 非空 + keep NULL + 无法院号签名（旧 assignCase 只写 case_id 遗留，生产 id=22）。
+   * 反例：自动/人工确认关联行必带法院号签名（court_phone_id 或 court_match_reason），不得误补 keep。
+   */
+  it('存量回填：两类矛盾行被修、关联行不误伤、重跑零变化（幂等）', () => {
+    const db = new Database(dbFile);
+    const caseId = Number(
+      db.prepare("INSERT INTO cases (case_number, case_type, stage, status) VALUES ('（2026）沪01民初9号','civil','first_trial','active')").run()
+        .lastInsertRowid,
+    );
+
+    // ①a 矛盾行：keep=1 + discarded + 有主档 ⇒ 应恢复 finalized（updated_at 保持原值——维护迁移非用户动作）
+    const a = seedFinalized();
+    db.prepare("UPDATE call_recordings SET keep_decision = 1, status = 'discarded', updated_at = '2001-01-01 00:00:00' WHERE id = ?").run(a);
+    // ①b 同形但无主档（failed 被 keep=0 覆盖的遗留）：不得恢复——与 F-2a 恢复守卫同判据
+    const b = seed();
+    db.prepare("UPDATE call_recordings SET keep_decision = 1, status = 'discarded' WHERE id = ?").run(b);
+    // ② 旧人工归案遗留：case_id 非空 + keep NULL + 无法院号签名 ⇒ 补 keep=1
+    const c = seedFinalized();
+    db.prepare('UPDATE call_recordings SET case_id = ? WHERE id = ?').run(caseId, c);
+    // 反例 a：LLM/自动关联（court_phone_id 非空）——绝不补 keep（机器不替人做保留决策）
+    const d = seedFinalized();
+    db.prepare(
+      "UPDATE call_recordings SET case_id = ?, court_phone_id = 7, court_match_confidence = 0.9, court_match_reason = 'single_case_auto' WHERE id = ?",
+    ).run(caseId, d);
+    // 反例 b：confirmManualMatch 形态——court_phone_id 可为 NULL，但 reason='manual_confirm' 必在
+    const e = seedFinalized();
+    db.prepare(
+      "UPDATE call_recordings SET case_id = ?, court_phone_id = NULL, court_match_confidence = 1.0, court_match_reason = 'manual_confirm' WHERE id = ?",
+    ).run(caseId, e);
+    // 反例 c：deleteCourtPhone 解引用形态——自动关联后法院号被置 NULL，reason 留痕
+    const f = seedFinalized();
+    db.prepare(
+      "UPDATE call_recordings SET case_id = ?, court_phone_id = NULL, court_match_confidence = 0.9, court_match_reason = 'llm_judgment' WHERE id = ?",
+    ).run(caseId, f);
+    // 正例：无矛盾行不受影响（普通待确认 finalized）
+    const clean = seedFinalized();
+
+    const first = backfillLegacyKeepSemantics(db);
+    expect(first).toEqual({ statusRestored: 1, keepBackfilled: 1 });
+
+    const ra = db.prepare('SELECT status, keep_decision, updated_at FROM call_recordings WHERE id = ?').get(a)! as { status: string; keep_decision: number | null; updated_at: string };
+    expect(ra.status).toBe('finalized');
+    expect(ra.keep_decision).toBe(1);
+    expect(ra.updated_at).toBe('2001-01-01 00:00:00'); // 保留原审计时间
+
+    const rb = db.prepare('SELECT status, keep_decision FROM call_recordings WHERE id = ?').get(b)! as { status: string; keep_decision: number | null };
+    expect(rb.status).toBe('discarded'); // 无主档不恢复（守卫同判据）
+    expect(rb.keep_decision).toBe(1);
+
+    const rc = db.prepare('SELECT keep_decision, case_id FROM call_recordings WHERE id = ?').get(c)! as { keep_decision: number | null; case_id: number };
+    expect(rc.keep_decision).toBe(1);
+    expect(rc.case_id).toBe(caseId);
+
+    for (const id of [d, e, f]) {
+      const r = db.prepare('SELECT keep_decision, case_id FROM call_recordings WHERE id = ?').get(id)! as { keep_decision: number | null; case_id: number };
+      expect(r.keep_decision).toBeNull(); // 关联引擎行不补决策
+      expect(r.case_id).toBe(caseId);
+    }
+    expect((db.prepare('SELECT keep_decision FROM call_recordings WHERE id = ?').get(clean)! as { keep_decision: number | null }).keep_decision).toBeNull();
+
+    // 幂等：重跑谓词不再命中（ensureCallRecordingSchema 内的接线同此）
+    const second = backfillLegacyKeepSemantics(db);
+    expect(second).toEqual({ statusRestored: 0, keepBackfilled: 0 });
+    db.close();
+  });
 });
 
 describe('采集 → 封存 → 确认 → 归案 全链路', () => {
@@ -234,6 +306,157 @@ describe('采集 → 封存 → 确认 → 归案 全链路', () => {
     expect(row.status).toBe(expectedStatus);
   });
 
+  /*
+   * 2026-11-06 F-1 修复轮（James 裁决）：**撤销丢弃 = 保存**。
+   * 旧两态 CASE 下 keep=1 不动 status ⇒ 同一行决策「已保存」而 status 仍 'discarded'：
+   * isPlayable=false（不可播）、pendingAsrIds 不取（永不转写）、时间轴仍灰显——
+   * 这是早于归案改动的既有缺陷。现在 keep=1 把 'discarded' 行恢复为 'finalized'。
+   */
+  it('丢弃后再保存 ⇒ status 恢复 finalized，keep=1，重新可播并重入转写取数', () => {
+    const id = seedFinalized(); // 带 master_path ⇒ 可播断言不缺前提
+    confirmCallRecording(id, { keep: 0 }, dbFile);
+    const dropped = getCallRecording(id, dbFile)!;
+    expect(dropped.status).toBe('discarded');
+    expect(isPlayable(dropped)).toBe(false);
+    expect(pendingAsrIds(50, dbFile)).not.toContain(id);
+
+    confirmCallRecording(id, { keep: 1 }, dbFile);
+    const restored = getCallRecording(id, dbFile)!;
+    expect(restored.status).toBe('finalized');
+    expect(restored.keep_decision).toBe(1);
+    expect(isPlayable(restored)).toBe(true);
+    // 缺陷的另一半是「不再被转写」：status 恢复必须让 pendingAsrIds 重新取到（asr_status='none'）
+    expect(pendingAsrIds(50, dbFile)).toContain(id);
+  });
+
+  it('丢弃后再归案 ⇒ status 恢复 finalized、keep=1、case_id 同落（assignCase 同口径）', () => {
+    const db = new Database(dbFile);
+    const caseId = Number(
+      db.prepare("INSERT INTO cases (case_number, case_type, stage, status) VALUES ('（2026）沪01民初2号','civil','first_trial','active')").run()
+        .lastInsertRowid,
+    );
+    db.close();
+    const id = seedFinalized();
+    confirmCallRecording(id, { keep: 0 }, dbFile);
+    expect(getCallRecording(id, dbFile)!.status).toBe('discarded');
+
+    assignCase(id, caseId, dbFile);
+    const row = getCallRecording(id, dbFile)!;
+    expect(row.status).toBe('finalized');
+    expect(row.keep_decision).toBe(1);
+    expect(row.case_id).toBe(caseId);
+    expect(isPlayable(row)).toBe(true);
+    expect(callRecordingsForCase(caseId, dbFile).map((r) => r.id)).toContain(id);
+  });
+
+  /*
+   * F-2b（2026-11-06，评审 P2-2 负向钉）：failed/aborted 行被 keep=0 覆盖成 'discarded' 后，
+   * failed 身份已丢——这类行通常无 master_path。若恢复分支无差别翻 'finalized'，等于替
+   * 采集层伪造封存成功，行随即进入 pendingAsrIds 取数窗（无音频可送、failed 无退避 ⇒
+   * 每轮空转）。守卫判据 = master_path 非空（与存量回填①、isPlayable 同一出处语义）。
+   */
+  it('F-2b：无主档 discarded 行 keep=1 保存/归案均不翻 finalized、不入 ASR 取数窗', () => {
+    const db = new Database(dbFile);
+    const caseId = Number(
+      db.prepare("INSERT INTO cases (case_number, case_type, stage, status) VALUES ('（2026）沪01民初8号','civil','first_trial','active')").run()
+        .lastInsertRowid,
+    );
+    db.close();
+
+    // ── 路径一：confirm(keep=0) → confirm(keep=1) ──
+    const noMaster = seed();
+    (() => {
+      const w = new Database(dbFile);
+      w.prepare("UPDATE call_recordings SET status = 'failed', master_path = NULL WHERE id = ?").run(noMaster);
+      w.close();
+    })();
+    confirmCallRecording(noMaster, { keep: 0 }, dbFile);
+    expect(getCallRecording(noMaster, dbFile)!.status).toBe('discarded'); // 既有行为不变
+
+    confirmCallRecording(noMaster, { keep: 1 }, dbFile);
+    const r1 = getCallRecording(noMaster, dbFile)!;
+    expect(r1.status).toBe('discarded'); // F-2a：无主档不恢复（修复前此处会伪造 finalized）
+    expect(r1.keep_decision).toBe(1);    // 决策照常落（两本账正交）
+    expect(isPlayable(r1)).toBe(false);
+    expect(pendingAsrIds(50, dbFile)).not.toContain(noMaster);
+
+    // ── 路径二：assignCase（人工归案同口径）──
+    const noMaster2 = seed();
+    (() => {
+      const w = new Database(dbFile);
+      w.prepare("UPDATE call_recordings SET status = 'aborted', master_path = NULL WHERE id = ?").run(noMaster2);
+      w.close();
+    })();
+    confirmCallRecording(noMaster2, { keep: 0 }, dbFile);
+    assignCase(noMaster2, caseId, dbFile);
+    const r2 = getCallRecording(noMaster2, dbFile)!;
+    expect(r2.status).toBe('discarded');
+    expect(r2.keep_decision).toBe(1);
+    expect(r2.case_id).toBe(caseId);     // 归案照常落（人工动作语义不丢）
+    expect(isPlayable(r2)).toBe(false);
+    expect(pendingAsrIds(50, dbFile)).not.toContain(noMaster2);
+  });
+
+  /*
+   * F-2b 正向钉：守卫不能过严——有主档的 discarded 行恢复行为与 F-1 完全一致
+   * （防 master 守卫把正常「丢弃→恢复保存」的正常行也挡掉）。
+   */
+  it('F-2b：有主档 discarded 行 keep=1/归案仍恢复 finalized（守卫不误伤）', () => {
+    const db = new Database(dbFile);
+    const caseId = Number(
+      db.prepare("INSERT INTO cases (case_number, case_type, stage, status) VALUES ('（2026）沪01民初7号','civil','first_trial','active')").run()
+        .lastInsertRowid,
+    );
+    db.close();
+
+    const a = seedFinalized(); // 有 master
+    confirmCallRecording(a, { keep: 0 }, dbFile);
+    confirmCallRecording(a, { keep: 1 }, dbFile);
+    const ra = getCallRecording(a, dbFile)!;
+    expect(ra.status).toBe('finalized');
+    expect(ra.keep_decision).toBe(1);
+    expect(isPlayable(ra)).toBe(true);
+    expect(pendingAsrIds(50, dbFile)).toContain(a);
+
+    const b = seedFinalized();
+    confirmCallRecording(b, { keep: 0 }, dbFile);
+    assignCase(b, caseId, dbFile);
+    const rb = getCallRecording(b, dbFile)!;
+    expect(rb.status).toBe('finalized');
+    expect(rb.keep_decision).toBe(1);
+    expect(rb.case_id).toBe(caseId);
+    expect(isPlayable(rb)).toBe(true);
+    expect(pendingAsrIds(50, dbFile)).toContain(b);
+  });
+
+  /*
+   * 恢复射程只限 'discarded'：捕获失败/中止是采集层的事实，人工点「保存」
+   * 不能把它翻成「封存成功」。决策列照常写入（keep 与 status 两本账正交），
+   * isPlayable 因 status/master_path 仍为 false ⇒ 不会产假可播。
+   */
+  it('failed / aborted 行 keep=1 保存不改写 status', () => {
+    const failed = seed();
+    (() => {
+      const db = new Database(dbFile);
+      db.prepare("UPDATE call_recordings SET status = 'failed' WHERE id = ?").run(failed);
+      db.close();
+    })();
+    confirmCallRecording(failed, { keep: 1 }, dbFile);
+    const f = getCallRecording(failed, dbFile)!;
+    expect(f.status).toBe('failed');
+    expect(f.keep_decision).toBe(1);
+    expect(isPlayable(f)).toBe(false);
+
+    const aborted = seed();
+    const boot = markAbortedOnBoot(dbFile); // 既有夹具路径：boot 清理把 capturing → aborted
+    expect(boot.ids).toContain(aborted);
+    confirmCallRecording(aborted, { keep: 1 }, dbFile);
+    const a = getCallRecording(aborted, dbFile)!;
+    expect(a.status).toBe('aborted');
+    expect(a.keep_decision).toBe(1);
+    expect(isPlayable(a)).toBe(false);
+  });
+
   it('人工校订转写：改了文本才写 note，未改不动 note', () => {
     const id = seedFinalized();
     updateAsr(id, { asr_status: 'done', asr_text: '原文' }, dbFile);
@@ -245,19 +468,52 @@ describe('采集 → 封存 → 确认 → 归案 全链路', () => {
     expect(row.note).toContain('人工校订');
   });
 
-  it('assignCase 与 callRecordingsForCase 只暴露已保存的', () => {
+  /*
+   * 2026-11-06 用户报修裁决：**手动归入案件 = 已确认保留**。
+   * 旧语义「assignCase 只动 case_id，决策仍待确认」与列表「决策/案件」列对不上
+   * （生产 id=22：case_id=6 已落库，keep_decision 仍 NULL）。
+   * 移出案件则**不**动决策——整理动作不该改写用户此前的保存/丢弃判断。
+   */
+  it('assignCase 归案即确认保留；移出案件不改决策', () => {
     const db = new Database(dbFile);
     const caseId = Number(
       db.prepare("INSERT INTO cases (case_number, case_type, stage, status) VALUES ('（2026）沪01民初1号','civil','first_trial','active')").run()
         .lastInsertRowid,
     );
     db.close();
+    const asc = (ids: number[]) => [...ids].sort((a, b) => a - b);
+
+    // ① 归案：未决策行 + 已保存行都出现在案件时间线取数里（keep 已被归案写成 1）
     const kept = seedFinalized();
     const notKept = seedFinalized();
     confirmCallRecording(kept, { keep: 1, caseId }, dbFile);
-    assignCase(notKept, caseId, dbFile); // 归案但未确认保存
-    const list = callRecordingsForCase(caseId, dbFile);
-    expect(list.map((r) => r.id)).toEqual([kept]);
+    assignCase(notKept, caseId, dbFile);
+    expect(getCallRecording(notKept, dbFile)!.keep_decision).toBe(1);
+    expect(asc(callRecordingsForCase(caseId, dbFile).map((r) => r.id))).toEqual(asc([kept, notKept]));
+
+    // ② 此前已丢弃的行被人工归案：人工动作优先，keep 0 → 1 且 status 一并恢复（离开回收箱）
+    const wasDropped = seedFinalized();
+    confirmCallRecording(wasDropped, { keep: 0 }, dbFile);
+    assignCase(wasDropped, caseId, dbFile);
+    const droppedRow = getCallRecording(wasDropped, dbFile)!;
+    expect(droppedRow.case_id).toBe(caseId);
+    expect(droppedRow.keep_decision).toBe(1);
+    // F-1：只翻 keep 不翻 status 会留下「已保存却不可播/不转写」的矛盾行（详见上方专测）
+    expect(droppedRow.status).toBe('finalized');
+
+    // ③ 移出案件（caseId=null）：只清 case_id，两态决策各自原样保留
+    assignCase(kept, null, dbFile);
+    const keptAfterUnassign = getCallRecording(kept, dbFile)!;
+    expect(keptAfterUnassign.case_id).toBeNull();
+    expect(keptAfterUnassign.keep_decision).toBe(1);
+
+    const droppedAgain = seedFinalized();
+    confirmCallRecording(droppedAgain, { keep: 0, caseId }, dbFile);
+    expect(getCallRecording(droppedAgain, dbFile)!.keep_decision).toBe(0);
+    assignCase(droppedAgain, null, dbFile);
+    const droppedAfterUnassign = getCallRecording(droppedAgain, dbFile)!;
+    expect(droppedAfterUnassign.case_id).toBeNull();
+    expect(droppedAfterUnassign.keep_decision).toBe(0); // 移出 ≠ 改判为「已保存」
   });
 });
 
@@ -454,21 +710,69 @@ describe('列表查询', () => {
     expect(ids).not.toContain(stillCapturing);
   });
 
-  it('stats 各计数自洽', () => {
-    seedFinalized();
+  /*
+   * 2026-11-06「已丢弃 = 回收箱」：excludeDiscarded 给活动视图用（只返回未决策 + 已保存），
+   * 与 keepDecision 精确过滤 AND 叠加、互不覆盖（矛盾组合 = 空集，不是某一边偷偷赢）。
+   */
+  it('excludeDiscarded 只过滤列表，不改 keepDecision 精确语义', () => {
+    const kept = seedFinalized();
+    const dropped = seedFinalized();
+    const pending = seedFinalized();
+    confirmCallRecording(kept, { keep: 1 }, dbFile);
+    confirmCallRecording(dropped, { keep: 0 }, dbFile);
+    const asc = (ids: number[]) => [...ids].sort((a, b) => a - b);
+
+    const active = listCallRecordings({ excludeDiscarded: true }, dbFile);
+    expect(asc(active.rows.map((r) => r.id))).toEqual(asc([kept, pending]));
+    expect(active.total).toBe(2); // total 按最终 where 计，与行数同源
+
+    // 不传 = 不限（回收箱/全量视图仍看得见丢弃件）
+    const all = listCallRecordings({}, dbFile);
+    expect(all.rows).toHaveLength(3);
+    expect(all.total).toBe(3);
+
+    // 既有精确过滤语义零回归
+    expect(listCallRecordings({ keepDecision: 0 }, dbFile).rows.map((r) => r.id)).toEqual([dropped]);
+    expect(listCallRecordings({ keepDecision: null }, dbFile).rows.map((r) => r.id)).toEqual([pending]);
+    // AND 叠加：excludeDiscarded + keepDecision:0 互相矛盾 ⇒ 空集
+    const contradictory = listCallRecordings({ excludeDiscarded: true, keepDecision: 0 }, dbFile);
+    expect(contradictory.rows).toEqual([]);
+    expect(contradictory.total).toBe(0);
+    // excludeDiscarded: false / 省略 等价（不产谓词）
+    expect(listCallRecordings({ excludeDiscarded: false }, dbFile).total).toBe(3);
+  });
+
+  /*
+   * 2026-11-06「已丢弃 = 回收箱」新口径：total / today / asrFailed 三个活动视图计数
+   * 排除 keep_decision = 0；pending / kept / discarded / asrRunning / asrQueued 定义不变。
+   */
+  it('stats 各计数自洽（总计/今日/ASR 失败不计已丢弃）', () => {
+    const pending = seedFinalized();
     const kept = seedFinalized();
     const dropped = seedFinalized();
     confirmCallRecording(kept, { keep: 1 }, dbFile);
     confirmCallRecording(dropped, { keep: 0 }, dbFile);
-    setAsrStatus(kept, 'running', dbFile);
-    updateAsr(dropped, { asr_status: 'failed' }, dbFile);
+    setAsrStatus(pending, 'running', dbFile); // 在跑的落在非丢弃行上
+    updateAsr(kept, { asr_status: 'failed' }, dbFile);
+    updateAsr(dropped, { asr_status: 'failed' }, dbFile); // 丢弃行的失败不进活动计数
     const s = statsCallRecordings(dbFile);
-    expect(s.total).toBe(3);
+    expect(s.total).toBe(2); // pending + kept，丢弃件在回收箱单独呈现
     expect(s.pending).toBe(1);
     expect(s.kept).toBe(1);
     expect(s.discarded).toBe(1);
     expect(s.asrRunning).toBe(1);
-    expect(s.asrFailed).toBe(1);
+    expect(s.asrFailed).toBe(1); // 两行 failed，只有非丢弃那行计数
+  });
+
+  it('stats today 排除已丢弃（同 total 的活动视图口径）', () => {
+    const now = Date.now();
+    const keptToday = seedFinalized({ startMs: now });
+    const droppedToday = seedFinalized({ startMs: now });
+    confirmCallRecording(keptToday, { keep: 1 }, dbFile);
+    confirmCallRecording(droppedToday, { keep: 0 }, dbFile);
+    const s = statsCallRecordings(dbFile);
+    expect(s.today).toBe(1);
+    expect(s.discarded).toBe(1);
   });
 });
 
@@ -499,6 +803,26 @@ describe('ASR 队列取数', () => {
     seedFinalized({ startMs: 1 });
     seedFinalized({ startMs: 2 });
     expect(pendingAsrIds(1, dbFile)).toHaveLength(1);
+  });
+
+  /*
+   * F-2a（2026-11-06）：「无音频绝不入队列」。'finalized'/'ready' 状态面 ≠ 有主档
+   * （promoteToFinalized 可无 master 写 finalized；旧恢复分支伪造行曾是另一来源）。
+   * 无守卫时此类行入队→空主档判 failed 无退避→下一轮再捞回，空转烧 asr_attempts。
+   */
+  it('F-2a：finalized 但无 master 的行不入队（取数侧纵深）', () => {
+    const noMaster = seed();
+    (() => {
+      const db = new Database(dbFile);
+      db.prepare("UPDATE call_recordings SET status = 'finalized', master_path = NULL WHERE id = ?").run(noMaster);
+      db.close();
+    })();
+    expect(getCallRecording(noMaster, dbFile)!.status).toBe('finalized');
+    expect(pendingAsrIds(50, dbFile)).not.toContain(noMaster);
+    // 对照：有主档的 finalized 行照常入队（守卫不误伤）
+    const hasMaster = seedFinalized({ startMs: 1789090927970 });
+    expect(pendingAsrIds(50, dbFile)).toContain(hasMaster);
+    expect(pendingAsrIds(50, dbFile)).not.toContain(noMaster);
   });
 });
 

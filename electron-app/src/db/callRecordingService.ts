@@ -80,6 +80,62 @@ export function ensureCallRecordingSchema(db: DB): void {
   // 索引置于补列之后（见函数头注释）：CREATE INDEX IF NOT EXISTS 本身幂等，
   // 不吞任何错误——列缺失/写失败都必须冒出来。
   for (const sql of CREATE_CALL_RECORDINGS_INDEXES) db.exec(sql);
+  // 存量回填（F-2c）必须在补列之后——两条 UPDATE 都引用只由 ALTER 落地的
+  // court_phone_id / court_match_reason，挪到 ALTER 前会直接 "no such column"。
+  // 谓词天然幂等（执行后不再命中），每次 boot 重跑为 no-op，零命中不打日志。
+  const backfill = backfillLegacyKeepSemantics(db);
+  if (backfill.statusRestored > 0 || backfill.keepBackfilled > 0) {
+    console.log(
+      `[callAudio] 存量回填（2026-11-06 语义裁决）：恢复 finalized ${backfill.statusRestored} 行，补 keep 决策 ${backfill.keepBackfilled} 行`,
+    );
+  }
+}
+
+/**
+ * 存量幂等回填（2026-11-06 F-2c，James 裁决「做」）：把旧语义版本遗留的矛盾行修到
+ * 现行契约形状。两条 UPDATE 执行后各自谓词不再命中 ⇒ 天然幂等；**均不动 updated_at**
+ * （这是维护性迁移、不是用户动作，保留原审计时间）。
+ *
+ * ① 旧两态写法（keep=1 不动 status）遗留 `keep=1 + status='discarded'` 矛盾行
+ *   （生产实测 id=14，有主档）：用户确实保存过，按 F-1 恢复口径补翻 finalized。
+ *   master 非空条件与 F-2a 恢复守卫同形：无主档的矛盾行（failed/aborted 被 keep=0 覆盖
+ *   的遗留）**不**恢复——那正是守卫要挡的伪造封存。
+ * ② 旧 assignCase 只写 case_id 遗留的人工归案行 `case_id 非空 + keep_decision NULL`
+ *   （生产实测 id=22）：归案即人工确认保留（2026-11-06 裁决），补决策列。
+ *
+ * **②的安全判据（grep 实证，勿改回单谓词）**：全仓写 call_recordings.case_id 非空只有三处
+ *  —— assignCase（现行同写 keep=1，不会落进本谓词）、confirmCallRecording（keep_decision=?
+ *  恒写，同上）、applyCourtPhoneLink（关联引擎唯一写口）。applyCourtPhoneLink 落 case_id
+ *  非空时 **court_phone_id 可以整体为空**，两条路径实测存在：
+ *  - `confirmManualMatch`（courtPhoneMatcher.ts 第三层）传 `fields.court_phone_id ?? null`
+ *    ——从未命中法院号的行被人工确认后就是 case_id 非空 + court_phone_id NULL + keep NULL；
+ *  - `courtPhoneService.deleteCourtPhone` 把 court_phone_id 置 NULL（:255，解引用留痕），
+ *    先前自动关联行随即变成同形。
+ * 这两条路径都**同时写过 court_match_reason**（'manual_confirm' / 'single_case_auto' /
+ *  'llm_judgment'；deleteCourtPhone 只清 court_phone_id 不动理由列＝留痕），而旧 assignCase
+ *  从不碰 reason ⇒ 追加 `court_match_reason IS NULL` 能精确排除引擎行。剩余命中即旧人工
+ *  归案行。附带效果符合「宁可少回填」：歧义行（court_phone_id 非空 + reason='ambiguous'）
+ *  事后被旧版归案的，不被臆断为保留决策。
+ */
+export function backfillLegacyKeepSemantics(db: DB): {
+  statusRestored: number;
+  keepBackfilled: number;
+} {
+  const restored = db
+    .prepare(
+      `UPDATE call_recordings SET status = 'finalized'
+        WHERE keep_decision = 1 AND status = 'discarded'
+          AND master_path IS NOT NULL AND master_path <> ''`,
+    )
+    .run();
+  const keeped = db
+    .prepare(
+      `UPDATE call_recordings SET keep_decision = 1
+        WHERE case_id IS NOT NULL AND keep_decision IS NULL
+          AND court_phone_id IS NULL AND court_match_reason IS NULL`,
+    )
+    .run();
+  return { statusRestored: restored.changes, keepBackfilled: keeped.changes };
 }
 
 /** 与 database.js 的 getDb() 行为一致：每次操作独立连接 */
@@ -398,6 +454,11 @@ export function listCallRecordings(
       where.push('keep_decision = ?');
       params.push(opts.keepDecision);
     }
+    // 回收箱分离（2026-11-06）：true ⇒ 只看未决策 + 已保存。与上面的精确过滤互不覆盖
+    // （AND 叠加），total 也按最终 where 计，分页与计数天然一致。
+    if (opts.excludeDiscarded) {
+      where.push('(keep_decision IS NULL OR keep_decision = 1)');
+    }
     if (opts.asrStatus) {
       where.push('asr_status = ?');
       params.push(opts.asrStatus);
@@ -460,6 +521,12 @@ export function listCallRecordings(
  *     真要清空请传 ''，空串是真实写入）。
  *  4. note 自动标记条件 = `textChanged || correctionsChanged`（任一校对面有实际变化
  *     即标「人工校订转写」，沿用既有拼合逻辑，不另起第二处 note 判定）。
+ *  5. status 三态（2026-11-06 F-1；F-2a 评审 P2-1 补 master 守卫）：`keep=0` ⇒ 'discarded'（进回收箱）；
+ *     `keep=1` 且当前 'discarded' **且确有主档** ⇒ **撤销丢弃 = 保存**，恢复为 'finalized'（离开回收箱、
+ *     重新可播可转写）——**恢复可播/可转写的前提是确有主档**：failed/aborted 行被 keep=0 覆盖成
+ *     'discarded' 后本就没有 master_path，无差别恢复会伪造封存成功并让行进入 ASR 取数窗，故这类行
+ *     保持 discarded。未被丢弃的其余（'failed'/'aborted'/'capturing'）一律不动 status。恢复目标只可能是
+ *     'finalized'——'ready' 全仓无写点，统一归一安全（见 SQL 注释）。
  */
 export function confirmCallRecording(
   id: number,
@@ -509,7 +576,23 @@ export function confirmCallRecording(
          -- note 也不能无条件覆盖：不改文本也不写备注地保存一次，
          -- 就会把已有备注清成 NULL（证据备注静默销毁）。要清空请传 ''。
          note = COALESCE(?, note),
-         status = CASE WHEN ? = 0 THEN 'discarded' ELSE status END,
+         -- status 三态（2026-11-06 F-1 修复轮，同 assignCase 的恢复口径；F-2a 补 master 守卫）：
+         --  keep=0 ⇒ 进回收箱（沿用旧行为，覆盖当时 status）；
+         --  keep=1 且当前是 'discarded' **且有主档** ⇒ **撤销丢弃 = 保存**：离开回收箱并恢复可播/可转写。
+         --    旧两态写法（keep=1 不动 status）留下 status='discarded' + keep=1 的矛盾行：
+         --    isPlayable 判 false（不可播）、pendingAsrIds 不取（永不转写）、时间轴仍灰显。
+         --  master 守卫（F-2a，评审 P2-1 回归修复）：failed/aborted 行被 keep=0 覆盖成 'discarded' 后，
+         --    「捕获失败」这一 status 事实已被丢弃动作抹掉——恢复分支若仍无差别翻 'finalized'，等于替
+         --    capture 层伪造封存成功，且该行随即进入 pendingAsrIds 取数窗（无音频可送）。恢复可播/可转写
+         --    的前提是确有主档 ⇒ WHEN 要求 master_path 非空；无主档的丢弃行保持 discarded（留在回收箱，
+         --    keep_decision 照常写 1：决策与 status 两本账正交，F-1 注释原意不变）。
+         --  'ready' 全仓无写点（可读面一律 IN ('finalized','ready')，为历史遗留兜底）⇒
+         --    统一恢复为 'finalized' 安全，不存在被抹平的 'ready' 行。
+         status = CASE
+           WHEN ? = 0 THEN 'discarded'
+           WHEN status = 'discarded' AND master_path IS NOT NULL AND master_path <> '' THEN 'finalized'
+           ELSE status
+         END,
          updated_at = ?
        WHERE id = ?`,
     ).run(
@@ -518,6 +601,7 @@ export function confirmCallRecording(
       asrTextNext,
       patch.correctionsJson ?? null,
       note,
+      // keep 绑两次：第一个 = keep_decision 落值，第二个 = 上面 CASE 的三态判定入参。
       patch.keep,
       NOW(),
       id,
@@ -525,8 +609,55 @@ export function confirmCallRecording(
   }, dbPath);
 }
 
+/**
+ * 手工「归案 / 移出案件」写路径（`callAudio:assignCase` 的唯一后端）。
+ *
+ * **归案即确认保留（2026-11-06 用户报修裁决）**：用户在列表（单条「归入案件」/批量归案）
+ * 把录音手动挂到案件，本身就是一个**人工确认保留**的动作 ⇒ 同一 UPDATE 里写
+ * `keep_decision = 1`，否则 case_id 已落库而决策列仍显示「待确认」（生产 id=22 实测）。
+ * 语义与 `confirmCallRecording(id, { keep: 1 })` 的决策与 status 结果一致，但**本函数只做
+ * 决策 + 归案 + 回收箱恢复**：不碰 asr_text / corrections_json / note，status 也只允许
+ * 'discarded'→'finalized' 这一种恢复（见下），不复用 confirm 的校订优先级链
+ * （归案对话框没有文本入参，走 confirm 会被迫带上「不改文本」的分支，反而多一个出处）。
+ *
+ * 三点刻意口径：
+ *  - **原本 keep_decision = 0（已丢弃）的行被人工归案时同样置 1，并连带恢复
+ *    status='discarded' → 'finalized'**（2026-11-06 F-1）——归案 = 人工确认保留，若该行
+ *    原在回收箱则一并离开：恢复可播/可转写。旧写法只翻 keep 不翻 status，会留下
+ *    `status='discarded' + keep=1` 矛盾行（isPlayable=false 不可播、pendingAsrIds 不取、
+ *    时间轴仍灰显）。**恢复射程（F-2a，评审 P2-1 修正此处旧表述）**：只针对**有主档的
+ *    'discarded' 行**——恢复可播/可转写的前提是确有主档。此前写的「failed/aborted 行被
+ *    丢弃后再归案 status 原样保留」不准确：被 keep=0 覆盖后行已是 'discarded'，failed/aborted
+ *    身份早已丢失；这类行通常无 master_path，若仍无差别恢复成 'finalized'，等于替采集层伪造
+ *    封存成功并让行进入 ASR 取数窗。真实语义：未被丢弃的 'failed'/'aborted' 行走 ELSE 原样保留；
+ *    已被覆盖成 discarded 且无主档的保持 discarded（keep=1 与 case_id 照常落——两本账正交）。
+ *    与 `confirmCallRecording(keep=1)` 的 status 三态同口径。
+ *  - **`caseId == null`（移出案件）不改 keep_decision、也不改 status**——用户此前对
+ *    「保存/丢弃」的判断不该被一个「移出案件」的整理动作改写；移出只动 case_id（+ updated_at）。
+ *  - **与 `applyCourtPhoneLink` 的区别保持**（courtPhoneMatcher.ts 同注释）：法院电话是
+ *    **自动**关联，只写 case_id + 匹配元数据，**不写 keep**（机器没有资格代替人做保留决策）；
+ *    本函数是**人工**动作，才写 keep。两条路径都保持「用户手工归案不被歧义判定抹掉」。
+ */
 export function assignCase(id: number, caseId: number | null, dbPath?: string): void {
   withDb((db) => {
+    if (caseId != null) {
+      db.prepare(
+        `UPDATE call_recordings SET
+           case_id = ?,
+           keep_decision = 1,
+           -- 三态见上方 JSDoc 第一条：只把**有主档**的回收箱行（'discarded'）捞回 'finalized'
+           -- （F-2a master 守卫：无主档的 discarded 行——failed/aborted 被 keep=0 覆盖的遗留——
+           -- 保持 discarded，恢复它们等于伪造封存成功并入 ASR 取数窗）；
+           -- 'failed'/'aborted'/'capturing' 等其余 status 原样保留。
+           status = CASE
+             WHEN status = 'discarded' AND master_path IS NOT NULL AND master_path <> '' THEN 'finalized'
+             ELSE status
+           END,
+           updated_at = ?
+         WHERE id = ?`,
+      ).run(caseId, NOW(), id);
+      return;
+    }
     db.prepare('UPDATE call_recordings SET case_id = ?, updated_at = ? WHERE id = ?').run(
       caseId,
       NOW(),
@@ -628,6 +759,12 @@ export function updateAsr(id: number, patch: AsrPatch, dbPath?: string): void {
 /**
  * 取待转写队列：已封存 + 未在跑 + 未成功，且退避时间已到。
  * 顺序稳定（先旧后新），避免长通话被反复插队饿死。
+ *
+ * **无音频绝不入队列（F-2a，2026-11-06 评审 P2-1）**：`master_path` 非空是取数硬前提。
+ * 'finalized'/'ready' 状态面 ≠ 有主档（修复路径 promoteToFinalized 可无 master 写 finalized；
+ * 旧恢复分支伪造的 status 也曾是来源之一，现已被恢复守卫堵住）。此类行入队后 asrQueue 对
+ * 空主档判 "主档路径为空" failed 且不带退避 ⇒ 下一轮又被本查询捞回，空转烧 asr_attempts；
+ * 取数侧守卫与写侧守卫互为纵深。
  */
 export function pendingAsrIds(limit = 20, dbPath?: string): number[] {
   return withDb((db) => {
@@ -635,6 +772,7 @@ export function pendingAsrIds(limit = 20, dbPath?: string): number[] {
       .prepare(
         `SELECT id FROM call_recordings
           WHERE status IN ('finalized','ready')
+            AND master_path IS NOT NULL AND master_path <> ''
             AND keep_decision IS NOT 0
             AND asr_status IN ('none','queued','failed','skipped')
             AND (asr_next_retry_ms IS NULL OR asr_next_retry_ms <= ?)
@@ -646,6 +784,21 @@ export function pendingAsrIds(limit = 20, dbPath?: string): number[] {
   }, dbPath);
 }
 
+/**
+ * 顶部统计条。
+ *
+ * **「已丢弃 = 回收箱」口径（2026-11-06 需求）**：`total` / `today` / `asrFailed` 三个
+ * 面向**活动视图**的计数一律排除 `keep_decision = 0`（写作 `IS NOT 0`，SQLite 三值逻辑下
+ * NULL 不满足 `= 0`，故 `IS NOT 0` 恰好 = 「NULL 或 1」= 未决策 + 已保存，与
+ * `listCallRecordings({ excludeDiscarded: true })` 同一谓词）。
+ * 理由：丢弃件移进独立 tab 后，主页计数若仍把它们算进「总计」，数字会和列表可见行数对不上；
+ * 失败数若把丢弃件也算进去，用户会去活动列表找一条根本不显示的失败行。
+ * 丢弃件本身由 `discarded` 计数单独呈现（回收箱 tab 的角标），不丢信息。
+ * 其余计数保持原定义：`pending`（IS NULL）/ `kept`（= 1）本就不含 0；
+ * `asrRunning` / `asrQueued` 描述的是「此刻系统确实在跑/在排」的运行事实
+ * （confirm 丢弃只改 status/keep，不改 asr_status，所以在跑的转写并不会因丢弃而消失），
+ * 按卡片口径**刻意不随 total 收窄**。
+ */
 export function statsCallRecordings(dbPath?: string): CallRecordingStats {
   return withDb((db) => {
     const g = (sql: string, ...p: unknown[]) =>
@@ -653,13 +806,13 @@ export function statsCallRecordings(dbPath?: string): CallRecordingStats {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
     return {
-      total: g('SELECT COUNT(*) AS c FROM call_recordings'),
+      total: g('SELECT COUNT(*) AS c FROM call_recordings WHERE keep_decision IS NOT 0'),
       pending: g('SELECT COUNT(*) AS c FROM call_recordings WHERE keep_decision IS NULL AND status IN (\'finalized\',\'ready\')'),
       kept: g('SELECT COUNT(*) AS c FROM call_recordings WHERE keep_decision = 1'),
       discarded: g('SELECT COUNT(*) AS c FROM call_recordings WHERE keep_decision = 0'),
-      today: g('SELECT COUNT(*) AS c FROM call_recordings WHERE call_start_ms >= ?', startOfToday.getTime()),
+      today: g('SELECT COUNT(*) AS c FROM call_recordings WHERE call_start_ms >= ? AND keep_decision IS NOT 0', startOfToday.getTime()),
       asrRunning: g("SELECT COUNT(*) AS c FROM call_recordings WHERE asr_status = 'running'"),
-      asrFailed: g("SELECT COUNT(*) AS c FROM call_recordings WHERE asr_status = 'failed'"),
+      asrFailed: g("SELECT COUNT(*) AS c FROM call_recordings WHERE asr_status = 'failed' AND keep_decision IS NOT 0"),
       asrQueued: g("SELECT COUNT(*) AS c FROM call_recordings WHERE asr_status = 'queued'"),
     };
   }, dbPath);
