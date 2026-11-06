@@ -21,3 +21,7 @@ electron-app/out/
 # IDE / agent 本地配置
 .windsurfrules/
 .windsurfcontext
+
+# 本地验收样本与一次性脚本（可能含真实案件信息，不入库）
+electron-app/01-立案受理/
+electron-app/scratch/
