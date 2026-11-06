@@ -251,6 +251,10 @@ function makeWriteHarness(opts: {
   setActivePinia(createPinia());
   const store = useCallRecordingsStore();
   store.current = opts.currentId != null ? ({ id: opts.currentId, summary_text: '旧值' } as never) : null;
+  // P2-1：写后回读受身份守卫（reviewId===id）约束。生产路径里两个写方法只能从该行的工作区
+  // 触发——openReviewWorkspace(id) 已置 reviewId=id 才挂载组件；harness 同构补上这一步，
+  // 否则模拟的是「工作区没开却点了保存」这种不存在的调用。
+  if (opts.currentId != null) store.openReviewWorkspace(opts.currentId);
   return { store, getCalls, updateArgs };
 }
 

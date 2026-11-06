@@ -164,7 +164,10 @@ export function partySummaryText(label: string | null | undefined): string {
   return t || '—';
 }
 
-/** 时间线对象类型筛选（M2 三源 + D14-4 court_phone；通话/录音/彩信 = M3 不上轴） */
+/**
+ * 时间线对象类型筛选（M2 三源 + D14-4 court_phone + N1 recording/case_created；
+ * 通话/彩信 = M3 不上轴）
+ */
 export const TIMELINE_KIND_LABELS: Record<string, string> = {
   '': '全部',
   document: '📄 文书',
@@ -172,6 +175,9 @@ export const TIMELINE_KIND_LABELS: Record<string, string> = {
   sms: '💬 短信',
   // D14-5：法院电话发现事件（D14-4 后端上轴；键序=筛选按钮展示序）
   court_phone: '📞 法院电话',
+  // N1（2026-10-28）：归案录音 / 建案事件（后端 caseDomain.getCaseTimelineV2 上轴）
+  recording: '🎙️ 录音',
+  case_created: '📁 建案',
 };
 
 export const TIMELINE_KIND_ICONS: Record<string, string> = {
@@ -180,7 +186,27 @@ export const TIMELINE_KIND_ICONS: Record<string, string> = {
   sms: '💬',
   // D14-5：与上方 label 同一键集（新增 kind 必须两表同步，否则筛选按钮出现空图标）
   court_phone: '📞',
+  recording: '🎙️',
+  case_created: '📁',
 };
+
+/**
+ * 时间线节点配色（el-timeline-item type）：唯一出处，组件不得内联三元。
+ * 既有口径逐字保留：hearing→danger、document→primary、其余→info；
+ * N1 新 kind 取 info（recording 是中性事实、case_created 是起点事件，均无告警语义）。
+ */
+export function timelineKindType(
+  kind: string,
+): 'primary' | 'success' | 'info' | 'warning' | 'danger' {
+  switch (kind) {
+    case 'hearing':
+      return 'danger';
+    case 'document':
+      return 'primary';
+    default:
+      return 'info';
+  }
+}
 
 /* ==================== 法院级别（court.level，手工维护值集） ==================== */
 
@@ -192,15 +218,41 @@ export const COURT_LEVELS = ['最高', '高级', '中级', '基层'];
 
 /* ==================== 通信 tab（屏 3；行形状 = caseDomain.getCaseComms 投影） ==================== */
 
+/**
+ * 方向词表唯一出处（通信 tab 话单/录音、案件时间线 recording 事件、录音工作区共用）。
+ *
+ * 三套写路径的裸值并存，故一词表认全：
+ *  - 话单/录音历史列：'incoming'/'outgoing'（呼入/呼出）；
+ *  - 录音写路径零归一：'in'/'out'（N1 时间线与录音工作区）；
+ *  - 录音工作区历史兼容：'missed'（未接）。
+ * 未知裸值原样回显（不吞事实）；空值统一「—」。
+ */
 export function commDirectionLabel(d: unknown): string {
   const s = String(d ?? '');
-  if (s === 'incoming') return '呼入';
-  if (s === 'outgoing') return '呼出';
-  return s || '—';
+  switch (s) {
+    case 'incoming':
+      return '呼入';
+    case 'outgoing':
+      return '呼出';
+    case 'in':
+      return '来电';
+    case 'out':
+      return '去电';
+    case 'missed':
+      return '未接';
+    default:
+      return s || '—';
+  }
 }
 
-/** 话单秒数 → 中文时长（'—' 为无话单） */
+/**
+ * 话单秒数 → 中文时长（'—' 为无话单）。
+ * P2-2：NULL/undefined/空串必须先归「—」——`Number(null)`/`Number('')` 都是 0，
+ * 直接格式化会把「没有时长」谎报成「0 秒」（解绑/无话单匹配的行正是 NULL）。
+ * NaN/Infinity/负数同样归「—」，保持旧口径。
+ */
 export function fmtDurationSec(sec: unknown): string {
+  if (sec == null || sec === '') return '—';
   const n = Number(sec);
   if (!Number.isFinite(n) || n < 0) return '—';
   if (n < 60) return `${n}秒`;
@@ -226,6 +278,47 @@ export function epochMsToText(ms: unknown): string {
 export function recordingPlayable(r: Record<string, unknown>): boolean {
   const st = String(r.status ?? '');
   return !!r.master_path && (st === 'finalized' || st === 'ready') && r.keep_decision !== 0;
+}
+
+/* ==================== 话单 → 录音链接派生（N1；CallsPage 行内按钮唯一出处） ==================== */
+
+/** 关联行最小形状（store 的 CallRecordingLinkRow 结构上即满足，此处不反向依赖 store） */
+export interface RecordingLinkLike {
+  id: number;
+  status?: unknown;
+}
+
+export interface RecordingLinkDisplay<T extends RecordingLinkLike> {
+  /** 可复核关联：capturing（录制中、尚未封存）不可复核；保持后端顺序 */
+  reviewable: T[];
+  /** 按钮文案；''＝没有可点的录音，行内不得渲染按钮（假元件红线） */
+  label: string;
+  /** 点击打开的行 id：多条取首条＝后端 call_start_ms DESC 的最近一条；null＝无 */
+  firstId: number | null;
+}
+
+/**
+ * 话单行「录音」列的展示派生（零 IO 纯函数）：
+ *  - 筛选：`status !== 'capturing'`（录制中不可复核）；
+ *  - 计数文案：0 条 ''（不渲染）、1 条「查看录音」、多条「N 段录音」；
+ *  - 首条：筛选后输入顺序第一条（不在此处猜业务优先级，后端已按时间倒序）。
+ * 组件只转发本函数，不得就地重写其中任一口径。
+ */
+export function recordingLinkDisplay<T extends RecordingLinkLike>(
+  links: readonly T[] | null | undefined,
+): RecordingLinkDisplay<T> {
+  const reviewable = (links ?? []).filter((l) => l.status !== 'capturing');
+  const first = reviewable[0];
+  return {
+    reviewable,
+    firstId: first ? first.id : null,
+    label:
+      reviewable.length > 1
+        ? `${reviewable.length} 段录音`
+        : reviewable.length === 1
+          ? '查看录音'
+          : '',
+  };
 }
 
 /* ==================== ⑩cB：通信 tab「通话」行归属徽标（via_recording 呈现派生） ==================== */

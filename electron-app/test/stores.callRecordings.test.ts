@@ -311,3 +311,86 @@ describe('callRecordings store：⑩-0B setDeviceEnabled（每设备录音开关
     expect(store.deviceEnabledMap).toEqual({});
   });
 });
+
+/**
+ * P2-1：openDetail 的请求身份守卫与在途计数。
+ * 现状 callAudio:get 是同步 handler + IPC FIFO，跨目标乱序不可达；但链路一旦异步化，
+ * 晚到的旧应答会把 A 的行写进 B 的复核工作区＝证据错配，且布尔 loading 会被先完成者
+ * 提前关掉。判据用 reviewId（全部调用点都只在 id 命中当前复核目标时发起）。
+ */
+describe('callRecordings store：P2-1 openDetail 身份守卫与在途计数', () => {
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+  });
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  /** 可手动控制的 IPC 应答（模拟延迟/乱序） */
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it('并发 A/B：B 先回、A 晚到 ⇒ current 仍是 B；先完成者不提前关 loading', async () => {
+    const pending: Record<number, ReturnType<typeof deferred<unknown>>> = {};
+    mockElectronAPI({
+      callAudioGet: (id: number) => {
+        const d = deferred<unknown>();
+        pending[id] = d;
+        return d.promise;
+      },
+    });
+    const store = useCallRecordingsStore();
+    store.openReviewWorkspace(1);
+    const pA = store.openDetail(1);
+    store.openReviewWorkspace(2);
+    const pB = store.openDetail(2);
+    expect(store.detailLoading).toBe(true);
+
+    pending[2].resolve({ ok: true, playable: true, row: { id: 2 } });
+    await pB;
+    expect(store.current?.id).toBe(2);
+    expect(store.detailLoading).toBe(true); // A 仍在途：计数未归零，不得提前收 loading
+
+    pending[1].resolve({ ok: true, playable: true, row: { id: 1 } });
+    const resA = await pA;
+    expect(resA.ok).toBe(true); // 被取代≠失败（不向用户弹错误）
+    expect(store.current?.id).toBe(2); // 晚到的 A 不得覆盖 B
+    expect(store.detailLoading).toBe(false);
+  });
+
+  it('关闭工作区后晚到的应答被丢弃（不复活 current）', async () => {
+    const d = deferred<unknown>();
+    mockElectronAPI({ callAudioGet: () => d.promise });
+    const store = useCallRecordingsStore();
+    store.openReviewWorkspace(5);
+    const p = store.openDetail(5);
+    store.closeReviewWorkspace();
+    d.resolve({ ok: true, playable: true, row: { id: 5 } });
+    const res = await p;
+    expect(res.ok).toBe(true);
+    expect(store.current).toBeNull();
+    expect(store.detailLoading).toBe(false);
+  });
+
+  it('被取代请求的失败不上浮（不把旧目标错误报给新目标）', async () => {
+    const d = deferred<unknown>();
+    mockElectronAPI({ callAudioGet: () => d.promise });
+    const store = useCallRecordingsStore();
+    store.openReviewWorkspace(1);
+    const p = store.openDetail(1);
+    store.openReviewWorkspace(2);
+    d.reject(new Error('ipc blown'));
+    const res = await p;
+    expect(res.ok).toBe(true);
+    expect(store.notice).toBeNull();
+    expect(store.detailLoading).toBe(false);
+  });
+});

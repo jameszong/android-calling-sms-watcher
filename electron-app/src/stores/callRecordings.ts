@@ -162,6 +162,14 @@ export type CallAudioListRow = Awaited<
   ReturnType<typeof window.electronAPI.callAudioList>
 >['rows'][number];
 
+/** N1：话单→录音关联的最小投影（通话记录页专用；形状单一出处在本 store） */
+export interface CallRecordingLinkRow {
+  id: number;
+  call_id: number | null;
+  status: CallRecordingRow['status'];
+  keep_decision: number | null;
+}
+
 const PAGE_SIZE = 50;
 
 function api(): any {
@@ -206,7 +214,12 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   const current = ref<CallRecordingRow | null>(null);
   const currentPlayable = ref(false);
   // appmedia 协议化：详情不再单独回路径字段（currentPath 已删净）；路径证据仍随 row 既有字段展示，可播性=currentPlayable
-  const detailLoading = ref(false);
+  /**
+   * P2-1：detailLoading 是**在途请求数**的布尔投影，不是一个"最后完成者说了算"的开关。
+   * 并发取数（事件回推 + 挂载取数）时，先完成者归零会把仍在途的请求显示成已加载完。
+   */
+  const detailInFlight = ref(0);
+  const detailLoading = computed(() => detailInFlight.value > 0);
   /** 工作区可见性（旧名 dialogVisible，随弹窗退役更名——名字不得比载体活得久） */
   const reviewVisible = ref(false);
   /** 复核目标行 id：openReviewWorkspace 只置位不取数，取数由工作区组件挂载时发起（单一取数路径，勿在此双开） */
@@ -488,11 +501,20 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     closeDetail();
   }
 
-  /** 拉单条详情进 current（工作区取数与事件回推重取共用的唯一读路径；不翻可见性——开合归 open/closeReviewWorkspace） */
+  /**
+   * 拉单条详情进 current（工作区取数与事件回推重取共用的唯一读路径；不翻可见性——开合归 open/closeReviewWorkspace）。
+   *
+   * P2-1 身份守卫：await 之后只在「该请求仍是复核目标」时采纳应答。复核目标（reviewId）在
+   * 取数途中被换掉/关闭后，晚到的旧应答不得写进 current（否则 B 的工作区显示 A 的行＝证据错配）。
+   * 五个调用点（工作区 onMounted、summary-event、asr-progress、updateSummaryText、refineSummary）
+   * 都只在 id 命中当前复核目标时发起，故用 reviewId 作判据不会误伤（无需请求序号）。
+   * 被取代不算失败：返回 ok（调用方不弹错误），且 finally 照常归还 loading 计数。
+   */
   async function openDetail(id: number): Promise<{ ok: boolean; error?: string }> {
-    detailLoading.value = true;
+    detailInFlight.value += 1;
     try {
       const res = await api().callAudioGet(id);
+      if (reviewId.value !== id) return { ok: true }; // 目标已换/已关：丢弃晚到应答
       if (res?.ok === false) {
         notice.value = { level: 'error', text: `读取录音 #${id} 失败：${res.error ?? '未知原因'}` };
         current.value = null;
@@ -505,12 +527,14 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
       if (!res?.row) return { ok: false, error: '库里找不到这条记录（可能已被清理）' };
       return { ok: true };
     } catch (e) {
+      // 失败路径与成功路径对称：已被换掉的请求不把错误报给新目标的用户
+      if (reviewId.value !== id) return { ok: true };
       // IPC 抛错不能只变成“空弹窗 + 转圈”：得把原因贴到脸上
       const msg = e instanceof Error ? e.message : String(e);
       notice.value = { level: 'error', text: `读取录音 #${id} 失败：${msg}` };
       return { ok: false, error: msg };
     } finally {
-      detailLoading.value = false;
+      detailInFlight.value = Math.max(0, detailInFlight.value - 1);
     }
   }
 
@@ -740,6 +764,35 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     }
   }
 
+  /**
+   * N1（2026-10-28）：按话单 id 批量反查录音关联（通话记录页「查看录音」用）。
+   *
+   * 判据唯一出处 = `call_recordings.call_id`（后端 `callIds` 参数走 idx_cr_call）；
+   * `calls.recording_file` 路径串**不得**作判据（冗余列可悬空）。
+   *
+   * 返回最小投影 `{ id, call_id, status, keep_decision }`：调用方只需要「有没有、
+   * 打开哪一条、还能不能点（capturing 不可复核）」。空 ids 直接返回、不发 IPC
+   * （后端空数组语义虽已 fail-closed 为空集，这里省一次往返）。
+   *
+   * 失败返回空集（静默）：通话页没有错误展示位，且关联是增值能力——失败只是
+   * 本轮不显示「录音」列，下次 load/翻页自动重取，不把整页打成错误态。
+   */
+  async function loadLinksByCallIds(ids: number[]): Promise<CallRecordingLinkRow[]> {
+    if (!ids.length) return [];
+    try {
+      // 一页 20 通话、正常情况下 1 通 1 行；limit 取后端上限 500 保证一次取齐不翻页
+      const res = await api().callAudioList({ callIds: ids, limit: 500 });
+      if (res?.ok === false) return [];
+      return (res?.rows ?? []).map((r: CallRecordingListRow) => ({
+        id: r.id,
+        call_id: r.call_id ?? null,
+        status: r.status,
+        keep_decision: r.keep_decision ?? null,
+      }));
+    } catch {
+      return [];
+    }
+  }
   /**
    * 按需取录音大文本（任务 D：列表投影已裁掉 asr_text/asr_dialogue_json/summary_text）。
    *
@@ -1138,7 +1191,7 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     current, currentPlayable, detailLoading, reviewVisible, reviewId, busyIds,
     // D15-5：法院关联（批量匹配进行中 / 建议取数中 / 三个动作）
     matchBusy, suggestionLoading,
-    matchCourtPhones, loadMatchSuggestion, confirmMatch, listLinkedByCase, loadAsrText,
+    matchCourtPhones, loadMatchSuggestion, confirmMatch, listLinkedByCase, loadLinksByCallIds, loadAsrText,
     // getters
     isRecording, activeList, conflictSuspect, pendingCount, asrBusy, enabled, unavailable,
     deviceEnabledMap, deviceProfileMap, liveBlind, liveRestart, activeLiveHint, restartLine, restartFailed,

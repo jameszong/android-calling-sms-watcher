@@ -2,25 +2,81 @@
 /**
  * 通话记录页（切片④b · 自 App.vue 通信段搬家）
  *
- * 单表（时间/方向/号码/时长/设备）+ 分页（call:query，PAGE_SIZE=20）。
+ * 单表（时间/方向/号码/时长/录音/设备）+ 分页（call:query，PAGE_SIZE=20）。
  * 组件零直调 IPC：取数走 stores/calls；设备显示名走 devices store labelFor（T11-C 口径）。
  * T15a：attach/detach 在本页 onMounted/onBeforeUnmount；App 的事件流 UI 副作用
- * （addEvent「通话状态」）经 eventHooks prop 注入回调承接。本页无 watch。
+ * （addEvent「通话状态」）经 eventHooks prop 注入回调承接。
+ * N1（2026-10-28）：watch(store.rows 引用) 按当前页话单批量反查录音关联（callRecordings
+ * store），行内「查看录音」经 navigate 冒泡到 App 直达复核工作区。
  */
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useCallsStore, type CallsEventOptions } from '../stores/calls';
+import { useCallRecordingsStore, type CallRecordingLinkRow } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import { formatLocaleDateTime } from '../rendererUtil/format';
 import { callDirectionTag } from './commDisplay';
+import { recordingLinkDisplay } from './caseDisplay';
+import type { WorkbenchNav } from './workbenchDisplay';
 import NumberBindDialog from './NumberBindDialog.vue';
 
 const props = defineProps<{ eventHooks?: CallsEventOptions }>();
+const emit = defineEmits<{ (e: 'navigate', nav: WorkbenchNav): void }>();
 
 const store = useCallsStore();
+// N1：话单→录音关联走 callRecordings store（组件零直调 IPC；形状/信封解包单一出处）
+const recStore = useCallRecordingsStore();
 const devices = useDevicesStore();
 
 /** 归案弹窗：非 null = 打开并绑定该号（原始值源，不是对象） */
 const bindNumber = ref<string | null>(null);
+
+/** call_id → 该通话的录音行（仅最小投影）；无键 = 该话单没有录音 */
+const linksByCallId = ref<Record<number, CallRecordingLinkRow[]>>({});
+/** 请求序号：翻页连点时丢弃旧页响应（与 calls store reqSeq 同口径） */
+let linkSeq = 0;
+
+async function loadLinks(): Promise<void> {
+  const ids = store.rows.map((r) => r.id).filter((id) => Number.isInteger(id));
+  if (!ids.length) {
+    linksByCallId.value = {};
+    return;
+  }
+  const seq = ++linkSeq;
+  const links = await recStore.loadLinksByCallIds(ids);
+  if (seq !== linkSeq) return;
+  const map: Record<number, CallRecordingLinkRow[]> = {};
+  for (const link of links) {
+    if (link.call_id == null) continue;
+    (map[link.call_id] ??= []).push(link);
+  }
+  linksByCallId.value = map;
+}
+
+/**
+ * 翻页/刷新后同步重取：watch 源是 store.rows 的**数组引用**（load 成功时整体替换），
+ * getter 不新建数组 ⇒ 不会自触发（CLAUDE.md watch 红线）。onMounted 的首次 load 同样命中。
+ */
+watch(
+  () => store.rows,
+  () => {
+    void loadLinks();
+  },
+);
+
+/**
+ * 行内录音链接派生（`capturing` 剔除 / 计数文案 / 首条）唯一出处＝caseDisplay.recordingLinkDisplay。
+ * 本页只转发：不得在此重写筛选或文案（P2-3 起由纯函数表驱动测试钉住）。
+ */
+function linkDisplayFor(callId: number) {
+  return recordingLinkDisplay(linksByCallId.value[callId]);
+}
+
+/** 多条时打开最近一条（后端默认 call_start_ms DESC，取首条）；不在此处猜测业务优先级 */
+function openRecording(callId: number): void {
+  const firstId = linkDisplayFor(callId).firstId;
+  if (firstId == null) return;
+  emit('navigate', { tab: 'call-recordings', recordingId: firstId });
+}
 
 onMounted(() => {
   store.attach(props.eventHooks);
@@ -53,6 +109,20 @@ onBeforeUnmount(() => {
         </template>
       </el-table-column>
       <el-table-column prop="duration" label="时长" width="100" />
+      <el-table-column label="录音" width="110">
+        <template #default="{ row }">
+          <el-button
+            v-if="linkDisplayFor(row.id).firstId != null"
+            size="small"
+            link
+            type="primary"
+            @click="openRecording(row.id)"
+          >
+            {{ linkDisplayFor(row.id).label }}
+          </el-button>
+          <span v-else class="no-rec">—</span>
+        </template>
+      </el-table-column>
       <el-table-column label="设备" width="160">
         <template #default="{ row }">{{ devices.labelFor(row.device_id ?? '') }}</template>
       </el-table-column>
@@ -88,5 +158,8 @@ onBeforeUnmount(() => {
 .page-header h2 {
   margin: 0;
   font-size: 18px;
+}
+.no-rec {
+  color: var(--el-text-color-placeholder);
 }
 </style>

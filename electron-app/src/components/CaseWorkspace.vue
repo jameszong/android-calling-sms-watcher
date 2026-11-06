@@ -343,16 +343,26 @@
                   v-for="(e, i) in store.timeline"
                   :key="`${e.kind}-${e.ref_id}-${i}`"
                   :timestamp="e.at ? fmtMin(e.at) : '未载时间'"
-                  :type="e.kind === 'hearing' ? 'danger' : e.kind === 'document' ? 'primary' : 'info'"
+                  :type="timelineKindType(e.kind)"
                   size="normal"
                   hollow
                 >
-                  <div class="tl-text">
+                  <div
+                    class="tl-text"
+                    :class="{ 'tl-rec': e.kind === 'recording', 'tl-discarded': isTimelineDiscarded(e) }"
+                    @click="onTimelineClick(e)"
+                  >
                     {{ TIMELINE_KIND_ICONS[e.kind] }} {{ e.text }}
+                    <template v-if="e.kind === 'recording'">
+                      <el-tag v-if="e.direction" size="small" effect="plain">{{ commDirectionLabel(e.direction) }}</el-tag>
+                      <span class="tl-dur">{{ fmtDurationSec(e.bill_duration_sec) }}</span>
+                      <el-tag v-if="isTimelineDiscarded(e)" size="small" type="info" effect="plain">已丢弃</el-tag>
+                    </template>
                     <el-tag size="small" :effect="e.case_number_id == null ? 'plain' : 'light'" type="info">
                       {{ e.case_number_label }}
                     </el-tag>
                     <el-tag v-if="e.court_name" size="small" effect="plain">{{ e.court_name }}</el-tag>
+                    <span v-if="e.kind === 'recording'" class="tl-go">查看 →</span>
                   </div>
                 </el-timeline-item>
               </el-timeline>
@@ -730,6 +740,7 @@ import {
   stageLabel,
   TIMELINE_KIND_ICONS,
   TIMELINE_KIND_LABELS,
+  timelineKindType,
   viaCourtLabel,
 } from './caseDisplay';
 import CasePartyDialog from './CasePartyDialog.vue';
@@ -751,7 +762,11 @@ import {
   suggestionSubjectLabel,
   suggestionsForCase,
   todosForCase,
+  type WorkbenchNav,
 } from './workbenchDisplay';
+
+// N1：时间线「查看录音」经 CasesPage 冒泡到 App 的导航链（与 DocumentsPage/SmsPage 同形态）
+const emit = defineEmits<{ (e: 'navigate', nav: WorkbenchNav): void }>();
 
 const store = useCasesStore();
 const recStore = useCallRecordingsStore();
@@ -1326,7 +1341,20 @@ async function doUpload(paths: string[]): Promise<void> {
 /* ==================== 时间线筛选 ==================== */
 
 function onTimelineKind(v: string | number | boolean | undefined): void {
-  void store.setTimelineKind((v ?? '') as '' | 'document' | 'hearing' | 'sms' | 'court_phone');
+  void store.setTimelineKind(
+    (v ?? '') as '' | 'document' | 'hearing' | 'sms' | 'court_phone' | 'recording' | 'case_created',
+  );
+}
+
+/** recording 事实仍上轴，仅呈现弱化（不过滤）；判据与时间线契约同源（status/keep_decision） */
+function isTimelineDiscarded(e: TimelineEventV2): boolean {
+  return e.recording_status === 'discarded' || e.keep_decision === 0;
+}
+
+/** 仅 recording 可点（其它 kind 无导航目的地＝不造死链；无指针样式＝无可点外观） */
+function onTimelineClick(e: TimelineEventV2): void {
+  if (e.kind !== 'recording') return;
+  emit('navigate', { tab: 'call-recordings', recordingId: e.ref_id });
 }
 function onTimelineNumber(v: unknown): void {
   void store.setTimelineNumber(v as 'all' | 'pre' | number);
@@ -1682,6 +1710,24 @@ function onTabChange(t: string | number): void {
   align-items: center;
   flex-wrap: wrap;
   font-size: 13px;
+}
+/* N1：仅 recording 行可点（其它 kind 不加此类=无可点外观） */
+.tl-text.tl-rec {
+  cursor: pointer;
+}
+.tl-text.tl-rec:hover {
+  color: var(--el-color-primary);
+}
+/* discarded / keep_decision=0：事实仍上轴，呈现收敛弱化 */
+.tl-text.tl-discarded {
+  opacity: 0.55;
+}
+.tl-dur {
+  color: var(--el-text-color-secondary);
+}
+.tl-go {
+  color: var(--el-color-primary);
+  white-space: nowrap;
 }
 .doc-row {
   display: flex;

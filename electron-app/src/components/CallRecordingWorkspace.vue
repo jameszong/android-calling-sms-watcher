@@ -396,6 +396,8 @@ import CasePickerField from './CasePickerField.vue';
 // D9-2：纪要按指令调整对话框（独立 SFC，宿主只持一个可见性开关）
 import SummaryRefineDialog from './SummaryRefineDialog.vue';
 import { caseNumberCellLabel, type CaseOptionRow } from './caseOptionDisplay';
+// 方向词表单一出处：caseDisplay.commDirectionLabel（本组件只转发，不保留本地映射表）
+import { commDirectionLabel } from './caseDisplay';
 // 展示文案走纯函数出口：skipped 兜底文案唯一出处 rendererUtil/format；日期格式化同（不手抄）
 import { ASR_SKIPPED_HINT, formatDateTime } from '../rendererUtil/format';
 import type { CallRecordingRow } from '../db/types';
@@ -619,10 +621,7 @@ const statusTag = computed(() => {
   if (s === 'capturing' || s === 'captured') return 'warning';
   return 'info';
 });
-const directionLabel = computed(() => {
-  const d = row.value?.direction;
-  return d === 'in' ? '来电' : d === 'out' ? '去电' : d === 'missed' ? '未接' : d || '未知';
-});
+const directionLabel = computed(() => commDirectionLabel(row.value?.direction));
 const asrLabel = computed(() => {
   const map: Record<string, string> = {
     none: '未转写', skipped: '已跳过', queued: '排队中', running: '转写中', done: '已完成', failed: '失败',

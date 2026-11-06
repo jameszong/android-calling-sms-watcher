@@ -83,7 +83,7 @@ export const useCasesStore = defineStore('cases', () => {
 
   // ---- 标签页数据 ----
   const timeline = ref<TimelineEventV2[]>([]);
-  const timelineKind = ref<'' | 'document' | 'hearing' | 'sms' | 'court_phone'>('');
+  const timelineKind = ref<'' | 'document' | 'hearing' | 'sms' | 'court_phone' | 'recording' | 'case_created'>('');
   /** 'all'=全部；'pre'=诉前材料（case_number_id=null，后端无此筛选形，store 内补一刀——
    *  时间线全量已在内存，口径唯一出口在本 store，见 loadTimeline 注释） */
   const timelineNumber = ref<'all' | 'pre' | number>('all');
@@ -296,7 +296,9 @@ export const useCasesStore = defineStore('cases', () => {
     }
   }
 
-  async function setTimelineKind(kind: '' | 'document' | 'hearing' | 'sms' | 'court_phone'): Promise<void> {
+  async function setTimelineKind(
+    kind: '' | 'document' | 'hearing' | 'sms' | 'court_phone' | 'recording' | 'case_created',
+  ): Promise<void> {
     timelineKind.value = kind;
     await loadTimeline();
   }

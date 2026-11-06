@@ -375,7 +375,8 @@ export function claimNumberFromTodoKey(todoKey: string): string {
 
 export type WorkbenchNav =
   | { tab: 'court-docs' }
-  | { tab: 'call-recordings'; preset?: 'pending' }
+  /** preset=既有「待确认」深链；recordingId=话单/案件时间线直达某条录音的复核工作区（N1） */
+  | { tab: 'call-recordings'; preset?: 'pending'; recordingId?: number }
   /** claim=⑩c-1 认领深链（预填 NumberBindDialog）；省略=只切短信 tab（旧行为/无号可提取时兜底） */
   | { tab: 'sms'; claim?: NumberClaimTarget }
   /** ④b：新到材料里的彩信 → 导航「通信记录/彩信」（原先无目的地返回 null） */

@@ -110,7 +110,8 @@ describe('D8-1 · 载体状态单源（store 驱动，CasesPage→CaseWorkspace 
 
   it('openDetail 是纯读路径：不翻可见性（事件/取数不许偷开工作区）', () => {
     const fn = STORE.slice(STORE.indexOf('async function openDetail'), STORE.indexOf('function closeDetail'));
-    expect(fn).toContain('detailLoading.value = true');
+    // P2-1：在途态改为请求计数（detailLoading 是其 computed 投影），钉住「进入时计数 +1」这一实现事实
+    expect(fn).toContain('detailInFlight.value += 1');
     expect(fn).not.toContain('reviewVisible.value = true');
     expect(fn).not.toContain('dialogVisible');
   });

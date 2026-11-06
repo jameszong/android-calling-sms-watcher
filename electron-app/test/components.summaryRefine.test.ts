@@ -309,6 +309,10 @@ function makeRefineHarness(opts: {
   setActivePinia(createPinia());
   const store = useCallRecordingsStore();
   store.current = opts.currentId != null ? ({ id: opts.currentId, summary_text: '调整前纪要' } as never) : null;
+  // P2-1：写后回读受身份守卫（reviewId===id）约束。生产路径里 refineSummary 只能从该行的
+  // 工作区（SummaryRefineDialog 宿主）触发——openReviewWorkspace(id) 已置 reviewId=id；
+  // harness 同构补上这一步，否则模拟的是「工作区没开却提交了调整」这种不存在的调用。
+  if (opts.currentId != null) store.openReviewWorkspace(opts.currentId);
   return { store, getCalls, refineArgs };
 }
 

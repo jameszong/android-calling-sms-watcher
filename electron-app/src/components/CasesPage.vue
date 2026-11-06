@@ -195,7 +195,7 @@
     </div>
 
     <!-- ===== 案件工作区（原型屏 3，整屏替代旧抽屉） ===== -->
-    <CaseWorkspace v-if="store.workspaceVisible" />
+    <CaseWorkspace v-if="store.workspaceVisible" @navigate="(nav: WorkbenchNav) => emit('navigate', nav)" />
 
     <!-- ===== 手动建档（无文书也可先建案件；屏 2 注 1） ===== -->
     <el-dialog v-model="showCreate" title="手动建档（诉前案件，可暂无案号）" width="480px" append-to-body>
@@ -243,6 +243,10 @@ import {
 } from './caseDisplay';
 import CaseWorkspace from './CaseWorkspace.vue';
 import ArchiveDialog from './ArchiveDialog.vue';
+import type { WorkbenchNav } from './workbenchDisplay';
+
+// N1：CaseWorkspace 的「查看录音」经本页冒泡到 App（与 DocumentsPage/SmsPage 同一跳转链形态）
+const emit = defineEmits<{ (e: 'navigate', nav: WorkbenchNav): void }>();
 
 const store = useCasesStore();
 

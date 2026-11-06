@@ -54,7 +54,7 @@
       </div>
       <!-- 通信三页：eventHooks＝App 的到达事件 UI 副作用注入（展示账本） -->
       <div v-if="mountedTabs.has('calls')" v-show="activeTab === 'calls'">
-        <CallsPage :event-hooks="callsHooks" />
+        <CallsPage :event-hooks="callsHooks" @navigate="onWbNavigate" />
       </div>
       <div v-if="mountedTabs.has('sms')" v-show="activeTab === 'sms'">
         <SmsPage
@@ -71,7 +71,7 @@
         <DocumentsPage :visible="activeTab === 'court-docs'" @navigate="onWbNavigate" />
       </div>
       <div v-if="mountedTabs.has('cases')" v-show="activeTab === 'cases'">
-        <CasesPage />
+        <CasesPage @navigate="onWbNavigate" />
       </div>
       <div v-if="mountedTabs.has('court-library')" v-show="activeTab === 'court-library'">
         <CourtLibrary />
@@ -103,7 +103,7 @@
 <script setup lang="ts">
 // 收尾卡（T16-11）App 归壳：lang="ts"、零电子 API 点式直调（§5-2）；保留＝侧栏菜单、
 // 11 页 v-show 包装、同步编排、导航、事件流 UI 钩子、六 store attach/detach + §2-M 两频道登记。
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import CallRecordingsPage from './components/CallRecordingsPage.vue'
 import CasesPage from './components/CasesPage.vue'
@@ -214,6 +214,20 @@ const onWbNavigate = (nav: WorkbenchNav) => {
     }
   } else if (nav.tab === 'call-recordings' && nav.preset === 'pending') {
     void callRecordings.showPending()
+  } else if (nav.tab === 'call-recordings' && nav.recordingId != null) {
+    // N1：话单/案件时间线直达录音复核。先切 tab（mountedTabs watch flush:'sync' ⇒ 同帧挂载
+    // CallRecordingsPage → 其内部 v-if="store.reviewVisible" 挂工作区），再置可见性；
+    // 取数仍由工作区挂载后的 openDetail 发起（openReviewWorkspace 只置位不取数）。
+    //
+    // 已开着另一条录音时（先开复核 → 切到话单页 → 再点「查看录音」）：工作区是 v-if 挂载
+    // 模型、只在 onMounted 取数，同一挂载周期内换 reviewId 不会重取——先关再下一帧开，
+    // 让它重新挂载走 onMounted（不改工作区内部逻辑，卡面禁令）。
+    if (callRecordings.reviewVisible && callRecordings.reviewId !== nav.recordingId) {
+      callRecordings.closeReviewWorkspace()
+      void nextTick(() => callRecordings.openReviewWorkspace(nav.recordingId as number))
+    } else {
+      callRecordings.openReviewWorkspace(nav.recordingId)
+    }
   }
 }
 
