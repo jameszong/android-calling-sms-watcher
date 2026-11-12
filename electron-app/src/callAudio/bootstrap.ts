@@ -86,6 +86,12 @@ import type { CallProbeResult, DryRunProbeResult, StaticProbeResult } from './de
 // 编排骨架在本层装配真实 IO；编排类本身零 IO、全靠注入，单测不打设备）。
 import { pullMiuiRecording } from './miuiRecorder';
 import { MiuiImportService, type MiuiImportStateView, type MiuiScanSummary } from './miuiImportService';
+// L-A（老机型兼容）：直采能力闸的接线——进程级共享缓存 + 判定类型。
+// **评审轮 P2 起本层零探测发起**：端口只读 waitInflight（新鲜快照/在途合流），
+// 探测发起权归 deviceMonitor kick / 自动同步 / device:capabilities IPC 三个消费点，
+// 故此处不再 import deviceCompatProbe（arm 热路径绝不亲自发 adb）。
+import { getSharedCompatCache } from '../deviceCompatCache';
+import type { DeviceCapabilities } from '../deviceCompat';
 
 /** main.js 注入的一行式适配器（纯转发，不含逻辑） */
 export interface HostAdapters {
@@ -378,6 +384,24 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
     readDeviceProfileOverride(serial: string): DeviceRecordingProfile | null {
       const hit = getCanonicalByTransport(serial);
       return hit ? readDeviceProfile(hit.canonicalId) : null;
+    },
+    /**
+     * L-A 直采闸能力读端口：serial → canonical（transport 表反查）→ 共享能力缓存。
+     * 与 deviceMonitor / device:capabilities IPC 同键同缓存 ⇒ 同机只探一次。
+     * **评审轮 P2：arm 热路径只读/只等，绝不发起探测**——走 waitInflight：
+     *  新鲜快照 ⇒ 立即给；在途探针 ⇒ 最多等 2s 吃它的结果；冷/过期且无在途 ⇒
+     *  立即 null（unknown ⇒ 服务放行走现行路径）。旧写法把 probe 传进 get，冷缓存
+     *  时会在通话热路径新发 8 条 adb（超时合计 68s）再空等 2s，任务书未授权。
+     * 探测发起权只属于 kick/自动同步/IPC 三个消费点（monitor 侧另有 TTL 保鲜续探，
+     * 故闸的拦截能力不依赖本端口起探）。任何异常 ⇒ null（fail-open，闸不添堵）。
+     */
+    async deviceCapabilities(serial: string): Promise<DeviceCapabilities | null> {
+      try {
+        const hit = getCanonicalByTransport(serial);
+        return await getSharedCompatCache().waitInflight(hit?.canonicalId ?? null, serial, 2000);
+      } catch {
+        return null;
+      }
     },
     async readCallState(serial: string): Promise<CallState> {
       return parseCallStateMax(await dumpTelephony(serial));

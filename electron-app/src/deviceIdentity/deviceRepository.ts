@@ -743,6 +743,27 @@ export function upsertSyncState(
   }
 }
 
+/**
+ * L-A「水位去毒」持久化原语：删除 (canonical_id, data_type) 的水位行。
+ * 幂等——行不存在返回 false，不抛；空参一律拒绝（false）。
+ * 语义纪律见 syncWatermark.invalidateUnsupportedCompletion（唯一调用编排）；
+ * 业务判定不在这里，这里只有一条 DELETE。
+ */
+export function resetSyncState(canonicalId: string, dataType: string, dbPath?: string): boolean {
+  const canonical = cleanText(canonicalId);
+  const type = cleanText(dataType);
+  if (!canonical || !type) return false;
+  const db = openDb(dbPath);
+  try {
+    const res = db
+      .prepare('DELETE FROM device_sync_state WHERE canonical_id = ? AND data_type = ?')
+      .run(canonical, type);
+    return res.changes > 0;
+  } finally {
+    db.close();
+  }
+}
+
 function getSyncStateOrThrow(db: DB, canonicalId: string, dataType: string): SyncStateRow {
   const row = db
     .prepare('SELECT * FROM device_sync_state WHERE canonical_id = ? AND data_type = ?')

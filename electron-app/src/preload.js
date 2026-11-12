@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   deviceMonitoredPhysical: () => ipcRenderer.invoke('device:monitoredPhysical'),
   deviceSyncStart: (input) => ipcRenderer.invoke('device:syncStart', input),
   deviceSyncCancel: (input) => ipcRenderer.invoke('device:syncCancel', input),
+  // L-A（老机型兼容）：设备能力读取 {target, refresh?}（载荷/返回形状见 types.d.ts）
+  deviceCapabilities: (input) => ipcRenderer.invoke('device:capabilities', input),
 
   // registry 全事件一条通道（载荷自带 type 自分发）；返回反订阅函数
   onDeviceEvent: (callback) => {

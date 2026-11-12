@@ -18,8 +18,41 @@ import { runAdbExecOut } from './adb.js';
 import { adbCommandHead } from './adbPath';
 import { isCanonicalId } from './deviceIdentity/identity';
 import { SYNC_DATA_TYPES, SYNC_CURSOR_OVERLAP_MS } from './deviceIdentity/syncWatermark';
+import { classifyContentQueryFailure } from './deviceCompat';
 
 const execAsync = promisify(exec);
+
+/**
+ * L-A（老机型兼容）：一次查询的失败归类（**是否算错**的编排口，特征词本身在
+ * deviceCompat.classifyContentQueryFailure 唯一出处）。
+ *
+ * 规则：
+ *  - 只看 stderr（成功态）或 stderr + 整体输出（失败态，error.message 也含特征时认）；
+ *  - 命中 permission-denied / provider-error ⇒ 返回 { kind, queryError }，
+ *    queryError = **首条非空行**摘录（逐行去 \r、trim、跳过空行、≤200 字符）——
+ *    L-A 评审轮 P2：stderr 以空行开头时旧「首行」写法会摘出空串（classify 内部整串
+ *    trim 照常命中），摘录必须与命中同源非空；
+ *  - 'unknown' 类文本（adb 杂音、无害警告）**不算查询错误**：老 stderr 里常见
+ *    无关痛痒的 warning 伴随正常 stdout，判错误会把好数据扔掉；
+ *  - 空文本 / 没命中 ⇒ null（走现行分支，形状零变化）。
+ * @returns {{kind: 'permission-denied'|'provider-error', queryError: string} | null}
+ */
+function recognizeQueryFailure(stderrText, outputText, success) {
+  const candidates = [];
+  if (stderrText && String(stderrText).trim()) candidates.push(String(stderrText));
+  if (!success && outputText) candidates.push(String(outputText));
+  for (const text of candidates) {
+    const kind = classifyContentQueryFailure(text);
+    if (kind === 'permission-denied' || kind === 'provider-error') {
+      const firstMeaningful = text
+        .split('\n')
+        .map((line) => line.replace(/\r$/, '').trim())
+        .find(Boolean);
+      return { kind, queryError: (firstMeaningful ?? '').slice(0, 200) };
+    }
+  }
+  return null;
+}
 
 /**
  * T7b-sync-yield：progress 事件限频窗口（ms，**单一出处**，只被 _emitThrottledProgress 引用）。
@@ -219,6 +252,12 @@ class SyncManager extends EventEmitter {
 
   /**
    * Run an adb shell command with proper quoting for content queries
+   *
+   * L-A（老机型兼容）：返回值新增 **stderr 原文**（成功时也可能非空——Android 的
+   * `content` 命令会把 SecurityException 之类异常吞掉打到 stderr 却照常 exit 0，
+   * 旧写法 `stdout || stderr` 把两种来源坍缩成一个串，错误文本被当成「0 行数据」
+   * 落账）。`output` 的取值口径保持不变（stdout || stderr），消费方零破坏；
+   * 新增的 stderr 只供 recognizeQueryFailure 归类用。
    */
   async runShellCommand(cmd) {
     try {
@@ -228,9 +267,13 @@ class SyncManager extends EventEmitter {
         windowsHide: true,
         encoding: 'utf8',
       });
-      return { success: true, output: stdout || stderr };
+      return { success: true, output: stdout || stderr, stderr: stderr || '' };
     } catch (error) {
-      return { success: false, output: error.message };
+      // exec 失败时 error.stderr/error.stdout 由 Node 附带；缺失则回落异常消息
+      const stderrText = error && typeof error.stderr === 'string'
+        ? error.stderr
+        : String((error && error.message) || '');
+      return { success: false, output: error.message, stderr: stderrText };
     }
   }
 
@@ -298,7 +341,15 @@ class SyncManager extends EventEmitter {
       this._queryExtra('calls'),
     );
 
-    const { success, output } = await this.runShellCommand(cmd);
+    const { success, output, stderr } = await this.runShellCommand(cmd);
+    const queryFailure = recognizeQueryFailure(stderr, output, success);
+    if (queryFailure) {
+      // L-A：content 吞异常照常 exit 0 —— stderr 带真实报错特征时如实记查询失败，
+      // 绝不把错误文本当行数据解析，也不写水位（isDataTypeCompleted 见 queryFailed 即跳过）。
+      console.log(`[Sync:${this.label}] Call query reported an error (${queryFailure.kind}): ${queryFailure.queryError}`);
+      this.emit('progress', { phase: 'calls', current: 0, total: 0 });
+      return { inserted: 0, skipped: 0, queryFailed: true, maxDate: null, queryError: queryFailure.queryError };
+    }
     if (!success || !output || !output.trim()) {
       // adb 失败 / 空响应：分不清“真没数据”还是“没读到”，一律保守判失败（下次补）。
       console.log(`[Sync:${this.label}] Call query failed or empty response`);
@@ -367,7 +418,13 @@ class SyncManager extends EventEmitter {
       this._queryExtra('sms'),
     );
 
-    const { success, output } = await this.runShellCommand(cmd);
+    const { success, output, stderr } = await this.runShellCommand(cmd);
+    const queryFailure = recognizeQueryFailure(stderr, output, success);
+    if (queryFailure) {
+      console.log(`[Sync:${this.label}] SMS query reported an error (${queryFailure.kind}): ${queryFailure.queryError}`);
+      this.emit('progress', { phase: 'sms', current: 0, total: 0 });
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true, maxDate: null, queryError: queryFailure.queryError };
+    }
     if (!success || !output || !output.trim()) {
       console.log(`[Sync:${this.label}] SMS query failed or empty response`);
       this.emit('progress', { phase: 'sms', current: 0, total: 0 });
@@ -467,7 +524,13 @@ class SyncManager extends EventEmitter {
       this._queryExtra('mms'),
     );
 
-    const { success, output } = await this.runShellCommand(cmd);
+    const { success, output, stderr } = await this.runShellCommand(cmd);
+    const queryFailure = recognizeQueryFailure(stderr, output, success);
+    if (queryFailure) {
+      console.log(`[Sync:${this.label}] MMS query reported an error (${queryFailure.kind}): ${queryFailure.queryError}`);
+      this.emit('progress', { phase: 'mms', current: 0, total: 0 });
+      return { inserted: 0, skipped: 0, queryFailed: true, maxDate: null, queryError: queryFailure.queryError };
+    }
     if (!success || !output || !output.trim()) {
       console.log(`[Sync:${this.label}] MMS query failed or empty response`);
       this.emit('progress', { phase: 'mms', current: 0, total: 0 });

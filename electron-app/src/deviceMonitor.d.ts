@@ -29,6 +29,11 @@ export interface SyncPhaseSummary {
    */
   queryFailed?: boolean;
   /**
+   * L-A（老机型兼容）：查询报错（权限拒绝 / provider 报错特征命中）时的首行摘录。
+   * 只在 queryFailed=true 且命中归类时出现；成功对象零新键（既有 toEqual 兼容前提）。
+   */
+  queryError?: string;
+  /**
    * T7a-sync-cursor：本阶段设备原始 date（epoch ms）最大值；失败/0 行/全部缺 date
    * ⇒ null。写位与合并口径见 deviceIdentity/syncWatermark.ts（recordSyncCompletion）。
    */
@@ -71,6 +76,14 @@ export interface DeviceMonitorOptions {
    * （真库），单测注入假端口；类型与判定规则见 deviceIdentity/syncWatermark.ts。
    */
   syncStateStore?: import('./deviceIdentity/syncWatermark').SyncStateStore;
+  /**
+   * L-A（老机型兼容）：设备能力探测端口（生产接线＝deviceCompatProbe.
+   * probeDeviceCapabilities 的偏函数包装，main.js 注入）。不传 ⇒ 本实例
+   * 能力逻辑全旁路，行为与接入前逐字节一致。
+   */
+  capabilityProbe?: (serial: string) => Promise<import('./deviceCompat').DeviceCapabilities | null | undefined>;
+  /** 能力缓存实例注入点（单测隔离用）；缺省共享进程级单例（同机合流一次探测） */
+  compatCache?: import('./deviceCompatCache').DeviceCompatCache;
 }
 
 export type TransportState = 'available' | 'unavailable';
@@ -135,6 +148,14 @@ export class DeviceMonitor extends EventEmitter {
   _autoSyncAttempts: number;
   /** device_sync_state 水位端口（缺省 deviceRepository，单测可注入） */
   syncStateStore: import('./deviceIdentity/syncWatermark').SyncStateStore;
+  /** L-A：能力探测端口（null = 未接线，能力逻辑全旁路） */
+  capabilityProbe: ((serial: string) => Promise<import('./deviceCompat').DeviceCapabilities | null | undefined>) | null;
+  /** L-A：能力缓存注入点（null = 用共享单例） */
+  compatCache: import('./deviceCompatCache').DeviceCompatCache | null;
+  /** L-A：本进程是否已拿到过一次非 null 能力快照（探测闩） */
+  _capabilityResolved: boolean;
+  /** L-A 评审轮 P2：热路径保鲜续探的上次发起时刻（Date.now ms；0=未发起过） */
+  _lastCapabilityKickAtMs: number;
   /** 首次同步进行中的 SyncManager；未开始/已结束为 null（守卫只读 running） */
   syncManager: SyncManagerHandle | null;
   lastSmsId: string | null;
@@ -200,6 +221,33 @@ export class DeviceMonitor extends EventEmitter {
   _maybeAutoSyncLegacy(serial: string): Promise<void>;
   /** device_sync_state 端口访问入口（默认 deviceRepository，单测可注入假端口） */
   _syncStore(): import('./deviceIdentity/syncWatermark').SyncStateStore;
+  /** L-A：能力缓存实例（注入优先，缺省共享单例） */
+  _compat(): import('./deviceCompatCache').DeviceCompatCache;
+  /**
+   * L-A：确保能力快照（无探测端口 ⇒ null＝行为零变化；缓存命中零 adb；
+   * waitMs 有界等待超时 ⇒ null 按 unknown fail-open，探测照常回填）。
+   */
+  _ensureCapabilities(opts?: {
+    refresh?: boolean;
+    waitMs?: number;
+    serial?: string | null;
+  }): Promise<import('./deviceCompat').DeviceCapabilities | null>;
+  /** L-A：对外能力读取口（IPC device:capabilities 复用实例缓存时用） */
+  getCapabilities(opts?: { refresh?: boolean }): Promise<import('./deviceCompat').DeviceCapabilities | null>;
+  /** L-A：首个可用通道上触发一次探测（fire-and-forget，探测失败不置闩） */
+  _kickCapabilityProbe(serial?: string | null): void;
+  /**
+   * L-A 评审轮 P2：轮询热路径缓存保鲜续探（peek 落空时调用）。fire-and-forget +
+   * 60s 冷却 + 在途合流 + 无真实 serial 不发 adb；3s 轮询返回绝不等 adb。
+   * 效果：TTL 过期后抑制/直采闸不静默失效（拿到新快照即恢复判定）。
+   */
+  _maintainCapabilityProbe(): void;
+  /** L-A：能力 unsupported 的 data_type 名单（映射唯一出处 deviceCompat） */
+  _unsupportedHistoryTypes(caps: import('./deviceCompat').DeviceCapabilities): string[];
+  /** L-A：水位去毒接线（清除被污染成「已同步」的 unsupported 类水位） */
+  _repairUnsupportedWatermarks(caps: import('./deviceCompat').DeviceCapabilities | null): void;
+  /** L-A：轮询热路径同步窥视（只读缓存，永不 await 探测；无证据 ⇒ false=fail-open） */
+  _capabilityUnsupported(type: 'sms' | 'calls' | 'mms'): boolean;
   /**
    * 本轮 summary → 逐 data_type 写 canonical 水位（自动/手动共用唯一出口）；
    * queryFailed=true 的类不写。legacy 实例（无 canonicalId）不写位，返回空数组。
@@ -243,6 +291,8 @@ export interface StartPhysicalDeviceOptions {
   activeTransportSerial?: string | null;
   getActiveTransportSerial?: () => string | null;
   getEpoch?: () => number;
+  /** L-A：能力探测端口（重复 start 也会刷新；缺省保持既有） */
+  capabilityProbe?: (serial: string) => Promise<import('./deviceCompat').DeviceCapabilities | null | undefined>;
 }
 
 export interface MonitoredPhysicalDevice {

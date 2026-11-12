@@ -18,10 +18,14 @@ import {
   recordSyncCompletion,
   syncSummaryCompleted,
   legacySyncKey,
+  invalidateUnsupportedCompletion,
   SYNC_DATA_TYPES,
 } from './deviceIdentity/syncWatermark';
 // T5-sync-relax：彩信转发文案唯一出处（实时与历史同步增量共用，防两处各写一遍分叉）
 import { buildMmsForwardMessage } from './syncIncrement';
+// L-A（老机型兼容）：能力判定映射唯一出处 + 进程级共享缓存 + 有界等待缺省值
+import { CAPABILITY_KEY_FOR_SYNC_TYPE } from './deviceCompat';
+import { getSharedCompatCache } from './deviceCompatCache';
 
 /**
  * 生产环境的 device_sync_state 端口（短连接，与 deviceRepository 其余函数一致）。
@@ -31,9 +35,25 @@ const DEFAULT_SYNC_STATE_STORE = {
   getSyncState: (canonicalId, dataType) => deviceRepository.getSyncState(canonicalId, dataType),
   upsertSyncState: (canonicalId, dataType, input) => deviceRepository.upsertSyncState(canonicalId, dataType, input),
   listTransports: (canonicalId) => deviceRepository.listTransports(canonicalId),
+  resetSyncState: (canonicalId, dataType) => deviceRepository.resetSyncState(canonicalId, dataType),
 };
 
 const execAsync = promisify(exec);
+
+/**
+ * L-A：自动同步起跑前对能力快照的**有界等待**上限（ms）。
+ * 探不到就按 unknown 走现行路径（fail-open），绝不因为探测把首次同步拖慢；
+ * 探测本身继续完成并回填共享缓存（水位去毒挂在全量 Promise 上，不随等待超时丢失）。
+ */
+const CAPABILITY_SYNC_WAIT_MS = 2000;
+
+/**
+ * L-A 评审轮 P2：轮询热路径窥视缓存落空（TTL 10 分钟过期且无在途）时的**低频续探**
+ * 冷却（ms）。此前探测只在首个可用通道触发一次（_capabilityResolved 闩），静置超过
+ * TTL 后 peek 恒 null ⇒ A9 必败 content query 回归、arm 直采闸静默失效。修复=poll 侧
+ * 落空即踢后台重探（fire-and-forget），冷却防「探测持续失败时每 3s 一轮 adb 风暴」。
+ */
+const CAPABILITY_REKICK_COOLDOWN_MS = 60_000;
 
 /**
  * Device Monitor - Monitors a single Android device for calls and SMS
@@ -163,6 +183,18 @@ class DeviceMonitor extends EventEmitter {
      * 失败就退膛 ⇒ 本进程永不再补”与另一极端“每 3s 无限重试”两个窗口。
      */
     this._autoSyncAttempts = 0;
+    /**
+     * L-A（老机型兼容）：设备能力探测端口（deviceCompatProbe.probeDeviceCapabilities
+     * 的偏函数包装）。不传 ⇒ 本实例所有能力逻辑旁路，行为与接入前逐字节一致
+     *（红线：A13 支持机与未接线场景零变化）。
+     */
+    this.capabilityProbe = (options && typeof options.capabilityProbe === 'function') ? options.capabilityProbe : null;
+    /** 能力缓存注入点（单测隔离用）；缺省共享进程级单例（同机三消费点合流一次探测） */
+    this.compatCache = (options && options.compatCache) || null;
+    /** 本进程内是否已拿到过一次非 null 能力快照（探测只在首个可用通道触发一次的闩） */
+    this._capabilityResolved = false;
+    /** L-A 评审轮 P2：轮询侧低频续探的冷却记账（ms 时间戳；只增不清，运行态） */
+    this._lastCapabilityKickAtMs = 0;
   }
 
   /**
@@ -274,6 +306,10 @@ class DeviceMonitor extends EventEmitter {
 
     // Initial poll
     this.poll().catch(e => console.error(`[${this.label}] initial poll failed:`, e && e.message));
+
+    // L-A：启动即有通道 ⇒ 首个可用传输上触发一次能力探测（fire-and-forget，
+    // 永不阻断 start；无探测端口时该调用直接返回，行为零变化）。
+    this._kickCapabilityProbe();
 
     // Trigger auto-sync for historical data on first connection (fire-and-forget)。
     // T5b2 r1 P2-1：canonical 实例启动瞬间无可用通道（currentSerial=null）时绝不
@@ -414,6 +450,9 @@ class DeviceMonitor extends EventEmitter {
         this.transportState = 'available';
         console.log(`[${this.label}] 通道恢复，自动恢复轮询`);
         this.emit('transport-restored', this.eventMeta(serial));
+        // L-A：保活态启动的实例在**首次恢复**时补触发能力探测（与首次自动同步同代；
+        // 已解析过则闩自行短路，零重复 adb）。
+        this._kickCapabilityProbe(serial);
         if (this._autoSyncArmed) {
           // T5c-0 P2-1：把本轮已解析的 serial 传进去（不让 _maybeAutoSync 二次
           // 解析——healthCheck await 期间 provider 可能翻 null），且**不在这里退膛**，
@@ -529,6 +568,11 @@ class DeviceMonitor extends EventEmitter {
    * @returns {Promise<boolean>} 本轮是否检测到活动（新短信入库 / 通知栏变化）
    */
   async checkSmsState(serial = this.currentSerial) {
+    // L-A：能力已判「短信历史不可读」⇒ 不再每轮发注定失败的 content query，
+    // 直接走通知栏回退（A9 实时短信的正路）；unknown/supported 零变化。
+    if (this._capabilityUnsupported('sms')) {
+      return await this.checkSmsViaNotification(serial);
+    }
     const cmd = this.buildContentQueryCommand('content://sms', '_id', "--sort 'date DESC'", serial);
 
     const { success, output } = await this.runShellCommand(cmd);
@@ -591,6 +635,9 @@ class DeviceMonitor extends EventEmitter {
    * @returns {Promise<boolean>} 本轮是否写入新彩信（= 活动）
    */
   async checkMmsState(serial = this.currentSerial) {
+    // L-A：能力已判「彩信历史不可读」⇒ 彩信无通知栏回退通道，直接判无活动，
+    // 不再每轮烧一条注定失败的 adb（unknown/supported 零变化）。
+    if (this._capabilityUnsupported('mms')) return false;
     const cmd = this.buildContentQueryCommand('content://mms', '_id', "--sort 'date DESC'", serial);
 
     const { success, output } = await this.runShellCommand(cmd);
@@ -1018,6 +1065,13 @@ class DeviceMonitor extends EventEmitter {
       return;
     }
 
+    // L-A：能力快照（有界等待 ≤CAPABILITY_SYNC_WAIT_MS；未接线时 caps=null，
+    // 后续一切按现行路径走——红线：不改 A13 支持机行为）。
+    let caps = null;
+    if (this.capabilityProbe) {
+      caps = await this._ensureCapabilities({ waitMs: CAPABILITY_SYNC_WAIT_MS, serial });
+    }
+
     let requested;
     try {
       requested = missingSyncTypes(this._syncStore(), { getSetting }, this.canonicalId);
@@ -1027,7 +1081,34 @@ class DeviceMonitor extends EventEmitter {
       console.error(`[${this.label}] 读取同步水位失败，本轮不发起全量（保持上膛态）:`, e && e.message);
       return;
     }
+
+    // L-A：显式 unsupported 的类不再发起必败全量（unknown/supported 一律保持现状=fail-open）。
+    let skippedByCapability = [];
+    if (caps) {
+      skippedByCapability = requested.filter(
+        (type) => caps[CAPABILITY_KEY_FOR_SYNC_TYPE[type]]?.state === 'unsupported',
+      );
+      if (skippedByCapability.length > 0) {
+        requested = requested.filter((type) => skippedByCapability.indexOf(type) === -1);
+        console.log(
+          `[${this.label}] 能力判定不支持，跳过缺水位类型 [${skippedByCapability.join(',')}]（不再自动重试；手动同步仍会如实呈现失败）`,
+        );
+      }
+    }
+
     if (requested.length === 0) {
+      if (skippedByCapability.length > 0) {
+        // L-A 评审轮 P2（Jerry 疑点 8 裁决）：空集**仅由能力裁剪造成** ⇒ 保持上膛
+        // （不 disarm）。旧写法退膛＝本会话永不再检查，能力以后翻案（如后装辅助 APK、
+        // 重探拿到 supported）也不会自动恢复历史同步；保持上膛则每次 transport-restored
+        // 都再走这条便宜路径（吃缓存快照，仍 unsupported 就仍跳过，零 adb 增量；
+        // 进程重启本就重新上膛）。裁剪之外的情形（三类均有水位）退膛纪律不变。
+        this._autoSyncArmed = true;
+        console.log(
+          `[${this.label}] 缺水位类型均不受本机支持，跳过自动同步（保持上膛：能力翻案后通道恢复即自动补同步；手动同步仍会如实呈现失败）`,
+        );
+        return;
+      }
       this._autoSyncArmed = false;
       this._autoSyncAttempts = 0;
       console.log(`[${this.label}] 三类均有同步水位（含旧 KV 桥接证据），跳过全量并退膛`);
@@ -1057,6 +1138,152 @@ class DeviceMonitor extends EventEmitter {
         `[${this.label}] 自动同步已尝试 ${this._autoSyncAttempts} 次仍未补齐，本进程不再重试（下次启动仍会补）`,
       );
     }
+  }
+
+  /* ==================== L-A：设备能力（老机型兼容） ==================== */
+
+  /** 能力缓存实例（注入优先，缺省进程级共享单例——三消费点同机合流一次探测） */
+  _compat() {
+    return this.compatCache || getSharedCompatCache();
+  }
+
+  /**
+   * 确保拿到本设备的能力快照。纪律：
+   *  - `capabilityProbe` 未注入 ⇒ 立即 null，一切调用方走现行路径（零行为变化）；
+   *  - 缓存命中零 adb；缺失时经共享缓存发起/合流一次探测（在途合并，多消费点共享）；
+   *  - waitMs>0 时有界等待，超时先返回 null（unknown，fail-open），**探测本身继续
+   *    完成并回填缓存**——水位去毒挂在全量 Promise 上，不因等待超时丢失；
+   *  - 探测需要真实 transport serial：保活态（currentSerial=null）只能吃既有缓存。
+   */
+  async _ensureCapabilities({ refresh = false, waitMs = 0, serial = this.currentSerial } = {}) {
+    if (!this.capabilityProbe) return null;
+    let full;
+    try {
+      full = this._compat().get({
+        target: this.canonicalId || null,
+        serial: this._hasSerial(serial) ? serial : null,
+        refresh,
+        probe: (s) => Promise.resolve(this.capabilityProbe(s)),
+      });
+    } catch (e) {
+      console.error(`[${this.label}] 能力缓存入口异常（按 unknown 继续）:`, e && e.message);
+      return null;
+    }
+    // 全量链：拿到快照后做一次性「水位去毒」+ 复位探测闩（副作用不随等待超时丢失）
+    const settled = Promise.resolve(full)
+      .then((caps) => {
+        if (caps) {
+          this._capabilityResolved = true;
+          this._repairUnsupportedWatermarks(caps);
+        }
+        return caps;
+      })
+      .catch(() => null);
+    if (!(waitMs > 0)) return settled;
+    return new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        resolve(null); // 超时按 unknown 先走；在途探测照常完成
+      }, waitMs);
+      settled.then((caps) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(caps);
+      });
+    });
+  }
+
+  /** 对外读取口（IPC device:capabilities / 测试）；refresh=true 丢弃缓存重探 */
+  async getCapabilities({ refresh = false } = {}) {
+    return this._ensureCapabilities({ refresh });
+  }
+
+  /**
+   * 首个可用通道上触发一次探测（fire-and-forget）。闩只在**拿到快照**后置位：
+   * 探测失败保持未定，下次通道恢复还会再试（unknown 不得永久化）。
+   * 快照拿到**之后**的保鲜续探不走本闩——由 _maintainCapabilityProbe（评审轮 P2）承担。
+   */
+  _kickCapabilityProbe(serial = this.currentSerial) {
+    if (!this.capabilityProbe || this._capabilityResolved) return;
+    if (!this._hasSerial(serial)) return; // 无真实 serial 不发 adb（恢复分支会再调）
+    this._ensureCapabilities({ serial }).catch(() => {});
+  }
+
+  /**
+   * L-A 评审轮 P2：轮询热路径的缓存保鲜续探（_capabilityUnsupported peek 落空时调用）。
+   *  - fire-and-forget：_ensureCapabilities 不带 waitMs，3s 轮询的返回绝不等 adb；
+   *  - 冷却 CAPABILITY_REKICK_COOLDOWN_MS（60s）：探测持续失败（缓存恒空）时
+   *    不演变成每 3s 一轮的 adb 风暴；
+   *  - 在途合流双保险：hasInflight 先短路，缓存层 get 同键合流是第二道；
+   *  - 无真实 serial（保活态）不发 adb，与 _kickCapabilityProbe 同纪律。
+   * 效果：A9 静置 >10 分钟后抑制与直采闸不静默失效（拿到新快照即恢复）；
+   * A13 支持机只是每 TTL 多一轮后台只读探测，行为面零变化（不 await、不发 adb 进热路径）。
+   */
+  _maintainCapabilityProbe() {
+    if (!this.capabilityProbe) return;
+    const serial = this.currentSerial;
+    if (!this._hasSerial(serial)) return;
+    if (this._compat().hasInflight(this.canonicalId || null, serial)) return;
+    const nowMs = Date.now();
+    if (nowMs - this._lastCapabilityKickAtMs < CAPABILITY_REKICK_COOLDOWN_MS) return;
+    this._lastCapabilityKickAtMs = nowMs;
+    this._ensureCapabilities({ serial }).catch(() => {});
+  }
+
+  /** 能力 ⇄ 同步类型映射：unsupported 的 data_type 名单（映射唯一出处见 deviceCompat） */
+  _unsupportedHistoryTypes(caps) {
+    const out = [];
+    for (const type of SYNC_DATA_TYPES) {
+      const item = caps[CAPABILITY_KEY_FOR_SYNC_TYPE[type]];
+      if (item && item.state === 'unsupported') out.push(type);
+    }
+    return out;
+  }
+
+  /**
+   * 水位去毒：能力判定 unsupported 且水位留着（历史污染的「0 条已同步」）⇒ 删行。
+   * 判定与清除口径全在 syncWatermark.invalidateUnsupportedCompletion（唯一出处），
+   * 这里只接线；失败只记日志，绝不打断能力流程或同步。
+   */
+  _repairUnsupportedWatermarks(caps) {
+    if (!this.canonicalId || !caps) return;
+    const unsupported = this._unsupportedHistoryTypes(caps);
+    if (unsupported.length === 0) return;
+    try {
+      const reset = invalidateUnsupportedCompletion(this._syncStore(), this.canonicalId, unsupported);
+      if (reset.length > 0) {
+        console.log(
+          `[${this.label}] 已清除被历史失败污染的「已同步」水位 [${reset.join(',')}]（能力判定本机不支持该类）`,
+        );
+      }
+    } catch (e) {
+      console.error(`[${this.label}] 水位去毒失败（不影响本轮）:`, e && e.message);
+    }
+  }
+
+  /**
+   * 轮询热路径同步窥视：该类是否被**显式判 unsupported**（值得跳过注定失败的实时查询）。
+   *  - 无探测端口 / 无新鲜缓存 / unknown ⇒ false（fail-open，现行行为逐字保留）；
+   *  - 绝不在 3s 轮询里 await 探测——热路径只吃缓存；
+   *  - L-A 评审轮 P2：peek 落空（未探得或 TTL 过期）⇒ 顺带踢一次**后台**续探
+   *    （_maintainCapabilityProbe：60s 冷却 + 在途合流 + 不阻塞本函数返回），
+   *    否则闩 + 短 TTL 会让抑制在静置 10 分钟后静默失效。
+   */
+  _capabilityUnsupported(type) {
+    if (!this.capabilityProbe) return false;
+    const caps = this._compat().peek(
+      this.canonicalId || null,
+      this._hasSerial(this.currentSerial) ? this.currentSerial : null,
+    );
+    if (!caps) {
+      this._maintainCapabilityProbe();
+      return false;
+    }
+    const item = caps[CAPABILITY_KEY_FOR_SYNC_TYPE[type]];
+    return !!item && item.state === 'unsupported';
   }
 
   /**
@@ -1319,6 +1546,10 @@ class DeviceMonitor extends EventEmitter {
     // addCall 写入同源；无通道直接 return false，绝不写 device_id NULL 的溯源行
     //（与 downloadMmsAttachment 的守卫口径一致）。
     if (!this._hasSerial(serial)) return false;
+    // L-A：能力已判「通话记录不可读」⇒ 跳过挂断后的必败 content query（dumpsys
+    // telephony.registry 的状态检测不受影响，callStateChanged 事件照常发射；
+    // 只是老机型本就取不到话单明细，不再每通电话白烧一次 adb 30s 超时预算）。
+    if (this._capabilityUnsupported('calls')) return false;
     const cmd = this.buildContentQueryCommand(
       'content://call_log/calls', '_id:date:type:number:duration', "--sort 'date DESC'", serial,
     );
@@ -1633,6 +1864,11 @@ class DeviceMonitorManager extends EventEmitter {
       if (options.activeTransportSerial !== undefined) {
         existing.serial = options.activeTransportSerial ?? existing.serial;
       }
+      // L-A：重复 start 也刷新探测端口（main.js 每次 monitorStart 都带同一包装，
+      // 幂等；未带 ⇒ 保持既有端口，不退化）。
+      if (typeof options.capabilityProbe === 'function') {
+        existing.capabilityProbe = options.capabilityProbe;
+      }
       console.log(`[${canonicalId}] Physical monitor already running, providers refreshed`);
       return existing;
     }
@@ -1642,6 +1878,7 @@ class DeviceMonitorManager extends EventEmitter {
       initialTransportSerial: options.activeTransportSerial ?? null,
       getActiveTransportSerial: options.getActiveTransportSerial,
       getEpoch: options.getEpoch,
+      capabilityProbe: options.capabilityProbe,
     });
     this.wireMonitorEvents(monitor, canonicalId);
     this.physicalMonitors.set(canonicalId, monitor);

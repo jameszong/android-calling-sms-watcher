@@ -18,9 +18,11 @@ export interface SyncPhaseProgress {
 
 /** syncAll() 返回的 summary 类型视图（只含实际跑过的阶段，按缺失水位裁剪） */
 export interface SyncCompletedSummary {
-  calls?: { inserted?: number; skipped?: number; queryFailed?: boolean };
-  sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean };
-  mms?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+  // L-A（老机型兼容）：queryError 仅在查询报错命中错误归类（权限拒绝 / provider
+  // 报错）时出现，随 queryFailed=true 一并存在；成功对象零新键（前端 toEqual 兼容前提）。
+  calls?: { inserted?: number; skipped?: number; queryFailed?: boolean; queryError?: string };
+  sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean; queryError?: string };
+  mms?: { inserted?: number; skipped?: number; queryFailed?: boolean; queryError?: string };
   cancelled?: boolean;
   error?: string;
 }

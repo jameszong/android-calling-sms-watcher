@@ -57,6 +57,13 @@ import type {
 const LEG_PRODUCE_WAIT_MS = 9000;
 
 /**
+ * L-A（老机型兼容）：直采不可用但 MIUI 系统录音导入（M1）可用时的**唯一**诚实措辞。
+ * 红线：绝不把「工具直采不可用」说成「录音完全不可用」——导入管线就在旁边干活。
+ * 渲染层（L-C 另卡）若需展示此 reason，原样转发，不得另写一套。
+ */
+export const CALL_AUDIO_UNSUPPORTED_MIUI_REASON = '工具直采不可用，已切换 MIUI 系统录音导入（M1）';
+
+/**
  * 从 `dumpsys telephony.registry` 判断是否处于**去电 dialing**（已拨号、尚未接通）。
  * AOSP precise call state：foreground 1 = DIALING（去电建立中），2 = INCOMING。
  * 去电没有 RINGING 态，只能靠这个信号把起录时间从 OFFHOOK 提前到拨号瞬间，
@@ -356,6 +363,12 @@ export type CallAudioEvent =
   | { type: 'capture-blind'; id: number; serial: string; reason: 'device-lost' | 'collector-dead' }
   /** D7-6：一次自动重启的结局（ok=false 时 segment 仍为下一段号，attemptsLeft 供 UI 显示剩余额度） */
   | { type: 'capture-restart'; id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number }
+  /**
+   * L-A（老机型兼容）：能力判定「本机不支持通话音频直采」⇒ 本通电话开采前就地放弃
+   *（不插行、不起 scrcpy、不白等 9s）。每 serial 每服务生命周期只发一次；
+   * reason 必须诚实——MIUI 系统录音导入可用时绝不写成「录音完全不可用」。
+   */
+  | { type: 'unsupported'; serial: string; reason: string }
   | AsrProgressEvent;
 
 /** 话单提示的复用窗口：超过这个时间的 IDLE 话单不再往新行上试挂 */
@@ -461,6 +474,13 @@ export interface CallAudioDeps {
    * 未提供该端口时等价于「所有设备未校准」（纯全局读法，行为与 P1 之前逐字节一致）。
    */
   readDeviceProfileOverride?(serial: string): DeviceRecordingProfile | null;
+  /**
+   * L-A（老机型兼容）：设备能力快照读端口（生产接线＝deviceCompatCache 共享缓存的
+   * 有界等待读法，bootstrap.ts 注入）。**未提供 ⇒ 直采闸完全旁路，行为与接入前逐字节一致**。
+   * 返回 null / 抛错 / callAudio.state ≠ 'unsupported' 一律放行（unknown fail-open）。
+   * 有界等待（≤2s）在端口实现内部完成，服务不再叠超时。
+   */
+  deviceCapabilities?(serial: string): Promise<import('../deviceCompat').DeviceCapabilities | null>;
   /** 设备是否处于 dialing/未接通拨号态（去电预启动用；未提供则不启用） */
   readDialingState?(serial: string): Promise<boolean>;
   /** 同一份 telephony dump 里数出的各态数量（用于双卡第二路来电/呼叫等待） */
@@ -595,11 +615,30 @@ export class CallAudioService {
   /** 正在起录的设备：占位必须在任何 await 之前落位，防并发起两路采集 */
   private arming = new Set<string>();
   /**
+   * L-A 评审轮 P1：per-serial「通话已结束」纪元。**唯一递增点=apply() 观测到
+   * next===IDLE**（tick 的状态变化帧与 deviceMonitor 的 callStateChanged 两路输入
+   * 都汇入 apply，故一处递增覆盖两路）。armLocked 在能力闸（本函数第一个 await，
+   * ≤2s 窗口）**前**取快照、**后**比对：纪元变了＝本通已在等待窗口内结束 ⇒ 放弃
+   * 起录，绝不插行/起 scrcpy（否则僵尸 capturing 行无人 finalize，直到 4h watchdog，
+   * 期间再来电还会 multiCall 并进来、零产包机型 9s 后落假失败行）。
+   * 不能改判「lastState===IDLE 就放弃」：拨号预启动 arm(serial,false,{dialing:true})
+   * 合法在 IDLE 下起录，且其在途窗口内 dialing 的稳态 IDLE 读数 st===prev 不进
+   * apply ⇒ 不误伤；通话若在闸窗口内真的结束（IDLE→OFFHOOK→IDLE 等形态）则照常作废。
+   * 运行态只增不减、按 serial 记账；untrack 不清理（纪元陈旧无副作用）。
+   */
+  private armIdleEpoch = new Map<string, number>();
+  /**
    * P3 校准期暂停集（**内存态，不落库、重启即消失**，设计文档 §3.0 纪律 4）：
    * 校准向导跑真通话探针时，该设备的自动 arm 必须停手——否则校准电话同时触发正常采集，
    * 两路 scrcpy 并发＝自己静音自己 + conflictSuspect 污染。`armLocked` 首闸查此集。
    */
   private pausedSerials = new Set<string>();
+  /**
+   * L-A：能力闸「已发过 unsupported 事件」的设备集（每 serial 每服务生命周期一次，
+   * 防每通电话弹一条）。shutdown 清空；能力若翻案（缓存过期重探后变 supported），
+   * 直采恢复照常、此集不再参与判定（闸只在 unsupported 时拦，拦过就无需重复告知）。
+   */
+  private _unsupportedNoticeSent = new Set<string>();
   /** 已停止：shutdown 后不得再复活轮询、不得再起新采集 */
   private disposed = false;
   /** 每设备最后一次成功封存的 id，用于话单迟到时补关联 */
@@ -739,6 +778,8 @@ export class CallAudioService {
     // P3：临时暂停态随手清（内存态不落库；shutdown 是同一进程内的最彻底复位点，
     // 一次被中断的校准不得让某设备在重启采集后仍被永久挡在门外）
     this.pausedSerials.clear();
+    // L-A：unsupported 告知集随服务生命周期复位（新进程可重新告知一次，与缓存重探同步）
+    this._unsupportedNoticeSent.clear();
   }
 
   /**
@@ -932,6 +973,11 @@ export class CallAudioService {
   /* ---------- 状态机落地 ---------- */
 
   private async apply(serial: string, prev: CallState, next: CallState): Promise<void> {
+    // L-A 评审轮 P1：任一路输入观测到「本通结束」⇒ 纪元 +1，作废所有仍停在
+    // 能力闸 await 里的 armLocked（防僵尸行；递增点仅此一处，两路输入都汇入这里）。
+    if (next === CALL_STATE.IDLE) {
+      this.armIdleEpoch.set(serial, (this.armIdleEpoch.get(serial) ?? 0) + 1);
+    }
     const a = this.active.get(serial);
     const t = planTransitions(prev, next, {
       // ⑩-0A：门禁从单全局值改为**该设备**的生效值（planTransitions 签名不变，逐设备传入）
@@ -1333,6 +1379,35 @@ export class CallAudioService {
     }
   }
 
+  /**
+   * L-A 直采能力闸：能力快照显式判 `callAudio=unsupported` 才拦（null / unknown /
+   * supported / 端口抛错 ⇒ 放行＝现行路径逐字节不变，红线 fail-open）。
+   * 拦截时：不插行、不起 scrcpy、不烧 9s 产字节等待；每 serial 只发一条
+   * `unsupported` 事件。MIUI 导入可用时 reason 用固定诚实文案（常量唯一出处），
+   * 绝不写成「录音完全不可用」。
+   */
+  private async _callAudioCapabilityBlocked(serial: string): Promise<boolean> {
+    const port = this.deps.deviceCapabilities;
+    if (!port) return false;
+    let caps: import('../deviceCompat').DeviceCapabilities | null = null;
+    try {
+      caps = await port(serial);
+    } catch {
+      caps = null; // 端口异常视同无证据：fail-open 放行
+    }
+    if (!caps || caps.callAudio.state !== 'unsupported') return false;
+    const viaMiui = caps.miuiRecordingImport.state === 'supported';
+    const reason = viaMiui
+      ? CALL_AUDIO_UNSUPPORTED_MIUI_REASON
+      : caps.callAudio.reason || '本机暂不支持通话音频直采';
+    this.deps.log(`[arm] ${serial} Shell 直采不可用（能力判定），本通跳过 scrcpy：${reason}`);
+    if (!this._unsupportedNoticeSent.has(serial)) {
+      this._unsupportedNoticeSent.add(serial);
+      this.deps.emit({ type: 'unsupported', serial, reason });
+    }
+    return true;
+  }
+
   private async arm(serial: string, preArm: boolean, extra?: { dialing?: boolean }): Promise<void> {
     // 关键：`arming` 占位必须在第一个 await 之前同步落位。状态机有两个并发输入
     // （500ms 自轮询 + deviceMonitor 的 callStateChanged），而 startCapture 内部含最长 4s
@@ -1354,6 +1429,20 @@ export class CallAudioService {
     // 否则探针电话会留下一条假的正式录音行。arm() 的 arming 占位仍在，此 return 后由 finally 释放。
     if (this.pausedSerials.has(serial)) {
       this.deps.log(`[arm] ${serial} 已暂停（校准期），跳过`);
+      return;
+    }
+    // L-A 能力闸：放在插占位行/resolveExe 之前——被能力拦住的机型一行 capturing
+    // 都不该落库（与校准闸同一纪律）；arm() 的 arming 占位仍在，此 return 由 finally 释放。
+    // ⚠ 评审轮 P1：本闸是 armLocked 的**第一个 await**（能力端口 ≤2s）。arm() 的
+    // disposed/active/arming 复核全在 await 前完成，等待窗口内通话可能已结束甚至服务
+    // 退出——不复核就续跑＝通话结束后插行起录的僵尸 capturing（st===prev 每拍 noop，
+    // 永不 finalize）。闸前取 IDLE 纪元快照，闸后 disposed 或纪元不等 ⇒ 直接返回。
+    const epochAtGate = this.armIdleEpoch.get(serial) ?? 0;
+    if (await this._callAudioCapabilityBlocked(serial)) return;
+    if (this.disposed || (this.armIdleEpoch.get(serial) ?? 0) !== epochAtGate) {
+      this.deps.log(
+        `[arm] ${serial} 能力闸等待期间${this.disposed ? '服务已退出' : '通话已结束'}，放弃起录（防僵尸行）`,
+      );
       return;
     }
     const cfg = this.settings();

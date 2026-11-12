@@ -152,8 +152,11 @@ export function parseStatLine(line: string): { sizeBytes: number; mtimeMs: numbe
  *    **无 `error:` 前缀**——旧写法只匹配 `error:\s*device` 会整类漏网，且其 "not found"
  *    字样会被 looksDirMissing 误吸收成「这台机没录音目录」）；
  *  - `error: device offline` / `error: device unauthorized...` / `error: no devices/emulators found`。
+ * ⚠ L-A 评审轮 P2 起为**全仓唯一定义**并导出：deviceCompatProbe 复用同一份谓词
+ * （曾有两处逐字节复刻、同更义务靠人肉＝必然漂移；接线守卫钉死不得出现第二份正则）。
+ * 导出仅加关键字，语义/行为零改动（M1 冻结语义）。
  */
-function looksDeviceError(output: string): boolean {
+export function looksDeviceError(output: string): boolean {
   return /device(\s+'[^']*')?\s+not found|device offline|unauthorized|no devices/i.test(
     output ?? '',
   );

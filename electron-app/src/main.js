@@ -6,6 +6,10 @@ import started from 'electron-squirrel-startup';
 // ⑤ parity：getAdbDevices 随旧 getDevices 通道摘除（device:list / device:refresh 走 registryHost 读口）。
 import { runAdbCommand, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
 import { DeviceMonitorManager } from './deviceMonitor.js';
+// L-A（老机型兼容，2026-11-12）：设备能力探测与共享缓存接线。判定/模型在 deviceCompat.ts、
+// IO 在 deviceCompatProbe.ts、缓存在 deviceCompatCache.ts，本文件只做注入与 IPC 注册（第 5 条纪律）。
+import { probeDeviceCapabilities, makeRunAdbProbeAdapter } from './deviceCompatProbe';
+import { getSharedCompatCache } from './deviceCompatCache';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
 // T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
 // 已改由 src/db/documentService.queryDocuments/countDocuments 唯一出口薄转发，database.js 侧
@@ -733,6 +737,15 @@ ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName)
 });
 
 // IPC Handlers for device monitoring
+// L-A（老机型兼容）：能力探测的进程内唯一适配器与偏函数（deviceMonitor 注入、
+// device:capabilities IPC、启动代开监控三处共用；包装本体在 deviceCompatProbe，
+// 这里只绑定 adb.js 的真实执行器——接线零逻辑）。
+const deviceCompatProbeRunAdb = makeRunAdbProbeAdapter(runAdbCommand);
+const probeDeviceCompat = (serial) => probeDeviceCapabilities(serial, deviceCompatProbeRunAdb);
+// L-A 评审轮 P2：device:capabilities 直连兜底路径的有界等待上限（ms，与缓存层
+// waitMs 语义一致：超时返回、在途不打断、完成后照常回填）。
+const CAPABILITY_IPC_WAIT_MS = 8000;
+
 // T5-sync-relax：开监控的**唯一内部流程**——startMonitoring IPC 与 startSync
 // 的「无监控自动代开」分支共用本体（禁止两处各复制一份逻辑）。
 function startMonitoringInternal(target) {
@@ -753,6 +766,9 @@ function startMonitoringInternal(target) {
         activeTransportSerial: initialSerial,
         // 每条 adb 命令执行瞬间实时解析当前 active transport（故障切换不重建实例）
         getActiveTransportSerial: () => resolveActiveTransport(target),
+        // L-A：能力探测端口（deviceMonitor 在首个可用通道上异步探一次；
+        // 结果进共享缓存，与 device:capabilities IPC / callAudio 直采闸三方合流）
+        capabilityProbe: probeDeviceCompat,
         getEpoch: () => {
           try {
             return deviceRepository.getDevice(target)?.identity_epoch ?? 0;
@@ -862,6 +878,51 @@ ipcMain.handle('device:monitorStart', async (_e, input) => {
 ipcMain.handle('device:monitorStop', async (_e, input) => {
   await whenDeferredServicesReady();
   return deviceMonitorStopChannel(input && input.target);
+});
+
+// L-A（老机型兼容）：设备能力读取通道 {target, refresh?} → {ok, capabilities} | {ok:false, error}。
+// 分流纪律（同 device:sync* 族）：canonical 优先经 transport 表反查监控实例 ⇒ 有实例
+// 就用它持有的共享缓存/探测（三消费点合流，绝不开第二路探测）；无实例但设备在线 ⇒
+// 直连共享缓存（键仍先解析 canonical，与监控侧同键）；离线 ⇒ 如实报错，永不 throw。
+async function deviceCapabilitiesChannel(target, refresh) {
+  const raw = typeof target === 'string' ? target.trim() : '';
+  if (!raw) return { ok: false, error: 'target 不能为空' };
+  const canonicalId = isKnownCanonicalId(raw) ? raw
+    : (deviceRepository.getCanonicalByTransport(raw)?.canonicalId ?? null);
+  const monitor = canonicalId
+    ? monitorManager.getPhysicalMonitor(canonicalId)
+    : monitorManager.getMonitor(raw);
+  if (monitor && typeof monitor.getCapabilities === 'function') {
+    const caps = await monitor.getCapabilities({ refresh: refresh === true });
+    if (caps) return { ok: true, capabilities: caps };
+    // 实例在但探不到（保活态无 serial 等）⇒ 继续走下面的直连兜底
+  }
+  const activeSerial = canonicalId
+    ? resolveActiveTransport(canonicalId)
+    : (syncTargetHasTransport(raw) ? raw : null);
+  if (!activeSerial) return { ok: false, error: '设备离线或暂无可用通道' };
+  // L-A 评审轮 P2（顺手项）：直连兜底给 IPC 一个有界等待（8s）。全链最坏 68s 的
+  // 探测本身继续在后台完成并回填缓存（超时后重试即命中）；整体超时/错误态 UI 归 L-C。
+  const caps = await getSharedCompatCache().get({
+    target: canonicalId,
+    serial: activeSerial,
+    refresh: refresh === true,
+    probe: probeDeviceCompat,
+    waitMs: CAPABILITY_IPC_WAIT_MS,
+  });
+  if (!caps) {
+    return { ok: false, error: `能力探测未在 ${CAPABILITY_IPC_WAIT_MS / 1000}s 内完成或设备未响应（探测仍在后台继续，回填后重试即命中）` };
+  }
+  return { ok: true, capabilities: caps };
+}
+
+ipcMain.handle('device:capabilities', async (_e, input) => {
+  await whenDeferredServicesReady();
+  try {
+    return await deviceCapabilitiesChannel(input && input.target, input && input.refresh);
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
 });
 
 // T4 r2（M1 止血）→ T5b2 收窄：只回收 **legacy 裸 serial** 僵尸监控

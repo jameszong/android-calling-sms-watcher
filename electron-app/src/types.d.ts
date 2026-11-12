@@ -39,6 +39,11 @@ import type {
   MiuiScanSummary as _MiuiScanSummary,
   MiuiImportStateView as _MiuiImportStateView,
 } from './callAudio/miuiImportService';
+// L-A（老机型兼容，2026-11-12）设备能力快照：唯一事实源＝src/deviceCompat.ts，
+// 这里只做 type-only 转发（不手抄字段，防漂移；同 _MiuiScanSummary 先例）。
+// 评审轮 P2：只转发渲染层消费的顶层形状（CapabilityItem/CapabilityState 曾 import
+// 后未使用，删除——成员类型经 DeviceCapabilities 结构化推导即得）。
+import type { DeviceCapabilities as _DeviceCapabilities } from './deviceCompat';
 // ④a 通信组形状（第五红线同口径）：唯一事实源＝src/db/types.ts，
 // 这里只做别名转发进全局，渲染层不得 import ../db/*。
 import type {
@@ -781,14 +786,24 @@ interface ElectronAPI {
     error?: string;
     message?: string;
     summary?: {
-      calls?: { inserted?: number; skipped?: number; queryFailed?: boolean };
-      sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean };
-      mms?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+      calls?: { inserted?: number; skipped?: number; queryFailed?: boolean; queryError?: string };
+      sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean; queryError?: string };
+      mms?: { inserted?: number; skipped?: number; queryFailed?: boolean; queryError?: string };
       cancelled?: boolean;
       error?: string;
     };
   }>;
   deviceSyncCancel: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+
+  /**
+   * L-A（老机型兼容，2026-11-12）：读一台设备的能力快照（短信/话单/彩信历史、
+   * 音频直采、MIUI 导入五项）。input.target = canonicalId | 裸 serial；
+   * refresh=true 丢弃缓存重探。形状唯一事实源＝src/deviceCompat.ts（type-only 转发）。
+   * 离线/探测失败 ⇒ {ok:false,error}，永不 reject。渲染层消费者在 L-C 卡接入（本卡零前端）。
+   */
+  deviceCapabilities: (input: { target: string; refresh?: boolean }) => Promise<
+    { ok: true; capabilities: _DeviceCapabilities } | { ok: false; error: string }
+  >;
 
   // —— 设置域（P 裁决：键白名单 12 键 + 值必须 string，整批拒绝不部分写）——
   /** 返回键 = 实际写入键序；非白名单键/非 string 值 ⇒ {ok:false,error}（零写入） */
@@ -968,6 +983,12 @@ type CallRecordingEvent =
   | { type: 'capture-blind'; id: number; serial: string; reason: 'device-lost' | 'collector-dead' }
   /** D7-6：一次自动重启的结局（segment=新一段段号；attemptsLeft=本通话剩余额度） */
   | { type: 'capture-restart'; id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number }
+  /**
+   * L-A（老机型兼容）：能力判定「本机不支持通话音频直采」⇒ 本通开采前就地放弃
+   * （不插行/不起 scrcpy/不烧 9s 等待）。每 serial 每服务生命周期一次；
+   * reason 在 MIUI 导入可用时必为「工具直采不可用，已切换 MIUI 系统录音导入（M1）」。
+   */
+  | { type: 'unsupported'; serial: string; reason: string }
   /** 投影模式状态变更（开/收/失败）：前端只要重新拉一次 getState 就能拿到完整状态 */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
   // summary phase 全集与主侧 summaryQueue.SummaryEvent.phase 对齐（D-SUM 裁决 4：
