@@ -1215,13 +1215,24 @@ export async function callAudioMiuiScanNow(input: unknown): Promise<MiuiScanEnve
   }
 }
 
-/** 每设备扫描状态回显（`callAudio:miuiImportState` 后端；纯内存读，零触设备/零触库） */
-export function callAudioMiuiImportState(input: unknown): { ok: boolean; state?: MiuiImportStateView; error?: string } {
+/**
+ * 每设备扫描状态回显 + MIUI 导入总开关当前生效值（`callAudio:miuiImportState` 后端）。
+ *  - state 面：纯内存读，零触设备；
+ *  - enabled 面（L-C 前置小补丁，2026-11-13）：`readMiuiImportEnabled()` 一次 settings 裸键读——
+ *    设置页开关的初始回显必须与 `writeMiuiImportEnabled` 写面**同一读出处**（读面真相，
+ *    bootstrap 不另设第二份缓存）。开关读取异常 ⇒ ok:false + error，**不抛**
+ *    （与 callAudioMiuiSetEnabled 同信封纪律；扫描行为零触碰）。
+ */
+export function callAudioMiuiImportState(input: unknown): { ok: boolean; enabled?: boolean; state?: MiuiImportStateView; error?: string } {
   const serial = typeof (input as Record<string, unknown> | null)?.serial === 'string'
     ? String((input as Record<string, unknown>).serial).trim()
     : '';
   if (!serial) return { ok: false, error: 'serial 不能为空' };
-  return { ok: true, state: getMiuiImport().stateOf(serial) };
+  try {
+    return { ok: true, enabled: readMiuiImportEnabled(), state: getMiuiImport().stateOf(serial) };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 /**

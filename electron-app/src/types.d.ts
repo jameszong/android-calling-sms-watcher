@@ -671,8 +671,13 @@ interface ElectronAPI {
    *    不是程序错误；summary 仍带回）；同 serial 并发调用在合流为同一趟扫描。
    */
   callAudioMiuiScanNow: (input: { serial: string }) => Promise<{ ok: boolean; summary?: _MiuiScanSummary; error?: string }>;
-  /** M1：某设备导入状态回显（通道 `callAudio:miuiImportState`；纯内存读，零触设备零触库） */
-  callAudioMiuiImportState: (input: { serial: string }) => Promise<{ ok: boolean; state?: _MiuiImportStateView; error?: string }>;
+  /**
+   * M1：某设备导入状态回显（通道 `callAudio:miuiImportState`）。
+   * state＝纯内存读；enabled＝MIUI 导入总开关当前生效值（L-C 前置小补丁 2026-11-13：
+   * 与写面 `callAudioMiuiSetEnabled` 同一读出处 readMiuiImportEnabled，供设置页开关初始回显）。
+   * 信封唯一出处 bootstrap.callAudioMiuiImportState；开关读取异常 ⇒ {ok:false, error} 不抛。
+   */
+  callAudioMiuiImportState: (input: { serial: string }) => Promise<{ ok: boolean; enabled?: boolean; state?: _MiuiImportStateView; error?: string }>;
   /**
    * L-C（2026-11-13）：MIUI 导入总开关写入（通道 `callAudio:miuiSetEnabled`）。
    * 入参 `{ enabled }`（**只收 boolean**，非 boolean ⇒ ok:false 不猜）。

@@ -404,3 +404,52 @@ describe('callAudioMiuiSetEnabled 信封（L-C 接线层；bootstrap 动态导�
     }
   });
 });
+
+/* ==================== L-C 前置小补丁：callAudioMiuiImportState 的 enabled 回显（2026-11-13） ==================== */
+
+describe('callAudioMiuiImportState 信封的 enabled 回显（设置页开关初始值；读面单源=readMiuiImportEnabled）', () => {
+  it('缺省（settings 无键）⇒ ok:true + enabled:true + 空态 state（老机型默认收益路径）', async () => {
+    const { callAudioMiuiImportState } = await import('../../src/callAudio/bootstrap');
+    const res = callAudioMiuiImportState({ serial: '1a80ac91' });
+    expect(res.ok).toBe(true);
+    expect(res.enabled).toBe(true);
+    expect(res.state).toEqual({ lastScanAt: null, importedCount: 0, lastError: null });
+  });
+
+  it('writeMiuiImportEnabled(false) ⇒ 同一信封 enabled=false；写回 true ⇒ 跟着翻（与 readMiuiImportEnabled 逐次相等，无第二缓存）', async () => {
+    const { callAudioMiuiImportState } = await import('../../src/callAudio/bootstrap');
+    writeMiuiImportEnabled(false);
+    expect(callAudioMiuiImportState({ serial: '1a80ac91' }).enabled).toBe(false);
+    writeMiuiImportEnabled(true);
+    const res = callAudioMiuiImportState({ serial: '1a80ac91' });
+    expect(res.enabled).toBe(true);
+    expect(res.enabled).toBe(readMiuiImportEnabled());
+  });
+
+  it('脏 serial（空/空白/null/非对象）⇒ ok:false + error，enabled/state 缺席（失败分支不猜值，setEnabled 家族同纪律）', async () => {
+    const { callAudioMiuiImportState } = await import('../../src/callAudio/bootstrap');
+    for (const bad of [{}, { serial: '' }, { serial: '   ' }, { serial: 42 }, null, undefined]) {
+      const res = callAudioMiuiImportState(bad);
+      expect(res.ok).toBe(false);
+      expect(res.enabled).toBeUndefined();
+      expect(res.state).toBeUndefined();
+      expect(typeof res.error).toBe('string');
+      expect(res.error).not.toBe('');
+    }
+  });
+
+  it('开关读取异常 ⇒ ok:false + error 不抛（busy/损坏族：渲染层永不拿到 IPC rejection）', async () => {
+    const { callAudioMiuiImportState } = await import('../../src/callAudio/bootstrap');
+    const broken = path.join(tmpDir, 'no-such-dir', 'x.db'); // 父目录不存在：open 必抛
+    setTestDbPath(broken);
+    try {
+      const res = callAudioMiuiImportState({ serial: '1a80ac91' });
+      expect(res.ok).toBe(false);
+      expect(res.enabled).toBeUndefined();
+      expect(typeof res.error).toBe('string');
+      expect(res.error).not.toBe('');
+    } finally {
+      setTestDbPath(dbFile);
+    }
+  });
+});

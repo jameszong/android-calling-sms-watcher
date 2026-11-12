@@ -599,6 +599,29 @@ describe('M1 接线守卫（readSrc）', () => {
       /callAudioMiuiSetEnabled:\s*\(input:\s*\{\s*enabled:\s*boolean\s*\}\)\s*=>\s*Promise<\{\s*ok:\s*boolean;\s*enabled\?:\s*boolean;\s*error\?:\s*string\s*\}>/,
     );
   });
+
+  it('L-C 前置小补丁：callAudio:miuiImportState 的 enabled 五层接线在位（service 读源↔bootstrap 信封↔main 注册↔preload 桥↔types 声明）', () => {
+    const PRELOAD = readSrc('src/preload.js');
+    const TYPES = readSrc('src/types.d.ts');
+    // 值单源：enabled＝readMiuiImportEnabled 读面（与 writeMiuiImportEnabled 同键同出处），
+    // bootstrap 只转发调用，不得另设第二份缓存/推导
+    expect(DB).toContain('export function readMiuiImportEnabled(');
+    const fn = /export function callAudioMiuiImportState\([\s\S]*?\n\}\n/.exec(BOOT)?.[0] ?? '';
+    expect(fn).not.toBe('');
+    expect(fn).toContain('enabled: readMiuiImportEnabled()');
+    expect(fn).toMatch(/ok:\s*boolean;\s*enabled\?:\s*boolean;\s*state\?:\s*MiuiImportStateView;\s*error\?:\s*string/);
+    // 读取异常收敛信封不抛（setEnabled 家族同纪律；state 面本就零 IO）
+    expect(fn).toContain('catch');
+    expect(MAIN).toContain("ipcMain.handle('callAudio:miuiImportState'");
+    const handler = MAIN.slice(MAIN.indexOf("ipcMain.handle('callAudio:miuiImportState'"));
+    expect(handler.slice(0, handler.indexOf('});'))).toContain('callAudioMiuiImportState(input)');
+    expect(PRELOAD).toMatch(
+      /callAudioMiuiImportState:\s*\(input\)\s*=>\s*ipcRenderer\.invoke\('callAudio:miuiImportState',\s*input\)/,
+    );
+    expect(TYPES).toMatch(
+      /callAudioMiuiImportState:\s*\(input:\s*\{\s*serial:\s*string\s*\}\)\s*=>\s*Promise<\{\s*ok:\s*boolean;\s*enabled\?:\s*boolean;\s*state\?:\s*_MiuiImportStateView;\s*error\?:\s*string\s*\}>/,
+    );
+  });
 });
 
 /** 与 harness mtimeOf 同式的期望值（测试内唯一出处） */
