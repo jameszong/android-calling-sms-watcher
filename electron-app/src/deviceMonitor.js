@@ -24,8 +24,20 @@ import {
 // T5-sync-relax：彩信转发文案唯一出处（实时与历史同步增量共用，防两处各写一遍分叉）
 import { buildMmsForwardMessage } from './syncIncrement';
 // L-A（老机型兼容）：能力判定映射唯一出处 + 进程级共享缓存 + 有界等待缺省值
-import { CAPABILITY_KEY_FOR_SYNC_TYPE } from './deviceCompat';
+// L-B：content query 失败归类也收编到 deviceCompat 唯一出处（classifyContentQueryFailure），
+// 不在 deviceMonitor 里另抄一份错误特征正则（「一件事只允许一个出处」）。
+import { CAPABILITY_KEY_FOR_SYNC_TYPE, classifyContentQueryFailure } from './deviceCompat';
 import { getSharedCompatCache } from './deviceCompatCache';
+// L-B（实时兜底）：通知栏短信解析 / 实况通话元数据（零 IO 纯函数，落库与接线在本文件）
+import {
+  parseSmsNotifications,
+  notificationFingerprint,
+  pickLatest,
+  smsNumberFromNotification,
+  smsBodyFromNotification,
+  notifAndroidId,
+} from './liveSmsNotification';
+import { parseLiveCallMeta, formatLiveCallDurationHms } from './liveCallMeta';
 
 /**
  * 生产环境的 device_sync_state 端口（短连接，与 deviceRepository 其余函数一致）。
@@ -102,7 +114,22 @@ class DeviceMonitor extends EventEmitter {
     this.lastCallState = -1;
     this.lastSmsId = null;
     this.lastMmsId = null;
-    this.lastNotifText = null;
+    /**
+     * L-B（实时短信兜底）：上一轮通知栏解析结果的变更指纹（notificationFingerprint）。
+     * null = 首轮观察（只播种不落库——启动瞬间 dump 里的存量历史通知不许被写成
+     * time=now 的新短信，沿用 Android 7 旧通知栏回退的首观测播种语义）；去重双闸的
+     * 第一闸，第二闸是 addSms 的 android_id（`notif:` 前缀）去重。
+     * **整批落库完成后才推进**（L-B 评审轮 P2-4：addSms 抛错时不推进，下轮重试）。
+     */
+    this.lastNotifFingerprint = null;
+    /**
+     * L-B（实时通话兜底）：本实例在途通话台账（null = 无在途）。
+     * 由 checkCallState 每轮按 parseLiveCallMeta 更新，IDLE 收尾（fetchAndSaveCallLog
+     * 失败且能力 callLogHistory=unsupported）时消费生成兜底话单行并清空。
+     * 字段：startMs（首次观测到 state>0 的墙钟）、incomingNumber（非空才覆盖）、
+     * sawRinging/sawDialing（方向证据累积）、offhookAtMs（首次 state===2 的墙钟）。
+     */
+    this.liveCall = null;
     this.lastSmsData = null;
     this.lastCallData = null;
     /**
@@ -535,6 +562,9 @@ class DeviceMonitor extends EventEmitter {
     );
 
     if (success) {
+      // L-B：先按实况元数据记在途通话台账（只读旁账——不消费、不改下面既有
+      // parseCallState 的状态翻转/活动判定/发射节奏；红线：supported 机行为零变化）。
+      this._trackLiveCall(parseLiveCallMeta(output));
       const state = this.parseCallState(output);
       if (state !== -1 && state !== this.lastCallState) {
         // Only emit state change if this is not the initial idle state
@@ -544,7 +574,12 @@ class DeviceMonitor extends EventEmitter {
             this.lastCallState = state;
             // T5c-0b 复审第 8 条：本轮已解析的 serial 透传给 fetch（与 MMS 同形状），
             // 不再让 fetchAndSaveCallLog 二次取 currentSerial（两次取值可跨切换窗口）。
-            await this.fetchAndSaveCallLog(serial);
+            const fetched = await this.fetchAndSaveCallLog(serial);
+            // L-B：IDLE 收尾消费在途台账——fetch 成功 ⇒ 真话单已落，清账即走；
+            // fetch 失败**且**能力判 callLogHistory=unsupported ⇒ 才用台账写兜底行
+            //（supported/unknown 一律不兜底，避免与真实话单重复，见方法注释）。
+            // 放在 emit 之前：lastCallData 已被兜底路径更新，既有 emit 照常带出，**无双 emit**。
+            this._finalizeLiveCall(serial, fetched);
             this.emit('callStateChanged', state, this.lastCallData);
           } else {
             this.lastCallState = state;
@@ -560,6 +595,109 @@ class DeviceMonitor extends EventEmitter {
       return state !== -1 && state !== 0;
     }
     return false;
+  }
+
+  /**
+   * L-B：每轮按 parseLiveCallMeta 更新在途通话台账 this.liveCall（纯旁账，不发事件不写库）。
+   *  - state>0：无 pending ⇒ 建账（startMs=观测时刻；sawRinging=state===1；
+   *    sawDialing=dialing；state===2 当场记 offhookAtMs）；有 pending ⇒ 累积
+   *    （号码非空才覆盖——idle 空值不许洗掉已拿到的号码；旗标只置真不置假；
+   *    offhookAtMs 首次为 2 时记，之后不动）。
+   *  - state===0：**不清账**。收尾统一走 IDLE 翻转分支的 _finalizeLiveCall
+   *    （那里才有「先试真话单、失败才兜底」的顺序），防双写。
+   *  - state===-1（脏 dump 无意见）：不动。
+   * @private
+   */
+  _trackLiveCall(meta) {
+    if (!meta || meta.state < 0) return;
+    if (meta.state === 0) return;
+    const nowMs = Date.now();
+    if (!this.liveCall) {
+      this.liveCall = {
+        startMs: nowMs,
+        incomingNumber: meta.incomingNumber || null,
+        sawRinging: meta.state === 1,
+        sawDialing: meta.dialing === true,
+        offhookAtMs: meta.state === 2 ? nowMs : null,
+      };
+      return;
+    }
+    const pending = this.liveCall;
+    if (meta.incomingNumber) pending.incomingNumber = meta.incomingNumber;
+    if (meta.state === 1) pending.sawRinging = true;
+    if (meta.dialing) pending.sawDialing = true;
+    if (meta.state === 2 && pending.offhookAtMs === null) pending.offhookAtMs = nowMs;
+  }
+
+  /**
+   * L-B：IDLE 收尾消费在途台账。任何路径都**清空台账**（fetched=true 时真话单已
+   * 落库，兜底账作废；残留会把下一通电话的账混进上一通）。
+   * 兜底行写入门槛（全部满足才写）：
+   *  1. 有台账（没观测到 state>0 就没有这通电话的账，宁缺毋造）；
+   *  2. fetchAndSaveCallLog 本轮返回 false（真话单没拿到——true 时绝不补第二行）；
+   *  3. 能力快照**显式**判 callLogHistory=unsupported（_capabilityUnsupported('calls')）。
+   *     unknown/supported 不兜底：unknown 只是本轮没探到，supported 下 fetch 真失败
+   *     也只保留现有行为（重试语义/防与 provider 行重复，任务书「以 capability 为准」）；
+   *  4. 本轮 serial 可用（_hasSerial；绝不写 device_id NULL 的溯源行，T5b2 P2-4 同纪律）。
+   * 字段口径：direction = sawRinging ? '呼入' : (sawDialing ? '呼出' : '未知')——任务书严格
+   * 口径「先见 RINGING⇒呼入；先见 dialing⇒呼出；其余未知」，offhook 本身**不是**方向证据
+   *（L-B 评审轮 P1-2）；number = incomingNumber || '未知'；duration = (offhookAtMs ?? startMs)→现在的墙钟
+   *（h:mm:ss，与 provider 行同格式）；time = new Date(startMs).toISOString()；
+   * android_id = 'live:' + startMs（前缀可识别，红线；与 provider 纯数字 _id 永不撞）；
+   * isNew ⇒ pushNotification('📞 通话记录') 与 fetchAndSaveCallLog 同形状。
+   * @param {string|null} serial 本轮已解析的 active serial（与 fetch 同源）
+   * @param {boolean} fetched fetchAndSaveCallLog 的返回
+   * @private
+   */
+  _finalizeLiveCall(serial, fetched) {
+    const pending = this.liveCall;
+    if (!pending) return;
+    this.liveCall = null;
+    if (fetched) return;
+    if (!this._capabilityUnsupported('calls')) return;
+    if (!this._hasSerial(serial)) return;
+    try {
+      const nowMs = Date.now();
+      const direction = pending.sawRinging
+        ? '呼入'
+        : (pending.sawDialing ? '呼出' : '未知');
+      const number = pending.incomingNumber || '未知';
+      const duration = formatLiveCallDurationHms(pending.offhookAtMs ?? pending.startMs, nowMs);
+      const time = new Date(pending.startMs).toISOString();
+      const androidId = 'live:' + pending.startMs;
+      const result = addCall({
+        ...(this.canonicalWriteColumns() || {}),
+        time,
+        direction,
+        number,
+        duration,
+        device_id: serial,
+        recording_file: null,
+        android_id: androidId,
+      });
+      this.lastCallData = {
+        direction,
+        number,
+        duration,
+        time,
+        android_id: androidId,
+        isNew: result.isNew,
+      };
+      if (result.isNew) {
+        console.log(`[${this.serial}] Live call fallback saved (id=${result.id})`);
+        pushNotification('📞 通话记录', {
+          '设备': resolveDeviceLabel(serial) || serial,
+          '方向': direction,
+          '号码': number,
+          '时长': duration,
+          '时间': new Date(pending.startMs).toLocaleString('zh-CN'),
+        }).catch(e => console.error(`[${this.serial}] Push call fallback notification error:`, e.message));
+      } else {
+        console.log(`[${this.serial}] Live call fallback already exists, skipping push`);
+      }
+    } catch (error) {
+      console.error(`[${this.serial}] Error saving live call fallback:`, error);
+    }
   }
 
   /**
@@ -596,37 +734,176 @@ class DeviceMonitor extends EventEmitter {
           console.error(`[${this.serial}] Failed to fetch/save SMS (id=${latestId}), will retry next poll`);
         }
       }
-    } else if (!success || output.includes('Permission Denial')) {
-      // Fallback for Android 7: Poll dumpsys notification
+    } else if (!success || this._notificationFallbackTriggered(output)) {
+      // Fallback for Android 7 / L-B Android 9: poll dumpsys notification and persist
       return await this.checkSmsViaNotification(serial);
     }
     return false;
   }
 
   /**
-   * Check SMS via notification dumpsys (fallback for Android 7)
+   * L-B：content query 失败是否值得转通知栏回退。谓词收编 deviceCompat
+   * .classifyContentQueryFailure（唯一出处），命中权限拒绝 / provider 报错两类
+   *（旧实现只认 'Permission Denial'，真机 A9 的 'SecurityException' /
+   * 'Error while accessing provider' 曾落到「什么都不做」的黑洞；归类射程含
+   * 'requires android.permission.' 形态，较任务书三特征略宽，均为权限/provider 类）。
+   * 'unknown'（非空但无特征）与空输出 ⇒ false ⇒ Row:0 成功路径与旧行为逐字节不变。
+   * @private
+   */
+  _notificationFallbackTriggered(output) {
+    const kind = classifyContentQueryFailure(output);
+    return kind === 'permission-denied' || kind === 'provider-error';
+  }
+
+  /**
+   * Check SMS via notification dumpsys（Android 7 旧回退 + L-B Android 9 实时正路）。
+   *
+   * L-B 行为（任务书 2)）：
+   *  - dumpsys notification --noredact → liveSmsNotification.parseSmsNotifications；
+   *  - 与上一轮指纹（lastNotifFingerprint）相同 ⇒ 不做；**首轮只播种不落库**
+   *   （启动瞬间 dump 里的存量通知不许被写成 time=now 的新短信——沿用 Android 7
+   *    旧通知栏回退的首观测播种语义）；
+   *  - 变化 ⇒ 对每条通知 addSms 落库（android_id = notifAndroidId 'notif:' 前缀可识别；
+   *    addSms 按 android_id 自身去重 = 双闸的第二闸，同一条通知跨轮询不重复写）；
+   *    指纹在**整批落库完成后**才推进，批内有 addSms 抛错则不推进（L-B 评审轮 P2-4），
+   *    下一轮重试整批——addSms 幂等，已入库行 isNew=false 只查重不重推；
+   *  - isNew ⇒ 后续动作走 `_afterNewSms` 单源（L-B 评审轮 P1-3：与
+   *    fetchAndSaveSmsLog 共用，pushNotification / forwardSmsViaRules /
+   *    processCourtLinks 全部 fire-and-forget + catch；smsArrived **仅在有新行时
+   *    emit 一次**（取 pickLatest 命中的那条，多通知同轮变化也只 emit 一次）。
+   * 红线：本路径只在「能力 unsupported」或「content query 失败归类命中」时到达，
+   * supported 设备有 Row:0 时绝不进这里；无可用通道（保活态/裸调 null）直接 false，
+   * 绝不写 device_id NULL 行（T5b2 P2-4 同纪律），且**不播种**（下轮再来）。
    * @param {string|null} [serial] 本轮已解析的 active serial
-   * @returns {Promise<boolean>} 通知栏短信文本是否发生变化（= 活动）
+   * @returns {Promise<boolean>} 本轮是否写入新兜底短信（= 活动）
    */
   async checkSmsViaNotification(serial = this.currentSerial) {
+    if (!this._hasSerial(serial)) return false;
     const { success, output } = await runAdbCommand(
       ['shell', 'dumpsys', 'notification', '--noredact'],
       { serial }
     );
 
-    if (success) {
-      const notifTextBlock = this.extractSmsNotificationText(output);
-      
-      if (this.lastNotifText === null) {
-        this.lastNotifText = notifTextBlock;
-      } else if (notifTextBlock && notifTextBlock !== this.lastNotifText) {
-        console.log(`[${this.serial}] SMS notification changed`);
-        this.lastNotifText = notifTextBlock;
-        this.emit('smsArrived', { isNew: true });
-        return true;
+    if (!success) return false;
+    const items = parseSmsNotifications(output);
+    const fingerprint = notificationFingerprint(items);
+    if (this.lastNotifFingerprint === null) {
+      this.lastNotifFingerprint = fingerprint;
+      return false;
+    }
+    if (fingerprint === this.lastNotifFingerprint) return false;
+    console.log(`[${this.serial}] SMS notification changed (items=${items.length})`);
+
+    const newItems = [];
+    let saveFailed = false;
+    for (const item of items) {
+      const content = smsBodyFromNotification(item);
+      if (!content) continue; // 剥尽后无正文：不写「有号码没内容」的假短信
+      const number = smsNumberFromNotification(item) || '未知';
+      let result;
+      try {
+        result = addSms({
+          ...(this.canonicalWriteColumns() || {}),
+          time: new Date().toISOString(),
+          direction: '接收',
+          number,
+          content,
+          device_id: serial,
+          android_id: notifAndroidId(item),
+        });
+      } catch (error) {
+        // 单条写库异常不阻断其余通知；**本批有抛错 ⇒ 指纹不推进**（见循环后 P2-4 注释），
+        // 下一轮重试整批（addSms 按 android_id 幂等，已入库行只查重、不重复推送）。
+        saveFailed = true;
+        console.error(`[${this.serial}] SMS notification save failed:`, error);
+        continue;
+      }
+      this.lastSmsData = { number, content, isNew: result.isNew };
+      if (result.isNew) {
+        newItems.push({ item, number, content, id: result.id });
+      } else {
+        console.log(`[${this.serial}] SMS notification already exists, skipping push/forward`);
       }
     }
-    return false;
+
+    // L-B 评审轮 P2-4：指纹推进移到**整批落库完成之后**。旧实现在落库前推进，
+    // addSms 抛错的行会被「指纹相同 ⇒ 不做」永久挡住、永不重试（当时的注释
+    // 「下一轮仍会再试」与事实相反）。抛错时保持旧指纹 ⇒ 下轮重试整批，
+    // 成功行由 addSms 的 android_id 去重幂等吸收（isNew=false ⇒ 不重复 push）。
+    if (!saveFailed) this.lastNotifFingerprint = fingerprint;
+
+    if (newItems.length === 0) return false;
+
+    // emit 选最新一条（pickLatest；全部提不出 id 时退列表末位），与 lastSmsData 口径一致
+    const chosen = newItems.find((n) => n.item === pickLatest(newItems.map((n) => n.item)))
+      || newItems[newItems.length - 1];
+    this.lastSmsData = { number: chosen.number, content: chosen.content, isNew: true };
+
+    for (const row of newItems) {
+      // 三连副作用（push/转发规则/法院文书链）唯一出处 = _afterNewSms（L-B 评审轮
+      // P1-3）：与 fetchAndSaveSmsLog 共用，两链对同一输入产生同一组参数。
+      this._afterNewSms(serial, {
+        id: row.id,
+        number: row.number,
+        content: row.content,
+        displayTime: new Date().toLocaleString(),
+        direction: '接收',
+      });
+    }
+
+    this.emit('smsArrived', this.lastSmsData);
+    return true;
+  }
+
+  /**
+   * L-B 评审轮 P1-3：新短信入库后的三连动作（pushNotification / forwardSmsViaRules /
+   * processCourtLinks）**唯一出处**。provider 链（fetchAndSaveSmsLog）与通知栏链
+   *（checkSmsViaNotification）共用——此前两条链各抄一遍且已分叉三处（push 时间来源、
+   * forward 号码是否把「未知」伪装成号码、catch 文案），收编后不再可能再分叉。
+   * 调用纪律（两条链均已满足）：仅 `result.isNew` 时调用、每条新行恰好一次。
+   * 口径：
+   *  - push：设备/方向/号码/短信内容/时间；号码空或「未知」统一显示「未知」；
+   *    时间由调用方传（provider 链 = logData.formatted_display_time；通知链 =
+   *    new Date().toLocaleString() 的调用结果），未传时兜底 new Date().toLocaleString()
+   *    （与旧 provider 链 `formatted_display_time || …` 逐字等价）；
+   *  - forward：**未知不伪装号码** ⇒ `number && number !== '未知' ? number : ''`
+   *   （provider 链旧写法 `logData.number || ''` 的行为等价保留；T6 转发规则匹配键不动）；
+   *  - court：processCourtLinks(id, content, serial)，异常文案统一
+   *    'Court PDF processing error'；
+   *  - 全部 fire-and-forget + catch（T5c-0b P2-6 纪律：未 await 的 promise 必须兜
+   *    .catch；push 异常不阻断 forward/court）。
+   * @param {string} serial 本轮已解析的 active serial（与 addSms.device_id 同源）
+   * @param {{id: number, number: string, content: string, displayTime?: string, direction?: string}} row
+   * @private
+   */
+  _afterNewSms(serial, { id, number, content, displayTime, direction } = {}) {
+    const forwardNumber = number && number !== '未知' ? number : '';
+    pushNotification('💬 短信消息', {
+      '设备': resolveDeviceLabel(serial) || serial,
+      '方向': direction || '未知',
+      '号码': forwardNumber || '未知',
+      '短信内容': content || '',
+      '时间': displayTime || new Date().toLocaleString(),
+    }).catch(e => console.error(`[${this.serial}] Push SMS notification error:`, e.message));
+
+    // Forward SMS via rules（入口同源 serial；T6 转发规则 canonical 化）
+    forwardSmsViaRules(serial, forwardNumber, content || '')
+      .then(results => {
+        for (const r of results) {
+          if (!r.success) {
+            const errMsg = typeof r.data === 'object' ? JSON.stringify(r.data) : (r.message || String(r.data));
+            console.error(`[${this.serial}] Forward rule ${r.ruleId} failed:`, errMsg);
+            this.emit('error', new Error(`转发规则 #${r.ruleId} 失败: ${errMsg}`));
+          } else {
+            console.log(`[${this.serial}] Forward rule ${r.ruleId}: OK`);
+          }
+        }
+      })
+      .catch(e => console.error(`[${this.serial}] SMS forward error:`, e.message));
+
+    // Process court PDF links in SMS content (fire-and-forget, non-blocking)
+    this.processCourtLinks(id, content || '', serial)
+      .catch(e => console.error(`[${this.serial}] Court PDF processing error:`, e.message));
   }
 
   /**
@@ -1509,29 +1786,6 @@ class DeviceMonitor extends EventEmitter {
   }
 
   /**
-   * Extract SMS notification text from dumpsys notification output
-   */
-  extractSmsNotificationText(notifOutput) {
-    let inMms = false;
-    let textBlock = '';
-    
-    for (const line of notifOutput.split('\n')) {
-      if (line.includes('StatusBarNotification(pkg=com.android.mms') || 
-          line.includes('StatusBarNotification(pkg=com.android.messaging')) {
-        inMms = true;
-      } else if (line.includes('StatusBarNotification(')) {
-        inMms = false;
-      }
-      
-      if (inMms && (line.includes('android.text=') || line.includes('tickerText='))) {
-        textBlock += line.trim();
-      }
-    }
-    
-    return textBlock;
-  }
-
-  /**
    * Fetch and save call log from device
    *
    * T5c-0b 复审第 8 条：serial 改为**可由调用方透传**（checkCallState 传本轮
@@ -1649,35 +1903,18 @@ class DeviceMonitor extends EventEmitter {
           if (result.isNew) {
             console.log(`[${this.serial}] SMS log saved (id=${result.id})`);
 
-            // Push notification for SMS
-            // T5c-0b P2-7：设备标识与 addSms.device_id / forwardSmsViaRules 同源
-            // T11-D：仅展示文本走别名；转发规则匹配键仍是 serial（forwardSmsViaRules 入参不动）
-            pushNotification('💬 短信消息', {
-              '设备': resolveDeviceLabel(serial) || serial,
-              '方向': logData.direction || '未知',
-              '号码': logData.number || '未知',
-              '短信内容': logData.body || '',
-              '时间': logData.formatted_display_time || new Date().toLocaleString(),
-            }).catch(e => console.error(`[${this.serial}] Push SMS notification error:`, e.message));
-
-            // Forward SMS via rules（入口同源 serial；T6 转发规则 canonical 化）
-            forwardSmsViaRules(serial, logData.number || '', logData.body || '')
-              .then(results => {
-                for (const r of results) {
-                  if (!r.success) {
-                    const errMsg = typeof r.data === 'object' ? JSON.stringify(r.data) : (r.message || String(r.data));
-                    console.error(`[${this.serial}] Forward rule ${r.ruleId} failed:`, errMsg);
-                    this.emit('error', new Error(`转发规则 #${r.ruleId} 失败: ${errMsg}`));
-                  } else {
-                    console.log(`[${this.serial}] Forward rule ${r.ruleId}: OK`);
-                  }
-                }
-              })
-              .catch(e => console.error(`[${this.serial}] SMS forward error:`, e.message));
-
-            // Process court PDF links in SMS content (fire-and-forget, non-blocking)
-            this.processCourtLinks(result.id, logData.body || '', serial)
-              .catch(e => console.error(`[${this.serial}] Court PDF processing error:`, e.message));
+            // Push + Forward + Court 三连动作唯一出处 = _afterNewSms（L-B 评审轮 P1-3）。
+            // 参数口径（与收编前逐项等价）：设备标识与 addSms.device_id 同源（T5c-0b
+            // P2-7）；展示走别名（T11-D）；时间传 formatted_display_time，缺省由 helper
+            // 兜底 new Date().toLocaleString()；方向沿用 logData.direction（helper 内
+            // `|| '未知'`）；号码/正文传原值，helper 统一「未知」呈现与 forward 归一。
+            this._afterNewSms(serial, {
+              id: result.id,
+              number: logData.number,
+              content: logData.body || '',
+              displayTime: logData.formatted_display_time,
+              direction: logData.direction,
+            });
           } else {
             console.log(`[${this.serial}] SMS already exists, skipping push/forward`);
           }

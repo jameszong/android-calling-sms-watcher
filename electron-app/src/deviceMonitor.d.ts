@@ -89,6 +89,20 @@ export interface DeviceMonitorOptions {
 export type TransportState = 'available' | 'unavailable';
 
 /**
+ * L-B（实时通话兜底）：在途通话台账形状（DeviceMonitor.liveCall）。
+ * 墙钟毫秒记账；offhookAtMs 首次观测到 state===2 时定格，null = 尚未接通。
+ * 方向口径（L-B 评审轮 P1-2 严格化）：sawRinging ⇒ 呼入；否则 sawDialing
+ *（mForegroundCallState=3，AOSP DIALING）⇒ 呼出；其余 ⇒ 未知（offhook 本身不是方向证据）。
+ */
+export interface LiveCallPending {
+  startMs: number;
+  incomingNumber: string | null;
+  sawRinging: boolean;
+  sawDialing: boolean;
+  offhookAtMs: number | null;
+}
+
+/**
  * syncAllHistory 期间挂在本实例上的 SyncManager（src/syncManager.js）。
  * 主进程只读 `running`（“已在进行”守卫）并调 cancel/on/syncAll；
  * 除 running 外均可选，便于单测伪造最小实例（见 test/deviceIdentity/deviceMonitor.test.ts）。
@@ -161,6 +175,18 @@ export class DeviceMonitor extends EventEmitter {
   lastSmsId: string | null;
   lastMmsId: string | null;
   lastCallState: number;
+  /**
+   * L-B（实时短信兜底）：上一轮通知栏解析指纹（notificationFingerprint）。
+   * null = 首轮观察只播种不落库；'' = 无短信通知（也是合法指纹）。
+   * L-B 评审轮 P2-4：**整批 addSms 落库完成后才推进**；批内有抛错则不推进，
+   * 下一轮重试整批（addSms 按 android_id 幂等，已入库行不重复推送）。
+   */
+  lastNotifFingerprint: string | null;
+  /**
+   * L-B（实时通话兜底）：在途通话台账（null = 无在途）。checkCallState 每轮经
+   * _trackLiveCall 更新，IDLE 收尾经 _finalizeLiveCall 消费并清空。
+   */
+  liveCall: LiveCallPending | null;
 
   // ---- 执行瞬间解析 ----
   /** 执行瞬间 active transport serial；canonical 全离线时为 null，legacy 回退 this.serial */
@@ -188,7 +214,32 @@ export class DeviceMonitor extends EventEmitter {
    *  返回本轮是否检测到活动（驱动自适应节奏）。 */
   checkCallState(serial?: string | null): Promise<boolean>;
   checkSmsState(serial?: string | null): Promise<boolean>;
+  /**
+   * L-B：通知栏短信兜底（unsupported 短路或 content query 失败归类命中时到达）。
+   * 指纹播种（首轮）→ 变化时逐条 addSms（android_id `notif:` 前缀）→ 有新行才经
+   * _afterNewSms 单源做 push/forward/courtLinks 并 emit 'smsArrived' 一次。
+   * 指纹在整批落库完成后才推进（addSms 抛错 ⇒ 不推进，下轮重试，P2-4）。
+   * 无通道直接 false 且不播种。
+   */
   checkSmsViaNotification(serial?: string | null): Promise<boolean>;
+  /**
+   * L-B 评审轮 P1-3：新短信三连副作用（push / 转发规则 / 法院文书链）唯一出处。
+   * provider 链（fetchAndSaveSmsLog）与通知链（checkSmsViaNotification）共用；
+   * 调用方保证 isNew 且每行恰好一次。「未知」号码不进 forward 匹配键（不伪装号码）。
+   */
+  _afterNewSms(
+    serial: string,
+    row: { id: number; number: string; content: string; displayTime?: string; direction?: string },
+  ): void;
+  /** L-B：content query 失败输出是否值得转通知栏回退（谓词收编 deviceCompat 归类） */
+  _notificationFallbackTriggered(output: string): boolean;
+  /** L-B：按 parseLiveCallMeta 结果更新在途通话台账 liveCall（纯旁账，不发事件不写库） */
+  _trackLiveCall(meta: import('./liveCallMeta').LiveCallMeta): void;
+  /**
+   * L-B：IDLE 收尾消费台账。任何路径都清空 liveCall；仅当 fetched=false **且**
+   * 能力显式 unsupported('calls') **且** serial 可用时写 `live:<startMs>` 兜底话单行。
+   */
+  _finalizeLiveCall(serial: string | null, fetched: boolean): void;
   checkMmsState(serial?: string | null): Promise<boolean>;
   /**
    * T5c-0b 复审第 8 条：serial 由 checkCallState 透传（缺省才读 currentSerial）。
