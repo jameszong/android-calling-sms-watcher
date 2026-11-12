@@ -46,6 +46,11 @@ import {
   getDeviceDisplayName,
   hasDeferredAsr,
   insertCapturing,
+  insertImportedRecording,
+  findImportedIdBySha,
+  listImportedRemoteKeys,
+  readMiuiImportEnabled,
+  MIUI_IMPORTED_ASR_NOTE,
   listAbortedForRepair,
   listCallRecordings,
   markAbortedOnBoot,
@@ -77,6 +82,10 @@ import type { CallAudioSettings, CallAudioSettingsView, CallRecordingListOptions
 import { isAudioSource, normalizeDeviceProfile, type AudioSource, type DeviceRecordingProfile } from './deviceProfile';
 import { CalibrationService } from './calibrationService';
 import type { CallProbeResult, DryRunProbeResult, StaticProbeResult } from './deviceProbe';
+// M1（2026-11-12）MIUI 系统录音导入：pull 薄壳 + 编排类（发现/解析在 miuiRecorder，
+// 编排骨架在本层装配真实 IO；编排类本身零 IO、全靠注入，单测不打设备）。
+import { pullMiuiRecording } from './miuiRecorder';
+import { MiuiImportService, type MiuiImportStateView, type MiuiScanSummary } from './miuiImportService';
 
 /** main.js 注入的一行式适配器（纯转发，不含逻辑） */
 export interface HostAdapters {
@@ -104,23 +113,28 @@ export function loadSettingsResolved(): CallAudioSettings {
 
 const ownNumberCache = new Map<string, string | null>();
 
-/** 一次 adb 调用：不继承 shell、超时强杀、超大输出截断 */
-function adbShell(serial: string, args: string[], timeoutMs = 6000): Promise<{ code: number; stdout: string }> {
+/** 一次 adb 调用：不继承 shell、超时强杀、超大输出截断（stdout/stderr 都收，评审 P1-1） */
+function adbShell(
+  serial: string,
+  args: string[],
+  timeoutMs = 6000,
+): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     let child;
     try {
       child = spawn(getAdbPathSync(), ['-s', serial, ...args], { windowsHide: true });
     } catch {
-      resolve({ code: -1, stdout: '' });
+      resolve({ code: -1, stdout: '', stderr: '' });
       return;
     }
     let out = '';
+    let err = '';
     let settled = false;
     const done = (code: number): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ code, stdout: out });
+      resolve({ code, stdout: out, stderr: err });
     };
     const timer = setTimeout(() => {
       try {
@@ -133,6 +147,13 @@ function adbShell(serial: string, args: string[], timeoutMs = 6000): Promise<{ c
     child.stdout?.on('data', (c: Buffer) => {
       out += c.toString('utf8');
       if (out.length > 2_000_000) done(0);
+    });
+    // adb 客户端自身的错误（`adb.exe: device 'X' not found`）与 toybox 命令的报错
+    // （`ls: ...: No such file or directory`）都走 **stderr**——只收 stdout 等于把全部
+    // 失败证据丢掉（评审 P1-1：dirMissing/deviceUnreachable 真机恒 false 的根因）。
+    child.stderr?.on('data', (c: Buffer) => {
+      err += c.toString('utf8');
+      if (err.length > 2_000_000) done(0);
     });
     child.on('error', () => done(-1));
     child.on('close', (code) => done(code ?? 0));
@@ -153,6 +174,7 @@ let service: CallAudioService | null = null;
 let queue: AsrQueue | null = null;
 let summaryQueue: SummaryQueue | null = null;
 let mirror: MirrorManager | null = null;
+let miuiImport: MiuiImportService | null = null;
 
 /**
  * 投影模式管理器（单实例）。
@@ -181,6 +203,56 @@ export function getMirror(host: HostAdapters = {}): MirrorManager {
     now: () => Date.now(),
   });
   return mirror;
+}
+
+/**
+ * MIUI 系统录音导入服务（单例，懒建——非 MIUI 设备零成本：只有扫描被触发才实例化）。
+ *
+ * 生产装配全在这一个闭包里：adb 只读列目录/pull、fs、crypto、SQLite 幂等闸、话单关联窗。
+ * 判定/编排骨架在 miuiImportService.ts（零 IO），本层只接线（CLAUDE.md 第 5 条：
+ * main.js 不堆业务，本文件不做逻辑）。
+ */
+export function getMiuiImport(): MiuiImportService {
+  if (miuiImport) return miuiImport;
+  miuiImport = new MiuiImportService({
+    // 与 makeProbeRunAdb 不同维：那边 (args) 已绑 serial，这边 MiuiRunAdb 契约自带 serial。
+    // 评审 P1-1：output 取 **stdout || stderr**（仓内先例 syncManager.runShellCommand 同口径）——
+    // toybox ls/stat 的报错与 adb 客户端错误都走 stderr，只读 stdout 会让
+    // dirMissing/deviceUnreachable 在真机恒 false（假绿：分类逻辑全量失效但测试仍绿）。
+    runAdb: async (serial, args, timeoutSec) => {
+      const { code, stdout, stderr } = await adbShell(serial, args, (timeoutSec ?? 10) * 1000);
+      return { ok: code === 0, output: stdout || stderr };
+    },
+    pull: (serial, remotePath, localPath) => pullMiuiRecording(serial, remotePath, localPath),
+    readFile: (p) => fs.promises.readFile(p),
+    exists: (p) => fs.existsSync(p),
+    mkdir: (p) => fs.mkdirSync(p, { recursive: true }),
+    rmQuiet: (p) => {
+      // 只删本编排刚拉起的重复副本；失败就留下（目录里多一个无主副本无害于数据正确性）
+      try {
+        fs.rmSync(p, { force: true });
+      } catch {
+        /* 吞错：清理失败不改变导入判定 */
+      }
+    },
+    importRoot: () => path.join(loadSettingsResolved().dir, 'miui-import'),
+    isEnabled: () => readMiuiImportEnabled(),
+    listImportedKeys: (serial) => listImportedRemoteKeys(serial),
+    findExistingIdBySha: (sha) => findImportedIdBySha(sha),
+    insert: (input) => insertImportedRecording(input),
+    findCallId: (args) => findCallIdNear(args),
+    sha256: (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('hex'),
+    deviceName: (serial) => getDeviceDisplayName(serial),
+    now: () => Date.now(),
+    nowIso: () => new Date().toISOString(),
+    log: (msg) => console.log(`[MiuiImport] ${msg}`),
+    // unref：延迟扫描不得吊住进程退出（asrQueue/summaryQueue 同纪律）
+    setTimer: (ms, run) => {
+      const t = setTimeout(run, ms);
+      t.unref?.();
+    },
+  });
+  return miuiImport;
 }
 
 function buildSummaryQueue0(): SummaryQueue {
@@ -869,11 +941,28 @@ export function callAudioAssignCase(id: number, caseId: number | null): { ok: bo
   }
 }
 
-export function callAudioTranscribe(id: number, opts: { now?: boolean } = {}): boolean {
-  if (!queue) return false;
+/**
+ * 手动触发/重试转写（`callAudio:transcribe` 后端）。
+ *
+ * **M1 豁免（评审 P1-3b）**：`audio_source='miui-builtin'` 的导入行一律拒绝——
+ * 自动取数窗（pendingAsrIds）已排除这类行，但手动入口经 `queue.enqueueNow` 会绕过
+ * 取数窗直入泵，把单声道 MP3 喂进 WAV 管线：必败之外还会用 `failed + '音频不可解析
+ * 或长度为 0'` 覆盖掉固定文案 MIUI_IMPORTED_ASR_NOTE（“待后续支持”的谎随覆盖消失）。
+ * 拒绝返回结构化 {ok:false, error:MIUI_IMPORTED_ASR_NOTE}，文案单一出处不在此复制。
+ * 其余行语义逐字节不变（队列未启动仍回 {ok:false}，与旧 boolean false 包壳等价）。
+ */
+export function callAudioTranscribe(
+  id: number,
+  opts: { now?: boolean } = {},
+): { ok: boolean; error?: string } {
+  const row = getCallRecording(Number(id));
+  if (row && row.audio_source === 'miui-builtin') {
+    return { ok: false, error: MIUI_IMPORTED_ASR_NOTE };
+  }
+  if (!queue) return { ok: false };
   if (opts.now) queue.enqueueNow(id);
   else queue.enqueue(id);
-  return true;
+  return { ok: true };
 }
 
 export function callAudioDelete(id: number) {
@@ -1062,6 +1151,64 @@ export function callAudioOpen(id: number, mode: 'file' | 'folder'): { ok: boolea
 
 export async function callAudioTestCapture(args: { serial: string; seconds?: number; source?: string }) {
   return getCallAudio().testCapture(args);
+}
+
+/* ---------- M1 · MIUI 系统录音导入 IPC 薄封装 ---------- */
+
+export interface MiuiScanEnvelope {
+  ok: boolean;
+  summary?: MiuiScanSummary;
+  error?: string;
+}
+
+/**
+ * 手动立即扫描（`callAudio:miuiScanNow` 后端）。信封约定：
+ *  - 正常完成 ⇒ ok:true + summary（单文件级失败在 summary.errors 里如实带出，不改变 ok）；
+ *  - 开关关闭 / 设备不可达 / 无目录 ⇒ ok:false + 结构化 error 文案 + summary（**不抛**，
+ *    这三种都是「配置/机型现状」而不是程序错误）；
+ *  - 编排自身意外 ⇒ ok:false + error，渲染层永远拿不到看不懂的 IPC rejection。
+ */
+export async function callAudioMiuiScanNow(input: unknown): Promise<MiuiScanEnvelope> {
+  const serial = typeof (input as Record<string, unknown> | null)?.serial === 'string'
+    ? String((input as Record<string, unknown>).serial).trim()
+    : '';
+  if (!serial) return { ok: false, error: 'serial 不能为空' };
+  try {
+    const summary = await getMiuiImport().scan(serial);
+    if (summary.disabled) {
+      return { ok: false, summary, error: 'MIUI 录音导入开关已关闭（设置项 miuiImportEnabled=false）' };
+    }
+    if (summary.deviceUnreachable) {
+      return { ok: false, summary, error: '设备不可达：手机可能未连接或 ADB 授权已失效' };
+    }
+    if (summary.dirMissing) {
+      return { ok: false, summary, error: '设备端没有 MIUI 通话录音目录（可能未开启自动录音，或该机非 MIUI）' };
+    }
+    return { ok: true, summary };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** 每设备扫描状态回显（`callAudio:miuiImportState` 后端；纯内存读，零触设备/零触库） */
+export function callAudioMiuiImportState(input: unknown): { ok: boolean; state?: MiuiImportStateView; error?: string } {
+  const serial = typeof (input as Record<string, unknown> | null)?.serial === 'string'
+    ? String((input as Record<string, unknown>).serial).trim()
+    : '';
+  if (!serial) return { ok: false, error: 'serial 不能为空' };
+  return { ok: true, state: getMiuiImport().stateOf(serial) };
+}
+
+/**
+ * 热路径入口（通话结束 / 设备接入）：延迟排期一趟扫描。
+ * 同步返回、永不抛——采集事件循环上「约了没约上」都不该影响通话状态转发。
+ */
+export function callAudioMiuiScheduleScan(serial: string): void {
+  try {
+    getMiuiImport().scheduleScan(serial);
+  } catch (e) {
+    console.log(`[MiuiImport] 排期扫描失败：${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 export type { AsrParsed };

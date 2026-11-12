@@ -656,6 +656,26 @@ export interface CallRecordingIntegrity {
   gapSec?: number;
   /** D13-6：本通话累计自动重启次数（≥ RESTART_MAX_ATTEMPTS = 额度耗尽）。 */
   restartAttempts?: number;
+  /**
+   * M1（2026-11-12）MIUI 系统录音导入件专用账（scrcpy 采集链不写这些键）：
+   *  - `source='miui-builtin'` 溯源旗标（与列 audio_source 同值，证据链自描述）
+   *  - `remotePath`/`remoteSize`/`remoteMtimeMs` 设备端原件路径与 stat 快照——
+   *    `listImportedRemoteKeys` 的跳过闸键就在这三个字段上
+   *  - `format`/`bitrateKbps`/`durationSec` `probeMp3` 实测（解析不出 ⇒ `probeFailed:true` 且这三键缺省）
+   *  - `importedAt` 导入时刻字串；`note` 对外说明（单声道无法按声道分说话人）
+   */
+  source?: 'miui-builtin';
+  remotePath?: string;
+  remoteSize?: number;
+  remoteMtimeMs?: number;
+  /** MIUI 文件名括号里的联系人原串（可空；列 number 只存号码，不丢证据） */
+  contact?: string;
+  format?: 'mp3';
+  bitrateKbps?: number;
+  durationSec?: number;
+  importedAt?: string;
+  note?: string;
+  probeFailed?: boolean;
 }
 
 /**

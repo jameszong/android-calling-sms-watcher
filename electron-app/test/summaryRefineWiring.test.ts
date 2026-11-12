@@ -46,7 +46,8 @@ describe('D9-2 · IPC 三层对表（main.js 注册 ↔ preload 桥 ↔ types.d.
   });
 
   it('main.js 从接线层 import 该封装（桥名与实现名单源）', () => {
-    expect(MAIN).toMatch(/callAudioSaveTranscript,\s*callAudioRetrySummary,\s*callAudioRefineSummary,\s*\} from '\.\/callAudio\/bootstrap';/);
+    // M1（2026-11-12）追加 miui 三桥名后仍逐字钉死尾部（守卫射程随之延伸，勿放宽为前缀匹配）
+    expect(MAIN).toMatch(/callAudioSaveTranscript,\s*callAudioRetrySummary,\s*callAudioRefineSummary,\s*callAudioMiuiScanNow,\s*callAudioMiuiImportState,\s*callAudioMiuiScheduleScan,\s*\} from '\.\/callAudio\/bootstrap';/);
   });
 });
 

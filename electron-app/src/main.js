@@ -69,6 +69,7 @@ import {
   callAudioRunStaticProbe, callAudioRunDryRunProbe, callAudioRunCallProbe,
   callAudioFinishCalibration, callAudioCancelCalibration,
   callAudioSaveTranscript, callAudioRetrySummary, callAudioRefineSummary,
+  callAudioMiuiScanNow, callAudioMiuiImportState, callAudioMiuiScheduleScan,
 } from './callAudio/bootstrap';
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
@@ -770,6 +771,8 @@ function startMonitoringInternal(target) {
       try {
         getCallAudio(callAudioHost).trackDevice(initialSerial);
         primeOwnNumber(initialSerial, callAudioHost);
+        // M1 设备接入回填：排期一趟 MIUI 录音扫描（不 await、不抛，同录音热路径纪律）
+        callAudioMiuiScheduleScan(initialSerial);
       } catch (e) {
         console.error('[CallAudio] trackDevice failed:', e && e.message);
       }
@@ -783,6 +786,8 @@ function startMonitoringInternal(target) {
   try {
     getCallAudio(callAudioHost).trackDevice(target);
     primeOwnNumber(target, callAudioHost);
+    // M1 设备接入回填（legacy 分支同口径）
+    callAudioMiuiScheduleScan(target);
   } catch (e) {
     console.error('[CallAudio] trackDevice failed:', e && e.message);
   }
@@ -912,7 +917,7 @@ ipcMain.handle('callAudio:getAsrText', async (_e, id) => callAudioGetAsrText(Num
 ipcMain.handle('callAudio:confirm', async (_e, id, input) => callAudioConfirm(Number(id), input || {}));
 ipcMain.handle('callAudio:assignCase', async (_e, id, caseId) =>
   callAudioAssignCase(Number(id), caseId === null || caseId === undefined ? null : Number(caseId)));
-ipcMain.handle('callAudio:transcribe', async (_e, id, opts) => { try { return { ok: callAudioTranscribe(Number(id), opts || {}) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:transcribe', async (_e, id, opts) => { try { return callAudioTranscribe(Number(id), opts || {}); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:delete', async (_e, id) => { try { return { ok: true, ...callAudioDelete(Number(id)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 // R1/R4：重跑话单匹配与手动补号（真机行错位与“对方=未知”的人工回收口）
 ipcMain.handle('callAudio:relink', (_e, id) => callAudioRelink(Number(id)));
@@ -932,6 +937,14 @@ ipcMain.handle('callAudio:saveTranscript', (_e, id, format) => {
 });
 ipcMain.handle('callAudio:retrySummary', (_e, id) => {
   try { return callAudioRetrySummary(Number(id)); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+// M1（2026-11-12）MIUI 系统录音导入：手动扫描 / 状态回显。实现唯一出处
+// src/callAudio/miuiImportService.ts（信封在 bootstrap 组装）；此处只注册通道，零逻辑。
+ipcMain.handle('callAudio:miuiScanNow', async (_e, input) => {
+  try { return await callAudioMiuiScanNow(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+ipcMain.handle('callAudio:miuiImportState', async (_e, input) => {
+  try { return callAudioMiuiImportState(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
 // D9-1：纪要手动编辑（不经 LLM，纯持久化写）。服务实现唯一出处
 // src/db/callRecordingService.ts 的 updateSummaryText（自带 {ok,error} 信封，同
@@ -1134,6 +1147,12 @@ monitorManager.on('callStateChanged', (state, serial, callData) => {
     void getCallAudio(callAudioHost).onCallState(serial, state, callData);
   } catch (e) {
     console.error('[CallAudio] onCallState failed:', e && e.message);
+  }
+  // M1（2026-11-12）：state===0（挂回空闲）＝通话结束 ⇒ 排期一趟 MIUI 自动录音导入扫描
+  // （延迟 2s 等系统落盘；只约不跑，in-flight 去重在服务内，热路径零阻塞——老机型上
+  // scrcpy 采集不可用，这路系统录音是该机型唯一的通话音频来源）。
+  if (state === 0 && serial) {
+    callAudioMiuiScheduleScan(serial);
   }
 
   // 2) 渲染层 + 通知 + 标记已读（行为与旧独立监听器逐字一致）。

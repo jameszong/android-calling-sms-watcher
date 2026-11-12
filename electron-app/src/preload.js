@@ -349,6 +349,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateSummaryText: (id, text) => ipcRenderer.invoke('summary:update', id, text),
   // D9-2：按指令调整纪要（一次 LLM 校订；后端 await 完整请求后才回 {ok,error}）
   refineSummary: (id, instruction) => ipcRenderer.invoke('summary:refine', id, instruction),
+  // M1（2026-11-12）MIUI 系统录音导入：手动扫描 / 每设备状态回显。入参 {serial}；信封契约见 types.d.ts
+  callAudioMiuiScanNow: (input) => ipcRenderer.invoke('callAudio:miuiScanNow', input),
+  callAudioMiuiImportState: (input) => ipcRenderer.invoke('callAudio:miuiImportState', input),
   // D15-2：关联引擎（法院电话 → 案件）。批量匹配/查建议/人工确认三通道。
   // 批量匹配耗尽一次 LLM 预算：opts.force=true 才重算已关联行（缺省幂等跳过）。
   callAudioMatchCourtPhones: (opts) => ipcRenderer.invoke('callAudio:matchCourtPhones', opts),

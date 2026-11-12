@@ -33,6 +33,12 @@ import type {
   DryRunProbeResult as _DryRunProbeResult,
   CallProbeResult as _CallProbeResult,
 } from './callAudio/deviceProbe';
+// M1（2026-11-12）MIUI 系统录音导入信封形状：唯一事实源＝src/callAudio/miuiImportService.ts，
+// 这里只做别名转发（不手抄，防漂移；同 deviceProbe 先例）。
+import type {
+  MiuiScanSummary as _MiuiScanSummary,
+  MiuiImportStateView as _MiuiImportStateView,
+} from './callAudio/miuiImportService';
 // ④a 通信组形状（第五红线同口径）：唯一事实源＝src/db/types.ts，
 // 这里只做别名转发进全局，渲染层不得 import ../db/*。
 import type {
@@ -605,6 +611,11 @@ interface ElectronAPI {
   callAudioGetAsrText: (id: number) => Promise<{ ok: boolean; error?: string; row: CallRecordingAsrTextRow | null }>;
   callAudioConfirm: (id: number, input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null; correctionsJson?: string | null }) => Promise<{ ok: boolean; error: string | null }>;
   callAudioAssignCase: (id: number, caseId: number | null) => Promise<{ ok: boolean; error: string | null }>;
+  /**
+   * 触发/重试一次转写。后端门禁不满足回 gating 原因，不发网络请求。
+   * M1（评审 P1-3b）：`audio_source='miui-builtin'` 导入行一律拒绝
+   * `{ok:false, error:MIUI_IMPORTED_ASR_NOTE}`——MP3 进 WAV 管线必败且会覆盖固定文案。
+   */
   callAudioTranscribe: (id: number, opts?: { now?: boolean }) => Promise<{ ok: boolean; error?: string }>;
   callAudioDelete: (id: number) => Promise<{ ok: boolean; error?: string; rawPath?: string | null; masterPath?: string | null }>;
   /** R1：重跑话单匹配（先清关联再按时间最近，保留已手动补过的号码） */
@@ -647,6 +658,16 @@ interface ElectronAPI {
    * 结果正文不回信封，回显走行字段（store 写后回读）。
    */
   refineSummary: (id: number, instruction: string) => Promise<{ ok: boolean; error?: string; skipped?: boolean; note?: string }>;
+  /**
+   * M1（2026-11-12）：立即手动扫描并导入 MIUI 系统通话录音（通道 `callAudio:miuiScanNow`）。
+   * 入参 `{ serial }`。信封口径（实现唯一出处 bootstrap.callAudioMiuiScanNow）：
+   *  - `ok:true`＝本轮完整走完（**单文件级失败在 summary.errors 里如实带出，不当失败**）；
+   *  - 开关关闭 / 设备不可达 / 无 MIUI 录音目录 ⇒ `ok:false` + 结构化 error（机型/配置现状，
+   *    不是程序错误；summary 仍带回）；同 serial 并发调用在合流为同一趟扫描。
+   */
+  callAudioMiuiScanNow: (input: { serial: string }) => Promise<{ ok: boolean; summary?: _MiuiScanSummary; error?: string }>;
+  /** M1：某设备导入状态回显（通道 `callAudio:miuiImportState`；纯内存读，零触设备零触库） */
+  callAudioMiuiImportState: (input: { serial: string }) => Promise<{ ok: boolean; state?: _MiuiImportStateView; error?: string }>;
   /**
    * D15-2：存量/手动触发的批量关联（第一层号码匹配 + 第二层 LLM 判断）。
    * 幂等：已关联行（court_phone_id 非空且有 reason）默认跳过，`{force:true}` 才重算。
