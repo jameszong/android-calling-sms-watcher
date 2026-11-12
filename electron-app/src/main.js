@@ -73,7 +73,7 @@ import {
   callAudioRunStaticProbe, callAudioRunDryRunProbe, callAudioRunCallProbe,
   callAudioFinishCalibration, callAudioCancelCalibration,
   callAudioSaveTranscript, callAudioRetrySummary, callAudioRefineSummary,
-  callAudioMiuiScanNow, callAudioMiuiImportState, callAudioMiuiScheduleScan,
+  callAudioMiuiScanNow, callAudioMiuiImportState, callAudioMiuiSetEnabled, callAudioMiuiScheduleScan,
 } from './callAudio/bootstrap';
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
@@ -1006,6 +1006,11 @@ ipcMain.handle('callAudio:miuiScanNow', async (_e, input) => {
 });
 ipcMain.handle('callAudio:miuiImportState', async (_e, input) => {
   try { return callAudioMiuiImportState(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+// L-C（2026-11-13）：MIUI 导入总开关写接口（裸键 miuiImportEnabled，写+回读在
+// callRecordingService.writeMiuiImportEnabled，参数归一/信封在 bootstrap）。零逻辑。
+ipcMain.handle('callAudio:miuiSetEnabled', async (_e, input) => {
+  try { return callAudioMiuiSetEnabled(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
 // D9-1：纪要手动编辑（不经 LLM，纯持久化写）。服务实现唯一出处
 // src/db/callRecordingService.ts 的 updateSummaryText（自带 {ok,error} 信封，同

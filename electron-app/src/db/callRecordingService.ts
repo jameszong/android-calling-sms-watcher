@@ -507,6 +507,21 @@ export function readMiuiImportEnabled(dbPath?: string): boolean {
   }, dbPath);
 }
 
+/**
+ * MIUI 导入总开关写入（L-C 设置页开关的写接口，2026-11-13）。
+ * 与 readMiuiImportEnabled 同一裸键单一出处（MIUI_IMPORT_ENABLED_KEY，非 callAudio.*
+ * 前缀 ⇒ 不经 writeCallAudioSettings 白名单）；布尔落 '1'/'0'——读侧口径「仅
+ * '0'/'false' 为关、缺省开」，'0' 是唯一的关形态。返回值 = 写后**回读**生效值
+ * （让调用方拿到的永远是读面真相，而不是写入意图）。
+ */
+export function writeMiuiImportEnabled(enabled: boolean, dbPath?: string): boolean {
+  withDb((db) => {
+    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)')
+      .run(MIUI_IMPORT_ENABLED_KEY, enabled ? '1' : '0');
+  }, dbPath);
+  return readMiuiImportEnabled(dbPath);
+}
+
 
 /** 录音大文本三列（`callAudio:getAsrText` 的出口形状；列表投影外按需读） */
 export interface CallRecordingAsrTextRow {

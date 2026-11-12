@@ -248,15 +248,36 @@ export function smsNumberFromNotification(item: SmsNotificationItem): string | n
 }
 
 /**
+ * MIUI 聚合计数前缀（用户报修 2026-11-13）：多条短信折叠进同一通知时，MIUI 在
+ * 正文行首加 `【N条】`/`[N条]`（含空格与尾词变体：`【 2 条 】`、`【3条新消息】`）。
+ * 这是通知侧的聚合序号**不是短信正文**，原样落库用户会看到正文被加了序号。
+ * 形态锚定「【 + 可选空格 + 纯数字 + 条…」：真实短信本身以【】开头但不是计数
+ *（`【12368】`、`【法院】`、`【2026年度】`——数字后非「条」）一律不剥（红线）。
+ * 只剥**行首一次**（^ 锚定、无 g 无 m）；多行正文只处理第一行。
+ * 已知边界：真实正文恰好以「【<数字>条…】」形态开头（如「【2条款合同】…」）会被
+ * 当计数剥掉——该形态与 MIUI 实证前缀同形，无法在零上下文下区分，如实记录。
+ */
+const MIUI_COUNT_PREFIX_RE = /^[【\[]\s*\d+\s*条[^】\]]*[】\]]\s*/;
+
+/** 剥行首 MIUI 聚合计数前缀（正文归一唯一出处，smsBodyFromNotification 两条来源共用）。 */
+export function stripMiuiCountPrefix(body: string): string {
+  return body.replace(MIUI_COUNT_PREFIX_RE, '');
+}
+
+/**
  * 正文（唯一出处）：android.text 优先；为空才用 ticker **剥掉「号码: 」前缀**的余文。
  * 剥离与号码推断共用 splitTickerNumberPrefix ⇒ 同一前缀不可能一处认、另一处不认。
- * 只有号码前缀没有正文（ticker=`13900000000: `）⇒ 空串（调用方据此跳过该行，
- * 不写「有号码没内容」的假短信）。
+ * 两条来源最后统一过 stripMiuiCountPrefix（ticker 的顺序：先剥「号码: 」再剥计数前缀）。
+ * 只有号码前缀没有正文（ticker=`13900000000: `）、或正文剥尽只剩计数前缀（text=`【2条】`）
+ * ⇒ 空串（调用方据此跳过该行，不写「有号码没内容」的假短信）。
+ * 已知边界：计数前缀**夹在号码与正文之间**走 ticker 兜底时两端都剥（`139xxx: 【2条】好` ⇒ `好`）；
+ * 前缀整体在号码之前（`【2条】139xxx: 好`）时先 split 不命中（行首非号码形态）⇒ 剥完计数
+ * 余 `139xxx: 好` 原样留正文（号码由 title 面推断，此形态未实证，不做二次 split，勿「顺手」加码）。
  */
 export function smsBodyFromNotification(item: SmsNotificationItem): string {
-  if (item.text) return item.text;
+  if (item.text) return stripMiuiCountPrefix(item.text);
   if (!item.ticker) return '';
-  return splitTickerNumberPrefix(item.ticker).rest.trim();
+  return stripMiuiCountPrefix(splitTickerNumberPrefix(item.ticker).rest).trim();
 }
 
 /* ==================== 兜底行 android_id 唯一出处 ==================== */

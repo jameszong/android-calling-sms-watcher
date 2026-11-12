@@ -24,6 +24,7 @@ import {
   MIUI_IMPORTED_ASR_NOTE,
   pendingAsrIds,
   readMiuiImportEnabled,
+  writeMiuiImportEnabled,
   type InsertImportedInput,
 } from '../../src/db/callRecordingService.js';
 
@@ -228,6 +229,36 @@ describe('readMiuiImportEnabled 裸键口径（缺省=开）', () => {
   });
 });
 
+describe('writeMiuiImportEnabled 写口（L-C 前端开关的后端，2026-11-13）', () => {
+  it('true ⇒ 裸键落 "1" 回读 true；false ⇒ 落 "0" 回读 false；返回值=写后回读生效值', () => {
+    expect(writeMiuiImportEnabled(true)).toBe(true);
+    let db = new Database(dbFile);
+    expect(
+      (db.prepare('SELECT value FROM settings WHERE key = ?').get('miuiImportEnabled') as { value: string }).value,
+    ).toBe('1');
+    db.close();
+    expect(readMiuiImportEnabled()).toBe(true);
+
+    expect(writeMiuiImportEnabled(false)).toBe(false);
+    db = new Database(dbFile);
+    expect(
+      (db.prepare('SELECT value FROM settings WHERE key = ?').get('miuiImportEnabled') as { value: string }).value,
+    ).toBe('0');
+    db.close();
+    expect(readMiuiImportEnabled()).toBe(false);
+  });
+
+  it('反复切换＝单行幂等覆盖；写的是顶层裸键，不产生 callAudio.* 前缀行（与读面同键单源）', () => {
+    writeMiuiImportEnabled(true);
+    writeMiuiImportEnabled(false);
+    writeMiuiImportEnabled(true);
+    const db = new Database(dbFile);
+    const rows = db.prepare('SELECT key, value FROM settings').all() as Array<{ key: string; value: string }>;
+    db.close();
+    expect(rows).toEqual([{ key: 'miuiImportEnabled', value: '1' }]);
+  });
+});
+
 describe('findImportedIdBySha 预检', () => {
   it('空 sha ⇒ null；未导入 ⇒ null；已导入 ⇒ 既有 id（与 insert 闸同 SQL 同口径）', () => {
     const id = insertImportedRecording(baseInput());
@@ -328,5 +359,48 @@ describe('callAudioTranscribe 对 miui 导入行的手动拒绝（P1-3b）', () 
     const { callAudioTranscribe } = await import('../../src/callAudio/bootstrap');
     const res = callAudioTranscribe(999999, { now: true });
     expect(res.error).toBeUndefined();
+  });
+});
+
+/* ==================== L-C：MIUI 导入开关写接口的信封（2026-11-13） ==================== */
+
+describe('callAudioMiuiSetEnabled 信封（L-C 接线层；bootstrap 动态导入=上方 P1-3b 同基座）', () => {
+  it('{enabled:true/false} ⇒ {ok:true, enabled=回读值}，读面生效值同步翻转', async () => {
+    const { callAudioMiuiSetEnabled } = await import('../../src/callAudio/bootstrap');
+    expect(callAudioMiuiSetEnabled({ enabled: true })).toEqual({ ok: true, enabled: true });
+    expect(readMiuiImportEnabled()).toBe(true);
+    expect(callAudioMiuiSetEnabled({ enabled: false })).toEqual({ ok: true, enabled: false });
+    expect(readMiuiImportEnabled()).toBe(false);
+  });
+
+  it('非 boolean/缺参/脏信封 ⇒ {ok:false, error} 且零写入（不猜）；缺省开不动摇', async () => {
+    const { callAudioMiuiSetEnabled } = await import('../../src/callAudio/bootstrap');
+    for (const bad of [{}, { enabled: 'true' }, { enabled: 'false' }, { enabled: 0 }, { enabled: 1 },
+      { enabled: null }, { enabled: undefined }, null, undefined, 'x', 42]) {
+      const res = callAudioMiuiSetEnabled(bad);
+      expect(res.ok).toBe(false);
+      expect(res.enabled).toBeUndefined();
+      expect(typeof res.error).toBe('string');
+      expect(res.error).not.toBe('');
+    }
+    const db = new Database(dbFile);
+    expect(db.prepare('SELECT value FROM settings WHERE key = ?').get('miuiImportEnabled')).toBeUndefined();
+    db.close();
+    expect(readMiuiImportEnabled()).toBe(true);
+  });
+
+  it('落库异常 ⇒ ok:false + error 不抛（异常信封；不可开库路径复刻 busy/损坏族）', async () => {
+    const { callAudioMiuiSetEnabled } = await import('../../src/callAudio/bootstrap');
+    const broken = path.join(tmpDir, 'no-such-dir', 'x.db'); // 父目录不存在：open 必抛
+    setTestDbPath(broken);
+    try {
+      const res = callAudioMiuiSetEnabled({ enabled: false });
+      expect(res.ok).toBe(false);
+      expect(res.enabled).toBeUndefined();
+      expect(typeof res.error).toBe('string');
+      expect(res.error).not.toBe('');
+    } finally {
+      setTestDbPath(dbFile);
+    }
   });
 });

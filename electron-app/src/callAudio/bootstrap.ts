@@ -50,6 +50,7 @@ import {
   findImportedIdBySha,
   listImportedRemoteKeys,
   readMiuiImportEnabled,
+  writeMiuiImportEnabled,
   MIUI_IMPORTED_ASR_NOTE,
   listAbortedForRepair,
   listCallRecordings,
@@ -1221,6 +1222,24 @@ export function callAudioMiuiImportState(input: unknown): { ok: boolean; state?:
     : '';
   if (!serial) return { ok: false, error: 'serial 不能为空' };
   return { ok: true, state: getMiuiImport().stateOf(serial) };
+}
+
+/**
+ * MIUI 导入总开关写入（`callAudio:miuiSetEnabled` 后端；L-C 设置页开关，2026-11-13）。
+ * 信封约定（同 miuiScanNow 家族）：参数只收 boolean（非 boolean ⇒ ok:false 不猜）；
+ * 成功回显 writeMiuiImportEnabled 的**写后回读值**（读面真相，非写入意图）；
+ * 落库异常 ⇒ ok:false + error，**不抛**（设置表瞬时忙不该炸成 IPC rejection）。
+ * 热生效零副作用：编排侧 isEnabled 每趟扫描现读（miuiImportService 契约），关开关
+ * 只拦**下一次**扫描在途行不回删（与扫描进行中共存安全）。
+ */
+export function callAudioMiuiSetEnabled(input: unknown): { ok: boolean; enabled?: boolean; error?: string } {
+  const enabled = (input as Record<string, unknown> | null)?.enabled;
+  if (typeof enabled !== 'boolean') return { ok: false, error: 'enabled 必须是 boolean' };
+  try {
+    return { ok: true, enabled: writeMiuiImportEnabled(enabled) };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 /**

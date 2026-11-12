@@ -728,7 +728,7 @@ describe('L-B 通话兜底（capability callLogHistory=unsupported）', () => {
     expect(callEvents).toHaveLength(3);
   });
 
-  it('去电（mForegroundCallState=3=AOSP DIALING）⇒ 呼出；未接来电（仅 ringing 无 offhook）⇒ 呼入且时长取振铃起点', async () => {
+  it('去电（mForegroundCallState=3=AOSP DIALING）⇒ 呼出；未接来电（仅 ringing 无 offhook）⇒ 未接且时长 0:00:00（用户报修③ 2026-11-13）', async () => {
     const monitor = makeMonitor(CAPS_CALLS_UNSUPPORTED);
     await monitor.getCapabilities();
     vi.useFakeTimers();
@@ -747,7 +747,8 @@ describe('L-B 通话兜底（capability callLogHistory=unsupported）', () => {
     expect(row[0].duration).toBe('0:00:40'); // offhook=T0 → now=T0+40s
     expect(monitor.liveCall).toBeNull();
 
-    // 未接来电：ringing→IDLE 无 offhook ⇒ 时长=start→now
+    // 未接来电：ringing→IDLE 无 offhook ⇒ 方向「未接」（旧口径误记「呼入」，2026-11-13 改），
+    // 时长定格 0:00:00（振铃不是通话）；time/android_id 仍取振铃起点（不变量）
     dbSpy.addCall.mockClear();
     vi.setSystemTime(T0 + 100_000);
     adbState.dumpsysOut = ringingDump('13900000020');
@@ -756,10 +757,17 @@ describe('L-B 通话兜底（capability callLogHistory=unsupported）', () => {
     adbState.dumpsysOut = idleDump();
     await monitor.checkCallState(USB);
     row = dbSpy.addCall.mock.calls[0] as [Record<string, unknown>];
-    expect(row[0].direction).toBe('呼入');
+    expect(row[0].direction).toBe('未接');
     expect(row[0].number).toBe('13900000020');
-    expect(row[0].duration).toBe('0:00:06');
+    expect(row[0].duration).toBe('0:00:00');
+    expect(row[0].time).toBe(new Date(T0 + 100_000).toISOString());
     expect(String(row[0].android_id)).toBe(`live:${T0 + 100_000}`);
+    // 推送形状同口径（isNew ⇒ pushNotification 方向「未接」时长 0:00:00）
+    expect((monitor as any).lastCallData).toMatchObject({ direction: '未接', duration: '0:00:00' });
+    const [pushTitle, pushDict] = pushSpy.pushNotification.mock.calls.at(-1) as [string, Record<string, string>];
+    expect(pushTitle).toBe('📞 通话记录');
+    expect(pushDict['方向']).toBe('未接');
+    expect(pushDict['时长']).toBe('0:00:00');
   });
 
   it('仅 offhook、无 ringing 也无 dialing（foreground=1 是 ACTIVE 非 DIALING）⇒ 方向未知；offhook 不是方向证据（P1-1/P1-2）', async () => {

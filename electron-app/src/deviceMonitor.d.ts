@@ -91,8 +91,10 @@ export type TransportState = 'available' | 'unavailable';
 /**
  * L-B（实时通话兜底）：在途通话台账形状（DeviceMonitor.liveCall）。
  * 墙钟毫秒记账；offhookAtMs 首次观测到 state===2 时定格，null = 尚未接通。
- * 方向口径（L-B 评审轮 P1-2 严格化）：sawRinging ⇒ 呼入；否则 sawDialing
- *（mForegroundCallState=3，AOSP DIALING）⇒ 呼出；其余 ⇒ 未知（offhook 本身不是方向证据）。
+ * 方向口径（L-B 评审轮 P1-2 严格化 + 2026-11-13 未接口径）：
+ *  sawRinging 且 offhookAtMs===null ⇒ 未接（时长记 0:00:00，振铃不是通话）；
+ *  否则 sawRinging ⇒ 呼入；否则 sawDialing（mForegroundCallState=3，AOSP DIALING）
+ * ⇒ 呼出；其余 ⇒ 未知（offhook 本身不是方向证据）。
  */
 export interface LiveCallPending {
   startMs: number;
@@ -238,6 +240,8 @@ export class DeviceMonitor extends EventEmitter {
   /**
    * L-B：IDLE 收尾消费台账。任何路径都清空 liveCall；仅当 fetched=false **且**
    * 能力显式 unsupported('calls') **且** serial 可用时写 `live:<startMs>` 兜底话单行。
+   * 方向/时长口径（含 2026-11-13「未接＝响过铃且从未 offhook，时长 0:00:00」）见
+   * LiveCallPending 注释与实现侧 JSDoc。
    */
   _finalizeLiveCall(serial: string | null, fetched: boolean): void;
   checkMmsState(serial?: string | null): Promise<boolean>;

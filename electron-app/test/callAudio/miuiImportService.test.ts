@@ -580,6 +580,25 @@ describe('M1 接线守卫（readSrc）', () => {
     expect(fn.indexOf('miui-builtin')).toBeLessThan(fn.indexOf('enqueueNow'));
     expect(MAIN).not.toMatch(/\{\s*ok:\s*callAudioTranscribe\(/);
   });
+
+  it('L-C：callAudio:miuiSetEnabled 五层接线在位（service 导出↔bootstrap 封装↔main 注册↔preload 桥↔types 声明，缺一层即静默失效）', () => {
+    const PRELOAD = readSrc('src/preload.js');
+    const TYPES = readSrc('src/types.d.ts');
+    expect(DB).toContain('export function writeMiuiImportEnabled(');
+    const fn = /export function callAudioMiuiSetEnabled\([\s\S]*?\n\}\n/.exec(BOOT)?.[0] ?? '';
+    expect(fn).not.toBe('');
+    expect(fn).toContain('writeMiuiImportEnabled(enabled)');
+    expect(MAIN).toContain("ipcMain.handle('callAudio:miuiSetEnabled'");
+    // 注册点薄转发零逻辑（同 miuiScanNow 纪律）：体内只调 bootstrap 封装
+    const handler = MAIN.slice(MAIN.indexOf("ipcMain.handle('callAudio:miuiSetEnabled'"));
+    expect(handler.slice(0, handler.indexOf('});'))).toContain('callAudioMiuiSetEnabled(input)');
+    expect(PRELOAD).toMatch(
+      /callAudioMiuiSetEnabled:\s*\(input\)\s*=>\s*ipcRenderer\.invoke\('callAudio:miuiSetEnabled',\s*input\)/,
+    );
+    expect(TYPES).toMatch(
+      /callAudioMiuiSetEnabled:\s*\(input:\s*\{\s*enabled:\s*boolean\s*\}\)\s*=>\s*Promise<\{\s*ok:\s*boolean;\s*enabled\?:\s*boolean;\s*error\?:\s*string\s*\}>/,
+    );
+  });
 });
 
 /** 与 harness mtimeOf 同式的期望值（测试内唯一出处） */

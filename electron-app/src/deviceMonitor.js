@@ -639,12 +639,19 @@ class DeviceMonitor extends EventEmitter {
    *     unknown/supported 不兜底：unknown 只是本轮没探到，supported 下 fetch 真失败
    *     也只保留现有行为（重试语义/防与 provider 行重复，任务书「以 capability 为准」）；
    *  4. 本轮 serial 可用（_hasSerial；绝不写 device_id NULL 的溯源行，T5b2 P2-4 同纪律）。
-   * 字段口径：direction = sawRinging ? '呼入' : (sawDialing ? '呼出' : '未知')——任务书严格
-   * 口径「先见 RINGING⇒呼入；先见 dialing⇒呼出；其余未知」，offhook 本身**不是**方向证据
-   *（L-B 评审轮 P1-2）；number = incomingNumber || '未知'；duration = (offhookAtMs ?? startMs)→现在的墙钟
-   *（h:mm:ss，与 provider 行同格式）；time = new Date(startMs).toISOString()；
+   * 字段口径：missed = sawRinging && offhookAtMs===null（响铃但从未接通，用户报修
+   * 2026-11-13）；direction = missed ? '未接'（与 provider 行 type=3 的中文口径同源，
+   * deviceMonitor 话单 typeMap）: sawRinging ? '呼入' : (sawDialing ? '呼出' : '未知')
+   * ——任务书严格口径「先见 RINGING⇒呼入；先见 dialing⇒呼出；其余未知」，offhook 本身
+   * **不是**方向证据（L-B 评审轮 P1-2）；number = incomingNumber || '未知'；
+   * duration = missed ? '0:00:00'（未接通话未开始计费，振铃时长不是通话时长）
+   * : (offhookAtMs ?? startMs)→现在的墙钟（h:mm:ss，与 provider 行同格式）；
+   * time = new Date(startMs).toISOString()；
    * android_id = 'live:' + startMs（前缀可识别，红线；与 provider 纯数字 _id 永不撞）；
    * isNew ⇒ pushNotification('📞 通话记录') 与 fetchAndSaveCallLog 同形状。
+   * 已知边界（3s 轮询的固有盲区，如实记录勿「修回」）：接通且挂断都发生在相邻两轮
+   * 采样之间（极短通话）⇒ 只观测到 ringing、从未见到 state===2 ⇒ 误判「未接 0:00:00」；
+   * 反向不可能误判（offhook 一经观测即定格，不会把已接通判成未接）。
    * @param {string|null} serial 本轮已解析的 active serial（与 fetch 同源）
    * @param {boolean} fetched fetchAndSaveCallLog 的返回
    * @private
@@ -658,11 +665,17 @@ class DeviceMonitor extends EventEmitter {
     if (!this._hasSerial(serial)) return;
     try {
       const nowMs = Date.now();
-      const direction = pending.sawRinging
-        ? '呼入'
-        : (pending.sawDialing ? '呼出' : '未知');
+      // 未接判定只在「响过铃且从未接通」时成立（呼出未接通仍记呼出，见 JSDoc）
+      const missed = pending.sawRinging && pending.offhookAtMs === null;
+      const direction = missed
+        ? '未接'
+        : (pending.sawRinging
+            ? '呼入'
+            : (pending.sawDialing ? '呼出' : '未知'));
       const number = pending.incomingNumber || '未知';
-      const duration = formatLiveCallDurationHms(pending.offhookAtMs ?? pending.startMs, nowMs);
+      const duration = missed
+        ? '0:00:00'
+        : formatLiveCallDurationHms(pending.offhookAtMs ?? pending.startMs, nowMs);
       const time = new Date(pending.startMs).toISOString();
       const androidId = 'live:' + pending.startMs;
       const result = addCall({

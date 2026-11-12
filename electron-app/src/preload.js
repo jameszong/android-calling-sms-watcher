@@ -354,6 +354,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // M1（2026-11-12）MIUI 系统录音导入：手动扫描 / 每设备状态回显。入参 {serial}；信封契约见 types.d.ts
   callAudioMiuiScanNow: (input) => ipcRenderer.invoke('callAudio:miuiScanNow', input),
   callAudioMiuiImportState: (input) => ipcRenderer.invoke('callAudio:miuiImportState', input),
+  // L-C（2026-11-13）MIUI 导入总开关写入。入参 {enabled:boolean}；{ok,enabled?,error?} 信封
+  callAudioMiuiSetEnabled: (input) => ipcRenderer.invoke('callAudio:miuiSetEnabled', input),
   // D15-2：关联引擎（法院电话 → 案件）。批量匹配/查建议/人工确认三通道。
   // 批量匹配耗尽一次 LLM 预算：opts.force=true 才重算已关联行（缺省幂等跳过）。
   callAudioMatchCourtPhones: (opts) => ipcRenderer.invoke('callAudio:matchCourtPhones', opts),

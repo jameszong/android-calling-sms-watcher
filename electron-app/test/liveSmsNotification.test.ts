@@ -269,6 +269,58 @@ describe('号码推断与正文（伪号码红线）', () => {
   });
 });
 
+describe('MIUI 聚合计数前缀剥离（用户报修② 2026-11-13：正文行首【2条】/【3条】不是短信内容）', () => {
+  const mk = (over: Partial<SmsNotificationItem>): SmsNotificationItem => ({
+    pkg: 'com.android.mms', key: null, title: '', text: '', ticker: '', ...over,
+  });
+
+  it('text 来源表驱动：全角/半角/空格/尾词变体剥；非计数【】不剥；剥尽⇒无正文', () => {
+    const cases: Array<[string, string]> = [
+      ['【2条】您好', '您好'],
+      ['【3条】在吗', '在吗'],
+      ['[2条] 半角形态', '半角形态'],
+      ['【 2 条 】 空格变体', '空格变体'],
+      ['【2条新消息】好的', '好的'], // 尾词变体（【N条…】任意尾词）
+      ['【10条】多位数', '多位数'],
+      ['【2条】 ', ''], // 剥尽只剩前缀与空白 ⇒ 无正文（调用方不写假短信）
+      // —— 红线：真实短信以【】开头但**不是**「数字+条」计数形态，一字不动 ——
+      ['【12368】案件已送达', '【12368】案件已送达'],
+      ['【法院】开庭通知', '【法院】开庭通知'],
+      ['【2026年度账单】', '【2026年度账单】'], // 数字起头但次字非「条」
+      ['【2 小时后见】', '【2 小时后见】'], // 数字+空格后是「小」非「条」 ⇒ 不剥
+      ['收到【2条】引用', '收到【2条】引用'], // 非行首不剥（^ 锚定只剥一次行首）
+      ['您好【2条】', '您好【2条】'],
+      ['普通正文原样', '普通正文原样'],
+    ];
+    for (const [text, want] of cases) {
+      expect(smsBodyFromNotification(mk({ text }))).toBe(want);
+    }
+  });
+
+  it('ticker 来源：先剥「号码: 」再剥计数前缀；计数在人名/无号码形态下只在行首时剥', () => {
+    expect(smsBodyFromNotification(mk({ text: '', ticker: '13900000000: 【2条】您好' }))).toBe('您好');
+    expect(smsBodyFromNotification(mk({ text: '', ticker: '【2条】只有计数无号码前缀' }))).toBe('只有计数无号码前缀');
+    expect(smsBodyFromNotification(mk({ text: '', ticker: '13900000000: 【2条】' }))).toBe(''); // 剥尽⇒无正文
+    // 已知边界（如实钉）：计数整体在号码之前 ⇒ split 不命中（行首非号码形态），
+    // 只剥计数，「号码: 」留正文；号码推断走 title 面不受影响
+    expect(smsBodyFromNotification(mk({ text: '', ticker: '【2条】13900000000: 夹心' }))).toBe('13900000000: 夹心');
+    // 人名前缀（红线不剥号码）：计数不在行首 ⇒ 也不剥计数
+    expect(smsBodyFromNotification(mk({ text: '', ticker: '张三: 【2条】你好' }))).toBe('张三: 【2条】你好');
+  });
+
+  it('计数前缀不进号码推断：title/ticker 带前缀时号码照常、text 原样进指纹不受影响', () => {
+    expect(smsNumberFromNotification(mk({ title: '13900000000', text: '【2条】您好' }))).toBe('13900000000');
+    expect(smsNumberFromNotification(mk({ title: '', ticker: '13900000001: 【3条】您好' }))).toBe('13900000001');
+    // parse 层不动原文（fingerprint/android_id 继续吃含计数的 raw：聚合更新 2条→3条
+    // 仍算「变化」且两行 android_id 不同，各落一条真实最新消息）
+    const dump = [
+      'NotificationRecord(0x1: pkg=com.android.mms id=5 key=0|com.android.mms|5|null|10048: N())',
+      '  android.text=String (【2条】您好)',
+    ].join('\n');
+    expect(parseSmsNotifications(dump)[0].text).toBe('【2条】您好');
+  });
+});
+
 describe('notifAndroidId：notif: 前缀 + sha1 前 16 hex（兜底行可识别红线）', () => {
   const mk = (over: Partial<SmsNotificationItem>): SmsNotificationItem => ({
     pkg: 'com.android.mms', key: null, title: '', text: '', ticker: '', ...over,

@@ -674,6 +674,13 @@ interface ElectronAPI {
   /** M1：某设备导入状态回显（通道 `callAudio:miuiImportState`；纯内存读，零触设备零触库） */
   callAudioMiuiImportState: (input: { serial: string }) => Promise<{ ok: boolean; state?: _MiuiImportStateView; error?: string }>;
   /**
+   * L-C（2026-11-13）：MIUI 导入总开关写入（通道 `callAudio:miuiSetEnabled`）。
+   * 入参 `{ enabled }`（**只收 boolean**，非 boolean ⇒ ok:false 不猜）。
+   * 成功回显 `enabled` = 写后回读的生效值（裸键 miuiImportEnabled，读面真相）；
+   * 落库异常 ⇒ `{ ok:false, error }`，不抛（信封唯一出处 bootstrap.callAudioMiuiSetEnabled）。
+   */
+  callAudioMiuiSetEnabled: (input: { enabled: boolean }) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>;
+  /**
    * D15-2：存量/手动触发的批量关联（第一层号码匹配 + 第二层 LLM 判断）。
    * 幂等：已关联行（court_phone_id 非空且有 reason）默认跳过，`{force:true}` 才重算。
    * 未配 AI key ⇒ 只跑第一层并回 `llm_skipped_no_key: true`（不是失败：一条请求都没发）。
