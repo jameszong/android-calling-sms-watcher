@@ -47,6 +47,13 @@ import {
   helperGrantPath,
   helperChannelNote,
   helperInstallNote,
+  helperPendingGrantNote,
+  helperInstallConfirmMessage,
+  helperInstallDoneText,
+  helperOpenSettingsDoneText,
+  helperOfflineDisabledHint,
+  helperApkInfoText,
+  miuiNoDualTrackNote,
   helperStatusView,
   helperStatusViewOrUnknown,
   helperCountsText,
@@ -732,5 +739,96 @@ describe('deviceCompatDisplay · 与后端同串钉（改一处必红另一处�
     // 全仓唯一的运行期判定＝asrQueue 的 MP3 路径分派（意图不变：改串必红）。
     expect(readSrc('src/callAudio/asrQueue.ts')).toContain(`row.audio_source === '${MIUI_BUILTIN_AUDIO_SOURCE}'`);
     expect(readSrc('src/callAudio/bootstrap.ts')).not.toContain(`row.audio_source === '${MIUI_BUILTIN_AUDIO_SOURCE}'`);
+  });
+});
+
+/* ==================== ⑦ B5 辅助 APK 初始化引导文案族（2026-11-13） ==================== */
+
+describe('deviceCompatDisplay · B5 helper 初始化引导文案（逐字钉＋不伪造钉）', () => {
+  it('helperPendingGrantNote：任务书逐字（权限页族路径＋两项读取权限），应用名经常量注入零裸串', () => {
+    expect(helperPendingGrantNote()).toBe(
+      '请在手机设置→应用管理→APM 辅助读取器→权限，允许读取短信信息/读取通话记录',
+    );
+    expect(helperPendingGrantNote()).toContain(HELPER_APP_NAME);
+    // 红线①：不承诺 pm grant / 安全设置可修
+    expect(helperPendingGrantNote()).not.toContain('pm grant');
+    expect(helperPendingGrantNote()).not.toContain('安全设置');
+  });
+
+  it('helperInstallConfirmMessage：四事实齐（随包本地/无 INTERNET/仅读取/改应用列表）＋指真实授权路径', () => {
+    const m = helperInstallConfirmMessage();
+    expect(m).toContain('随包');
+    expect(m).toContain('本地');
+    expect(m).toContain('INTERNET');
+    expect(m).toContain('读取短信与通话记录');
+    expect(m).toContain('应用列表');
+    // 文面必须引用 HELPER_APP_NAME 常量与待授权指引句（单源复用，零第二份措辞）
+    expect(m).toContain(HELPER_APP_NAME);
+    expect(m).toContain(helperPendingGrantNote());
+    // 红线①＋不谎报：确认框不承诺自动授权、不承诺 pm grant
+    expect(m).not.toContain('自动授权');
+    expect(m).not.toContain('pm grant');
+    // 诚实口径：与 helperChannelNote 同族（不发送短信/不录音）之外的过度承诺不得出现
+    expect(m).not.toContain('不会修改');
+  });
+
+  it('helperInstallDoneText：只说「已安装，请授权」——**不得**谎报已授权（授权与否以下轮 helper 状态为准）', () => {
+    expect(helperInstallDoneText()).toBe('已安装，请授权');
+    expect(helperInstallDoneText()).not.toContain('已授权');
+  });
+
+  it('helperOpenSettingsDoneText：转述「已打开页面」事实并指「刷新状态」真出口，不承诺已授权', () => {
+    const t = helperOpenSettingsDoneText();
+    expect(t).toContain('已在手机上打开应用授权页面');
+    expect(t).toContain('刷新状态');
+    expect(t).not.toContain('已授权');
+  });
+
+  it('helperOfflineDisabledHint：离线禁用说明一句（三钮共用单源）', () => {
+    expect(helperOfflineDisabledHint()).toContain('设备离线');
+  });
+
+  it('helperApkInfoText 表驱动：未读/失败/成功（SHA 前 12＋KB）/字段缺失各态如实', () => {
+    expect(helperApkInfoText(null)).toBe('随包 APK：未读取（点「刷新状态」重读）');
+    expect(helperApkInfoText(undefined)).toBe('随包 APK：未读取（点「刷新状态」重读）');
+    expect(helperApkInfoText({ ok: false, error: '未找到随包辅助 APK' })).toBe(
+      '随包 APK：未定位到（未找到随包辅助 APK）',
+    );
+    expect(helperApkInfoText({ ok: false })).toBe('随包 APK：未定位到（后端未返回原因）');
+    expect(helperApkInfoText({ ok: true, sha256: 'a'.repeat(64), size: 2 * 1024 * 1024 })).toBe(
+      '随包 APK 已定位（SHA-256 前 12 位 aaaaaaaaaaaa · 2048 KB）',
+    );
+    // 校验值/大小缺失＝各自缺席，不冒充、不报错
+    expect(helperApkInfoText({ ok: true, sha256: '', size: 0 })).toBe(
+      '随包 APK 已定位（SHA-256 前 12 位 校验值未读到）',
+    );
+    expect(helperApkInfoText({ ok: true, size: 1500 })).toBe(
+      '随包 APK 已定位（SHA-256 前 12 位 校验值未读到 · 1 KB）',
+    );
+    // 不伪造：读不到≠「未安装」结论
+    expect(helperApkInfoText({ ok: false, error: 'boom' })).not.toContain('未安装');
+  });
+});
+
+/* ==================== ⑧ B5 单声道「无对轨」说明（对轨区文案单源） ==================== */
+
+describe('deviceCompatDisplay · B5 miuiNoDualTrackNote（无对轨说明）', () => {
+  it('任务书逐字钉：MIUI 自动录音＋听筒+麦克风单声道混音＋无法区分/对轨＋单声道逐字稿', () => {
+    expect(miuiNoDualTrackNote()).toBe(
+      '该录音来自 MIUI 系统自动录音，是听筒+麦克风的单声道混音，无法区分/对轨两个声道；转写为单声道逐字稿。',
+    );
+  });
+
+  it('呈现分工钉：与转写区 mono 提示句**互不包含**（两句各管对轨区/转写区，择一展示防叠放）', () => {
+    expect(miuiNoDualTrackNote()).not.toBe(miuiTimelineMonoText());
+    expect(miuiNoDualTrackNote()).not.toContain(miuiTimelineMonoText());
+    expect(miuiTimelineMonoText()).not.toContain(miuiNoDualTrackNote());
+  });
+
+  it('诚实红线：不承诺可切双轨/重录出双轨、不伪造说话人归属', () => {
+    expect(miuiNoDualTrackNote()).not.toContain('重新录音');
+    expect(miuiNoDualTrackNote()).not.toContain('切换');
+    expect(miuiNoDualTrackNote()).not.toContain('我方');
+    expect(miuiNoDualTrackNote()).not.toContain('对方');
   });
 });

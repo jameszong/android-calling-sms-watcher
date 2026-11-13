@@ -136,7 +136,9 @@ module.exports = {
   packagerConfig: {
     asar: false,
     icon: './app-icon',
-    extraResource: ['./app-icon.ico', './resources/scrcpy', './resources/platform-tools'],
+    // B5（2026-11-13）：resources/helper（只读辅助 APK，helper-apk/build.ps1 产物）
+    // 随包到 <安装根>/resources/helper/，src/helper/helperInstaller.ts 打包态候选即此。
+    extraResource: ['./app-icon.ico', './resources/scrcpy', './resources/platform-tools', './resources/helper'],
   },
   rebuildConfig: {
     force: true,

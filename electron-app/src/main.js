@@ -17,6 +17,14 @@ import {
   queryHelperSmsMaxId,
   queryHelperCallsMaxId,
 } from './helper/helperClient';
+// B5（老机型兼容，2026-11-13）：辅助 APK 初始化能力（检测/安装/打开授权页）。
+// IO/判定全在 src/helper/helperInstaller.ts，本文件只做 host 接线 + IPC 薄转发。
+import {
+  initHelperInstaller,
+  helperApkInfo,
+  installHelper,
+  openHelperSettings,
+} from './helper/helperInstaller';
 import { getSharedCompatCache } from './deviceCompatCache';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
 // T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
@@ -758,6 +766,17 @@ const helperQueries = {
   querySmsMax: (serial) => queryHelperSmsMaxId(serial, deviceCompatProbeRunAdb),
   queryCallsMax: (serial) => queryHelperCallsMaxId(serial, deviceCompatProbeRunAdb),
 };
+// B5：helperInstaller 接线（纯转发零逻辑）：选路复用 registryHost 的
+// isKnownCanonicalId/resolveActiveTransport（与 device:capabilities 同一出处），
+// adb 执行器与 B2 探测共用适配器；随包 APK 两布局根在调用瞬间现取
+// （resourcesPath=打包态 extraResource 落地根，appPath=dev 态仓根）。
+initHelperInstaller({
+  isKnownCanonicalId,
+  resolveActiveTransport,
+  runAdb: deviceCompatProbeRunAdb,
+  resourcesPath: () => (typeof process.resourcesPath === 'string' ? process.resourcesPath : null),
+  appPath: () => { try { return app.getAppPath(); } catch { return null; } },
+});
 // L-A 评审轮 P2：device:capabilities 直连兜底路径的有界等待上限（ms，与缓存层
 // waitMs 语义一致：超时返回、在途不打断、完成后照常回填）。
 const CAPABILITY_IPC_WAIT_MS = 8000;
@@ -943,6 +962,15 @@ ipcMain.handle('device:capabilities', async (_e, input) => {
     return { ok: false, error: String((e && e.message) || e) };
   }
 });
+
+// ─── B5：辅助 APK 初始化 IPC（检测/安装/打开授权页）──────────────────────
+// 判定/命令/错误归类全在 src/helper/helperInstaller.ts；注册点只 await 就绪 +
+// 一行 try/catch 薄转发（异常转 {ok:false,error}，不向渲染层抛 IPC rejection）。
+// 红线：入参只有 {target}（canonicalId|裸 serial），路径类参数**不存在**——
+// 可安装 APK 唯一来源是 helperInstaller 内的随包候选枚举。
+ipcMain.handle('helper:apkInfo', async () => { await whenDeferredServicesReady(); try { return await helperApkInfo(); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('helper:install', async (_e, input) => { await whenDeferredServicesReady(); try { return await installHelper(input && input.target); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('helper:openSettings', async (_e, input) => { await whenDeferredServicesReady(); try { return await openHelperSettings(input && input.target); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 
 // T4 r2（M1 止血）→ T5b2 收窄：只回收 **legacy 裸 serial** 僵尸监控
 // （原始调试表格启动的实例仍吃死一个 serial）。canonical 物理设备实例无通道时

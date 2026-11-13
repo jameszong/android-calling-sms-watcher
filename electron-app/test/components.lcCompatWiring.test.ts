@@ -16,9 +16,15 @@ import { fileURLToPath } from 'node:url';
 import {
   miuiRecordingSourceLabel,
   miuiRecordingSingleChannelNote,
+  miuiNoDualTrackNote,
   syncAllFailedTitle,
   syncPartialFailedTitle,
   helperGrantPath,
+  helperPendingGrantNote,
+  helperInstallConfirmMessage,
+  helperInstallDoneText,
+  helperOpenSettingsDoneText,
+  helperOfflineDisabledHint,
   helperStatusView,
 } from '../src/rendererUtil/deviceCompatDisplay';
 
@@ -74,6 +80,14 @@ describe('L-C · 判定/文案零双出处（负向钉）', () => {
     '辅助 APK：未检测',
     'APM 辅助读取器',
     'com.zongxin.androidphonemonitor.helper',
+    // B5（辅助 APK 初始化引导，2026-11-13）：确认框/待授权指引/成功提示/离线禁用句
+    // 与「无对轨」说明——文案族唯一出处仍是 deviceCompatDisplay
+    helperPendingGrantNote(),
+    helperInstallConfirmMessage(),
+    helperInstallDoneText(),
+    helperOpenSettingsDoneText(),
+    helperOfflineDisabledHint(),
+    miuiNoDualTrackNote(),
   ];
   for (const [name, src] of components) {
     for (const s of banned) {
@@ -220,7 +234,13 @@ describe('L-C · 录音呈现三面接线', () => {
   });
   it('工作区：canTranscribe 不再排除导入件（M2 翻案：转写照常成败，禁用闸随后端撤销）；title 只剩「纪要编辑中」一闸', () => {
     expect(workspace).toMatch(/const canTranscribe = computed\(\(\) => \{[\s\S]*?r\.asr_status !== 'queued'\s*\);/);
-    expect(workspace).not.toMatch(/const canTranscribe = computed\(\(\) => \{[\s\S]*?isMiuiImportedRow/);
+    // B5 收紧：守卫只看 canTranscribe **函数体本身**（旧无界正则会被文件后方
+    // 新增的 isMiuiImportedRow 消费点误触发；切片后语义不变＝禁用闸里不得有导入件分支）
+    const ctStart = workspace.indexOf('const canTranscribe = computed');
+    expect(ctStart).toBeGreaterThan(-1);
+    const ctEnd = workspace.indexOf('\n});', ctStart);
+    expect(ctEnd).toBeGreaterThan(ctStart);
+    expect(workspace.slice(ctStart, ctEnd)).not.toContain('isMiuiImportedRow');
     expect(workspace).not.toContain('miuiTranscribeDisabledReason');
     expect(workspace).not.toContain('miuiAsrNote');
     expect(workspace).toContain(':title="transcribeTitle"');
@@ -245,8 +265,36 @@ describe('L-C · 录音呈现三面接线', () => {
   });
 });
 
-/* ==================== ⑧ B2 辅助 APK 前端接线（L-C 前端卡，2026-11-13） ==================== */
+/* ==================== ⑥′ B5 单声道「无对轨」三面对轨控件拦截（2026-11-13） ==================== */
 
+describe('B5 · MIUI 导入件无对轨呈现（说明单源＋假控件拦截）', () => {
+  it('工作区：导入件在时间轴上方挂 noDualTrackNote 横幅（判据=isMiuiImportedRow 单源，非导入件不渲染）', () => {
+    expect(workspace).toContain('<div v-if="isMiuiRow" class="crw-nodual">{{ miuiNoDualTrackNote() }}</div>');
+    expect(workspace).toMatch(/const isMiuiRow = computed\(\(\) => isMiuiImportedRow\(row\.value\)\);/);
+    // 出件面不上纸（与完整性原始账同族点名）
+    expect(workspace).toContain('body.print-timeline .crw-nodual,');
+  });
+  it('时间轴：对轨钮对导入件禁用＋tooltip 出说明；toggleDualMode 同谓词防程序性重入；筛选/声道选择族整组不渲染', () => {
+    expect(timeline).toMatch(/:disabled="isMiuiRow"\s*:title="isMiuiRow \? miuiNoDualTrackNote\(\) : ''"\s*@click="toggleDualMode"/);
+    expect(timeline).toContain('if (isMiuiRow.value) return;');
+    expect(timeline).toMatch(/<span v-if="!isMiuiRow" class="ttl-fgroup"/);
+    expect(timeline).toMatch(/const isMiuiRow = computed\(\(\) => isMiuiImportedRow\(props\.row\)\);/);
+    // 转写区提示句分工不叠（择一展示：正文仍走 mono 提示/空态句，本卡未把 noDualTrack 塞进 ttl-body）
+    expect(timeline).toContain("? miuiTimelineMonoText() : miuiTimelineEmptyText();");
+    const ehStart = timeline.indexOf('const emptyHint');
+    const ehEnd = timeline.indexOf('/* ---------- 音频属主');
+    expect(ehStart).toBeGreaterThan(-1);
+    expect(ehEnd).toBeGreaterThan(ehStart);
+    expect(timeline.slice(ehStart, ehEnd)).not.toContain('miuiNoDualTrackNote');
+  });
+  it('防复活：工作区/时间轴零「空轨可点」形态——对轨区说明不得出现第二个措辞出处', () => {
+    // 说明句全仓只住在 display（banned 负向钉已在①节跑过全部组件；此处再钉消费点计数=2）
+    const consumers = [workspace, timeline].filter((s) => s.includes('miuiNoDualTrackNote()'));
+    expect(consumers).toHaveLength(2); // 工作区横幅 + 时间轴 tooltip；第三处出现=双出处漂移前兆
+  });
+});
+
+/* ==================== ⑧ B2 辅助 APK 前端接线（L-C 前端卡，2026-11-13） ==================== */
 describe('B2 · 辅助 APK 呈现接线', () => {
   it('helper 状态行只经 capabilityTags 增发出（DeviceListPanel 模板零 helper 专属分支＝判定单源在 display）', () => {
     // 面板消费的是 capabilityTags(...) 全量数组；helper 键的标签在 display 里追加，
@@ -258,16 +306,50 @@ describe('B2 · 辅助 APK 呈现接线', () => {
     expect(panel).toMatch(/v-if="compatNoticeLines\.length > 0"/);
     expect(panel).toContain('unsupportedNoticeLines(');
   });
-  it('HelperApkCard：判据/措辞全 import display（helperStatusView/helperCountsText/helperProbeHint），零 IPC 零安装按钮', () => {
+  it('HelperApkCard：判据/措辞全 import display（helperStatusView/helperCountsText/helperPendingGrantNote/确认框文面），操作全经 store 零 electronAPI', () => {
     expect(helperCard).toContain('helperStatusView');
     expect(helperCard).toContain('helperCountsText');
     expect(helperCard).toContain('helperGrantPath');
     expect(helperCard).toContain('helperInstallNote');
-    // 能力检测经 store.loadCapabilities（组件不碰 electronAPI/不新增 IPC）
+    expect(helperCard).toContain('helperPendingGrantNote');
+    expect(helperCard).toContain('helperInstallConfirmMessage');
+    expect(helperCard).toContain('helperInstallDoneText');
+    expect(helperCard).toContain('helperOpenSettingsDoneText');
+    expect(helperCard).toContain('helperOfflineDisabledHint');
+    expect(helperCard).toContain('helperApkInfoText');
+    // 能力检测/安装/授权页/随包信息全部经 store（组件不碰 electronAPI＝②节通用钉再钉一次）
     expect(helperCard).toContain('store.loadCapabilities(');
-    expect(helperCard).not.toMatch(/electronAPI\s*\.\s*deviceCapabilities/);
-    // 无安装/授权按钮（APK 随包、授权手机端手动；「刷新状态」是唯一按钮）
-    expect(helperCard).not.toMatch(/<el-button[^>]*@click="(?!refreshAll)/);
+    expect(helperCard).toContain('store.installHelper(');
+    expect(helperCard).toContain('store.openHelperSettings(');
+    expect(helperCard).toContain('store.loadHelperApkInfo(');
+    expect(helperCard).toContain('store.helperApk');
+    expect(helperCard).not.toMatch(/electronAPI\s*\.\s*(deviceCapabilities|helperInstall|helperOpenSettings|helperApkInfo)/);
+    // store 侧才是 IPC 归属：B5 三调用点真实存在于 devices store
+    const dev = readSrc('src/stores/devices.ts');
+    expect(dev).toContain('api.helperApkInfo()');
+    expect(dev).toContain('api.helperInstall({ target })');
+    expect(dev).toContain('api.helperOpenSettings({ target })');
+  });
+  it('B5 假元件守卫（四态各给真出口）：安装钮**只**挂 absent 态、授权页钮**只**挂 pending 态、每态都有刷新；@click 集合封闭', () => {
+    // 安装入口只在「证实未安装」态渲染（ready/pending/unknown 出现安装钮＝伪造状态或必败请求）
+    expect(helperCard).toMatch(/v-if="row\.actionKey === 'absent'"[\s\S]{0,320}@click="onInstall/);
+    // 授权页入口只在「装而未授权」态渲染（ready 再授权＝假按钮；unknown 无证据不给动作）
+    expect(helperCard).toMatch(/v-if="row\.actionKey === 'pending'"[\s\S]{0,320}@click="onOpenAuth/);
+    // 待授权行的指引文案真实渲染（不是只有按钮没有说明）
+    expect(helperCard).toMatch(/row\.actionKey === 'pending'" class="muted helper-pending-note"[\s\S]{0,80}\{\{ helperPendingGrantNote\(\) \}\}/);
+    // handler 全集封闭：所有 el-button 的 @click 只允许这四个真函数（新按钮必须先在守卫登记）
+    expect(helperCard).not.toMatch(/<el-button[^>]*@click="(?!refreshAll|refreshRow|onInstall|onOpenAuth)/);
+    expect((helperCard.match(/@click="onInstall/g) ?? []).length).toBe(1);
+    expect((helperCard.match(/@click="onOpenAuth/g) ?? []).length).toBe(1);
+    // 安装确认框先行（取消≠错误静默返回），成功⇒刷新能力+「已安装，请授权」，失败⇒原文上浮
+    expect(helperCard).toContain('await ElMessageBox.confirm(helperInstallConfirmMessage()');
+    expect(helperCard).toMatch(/if \(res\.ok\) \{[\s\S]{0,160}ElMessage\.success\(helperInstallDoneText\(\)\);[\s\S]{0,160}await store\.loadCapabilities\(row\.target, true\);/);
+    expect(helperCard).toMatch(/} else \{\s*ElMessage\.error\(res\.error \|\| '安装失败'\);/);
+    expect(helperCard).toMatch(/ElMessage\.error\(res\.error \|\| '打开授权页面失败'\);/);
+    // 在途 loading 按 target 记账（store.helperBusy）＋离线禁用挂共用说明句（非假元件）
+    expect(helperCard).toContain(':loading="row.busyAction"');
+    expect(helperCard).toContain('store.helperBusy[target] === true');
+    expect(helperCard).toMatch(/:disabled="!row\.online"\s*:title="row\.online \? '' : helperOfflineDisabledHint\(\)"/);
   });
   it('helperStatusView 四态出口形状稳定（ready/pending/absent/unknown ⇒ text/type/guidance，卡片行只消费不派生）', () => {
     const ready = helperStatusView({ available: true, installed: true, providerOk: true, state: 'supported' });
@@ -279,6 +361,8 @@ describe('B2 · 辅助 APK 呈现接线', () => {
     expect(absent?.type).toBe('info');
     expect(unknown?.type).toBe('info');
     expect(unknown?.text).toBe('辅助 APK：未检测'); // 够不着设备 ≠ 未安装（不伪造红线）
+    // B5 卡片按钮可见性唯一派生输入=key（不重算 installed/providerOk 组合＝判定单源纪律）
+    expect([ready?.key, pending?.key, absent?.key, unknown?.key]).toEqual(['ready', 'pending', 'absent', 'unknown']);
   });
   it('DevicePage 挂载 HelperApkCard（信息卡住设备域，不塞 CallRecordingSettings 扩面）', () => {
     expect(devicePage).toContain("import HelperApkCard from './HelperApkCard.vue';");

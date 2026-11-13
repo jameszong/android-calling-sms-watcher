@@ -116,16 +116,20 @@
         <div v-if="!row && !store.detailLoading" class="crw-empty">
           <el-empty description="没有可复核的记录" />
         </div>
-        <!-- 时间轴主视图：笔录/对轨两态 + 证据条 + 工具栏（搜索/筛选/校验/迷你图/打印）+
-             逐句校对 + 占位行 + 缺口面 + 播放条（audio 属主，本组件不得有第二个 audio）。 -->
-        <CallTranscriptTimeline
-          v-else-if="row"
-          class="crw-timeline"
-          :row="row"
-          :playable="store.currentPlayable"
-          :case-number="timelineCaseNumber"
-          @corrections-payload="correctionsPayload = $event"
-        />
+        <template v-else-if="row">
+          <!-- B5 无对轨说明（对轨区文案单源 miuiNoDualTrackNote；转写区仍由时间轴
+               单声道提示句负责，两句各管各面、不叠放）。非导入件恒不显示本行。 -->
+          <div v-if="isMiuiRow" class="crw-nodual">{{ miuiNoDualTrackNote() }}</div>
+          <!-- 时间轴主视图：笔录/对轨两态 + 证据条 + 工具栏（搜索/筛选/校验/迷你图/打印）+
+               逐句校对 + 占位行 + 缺口面 + 播放条（audio 属主，本组件不得有第二个 audio）。 -->
+          <CallTranscriptTimeline
+            class="crw-timeline"
+            :row="row"
+            :playable="store.currentPlayable"
+            :case-number="timelineCaseNumber"
+            @corrections-payload="correctionsPayload = $event"
+          />
+        </template>
       </div>
 
       <!-- ============ 侧栏（可折叠；判据/文案零新造，全部转发单一出处模块） ============ -->
@@ -411,9 +415,10 @@ import { ASR_SKIPPED_HINT, formatDateTime } from '../rendererUtil/format';
 // 2026-11-06 跨页刷新唯一编排口：保存/丢弃成功后重取已打开的案件工作区（时间轴+通信）
 import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspace';
 // L-C：老机型兼容呈现面（MIUI 导入件判据与文案唯一出处；本组件零本地措辞零本地判定。
-// M2 转写解禁后只剩来源徽标/来源标签/单声道注三处消费，「禁用原因」文案族已随 display 退役）
+// M2 转写解禁后消费面＝来源徽标/来源标签/单声道注/无对轨说明（B5 横幅），「禁用原因」文案族已随 display 退役）
 import {
   isMiuiImportedRow,
+  miuiNoDualTrackNote,
   miuiRowSourceView,
   miuiRecordingSourceLabel,
   miuiWorkspaceNote,
@@ -681,6 +686,13 @@ const rowProbeFailed = computed(() => {
 
 /** 导入件来源徽标（非导入件 ⇒ null ⇒ 模板落回 coverage 分支） */
 const miuiSrcView = computed(() => (row.value ? miuiRowSourceView(row.value, rowProbeFailed.value) : null));
+
+/**
+ * B5：该行是否 MIUI 导入件（判据单源 isMiuiImportedRow，组件零本地字符串比较）。
+ * 真 ⇒ 时间轴上方挂「无对轨」说明横幅（文案单源 miuiNoDualTrackNote）；
+ * 对轨钮/声道筛选的假控件拦截在时间轴内部同判据完成，本组件不复写第二份。
+ */
+const isMiuiRow = computed(() => isMiuiImportedRow(row.value));
 
 const discardHint = computed(() => {
   const days = store.state?.settings?.rawKeepDays ?? 7;
@@ -1116,6 +1128,18 @@ async function copy(s: string | null): Promise<void> {
   flex: 1;
   min-height: 0;
 }
+/* B5 无对轨说明横幅（对轨区唯一说明面；导入件恒单声道，非导入件不渲染本行） */
+.crw-nodual {
+  flex: none;
+  margin: 0 0 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 4px;
+}
 .crw-empty {
   flex: 1;
   display: flex;
@@ -1407,6 +1431,8 @@ async function copy(s: string | null): Promise<void> {
   body.print-timeline .crw-alert,
   body.print-timeline .crw-side,
   body.print-timeline .crw-empty,
+  /* B5 无对轨横幅＝屏显说明面，不上纸（与完整性原始账同族点名双保险） */
+  body.print-timeline .crw-nodual,
   /* 完整性原始账（F-6）打印点名双保险：现居侧栏整列之下本已不上纸，
      显式点名防未来块移出侧栏时悄悄上纸（出件走结构化诊断面即可） */
   body.print-timeline .crw-integrity-raw,

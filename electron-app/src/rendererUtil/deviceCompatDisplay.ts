@@ -247,6 +247,69 @@ export function helperInstallNote(): string {
   );
 }
 
+/* ==================== B5 辅助 APK 初始化引导（2026-11-13）文案单源 ==================== */
+
+/**
+ * 待授权行的指引句（任务书逐字措辞）。与 helperGrantPath 的差（「允许读取短信信息/读取通话记录」
+ * vs 「允许短信/通话记录」）是**两张呈现面各自的定稿句**，各自被测试逐字钉，互不复写对方。
+ */
+export function helperPendingGrantNote(): string {
+  return `请在手机设置→应用管理→${HELPER_APP_NAME}→权限，允许读取短信信息/读取通话记录`;
+}
+
+/**
+ * 安装确认框正文（红线：必须明确本地随包 APK 与权限范围）。四事实缺一不可：
+ * ① APK 随本工具本地分发（不联网下载）；② 无 INTERNET 权限（helper-apk/AndroidManifest.xml
+ * 实证只有 READ_SMS/READ_CALL_LOG/READ_PHONE_STATE 三项只读）；③ 仅读取短信/通话记录；
+ * ④ 安装会修改手机应用列表。少写任何一条＝向用户隐瞒副作用。
+ */
+export function helperInstallConfirmMessage(): string {
+  return (
+    `将把本工具随包的本地 APK「${HELPER_APP_NAME}」安装到该手机：不联网下载、APK 无 INTERNET 权限，` +
+    '仅声明读取短信与通话记录（外加通话状态）的只读权限；安装会修改手机的应用列表，' +
+    `安装后还需在手机手动授权：${helperPendingGrantNote()}。`
+  );
+}
+
+/** 安装成功提示（工具侧只保证「装上」，授权成不成功以刷新后的 helper 状态为准，不在此谎报） */
+export function helperInstallDoneText(): string {
+  return '已安装，请授权';
+}
+
+/** 打开授权页面成功提示（「已在手机上打开」＝对后端启动该设置页这一事实的转述，不承诺已授权） */
+export function helperOpenSettingsDoneText(): string {
+  return '已在手机上打开应用授权页面；完成授权后点「刷新状态」确认。';
+}
+
+/** 离线设备操作禁用说明（安装/授权/刷新三钮共用一句；措辞单源，组件零字面量） */
+export function helperOfflineDisabledHint(): string {
+  return '设备离线：连接手机（USB 调试）后可操作';
+}
+
+/** helperApkInfo 信封的最小消费形（Nick B5 后端契约：ok/path?/sha256?/size?/error?） */
+export interface HelperApkInfoLike {
+  ok?: boolean;
+  path?: string;
+  sha256?: string;
+  size?: number;
+  error?: string;
+}
+
+/**
+ * 卡顶「随包 APK」行：只转述后端事实（路径校验和前 12 位 + 大小），读不到就明说读不到，
+ * **不得**把「未读取/未定位」渲染成「未安装」（与 helper 四态同款不伪造纪律）。
+ */
+export function helperApkInfoText(info: HelperApkInfoLike | null | undefined): string {
+  if (!info) return '随包 APK：未读取（点「刷新状态」重读）';
+  if (info.ok !== true) return `随包 APK：未定位到（${info.error || '后端未返回原因'}）`;
+  const sha = typeof info.sha256 === 'string' && info.sha256.length > 0 ? info.sha256.slice(0, 12) : '校验值未读到';
+  const size =
+    typeof info.size === 'number' && Number.isFinite(info.size) && info.size > 0
+      ? ` · ${Math.round(info.size / 1024)} KB`
+      : '';
+  return `随包 APK 已定位（SHA-256 前 12 位 ${sha}${size}）`;
+}
+
 export type HelperStatusKey = 'ready' | 'pending' | 'absent' | 'unknown';
 
 export interface HelperStatusView {
@@ -678,6 +741,18 @@ export function miuiTimelineEmptyText(): string {
  */
 export function miuiTimelineMonoText(): string {
   return '单声道转写（无法区分说话人），时间轴无话轮；正文见复核工作区右侧「校对 / 编辑整片文本」。';
+}
+
+/**
+ * 单声道导入件的「无对轨」说明（B5；对轨区文案唯一出处）：
+ * 听筒+麦克风混进一条单声道轨是 MIUI 系统录音的容器事实——**对轨视图/声道选择在
+ * 这类行上一律不得渲染成可点控件**（空的对轨轨＝假元件、可点的声道选择＝假控件、
+ * 伪造说话人归属＝红线）。呈现分工（择一展示、两句不叠）：
+ *  - 对轨区（工作区时间轴上方横幅 + 时间轴「对轨模式」钮禁用态 tooltip）用本句；
+ *  - 转写区（时间轴正文提示）仍用 miuiTimelineMonoText，本函数不接管正文措辞。
+ */
+export function miuiNoDualTrackNote(): string {
+  return '该录音来自 MIUI 系统自动录音，是听筒+麦克风的单声道混音，无法区分/对轨两个声道；转写为单声道逐字稿。';
 }
 
 /**

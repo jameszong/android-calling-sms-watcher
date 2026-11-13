@@ -36,6 +36,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   deviceSyncCancel: (input) => ipcRenderer.invoke('device:syncCancel', input),
   // L-A（老机型兼容）：设备能力读取 {target, refresh?}（载荷/返回形状见 types.d.ts）
   deviceCapabilities: (input) => ipcRenderer.invoke('device:capabilities', input),
+  // B5（老机型兼容）：辅助 APK 初始化三件（形状/语义见 types.d.ts 同名成员）。
+  // 入参只有 {target}：安装源恒为随包 APK，渲染层无法传路径（契约无此参数位）。
+  helperApkInfo: () => ipcRenderer.invoke('helper:apkInfo'),
+  helperInstall: (input) => ipcRenderer.invoke('helper:install', input),
+  helperOpenSettings: (input) => ipcRenderer.invoke('helper:openSettings', input),
 
   // registry 全事件一条通道（载荷自带 type 自分发）；返回反订阅函数
   onDeviceEvent: (callback) => {

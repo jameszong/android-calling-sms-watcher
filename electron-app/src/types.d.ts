@@ -44,6 +44,14 @@ import type {
 // 评审轮 P2：只转发渲染层消费的顶层形状（CapabilityItem/CapabilityState 曾 import
 // 后未使用，删除——成员类型经 DeviceCapabilities 结构化推导即得）。
 import type { DeviceCapabilities as _DeviceCapabilities } from './deviceCompat';
+// B5（老机型兼容，2026-11-13）辅助 APK 初始化三件的信封形状：唯一事实源＝
+// src/helper/helperInstaller.ts，这里只做 type-only 转发（不手抄，防漂移；
+// 同 _DeviceCapabilities 先例）。
+import type {
+  HelperApkInfo as _HelperApkInfo,
+  HelperInstallResult as _HelperInstallResult,
+  HelperOpenSettingsResult as _HelperOpenSettingsResult,
+} from './helper/helperInstaller';
 // L-C 评审 P1-2（2026-11-13）：sync-completed 各相位形状单一出处＝src/deviceIdentity/syncProgress.ts
 // 的 SyncCompletedSummary（含 queryFailed/queryError）。曾手抄窄形状丢两键 ⇒ 事件流/对话框
 // 把「未读取」说成绿色 0；改为 type-only 转发，形状权威恒在 syncProgress 层（不手抄，防漂移）。
@@ -825,6 +833,20 @@ interface ElectronAPI {
   deviceCapabilities: (input: { target: string; refresh?: boolean }) => Promise<
     { ok: true; capabilities: _DeviceCapabilities } | { ok: false; error: string }
   >;
+
+  // —— B5 辅助 APK 初始化域（2026-11-13）：检测 / 安装 / 打开授权页 ——
+  /** 随包 APK 元数据（path/size/sha256，sha=hex 小写，与 helper-apk 构建期打印可交叉核对）；
+   *  随包文件缺失/不可读 ⇒ {ok:false,error}，永不 reject */
+  helperApkInfo: () => Promise<_HelperApkInfo>;
+  /** 安装随包辅助 APK（adb install -r）。input.target = canonicalId | 裸 serial；
+   *  **契约无路径参数**——可安装源唯一 = 主进程内候选枚举（渲染层传什么都无处安放）。
+   *  ⚠ 未来若扩入参（如 --no-incremental 类开关），照 D7-4A format 白名单先例在
+   *  main.js 注册点归一（本域唯一运行时字面量出处），不得把裸值透进 helperInstaller。
+   *  成功判据 = adb 输出含 Success；失败 error 带 adb 原文摘要（首行 ≤200 字符） */
+  helperInstall: (input: { target: string }) => Promise<_HelperInstallResult>;
+  /** 打开手机端辅助 APK 的「应用信息」页（MIUI 一次性授权入口）。只开页面，
+   *  授权仍由用户亲手点（不做 appops/写设置代开＝不越权） */
+  helperOpenSettings: (input: { target: string }) => Promise<_HelperOpenSettingsResult>;
 
   // —— 设置域（P 裁决：键白名单 12 键 + 值必须 string，整批拒绝不部分写）——
   /** 返回键 = 实际写入键序；非白名单键/非 string 值 ⇒ {ok:false,error}（零写入） */

@@ -84,7 +84,7 @@
           @click="gotoHit(1)"
         >↓</button>
       </span>
-      <span class="ttl-fgroup" role="group" aria-label="筛选">
+      <span v-if="!isMiuiRow" class="ttl-fgroup" role="group" aria-label="筛选">
         <button
           v-for="f in filterButtons"
           :key="f.mode"
@@ -96,7 +96,17 @@
           @click="applyFilterMode(f.mode)"
         >{{ f.label }}</button>
       </span>
-      <button type="button" class="ttl-btn" :class="{ on: dualMode }" @click="toggleDualMode">{{ dualMode ? '返回笔录' : '对轨模式' }}</button>
+      <!-- B5 无对轨红线：MIUI 导入件恒单声道（听筒+麦克风混音），两声道轨不存在——
+           对轨钮对其禁用并以 tooltip 呈现唯一出处说明（miuiNoDualTrackNote），
+           绝不放开一个「点了只会看到空轨」的入口（假元件）；toggleDualMode 同挂谓词防程序性重入。 -->
+      <button
+        type="button"
+        class="ttl-btn"
+        :class="{ on: dualMode }"
+        :disabled="isMiuiRow"
+        :title="isMiuiRow ? miuiNoDualTrackNote() : ''"
+        @click="toggleDualMode"
+      >{{ dualMode ? '返回笔录' : '对轨模式' }}</button>
       <button type="button" class="ttl-btn" :class="{ on: auditOpen }" title="证据一致性检查（裁决版 #audit 生产移植，8 项）" @click="auditOpen = !auditOpen">数据校验</button>
       <button
         type="button"
@@ -479,8 +489,10 @@ import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 import { formatDateTime } from '../rendererUtil/format';
 // L-C：MIUI 导入件的时间轴如实呈现（无波形/无分句/失败证据），判据文案单源；
 // M2（2026-11-13）转写接通后空态句只让位于「尚无正文」，有整片正文走单声道提示句
+// B5：无对轨说明（对轨钮禁用态 tooltip 唯一出处；判据 isMiuiImportedRow 单源）
 import {
   isMiuiImportedRow,
+  miuiNoDualTrackNote,
   miuiTimelineEmptyText,
   miuiTimelineMonoText,
   miuiFailedNoPlayText,
@@ -645,6 +657,13 @@ const rowProbeFailed = computed(() => {
   const r = props.row;
   return r ? store.parseIntegrity(r.integrity_json)?.probeFailed === true : false;
 });
+
+/**
+ * B5：该行是否 MIUI 系统录音导入件（判据单源 isMiuiImportedRow，组件零本地字符串比较）。
+ * 单声道混音没有可分轨的两个声道 ⇒ 对轨钮禁用、筛选/声道选择整族不渲染
+ * （空对轨轨与假声道选择都是假元件；说话人徽标本已由 hasTurns 门挡住）。
+ */
+const isMiuiRow = computed(() => isMiuiImportedRow(props.row));
 
 const noPlayText = computed(() => {
   if (audioFailed.value) return '播放失败（文件不可读或已移动）';
@@ -1011,6 +1030,7 @@ function onChipClick(c: OverlapChip): void {
   seekTo(c.fromSec);
 }
 function toggleDualMode(): void {
+  if (isMiuiRow.value) return; // B5：单声道导入件无轨可对（disabled 已挡点击，此处防程序性重入，applyFilterMode 同族纪律）
   dualMode.value = !dualMode.value;
   void nextTick(() => drawMini()); // 视口带来源元素切换（笔录 ⇄ 对轨）
 }

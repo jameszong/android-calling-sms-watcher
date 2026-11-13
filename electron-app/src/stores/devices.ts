@@ -57,6 +57,24 @@ export interface CollectionEvent {
   data: string;
 }
 
+/* ==================== B5（2026-11-13 辅助 APK 初始化引导）契约消费口径 ====================
+ * 后端三 IPC（Nick B5，main/preload/types.d.ts 已落地）：
+ *   helperApkInfo()              ⇒ {ok, path?, sha256?, size?, error?}
+ *   helperInstall({target})      ⇒ {ok, apkPath?, error?}   （只安装随包本地 APK，零网络）
+ *   helperOpenSettings({target}) ⇒ {ok, error?}   （只跳转系统授权页，不代点开关）
+ * 信封权威形状经 types.d.ts 的全局 electronAPI 声明 type-only 派生（零本地手抄，
+ * Parameters/Awaited 先例同文件 SyncProgressEventData）；target=canonicalId 或裸 serial，
+ * 与 loadCapabilities 同口径。渲染层不 import ../helper/*（④a 第五红线同族纪律）。 */
+
+/** 随包 APK 信息信封（单源=types.d.ts 声明推导；失败带 error 原文） */
+export type HelperApkInfoEnvelope = Awaited<ReturnType<typeof window.electronAPI.helperApkInfo>>;
+
+/** helperInstall / helperOpenSettings 的渲染层投影（失败必须带 error 原文供 ElMessage.error 转述） */
+export interface HelperActionEnvelope {
+  ok: boolean;
+  error?: string;
+}
+
 /**
  * 事件类型 → el-tag type（原 App.vue eventTagType 逐字搬入，导出纯函数供
  * DevicePage import；主进程 emit 侧 '短信'/'SMS' 混写不动=不变量，M 裁决）。
@@ -200,6 +218,77 @@ export const useDevicesStore = defineStore('devices', () => {
       if (capabilitiesSweep === sweep) capabilitiesSweep = null;
     });
     return sweep;
+  }
+
+  /* ==================== B5（2026-11-13 辅助 APK 初始化引导）三 IPC 的 store 侧 ====================
+   * IPC 归属本 store（组件零直调红线）；target=canonicalId 或裸 serial，与 loadCapabilities 同口径；
+   * 信封形状单源见模块顶层注释（types.d.ts 全局声明派生，零手抄）；
+   * helperInstall 只安装随包本地 APK（零网络）；失败全部收敛为 {ok:false,error}，永不抛。
+   */
+
+  /** 最近一次随包 APK 信息（null=未读过） */
+  const helperApk = ref<HelperApkInfoEnvelope | null>(null);
+  const helperApkLoading = ref(false);
+  /** 每目标安装/授权页操作在途（按钮 loading 按 target 记账，同 capabilitiesLoading 口径） */
+  const helperBusy = ref<Record<string, boolean>>({});
+
+  /**
+   * 读取随包 APK 信息（卡顶「随包 APK」行）。force=false 且已有结果 ⇒ 不重发；
+   * 失败/桥缺席 ⇒ 结果**写入 helperApk**（呈现侧要能看见失败原文），永不 reject。
+   */
+  async function loadHelperApkInfo(force = false): Promise<HelperApkInfoEnvelope | null> {
+    if (!force && helperApk.value) return helperApk.value;
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    helperApkLoading.value = true;
+    try {
+      if (!api) {
+        helperApk.value = { ok: false, error: 'Electron 桥不可用' };
+      } else {
+        const r = await api.helperApkInfo();
+        helperApk.value = r ?? { ok: false, error: 'helperApkInfo 未返回信封' };
+      }
+    } catch (err) {
+      helperApk.value = { ok: false, error: String((err as Error)?.message ?? err) };
+    } finally {
+      helperApkLoading.value = false;
+    }
+    return helperApk.value;
+  }
+
+  /** 安装/打开授权页共用编排：空目标拒发、同目标在途互斥、rejection 收敛为 {ok:false,error} */
+  async function runHelperAction(
+    kind: 'install' | 'openSettings',
+    target: string,
+  ): Promise<HelperActionEnvelope> {
+    if (!target) return { ok: false, error: '未指定目标设备' };
+    if (helperBusy.value[target]) return { ok: false, error: '该设备已有辅助 APK 操作在途' };
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api) return { ok: false, error: 'Electron 桥不可用' };
+    helperBusy.value = { ...helperBusy.value, [target]: true };
+    try {
+      const r =
+        kind === 'install'
+          ? await api.helperInstall({ target })
+          : await api.helperOpenSettings({ target });
+      if (r && r.ok) return { ok: true };
+      return { ok: false, error: r?.error ?? '操作失败' };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    } finally {
+      const next = { ...helperBusy.value };
+      delete next[target];
+      helperBusy.value = next;
+    }
+  }
+
+  /** 安装随包辅助 APK 到目标设备（组件侧必须先经确认框；成功后组件负责刷新能力快照） */
+  function installHelper(target: string): Promise<HelperActionEnvelope> {
+    return runHelperAction('install', target);
+  }
+
+  /** 在目标手机上打开辅助 APK 的授权设置页（只跳转，不代点任何权限开关） */
+  function openHelperSettings(target: string): Promise<HelperActionEnvelope> {
+    return runHelperAction('openSettings', target);
   }
 
   /**
@@ -662,6 +751,13 @@ export const useDevicesStore = defineStore('devices', () => {
     capabilitiesError,
     loadCapabilities,
     loadCapabilitiesForMonitored,
+    // B5：辅助 APK 初始化引导（随包信息 + 安装/授权页两动作；IPC 归属本 store，组件零直调）
+    helperApk,
+    helperApkLoading,
+    helperBusy,
+    loadHelperApkInfo,
+    installHelper,
+    openHelperSettings,
     // ⑤b：设备操作与采集事件日志
     connect,
     pairAndConnect,
