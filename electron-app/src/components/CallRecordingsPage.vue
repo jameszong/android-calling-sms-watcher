@@ -91,6 +91,15 @@
     <el-alert v-if="store.notice" :type="store.notice.level === 'error' ? 'error' : 'warning'" show-icon class="cr-alert"
       :closable="true" :title="store.notice.text" @close="store.clearNotice()" />
 
+    <!-- L-C 能力门禁常驻告警：'unsupported' 事件台账（每 serial 一条，reason 为后端原文
+         零改写——判定唯一在后端能力层，这里复述反而会造出第二套口径）。
+         notice 会一闪即散，本条常驻：录不了直采是本服务生命周期内持续为真的事实。 -->
+    <el-alert v-if="unsupportedLines.length > 0" type="warning" show-icon :closable="false" class="cr-alert">
+      <template #title>以下设备的通话录音直采不可用（系统限制，工具侧无法开通）</template>
+      <div v-for="(line, ui) in unsupportedLines" :key="ui">{{ line }}</div>
+      <div class="cr-sub">{{ unsupportedPagePointer() }}</div>
+    </el-alert>
+
     <!-- 统计条（D13-4：假tab→el-radio-group 正式筛选组件，activeFilter 同步当前选中） -->
     <el-card shadow="never" class="cr-stats">
       <el-radio-group v-model="activeFilter" size="small" @change="onStatsFilterChange">
@@ -114,7 +123,16 @@
     <!-- 批量操作 -->
     <div v-if="store.selectedIds.length" class="cr-batch">
       已选 <b>{{ store.selectedIds.length }}</b> 条：
-      <el-button size="small" :loading="batching" @click="doBatch('transcribe')">批量转写</el-button>
+      <!-- L-C：全为 MIUI 导入件时禁用（点了必被后端拒＝必败请求不发），
+           title 给出与后端等价的禁用原因；混选保持可点（其余照常转），行内说明导入件会被跳 -->
+      <el-button
+        size="small"
+        :loading="batching"
+        :disabled="batchTranscribeAllMiui"
+        :title="batchTranscribeAllMiui ? miuiTranscribeDisabledReason() : '把选中录音提交云端转写'"
+        @click="doBatch('transcribe')"
+      >批量转写</el-button>
+      <span v-if="selectedMiuiCount > 0 && !batchTranscribeAllMiui" class="cr-sub">{{ miuiBatchTranscribeNote(selectedMiuiCount) }}</span>
       <el-button size="small" :loading="batching" @click="doBatch('keep')">批量确认保存</el-button>
       <el-button size="small" :loading="batching" @click="doBatch('discard')">批量丢弃</el-button>
       <el-select v-model="batchCaseId" size="small" style="width: 220px" placeholder="批量归入案件" clearable filterable
@@ -153,7 +171,16 @@
         <template #default="{ row }">
           <div>{{ row.contact_name || row.number || '未知' }}</div>
           <div v-if="row.contact_name && row.number" class="cr-sub">{{ row.number }}</div>
-          <div class="cr-sub">
+          <!-- L-C：MIUI 导入件走来源徽标（判据/文案单源 deviceCompatDisplay），
+               **不进 coverage 声道徽标**——声道分离实测管线只属于 scrcpy 直采件，
+               导入件是单声道系统录音，套 coverage 口径必谎（「仅对端通道」也是谎）。 -->
+          <div v-if="miuiViewOf(row)" class="cr-sub">
+            <el-tooltip :content="miuiViewOf(row)!.tip" placement="top">
+              <el-tag size="small" :type="miuiViewOf(row)!.type">{{ miuiViewOf(row)!.text }}</el-tag>
+            </el-tooltip>
+            <div v-if="miuiViewOf(row)!.evidenceLine" class="cr-dim">{{ miuiViewOf(row)!.evidenceLine }}</div>
+          </div>
+          <div v-else class="cr-sub">
             <el-tooltip :content="store.coverageNote(row)" placement="top">
               <el-tag size="small" :type="store.coverageLabel(row).type">{{ store.coverageLabel(row).text }}</el-tag>
             </el-tooltip>
@@ -255,7 +282,10 @@
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item command="file" :disabled="!canPlay(row)">打开文件</el-dropdown-item>
-                <el-dropdown-item command="folder" :disabled="!canPlay(row)">打开所在目录</el-dropdown-item>
+                <!-- L-C：失败导入件（status='failed'/probeFailed）文件按证据保留，
+                     「打开所在目录」是这条真值出口 ⇒ 可达性宽于可播判据（有本地文件路径即可）；
+                     「打开文件」仍走 canPlay（格式未识别的文件不值得直开）。 -->
+                <el-dropdown-item command="folder" :disabled="!folderReachable(row)">打开所在目录</el-dropdown-item>
                 <el-dropdown-item command="case" divided>归入案件…</el-dropdown-item>
                 <el-dropdown-item command="uncase" :disabled="row.case_id == null">移出案件</el-dropdown-item>
                 <!-- R1/R4 回收入口（原「对方」列行内链接，D8-1 降进更多；条件与旧行内一致 -->
@@ -379,6 +409,17 @@ import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspa
 // D7-6：分段拼接/缺口/在采实时态的**判据与文案唯一出处**（零依赖纯函数，表驱动单测钉；
 // 与后端 callAudioService 的拼接记账同源形状——见 spliceDisplay.ts 头注三条口径纪律）
 import { spliceDisplayOf } from '../callAudio/spliceDisplay';
+// L-C：老机型兼容呈现面（能力/导入件/失败证据的判据与文案唯一出处）
+import {
+  isMiuiImportedRow,
+  miuiRowSourceView,
+  miuiRecordingSingleChannelNote,
+  failedEvidenceRowText,
+  failedEvidenceRowLine,
+  miuiTranscribeDisabledReason,
+  miuiBatchTranscribeNote,
+  unsupportedPagePointer,
+} from '../rendererUtil/deviceCompatDisplay';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -596,8 +637,13 @@ function openCaseAssign(row: CallRecordingRow) {
 }
 
 async function onRowCommand(row: CallRecordingRow, cmd: string) {
-  if (cmd === 'file') return void (await store.openFile(row.id, 'file'));
-  if (cmd === 'folder') return void (await store.openFile(row.id, 'folder'));
+  // L-C 评审 P1-1：openFile 返回 {ok,error} 信封，失败不得静默（后端拒绝=行状态/路径事实）。
+  // folder 对 failed+master_path 导入件已放行（证据出口），file 仍拒——两态都兜错误文案。
+  if (cmd === 'file' || cmd === 'folder') {
+    const r = await store.openFile(row.id, cmd);
+    if (!r.ok) ElMessage.error(r.error || '打开失败');
+    return;
+  }
   if (cmd === 'case') return void openCaseAssign(row);
   if (cmd === 'uncase') {
     const r = await store.assignCase(row.id, null);
@@ -733,6 +779,53 @@ function labelOf(serial: string) {
   // T9b：显示名单一出处 = devices store labelFor，纯转发（历史行 device_name 快照级已删；
   // 未注册键走 display.ts labelForDevice 既有语义：canonical 形态给短显、未知键原样返回）
   return devicesStore.labelFor(serial);
+}
+
+/* ==================== L-C：MIUI 导入件与能力门禁呈现（判据全在 deviceCompatDisplay） ==================== */
+
+/** 该行 integrity.probeFailed（读面统一走 store.parseIntegrity 单源缓存，不自行 JSON.parse） */
+function rowProbeFailed(row: CallRecordingRow): boolean {
+  return store.parseIntegrity(row.integrity_json)?.probeFailed === true;
+}
+
+/**
+ * MIUI 导入件的来源徽标视图；非导入件返回 null ⇒ 模板落回 coverage 声道徽标分支。
+ * tip：正常件说单声道事实，失败件说「格式未识别已保留证据」（两者都是后端账上事实）。
+ */
+function miuiViewOf(row: CallRecordingRow): { text: string; type: 'success' | 'warning' | 'danger' | 'info'; tip: string; evidenceLine: string | null } | null {
+  if (!isMiuiImportedRow(row)) return null;
+  const pf = rowProbeFailed(row);
+  const src = miuiRowSourceView(row, pf);
+  if (!src) return null;
+  return {
+    text: src.text,
+    type: src.type,
+    tip: failedEvidenceRowText(row, pf) ?? miuiRecordingSingleChannelNote(),
+    evidenceLine: failedEvidenceRowLine(row, pf),
+  };
+}
+
+/** 常驻告警逐设备行：显示名走 labelOf 单源，reason 用后端原文（零改写=零第二口径） */
+const unsupportedLines = computed(() =>
+  [...store.unsupportedSerials.entries()].map(([serial, reason]) => `${labelOf(serial)}：${reason}`),
+);
+
+/** 选中集里的 MIUI 导入件数（行集与勾选同源：当前页 rows ∩ selectedIds） */
+const selectedMiuiCount = computed(
+  () => store.rows.filter((r) => store.selectedIds.includes(r.id) && isMiuiImportedRow(r)).length,
+);
+/** 全为导入件 ⇒ 批量转写必被后端逐条拒 ⇒ 按钮禁用（不发必败请求） */
+const batchTranscribeAllMiui = computed(
+  () => store.selectedIds.length > 0 && selectedMiuiCount.value === store.selectedIds.length,
+);
+
+/**
+ * 「打开所在目录」可达性：可播件照旧；失败导入件因**本地副本按证据保留**也可达
+ * （判据与徽标行同源 failedEvidenceRowText，两处不会互相打脸）。
+ */
+function folderReachable(row: CallRecordingRow): boolean {
+  if (canPlay(row)) return true;
+  return isMiuiImportedRow(row) && !!row.master_path && failedEvidenceRowText(row, rowProbeFailed(row)) !== null;
 }
 
 function caseNoOf(caseId: number | null) {

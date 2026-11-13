@@ -130,6 +130,7 @@ import { useMmsStore } from './stores/mms'
 import { useSmsStore, type SmsEventOptions } from './stores/sms'
 import { useWorkbenchStore } from './stores/workbench'
 import { describeExtractOutcome, type HearingToast } from './rendererUtil/hearingExtractDisplay'
+import { syncCompletedEventParts } from './rendererUtil/deviceCompatDisplay'
 
 // --- State：各域唯一读写面（IPC/事件订阅在属主 store，本文件只编排） ---
 const activeTab = ref('dashboard')
@@ -175,9 +176,8 @@ const iosImport = useIosImportStore() // §2-H onIosImportProgress 订阅归队
 const showSyncDialog = ref(false)
 const currentSyncTarget = ref('')
 const syncProgress = computed(() => physicalDevices.syncProgress)
-const syncOverallPercentage = computed(() =>
-  calcSyncOverallPercentage(physicalDevices.syncProgress[currentSyncTarget.value]),
-) // §2-J 算术归 devices store 纯导出，这里只剩一行转发
+// §2-J 算术归 devices store 纯导出，这里只剩一行转发（L-C 行数对冲：多行箭头折单行，语义逐字不变）
+const syncOverallPercentage = computed(() => calcSyncOverallPercentage(physicalDevices.syncProgress[currentSyncTarget.value]))
 
 // 子菜单自动展开（当前 tab 是子项时）
 const SETTINGS_CHILDREN = ['devices', 'settings', 'court-library'], COMM_CHILDREN = ['calls', 'sms', 'mms', 'call-recordings']
@@ -265,9 +265,7 @@ const startSyncDevice = async (target: string) => {
 
 const cancelSyncDevice = async (target: string) => {
   const r = await physicalDevices.cancelSync(target)
-  if (r.ok) {
-    ElMessage.info('正在取消同步...')
-  }
+  if (r.ok) ElMessage.info('正在取消同步...')
 }
 
 const closeSyncDialog = () => {
@@ -313,7 +311,8 @@ onMounted(() => {
   }))
 
   // 同步事件：状态写入唯一入口在 devices store handleSyncEvent（T11a），
-  // 以下回调只剩 App 自持 UI 副作用：事件流 / 数据刷新 / 对话框自动打开 / 错误 toast
+  // 以下回调只剩 App 自持 UI 副作用：事件流（L-C P2-5：同步完成一行文本单源 syncCompletedEventParts，
+  // queryFailed 相位不再谎报「完成 0」）/ 数据刷新 / 对话框自动打开 / 错误 toast
   physicalDevices.attach({
     onSyncProgress: (data, key) => {
       if (!showSyncDialog.value && data.phase !== 'completed' && data.phase !== 'error') {
@@ -322,7 +321,8 @@ onMounted(() => {
       }
     },
     onSyncCompleted: (data, key) => {
-      physicalDevices.addEvent('同步完成', key, `通话${data.calls?.inserted || 0} 短信${data.sms?.inserted || 0} 彩信${data.mms?.inserted || 0}`)
+      const ev = syncCompletedEventParts(data)
+      physicalDevices.addEvent(ev.type, key, ev.data)
       // 通信三域刷新已随各自 store attach 订阅（不留第二调用点）；传票短信可生成开庭 → 单读面
       void documentsStore.refreshPage()
       void hearingsStore.refresh()

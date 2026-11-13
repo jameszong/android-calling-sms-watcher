@@ -477,6 +477,12 @@ import {
 // appmedia 契约：媒体 URL 唯一出处（只传整数 id，禁手拼 file://）
 import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 import { formatDateTime } from '../rendererUtil/format';
+// L-C：MIUI 导入件的时间轴如实呈现（无波形/无分句/失败证据），判据文案单源
+import {
+  isMiuiImportedRow,
+  miuiTimelineEmptyText,
+  miuiFailedNoPlayText,
+} from '../rendererUtil/deviceCompatDisplay';
 import { useCallRecordingsStore } from '../stores/callRecordings';
 import type { CallRecordingRow } from '../db/types';
 
@@ -576,6 +582,11 @@ const totalLabel = computed(() => {
 const emptyHint = computed(() => {
   const r = props.row;
   if (!r) return '没有可复核的录音行。';
+  // L-C：MIUI 导入件恒不进分段管线——如实说「单声道/无波形/暂无分句」，
+  // 绝不指「转写完成后自动出现」（那是已排期能力，说成马上会到就是画饼）。
+  // L-C 评审 P2-6：正文只说分句/波形事实；「文件格式未识别已保留证据」两句重复中的
+  // 一份留在播放条（miuiFailedNoPlayText），此处不再前置证据句。
+  if (isMiuiImportedRow(r)) return miuiTimelineEmptyText();
   if (r.asr_status !== 'done') return '本条还没有分句转写，时间轴暂无内容（转写完成后自动出现）。';
   const d = monoDegradeInfo(r.asr_dialogue_json);
   if (d) return dialogueFallbackText(d.reason || null, { tried: d.tried, budget: d.budget });
@@ -623,9 +634,22 @@ onScopeDispose(() => {
 });
 
 const canPlay = computed(() => !!audioSrc.value && !audioFailed.value);
+
+/** L-C：该行 integrity.probeFailed（读面单源 store.parseIntegrity，不自行 JSON.parse） */
+const rowProbeFailed = computed(() => {
+  const r = props.row;
+  return r ? store.parseIntegrity(r.integrity_json)?.probeFailed === true : false;
+});
+
 const noPlayText = computed(() => {
   if (audioFailed.value) return '播放失败（文件不可读或已移动）';
-  if (props.row) return `尚未封存或不可播放（当前状态：${props.row.status}），封存完成后此处才会出现播放器。`;
+  if (props.row) {
+    // 失败导入件：文件按证据保留但格式未识别，「封存完成后会出现播放器」对它是谎
+    //（后端不会再封存它）；诚实句与出口指引单源 display。
+    const ev = miuiFailedNoPlayText(props.row, rowProbeFailed.value);
+    if (ev) return ev;
+    return `尚未封存或不可播放（当前状态：${props.row.status}），封存完成后此处才会出现播放器。`;
+  }
   return '没有可复核的录音行。';
 });
 

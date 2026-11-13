@@ -1,0 +1,424 @@
+/**
+ * L-C 老机型兼容用户面 · rendererUtil/deviceCompatDisplay.ts 表驱动钉 + 跨模块字节等价钉
+ * （D7-6B / coverageDisplay 先例：文案唯一出口由逐字钉看住；与后端同串的三条由
+ *  import 常量 === 钉 / readSrc 文面包含钉看住，改一处必红另一处）。
+ *
+ * 另钉三条红线（本卡验收判据）：
+ *  ① 任何用户可见句不得承诺 pm grant / 「安全设置」可修（Android 9 实测被拒，工具侧无开通口）；
+ *  ② unknown 一律中性（fail-open），不得渲染成「不可用」；
+ *  ③ A13 supported 设备零新增告警噪音（能力全 supported ⇒ 无 danger/warning、alert 空行）。
+ */
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  capabilityLabel,
+  capabilityTagType,
+  capabilityGuidance,
+  capabilityViewOf,
+  callAudioCapabilityView,
+  callAudioCapabilityViewOrUnknown,
+  capabilityTags,
+  unsupportedNoticeLines,
+  unsupportedAlertText,
+  unsupportedPagePointer,
+  syncFailureSummary,
+  syncAllFailedTitle,
+  syncPartialFailedTitle,
+  syncCompletedEventParts,
+  MIUI_BUILTIN_AUDIO_SOURCE,
+  isMiuiImportedRow,
+  miuiRecordingSourceLabel,
+  miuiRowSourceView,
+  miuiRecordingSingleChannelNote,
+  miuiTranscribeDisabledReason,
+  miuiAsrSkippedLabel,
+  miuiBatchTranscribeNote,
+  miuiTimelineEmptyText,
+  failedEvidenceRowText,
+  failedEvidenceRowLine,
+  miuiWorkspaceNote,
+  miuiFailedNoPlayText,
+  miuiImportHowToNote,
+  miuiEnabledDefaultNote,
+  miuiScanSummaryText,
+  type CapabilityKind,
+  type CapabilityView,
+  type CapsLike,
+} from '../src/rendererUtil/deviceCompatDisplay';
+import { MIUI_IMPORTED_ASR_NOTE } from '../src/db/callRecordingService';
+import type { CapabilityItem } from '../src/deviceCompat';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const readSrc = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+const item = (state: CapabilityItem['state'], reason = 'r'): CapabilityItem => ({
+  state,
+  reason,
+  checkedAt: 1700000000000,
+});
+
+/** 五项全 supported 的「健康 A13」快照（零噪音判据的基准夹具） */
+const allSupported = (): CapsLike => ({
+  smsHistory: item('supported'),
+  callLogHistory: item('supported'),
+  mmsHistory: item('supported'),
+  callAudio: item('supported'),
+  miuiRecordingImport: item('unsupported', '非 MIUI 机型'),
+});
+
+/* ==================== ① 三态 → 标签 / 颜色 / 指引 ==================== */
+
+describe('deviceCompatDisplay · 能力三态表（逐字钉）', () => {
+  const labelCases: Array<[CapabilityKind, CapabilityView['state'], string]> = [
+    ['smsHistory', 'supported', '短信历史可读'],
+    ['smsHistory', 'unsupported', '短信历史不可读'],
+    ['smsHistory', 'unknown', '短信历史未检测'],
+    ['callLogHistory', 'supported', '通话记录可读'],
+    ['callLogHistory', 'unsupported', '通话记录不可读'],
+    ['callLogHistory', 'unknown', '通话记录未检测'],
+    ['mmsHistory', 'supported', '彩信可读'],
+    ['mmsHistory', 'unsupported', '彩信不可读'],
+    ['mmsHistory', 'unknown', '彩信未检测'],
+    ['callAudio', 'supported', '录音直采可用'],
+    ['callAudio', 'unsupported', '录音直采不可用'],
+    ['callAudio', 'unknown', '录音直采未检测'],
+    ['miuiRecordingImport', 'supported', 'MIUI 导入可用'],
+    ['miuiRecordingImport', 'unsupported', 'MIUI 导入不可用'],
+    ['miuiRecordingImport', 'unknown', 'MIUI 导入未检测'],
+  ];
+  for (const [kind, state, want] of labelCases) {
+    it(`capabilityLabel(${kind}×${state}) === 「${want}」`, () => {
+      expect(capabilityLabel({ kind, state })).toBe(want);
+    });
+  }
+
+  const typeCases: Array<[CapabilityView['state'], 'success' | 'danger' | 'info']> = [
+    ['supported', 'success'],
+    ['unsupported', 'danger'],
+    ['unknown', 'info'],
+  ];
+  for (const [state, want] of typeCases) {
+    it(`capabilityTagType(${state}) → ${want}`, () => {
+      expect(capabilityTagType({ kind: 'smsHistory', state })).toBe(want);
+    });
+  }
+
+  it('unknown 指引中性：不宣判不可用、含「重新检测」出口（fail-open）', () => {
+    const g = capabilityGuidance({ kind: 'callAudio', state: 'unknown' });
+    expect(g).toContain('暂不下结论');
+    expect(g).toContain('重新检测');
+    expect(g).not.toContain('不可用');
+  });
+
+  it('红线①：全部用户可见句零「pm grant / 安全设置 / 开发者选项」承诺', () => {
+    const kinds: CapabilityKind[] = ['smsHistory', 'callLogHistory', 'mmsHistory', 'callAudio', 'miuiRecordingImport'];
+    const states: CapabilityView['state'][] = ['supported', 'unsupported', 'unknown'];
+    const sentences: string[] = [
+      unsupportedAlertText(),
+      unsupportedPagePointer(),
+      miuiImportHowToNote(),
+      miuiEnabledDefaultNote(),
+      miuiTranscribeDisabledReason(),
+    ];
+    for (const kind of kinds) {
+      for (const state of states) {
+        const v: CapabilityView = { kind, state };
+        sentences.push(capabilityLabel(v), capabilityGuidance(v));
+      }
+      sentences.push(callAudioCapabilityView({ [kind]: item('unsupported') } as unknown as CapsLike)?.guidance ?? '');
+    }
+    for (const s of sentences) {
+      expect(s).not.toMatch(/pm\s+grant/i);
+      expect(s).not.toContain('安全设置');
+      expect(s).not.toContain('开发者选项');
+    }
+  });
+
+  it('capabilityViewOf：caps 缺失/形状异常 ⇒ null（组件按未检测降级，不崩）', () => {
+    expect(capabilityViewOf(null, 'smsHistory')).toBeNull();
+    expect(capabilityViewOf({}, 'smsHistory')).toBeNull();
+    expect(capabilityViewOf({ smsHistory: null }, 'smsHistory')).toBeNull();
+    expect(capabilityViewOf({ smsHistory: { state: 42 } } as unknown as CapsLike, 'smsHistory')).toBeNull();
+    expect(capabilityViewOf({ smsHistory: item('unknown', 'why') }, 'smsHistory')).toEqual({
+      kind: 'smsHistory',
+      state: 'unknown',
+      reason: 'why',
+    });
+  });
+});
+
+/* ==================== ② 通话录音合并视图 ==================== */
+
+describe('deviceCompatDisplay · callAudioCapabilityView 合并口径', () => {
+  it('caps 缺失 ⇒ null；OrUnknown 变体 ⇒ 「录音直采未检测」中性态（设置页兜底零字面量）', () => {
+    expect(callAudioCapabilityView(null)).toBeNull();
+    expect(callAudioCapabilityView({})).toBeNull();
+    const f = callAudioCapabilityViewOrUnknown(null);
+    expect(f).toEqual({
+      text: '录音直采未检测',
+      type: 'info',
+      guidance: capabilityGuidance({ kind: 'callAudio', state: 'unknown' }),
+    });
+  });
+
+  it('直采 unsupported ∧ MIUI 导入 supported ⇒ 合并为「MIUI 系统录音导入」warning + 自动录音指引', () => {
+    const v = callAudioCapabilityView({
+      callAudio: item('unsupported'),
+      miuiRecordingImport: item('supported'),
+    })!;
+    expect(v.text).toBe('MIUI 系统录音导入');
+    expect(v.type).toBe('warning');
+    expect(v.guidance).toContain('需在手机拨号器开启自动录音');
+    expect(v.guidance).toContain('录音保留在手机，工具只复制导入');
+  });
+
+  it('直采 unsupported ∧ 无替代通路（miui unsupported/缺项）⇒ 维持 danger 原判', () => {
+    for (const miui of [item('unsupported'), undefined]) {
+      const v = callAudioCapabilityView({ callAudio: item('unsupported'), miuiRecordingImport: miui })!;
+      expect(v.text).toBe('录音直采不可用');
+      expect(v.type).toBe('danger');
+    }
+  });
+
+  it('红线③：直采 supported 的设备（A13+）不受 miui 态影响，恒「录音直采可用/success」零噪音', () => {
+    for (const miui of [item('supported'), item('unsupported'), undefined]) {
+      const v = callAudioCapabilityView({ callAudio: item('supported'), miuiRecordingImport: miui })!;
+      expect(v).toEqual({
+        text: '录音直采可用',
+        type: 'success',
+        guidance: capabilityGuidance({ kind: 'callAudio', state: 'supported' }),
+      });
+    }
+  });
+});
+
+describe('deviceCompatDisplay · capabilityTags / unsupportedNoticeLines', () => {
+  it('caps 整体缺失 ⇒ tags null（列灰显「未检测」）；健康 A13 ⇒ 4 枚标签全 success、alert 零行', () => {
+    expect(capabilityTags(null)).toBeNull();
+    const tags = capabilityTags(allSupported())!;
+    expect(tags.map((t) => t.key)).toEqual(['smsHistory', 'callLogHistory', 'mmsHistory', 'callAudio']);
+    expect(tags.every((t) => t.type === 'success')).toBe(true);
+    expect(unsupportedNoticeLines([{ label: 'Pixel 3', caps: allSupported() }])).toEqual([]);
+  });
+
+  it('unsupported 标签 tooltip 附后端检测记录原文；supported 不附', () => {
+    const caps = allSupported();
+    caps.smsHistory = item('unsupported', '系统拒绝了 ADB Shell 读取短信（content query 报权限错误）');
+    const tags = capabilityTags(caps)!;
+    const sms = tags.find((t) => t.key === 'smsHistory')!;
+    expect(sms.type).toBe('danger');
+    expect(sms.tooltip).toContain('（检测记录：系统拒绝了 ADB Shell 读取短信');
+    const audio = tags.find((t) => t.key === 'callAudio')!;
+    expect(audio.tooltip).not.toContain('检测记录');
+  });
+
+  it('alert 行：仅 unsupported 出行（unknown/supported 零行）；通话录音走合并口径——MIUI 可替代时不出「不可读」行', () => {
+    const caps = {
+      smsHistory: item('unsupported'),
+      callLogHistory: item('unknown'),
+      mmsHistory: item('supported'),
+      callAudio: item('unsupported'),
+      miuiRecordingImport: item('supported'),
+    };
+    expect(unsupportedNoticeLines([{ label: '小米 9', caps }])).toEqual([
+      // 短信不可读出行；直采不可用被 MIUI 导入替代 ⇒ 不出行；unknown/彩信 ⇒ 零行
+      '小米 9：短信历史不可读',
+    ]);
+    const capsNoMiui = { ...caps, miuiRecordingImport: item('unsupported') };
+    expect(unsupportedNoticeLines([{ label: '小米 9', caps: capsNoMiui }])).toEqual([
+      '小米 9：短信历史不可读',
+      '小米 9：录音直采不可用',
+    ]);
+  });
+
+  it('alert 总句含「工具侧无法开通」诚实断言与实时采集保留承诺，彩信不承诺实时', () => {
+    const t = unsupportedAlertText();
+    expect(t).toContain('工具侧无法开通');
+    expect(t).toContain('新到达的短信/通话仍会实时采集');
+    expect(unsupportedPagePointer()).toContain('MIUI 系统录音导入');
+  });
+});
+
+/* ==================== ③ 同步失败汇总（用户报修主面） ==================== */
+
+describe('deviceCompatDisplay · syncFailureSummary 三态', () => {
+  it('completed 缺失 ⇒ 空汇总（不得凭空造失败）', () => {
+    for (const c of [undefined, null]) {
+      expect(syncFailureSummary(c)).toEqual({ failedKeys: [], lines: [], attemptedCount: 0, allFailed: false });
+    }
+  });
+
+  it('全相位成功 ⇒ failedKeys 空（绿色「同步完成」原样保留的路径门）', () => {
+    const s = syncFailureSummary({
+      calls: { inserted: 5, skipped: 1 },
+      sms: { inserted: 3 },
+      mms: { inserted: 0, skipped: 2 },
+    });
+    expect(s.failedKeys).toEqual([]);
+    expect(s.allFailed).toBe(false);
+  });
+
+  it('部分相位 queryFailed ⇒ 逐相位行「通话记录：未读取（系统限制）——<首行>」，allFailed=false', () => {
+    const s = syncFailureSummary({
+      calls: { inserted: 0, skipped: 0, queryFailed: true, queryError: 'SecurityException: 拒绝读取\n	at com.android.xx\n' },
+      sms: { inserted: 3 },
+    });
+    expect(s.failedKeys).toEqual(['calls']);
+    expect(s.attemptedCount).toBe(2); // mms 键缺失（水位裁剪没跑）不进分母
+    expect(s.lines).toEqual(['通话记录：未读取（系统限制）——SecurityException: 拒绝读取']);
+    expect(s.allFailed).toBe(false);
+  });
+
+  it('全部尝试相位失败 ⇒ allFailed=true（含只跑了一个相位且失败）；queryError 缺失走中性成因句（P2-3，不判死「系统限制」）', () => {
+    expect(
+      syncFailureSummary({
+        calls: { queryFailed: true },
+        sms: { queryFailed: true, queryError: '   \n  Provider not found  ' },
+        mms: { queryFailed: true, queryError: 'x' },
+      }),
+    ).toMatchObject({ allFailed: true, failedKeys: ['calls', 'sms', 'mms'], lines: [
+      '通话记录：未读取——本轮未读到数据（连接中断或系统限制）',
+      '短信：未读取（系统限制）——Provider not found',
+      '彩信：未读取（系统限制）——x',
+    ] });
+    expect(syncFailureSummary({ calls: { queryFailed: true } }).allFailed).toBe(true);
+    // queryError 为纯空白 ⇒ 同缺失（firstErrorLine 剥空），不得带破折号尾巴
+    expect(syncFailureSummary({ calls: { queryFailed: true, queryError: ' \n  ' } }).lines).toEqual([
+      '通话记录：未读取——本轮未读到数据（连接中断或系统限制）',
+    ]);
+    // 有报错原文才归因「系统限制」
+    expect(syncFailureSummary({ calls: { queryFailed: true, queryError: 'SecurityException: x' } }).lines).toEqual([
+      '通话记录：未读取（系统限制）——SecurityException: x',
+    ]);
+  });
+
+  it('queryFailed 非 true（undefined/false）不算失败；两标题逐字钉', () => {
+    expect(syncFailureSummary({ calls: { inserted: 1, queryFailed: false } }).failedKeys).toEqual([]);
+    expect(syncAllFailedTitle()).toBe('同步未完成：系统限制/设备不支持');
+    expect(syncPartialFailedTitle()).toBe('同步结束，但部分未读取');
+    expect(syncAllFailedTitle()).not.toContain('同步完成');
+  });
+});
+
+/* ==================== ③b App 事件流一行（L-C 评审 P2-5） ==================== */
+
+describe('deviceCompatDisplay · syncCompletedEventParts', () => {
+  it('零失败路径与旧 App.vue 内联模板串逐字节一致（绿色「同步完成 通话N 短信N 彩信N」不变量）', () => {
+    const p = syncCompletedEventParts({
+      calls: { inserted: 5, skipped: 1 },
+      sms: { inserted: 3, skipped: 0, pdfCount: 2 },
+      mms: { inserted: 7, skipped: 0 },
+    });
+    expect(p).toEqual({ type: '同步完成', data: '通话5 短信3 彩信7' });
+    // 旧内联 `通话${d.calls?.inserted || 0} 短信${...} 彩信${...}` 的缺键/零值等价形
+    expect(syncCompletedEventParts({}).data).toBe('通话0 短信0 彩信0');
+    expect(syncCompletedEventParts(null)).toEqual({ type: '同步完成', data: '通话0 短信0 彩信0' });
+  });
+
+  it('存在 queryFailed 相位 ⇒ type 降为「同步结束」，失败相位报「未读取」不报 0；成功相位仍报条数', () => {
+    expect(
+      syncCompletedEventParts({
+        calls: { inserted: 0, skipped: 0, queryFailed: true, queryError: 'Permission Denial' },
+        sms: { inserted: 3 },
+      }),
+    ).toEqual({ type: '同步结束', data: '通话未读取 短信3' });
+    expect(
+      syncCompletedEventParts({
+        calls: { queryFailed: true },
+        sms: { queryFailed: true },
+        mms: { queryFailed: true },
+      }),
+    ).toEqual({ type: '同步结束', data: '通话未读取 短信未读取 彩信未读取' });
+    // 绝不出现「同步完成」字样配 0 计数（失败相位谎报完成＝本钉的否定面）
+    const all = syncCompletedEventParts({ calls: { inserted: 0, queryFailed: true } });
+    expect(all.type).not.toContain('完成');
+    expect(all.data).toBe('通话未读取');
+  });
+});
+
+/* ==================== ④ MIUI 导入件行级呈现 ==================== */
+
+describe('deviceCompatDisplay · MIUI 导入件呈现', () => {
+  const miui = (status: string | null = 'ready') => ({ audio_source: MIUI_BUILTIN_AUDIO_SOURCE, status });
+
+  it('isMiuiImportedRow：只认 audio_source 落库值；null/旧行/其它来源 ⇒ false', () => {
+    expect(isMiuiImportedRow(miui())).toBe(true);
+    expect(isMiuiImportedRow({ audio_source: null, status: 'ready' })).toBe(false);
+    expect(isMiuiImportedRow(undefined)).toBe(false);
+    expect(isMiuiImportedRow({ audio_source: 'scrcpy' })).toBe(false);
+  });
+
+  it('来源徽标：正常 info「MIUI 系统录音（单声道）」；failed 或 probeFailed ⇒ danger（不成假绿）', () => {
+    expect(miuiRowSourceView(miui())).toEqual({ text: 'MIUI 系统录音（单声道）', type: 'info' });
+    expect(miuiRowSourceView(miui('failed'))!.type).toBe('danger');
+    expect(miuiRowSourceView(miui('ready'), true)!.type).toBe('danger');
+    expect(miuiRowSourceView({ audio_source: null })).toBeNull();
+    expect(miuiRecordingSourceLabel()).toBe('MIUI 系统录音（单声道）');
+    expect(miuiRecordingSourceLabel()).not.toContain('双向');
+  });
+
+  it('失败证据句只对 MIUI 行成立（非导入 failed 行不在射程，维持既有呈现）', () => {
+    expect(failedEvidenceRowText({ audio_source: 'scrcpy', status: 'failed' }, true)).toBeNull();
+    expect(failedEvidenceRowText(miui(), false)).toBeNull();
+    expect(failedEvidenceRowText(miui('failed'), false)).toBe('文件格式未识别，已保留证据');
+    expect(failedEvidenceRowText(miui('ready'), true)).toBe('文件格式未识别，已保留证据');
+    expect(failedEvidenceRowLine(miui('failed'), false)).toBe('文件格式未识别，已保留证据，可在「更多 → 打开所在目录」查看留存文件');
+    expect(failedEvidenceRowLine(miui(), false)).toBeNull();
+  });
+
+  it('工作区注句：正常件=后端 integrity.note 同串；失败件指真实出口（侧栏按钮，不指「更多」）', () => {
+    expect(miuiWorkspaceNote(miui(), false)).toBe(miuiRecordingSingleChannelNote());
+    expect(miuiWorkspaceNote(miui('failed'), false)).toContain('下方「打开所在目录」');
+    expect(miuiWorkspaceNote(miui('failed'), false)).not.toContain('更多');
+  });
+
+  it('时间轴（P2-6 去重后）：正文句恒只说分句/波形事实（证据句唯一住播放条 noPlayText）；正常件 noPlayText=null 不抢封存句', () => {
+    expect(miuiTimelineEmptyText()).toBe('系统录音：单声道，无法区分说话人/无波形，且暂无分句转写。');
+    // 两句重复的回归门：正文不得再夹带「文件格式未识别/不提供播放器」（同一事实两处各说一遍＝必漂移）
+    expect(miuiTimelineEmptyText()).not.toContain('文件格式未识别');
+    expect(miuiTimelineEmptyText()).not.toContain('不提供播放器');
+    expect(miuiFailedNoPlayText(miui(), false)).toBeNull();
+    expect(miuiFailedNoPlayText(miui('failed'), false)).toContain('不提供播放器');
+    expect(miuiFailedNoPlayText(miui('failed'), false)).toContain('文件格式未识别');
+  });
+
+  it('ASR 列 skipped（P2-7）：MIUI 导入件说「不支持」而非「未开启」；细句由后端 asr_error 原文呈现', () => {
+    expect(miuiAsrSkippedLabel()).toBe('不支持');
+    // 「待后续支持」的口径一致性：禁用原因句仍在，skipped 标签与其不矛盾
+    expect(miuiTranscribeDisabledReason()).toContain('待后续支持');
+  });
+
+  it('批量转写混选句与开关回读提示逐字钉', () => {
+    expect(miuiBatchTranscribeNote(2)).toBe(`选中里有 2 条 MIUI 系统录音：${miuiTranscribeDisabledReason()}。`);
+    expect(miuiEnabledDefaultNote()).toContain('按后端默认「开启」显示');
+  });
+
+  it('miuiScanSummaryText：errorCount=0 不出现「失败」段；>0 如实带出（数字零改写）', () => {
+    expect(miuiScanSummaryText({ scanned: 9, imported: 2, skipped: 7, errorCount: 0 })).toBe(
+      '扫描 9 个文件，导入 2 条，跳过 7 条',
+    );
+    expect(miuiScanSummaryText({ scanned: 3, imported: 0, skipped: 1, errorCount: 2 })).toBe(
+      '扫描 3 个文件，导入 0 条，跳过 1 条，失败 2 条',
+    );
+  });
+});
+
+/* ==================== ⑤ 跨模块字节等价 / 文面漂移钉 ==================== */
+
+describe('deviceCompatDisplay · 与后端同串钉（改一处必红另一处）', () => {
+  it('miuiTranscribeDisabledReason() === 后端 MIUI_IMPORTED_ASR_NOTE（逐字节）', () => {
+    expect(miuiTranscribeDisabledReason()).toBe(MIUI_IMPORTED_ASR_NOTE);
+  });
+
+  it('miuiRecordingSingleChannelNote() 与 miuiImportService 写库 integrity.note 文面同串（包含钉）', () => {
+    expect(readSrc('src/callAudio/miuiImportService.ts')).toContain(`'${miuiRecordingSingleChannelNote()}'`);
+  });
+
+  it('MIUI_BUILTIN_AUDIO_SOURCE 与后端 INSERT 落库值同串（callRecordingService 文面包含钉）', () => {
+    expect(MIUI_BUILTIN_AUDIO_SOURCE).toBe('miui-builtin');
+    expect(readSrc('src/db/callRecordingService.ts')).toContain(`'${MIUI_BUILTIN_AUDIO_SOURCE}',`);
+    expect(readSrc('src/callAudio/bootstrap.ts')).toContain(`row.audio_source === '${MIUI_BUILTIN_AUDIO_SOURCE}'`);
+  });
+});

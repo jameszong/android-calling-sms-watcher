@@ -93,6 +93,76 @@
       </el-form>
     </el-card>
 
+    <!-- ================= MIUI 系统录音导入（老机型，L-C） =================
+         直采被能力门禁挡下（Android 11 以下）的 MIUI 机型的替代通路。
+         三个 IPC（miuiImportState/miuiScanNow/miuiSetEnabled）唯一出口在
+         callRecordings store，本组件只消费 store 状态；文案判定在
+         rendererUtil/deviceCompatDisplay（零本地措辞出处）。 -->
+    <el-card shadow="never" class="crs-card">
+      <template #header><span class="crs-h">MIUI 系统录音导入（老机型）</span></template>
+      <el-form label-width="150px" label-position="left">
+        <el-form-item label="启用导入">
+          <el-switch
+            :model-value="miuiSwitchValue"
+            :loading="store.miuiEnabledSaving"
+            @change="onMiuiEnabledChange"
+          />
+          <span class="crs-tip">供直采不可用的 MIUI 机型使用；非 MIUI / 支持直采的设备开了也无目录可导，后端每轮如实回报。</span>
+          <div v-if="miuiHintText" class="crs-sub">{{ miuiHintText }}</div>
+        </el-form-item>
+
+        <el-form-item label="目标设备">
+          <el-select
+            v-model="miuiSerial"
+            style="width: 250px"
+            placeholder="选择设备"
+            :disabled="store.deviceOptions.length === 0"
+            @change="onMiuiSerialChange"
+          >
+            <el-option v-for="d in store.deviceOptions" :key="d.serial" :label="d.label" :value="d.serial" />
+          </el-select>
+          <!-- 选中设备的直采能力现状（合并视图+未检测兜底文案唯一出处 callAudioCapabilityViewOrUnknown） -->
+          <el-tooltip v-if="miuiCapsView" :content="miuiCapsView.guidance" placement="top">
+            <el-tag size="small" :type="miuiCapsView.type" class="crs-caps-tag">{{ miuiCapsView.text }}</el-tag>
+          </el-tooltip>
+        </el-form-item>
+
+        <el-form-item label="立即扫描">
+          <el-tooltip v-if="store.deviceOptions.length === 0" content="没有可选设备：连接手机（USB 调试）后可扫描" placement="top">
+            <span><el-button size="small" disabled>立即扫描</el-button></span>
+          </el-tooltip>
+          <el-button
+            v-else
+            size="small"
+            type="primary"
+            :loading="miuiEntry?.scanning === true"
+            :disabled="!miuiSerial"
+            :title="miuiSerial ? '列出设备上的 MIUI 录音并导入新文件（只复制，不移动不删除）' : '请先选择设备'"
+            @click="scanMiui"
+          >立即扫描</el-button>
+          <div class="crs-sub">{{ miuiImportHowToNote() }}</div>
+        </el-form-item>
+
+        <el-form-item label="上次扫描结果">
+          <div v-if="!miuiEntry || (!miuiEntry.loaded && !miuiEntry.lastSummary)" class="crs-sub">
+            {{ miuiSerial ? '尚未读回该设备的导入状态；选定设备或扫描后自动更新。' : '选择设备后显示扫描与导入统计。' }}
+          </div>
+          <template v-else>
+            <div class="crs-sub">
+              <template v-if="miuiEntry.state && miuiEntry.state.lastScanAt != null">
+                上次扫描：{{ formatDateTime(miuiEntry.state.lastScanAt) }} · 累计导入 {{ miuiEntry.state.importedCount }} 条
+              </template>
+              <template v-else>暂无扫描记录</template>
+              <template v-if="miuiEntry.state?.lastError"> · 后端记录的错误：{{ miuiEntry.state.lastError }}</template>
+            </div>
+            <div v-if="miuiEntry.lastSummary" class="crs-sub">本轮手动扫描：{{ miuiScanSummaryText(miuiEntry.lastSummary) }}</div>
+            <div v-if="miuiEntry.scanError" class="crs-sub">本轮手动扫描未执行：{{ miuiEntry.scanError }}</div>
+            <div v-if="miuiEntry.error" class="crs-sub">导入状态读取失败：{{ miuiEntry.error }}</div>
+          </template>
+        </el-form-item>
+      </el-form>
+    </el-card>
+
     <!-- ================= 设备自适应录音（P2：每设备档案卡片 + 校准入口） ================= -->
     <el-card shadow="never" class="crs-card">
       <template #header><span class="crs-h">设备录音配置（按设备自适应）</span></template>
@@ -409,7 +479,14 @@ import {
 } from '../callAudio/deviceProfileDisplay';
 import CallRecordingCalibrationDialog from './CallRecordingCalibrationDialog.vue';
 // T15c：mb 收编进 rendererUtil/format（与 CallRecordingsPage 曾是守卫不一致的两份）
-import { formatMb } from '../rendererUtil/format';
+import { formatMb, formatDateTime } from '../rendererUtil/format';
+// L-C：MIUI 导入卡片的能力视图与文案唯一出处（组件零本地措辞）
+import {
+  callAudioCapabilityViewOrUnknown,
+  miuiImportHowToNote,
+  miuiScanSummaryText,
+  miuiEnabledDefaultNote,
+} from '../rendererUtil/deviceCompatDisplay';
 import type { CallAudioSettingsView } from '../db/types';
 
 /**
@@ -480,6 +557,70 @@ const testing = ref(false);
 const testRows = ref<TestRow[]>([]);
 
 const SOURCES = ['voice-call', 'voice-call-downlink', 'voice-call-uplink', 'voice-performance'];
+
+/* ================= L-C MIUI 系统录音导入（卡片逻辑） ================= */
+
+const miuiSerial = ref('');
+
+/** 选中设备的 MIUI 视图（store 条目；未选中/未建条目 ⇒ null） */
+const miuiEntry = computed(() => (miuiSerial.value ? store.miuiImportBySerial.get(miuiSerial.value) ?? null : null));
+
+/**
+ * 开关显示值：null（尚未读回）也显示为「开」——后端 isEnabled 缺省即开，
+ * 显示与后端真实行为一致；读回失败时 miuiHintText 明说「未验证」。
+ */
+const miuiSwitchValue = computed(() => store.miuiImportEnabled !== false);
+const miuiHintText = computed(
+  () => store.miuiEnabledHint ?? (store.miuiImportEnabled === null ? miuiEnabledDefaultNote() : null),
+);
+
+/** MIUI 卡选中设备的能力缓存键：serial→canonical 反查（与 caps Map 键口径一致，判定在 display/store） */
+function miuiCapsKey(serial: string): string {
+  const dev = devicesStore.devices.find((d) => d.canonicalId === serial || d.activeTransportSerial === serial);
+  return dev?.canonicalId ?? serial;
+}
+
+/** 选中设备的直采能力合并视图（serial→canonical 只是数据反查，判定在 display 模块；
+ *  未测到能力时由 display 出「未检测」中性态，组件零字面量） */
+const miuiCapsView = computed(() => {
+  const serial = miuiSerial.value;
+  if (!serial) return null;
+  const caps = devicesStore.capabilities.get(miuiCapsKey(serial)) ?? null;
+  return callAudioCapabilityViewOrUnknown(caps);
+});
+
+/**
+ * L-C 评审 P2-8：选中设备时按需补探该机能力（否则能力标签长期停「未检测」——扫掠只在
+ * 设备页 refreshList/开机链路发生，本页此前无触发点）。watch 源=能力 Map 的键
+ * （**原始值 string**，红线：不返回新对象）；与 miuiCapsView 同用 miuiCapsKey，devices
+ * 落定后裸 serial→canonicalId 的键迁移会自动补发一次。loadCapabilities 自带
+ * 在途合流/缓存跳过/吞错不 reject ⇒ 单台、串行纪律、失败不阻断卡片其余部分。
+ */
+watch(
+  () => (miuiSerial.value ? miuiCapsKey(miuiSerial.value) : ''),
+  (key) => {
+    if (key) void devicesStore.loadCapabilities(key);
+  },
+  { immediate: true },
+);
+
+async function onMiuiEnabledChange(v: string | number | boolean): Promise<void> {
+  const r = await store.setMiuiImportEnabled(Boolean(v));
+  if (r.ok) ElMessage.success(v ? '已开启 MIUI 系统录音导入' : '已关闭 MIUI 系统录音导入');
+  else ElMessage.error(r.error || 'MIUI 导入开关保存失败');
+}
+
+function onMiuiSerialChange(v: string | number | boolean | Record<string, unknown>): void {
+  void store.loadMiuiImportState(String(v ?? ''));
+  // L-C P2-8：能力补探由上方 watch(miuiCapsKey) 统一承接（键迁移也只此一处口径）
+}
+
+async function scanMiui(): Promise<void> {
+  if (!miuiSerial.value) return;
+  const r = await store.scanMiuiNow(miuiSerial.value);
+  if (r.ok) ElMessage.success('MIUI 录音扫描已完成，结果见下方');
+  // 失败路径不再补 toast：store 已写 notice 横幅，卡片内 scanError 逐字同源，不双报
+}
 
 /* ================= P2 设备自适应：档案卡片 / 校准入口 / 手动建档 ================= */
 
@@ -802,6 +943,12 @@ onMounted(async () => {
   // 本页不拥有 devices store 的生命周期（init/release 归设备面板），只做一次只读刷新。
   void devicesStore.refreshList();
   if (!testSerial.value && store.deviceOptions.length > 0) testSerial.value = store.deviceOptions[0].serial;
+  // L-C：MIUI 卡片初始回显——预置第一个可选设备并读回全局开关生效值
+  //（读不回时 store 按后端缺省「开」+ 提示语呈现，不谎称已验证）。
+  if (!miuiSerial.value && store.deviceOptions.length > 0) {
+    miuiSerial.value = store.deviceOptions[0].serial;
+    void store.loadMiuiImportState(miuiSerial.value);
+  }
   await reload();
 });
 </script>
@@ -828,6 +975,9 @@ onMounted(async () => {
   color: #909399;
   font-size: 12px;
   line-height: 1.5;
+}
+.crs-caps-tag {
+  margin-left: 10px;
 }
 .crs-sub {
   color: #909399;

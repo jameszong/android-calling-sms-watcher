@@ -28,6 +28,7 @@ import {
   syncProgressKey,
 } from '../deviceIdentity/syncProgress';
 import type { SyncCompletedSummary, SyncProgressEntry } from '../deviceIdentity/syncProgress';
+import type { DeviceCapabilities } from '../deviceCompat';
 
 /** syncProgressKey 参数形状（三类同步事件载荷的公共字段） */
 type SyncEventKeyData = { serial: string; canonicalId?: string | null };
@@ -113,6 +114,93 @@ export const useDevicesStore = defineStore('devices', () => {
   const monitoredSerials = ref<Set<string>>(new Set());
   /** T5b2：按物理设备记账的监控态（canonicalId → available） */
   const monitoredPhysical = ref<Map<string, boolean>>(new Map());
+
+  /**
+   * L-C：设备能力快照（key = canonicalId，无 canonical 的调用方退化为裸 serial——
+   * 与 syncProgressKey 同口径）。数据源唯一 = device:capabilities IPC（后端 TTL 缓存
+   * 负责新鲜度，store 只做呈现缓存）；判定/文案在 rendererUtil/deviceCompatDisplay。
+   * 装载策略：refreshList / startMonitoring 之后对「已监控」设备**串行**补载
+   * （loadCapabilitiesForMonitored 一次只跑一台，避免多设备并发 adb shell 风暴）；
+   * 已有缓存的目标默认跳过（refresh=true 强制重探＝「重新检测」按钮）。
+   */
+  const capabilities = ref<Map<string, DeviceCapabilities>>(new Map());
+  /** 每目标加载态（true=在途；undefined/false=空闲） */
+  const capabilitiesLoading = ref<Record<string, boolean>>({});
+  /** 每目标最近一次错误（成功回填后清除；缓存旧值保留不清零——失败不谎报为空） */
+  const capabilitiesError = ref<Record<string, string>>({});
+
+  /** 同目标在途合流：重复 loadCapabilities 返回同一 Promise，不叠发 IPC */
+  const capabilitiesInFlight = new Map<string, Promise<void>>();
+  /** 已监控设备补载扫掠的并发闩（扫掠中再次触发直接复用，不排第二队） */
+  let capabilitiesSweep: Promise<void> | null = null;
+
+  /**
+   * 拉取一台设备的能力快照。refresh=false 且已有缓存 ⇒ no-op（0 次 IPC）；
+   * IPC envelope 直用（ok 判定零字符串嗅探，⑤b O 裁决口径），失败只写
+   * capabilitiesError[target]，既有缓存保留。
+   * L-C 评审 P2-4：refresh=true 命中在途（非 refresh 的旧探针）时**不吞**——
+   * 先等旧轮落定（其内部已吞错，catch 只兜意外 rejection），再发真正的重探；
+   * 否则「重新检测」按钮撞上首屏扫掠会绿色地什么都不发生。
+   */
+  function loadCapabilities(target: string, refresh = false): Promise<void> {
+    if (!target) return Promise.resolve();
+    if (!refresh && capabilities.value.has(target)) return Promise.resolve();
+    const running = capabilitiesInFlight.get(target);
+    if (running) {
+      if (!refresh) return running;
+      return running
+        .catch(() => undefined)
+        .then(() => loadCapabilities(target, true));
+    }
+    const p = (async () => {
+      capabilitiesLoading.value = { ...capabilitiesLoading.value, [target]: true };
+      try {
+        const r = await window.electronAPI.deviceCapabilities({ target, refresh });
+        if (r.ok) {
+          const next = new Map(capabilities.value);
+          next.set(target, r.capabilities);
+          capabilities.value = next;
+          const errs = { ...capabilitiesError.value };
+          delete errs[target];
+          capabilitiesError.value = errs;
+        } else {
+          capabilitiesError.value = { ...capabilitiesError.value, [target]: r.error };
+        }
+      } catch (err) {
+        capabilitiesError.value = {
+          ...capabilitiesError.value,
+          [target]: String((err as Error)?.message ?? err),
+        };
+      } finally {
+        const l = { ...capabilitiesLoading.value };
+        delete l[target];
+        capabilitiesLoading.value = l;
+        capabilitiesInFlight.delete(target);
+      }
+    })();
+    capabilitiesInFlight.set(target, p);
+    return p;
+  }
+
+  /**
+   * 已监控在线设备的串行补载（每台一次 loadCapabilities，缓存命中零 IPC）。
+   * 扫掠闩：上一轮未结束则返回同一 Promise（不并发第二队）。
+   */
+  function loadCapabilitiesForMonitored(): Promise<void> {
+    if (capabilitiesSweep) return capabilitiesSweep;
+    const sweep = (async () => {
+      for (const d of devices.value) {
+        if (!d.online) continue;
+        if (monitoredPhysical.value.get(d.canonicalId) !== true) continue;
+        await loadCapabilities(d.canonicalId || d.activeTransportSerial || '');
+      }
+    })();
+    capabilitiesSweep = sweep;
+    void sweep.finally(() => {
+      if (capabilitiesSweep === sweep) capabilitiesSweep = null;
+    });
+    return sweep;
+  }
 
   /**
    * ⑤b（M 裁决）：采集事件日志（原 App.vue `events`，逐字语义：unshift + >100 截断）。
@@ -219,8 +307,18 @@ export const useDevicesStore = defineStore('devices', () => {
     initCount += 1;
     if (started) return;
     started = true;
-    void syncMonitored();
-    void refreshList();
+    // L-C 微调：原「syncMonitored + refreshList 各自 void」改为 both 落定后再扫一次能力——
+    // 首启时 monitoredPhysical 可能晚于 devices 落定，refreshList 内置扫掠会空跑；
+    // 两本账都齐后再补一轮，保证首屏已监控设备的能力标签不缺席。
+    // rejection 落 lastError 不冒泡（与下方 device-event 回调同口径）。
+    void Promise.all([
+      syncMonitored().catch((err) => {
+        lastError.value = String((err && err.message) || err);
+      }),
+      refreshList().catch((err) => {
+        lastError.value = String((err && err.message) || err);
+      }),
+    ]).then(() => loadCapabilitiesForMonitored());
     const api = window.electronAPI;
     if (api && typeof api.onDeviceEvent === 'function') {
       unsubscribe = api.onDeviceEvent(() => {
@@ -257,6 +355,9 @@ export const useDevicesStore = defineStore('devices', () => {
     } finally {
       loading.value = false;
     }
+    // L-C：列表落定后串行补载已监控设备能力（loadCapabilities 内部吞错永不 reject，
+    // 缓存命中零 IPC，扫掠闩防排第二队 ⇒ 这里无需 catch）。
+    void loadCapabilitiesForMonitored();
   }
 
   /** 手动“刷新设备”：立即触发一次主进程识别 tick，再回读视图 */
@@ -285,6 +386,8 @@ export const useDevicesStore = defineStore('devices', () => {
     const r = await window.electronAPI.deviceMonitorStart({ target: canonicalId });
     if (r.ok) {
       await syncMonitored();
+      // L-C：新开监控 = 该设备进入能力扫掠射程（缓存命中零 IPC，闩防重队）
+      void loadCapabilitiesForMonitored();
       return { ok: true };
     }
     return { ok: false, error: r.error ?? '启动监控失败' };
@@ -553,6 +656,12 @@ export const useDevicesStore = defineStore('devices', () => {
     stopMonitoring,
     syncMonitored,
     monitoredPhysical,
+    // L-C：设备能力快照（呈现判定在 deviceCompatDisplay，本 store 只持数据）
+    capabilities,
+    capabilitiesLoading,
+    capabilitiesError,
+    loadCapabilities,
+    loadCapabilitiesForMonitored,
     // ⑤b：设备操作与采集事件日志
     connect,
     pairAndConnect,

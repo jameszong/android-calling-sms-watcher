@@ -57,11 +57,13 @@ import type {
 const LEG_PRODUCE_WAIT_MS = 9000;
 
 /**
- * L-A（老机型兼容）：直采不可用但 MIUI 系统录音导入（M1）可用时的**唯一**诚实措辞。
+ * L-A（老机型兼容）：直采不可用但 MIUI 系统录音导入（内部里程碑 M1）可用时的**唯一**诚实措辞。
  * 红线：绝不把「工具直采不可用」说成「录音完全不可用」——导入管线就在旁边干活。
  * 渲染层（L-C 另卡）若需展示此 reason，原样转发，不得另写一套。
+ * L-C 评审 P1-2（2026-11-13）：用户可见文案**不带内部里程碑后缀**——「（M1）」曾挂在句尾，
+ * 用户不知道 M1 是什么，只显得像半成品；里程碑信息留在注释与本文件历史里即可。
  */
-export const CALL_AUDIO_UNSUPPORTED_MIUI_REASON = '工具直采不可用，已切换 MIUI 系统录音导入（M1）';
+export const CALL_AUDIO_UNSUPPORTED_MIUI_REASON = '工具直采不可用，已切换 MIUI 系统录音导入';
 
 /**
  * 从 `dumpsys telephony.registry` 判断是否处于**去电 dialing**（已拨号、尚未接通）。

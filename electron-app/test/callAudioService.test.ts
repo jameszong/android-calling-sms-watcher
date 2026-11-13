@@ -1900,14 +1900,18 @@ describe('CallAudioService 直采能力闸', () => {
     return { f, svc };
   }
 
-  it('unsupported + MIUI 导入可用 ⇒ 零插行零采集，一条诚实事件（M1 切换措辞）', async () => {
+  it('unsupported + MIUI 导入可用 ⇒ 零插行零采集，一条诚实事件（切换措辞·无内部里程碑后缀）', async () => {
     const { f } = await armWith(A9_MIUI);
     expect(f.inserted).toHaveLength(0);
     expect(f.sessions).toHaveLength(0); // 不起 scrcpy ⇒ 不插行不采集（9s 产字节等待随之零发生）
     const uns = f.events.filter((e) => e.type === 'unsupported');
     expect(uns).toHaveLength(1);
+    // L-C 评审 P1-2：用户可见文案去「（M1）」后缀（里程碑词不得进用户界面）
     expect((uns[0] as { reason: string }).reason)
-      .toBe('工具直采不可用，已切换 MIUI 系统录音导入（M1）');
+      .toBe('工具直采不可用，已切换 MIUI 系统录音导入');
+    expect((uns[0] as { reason: string }).reason).not.toContain('（M1）');
+    // 语义钉（评审红线原文）：不得把「直采不可用」说成「录音全废」
+    expect((uns[0] as { reason: string }).reason).not.toMatch(/录音完全不可用|录音全废/);
     expect(f.events.some((e) => e.type === 'capturing')).toBe(false);
     expect(f.events.some((e) => e.type === 'capture-failed')).toBe(false);
   });

@@ -18,7 +18,7 @@ import crypto from 'node:crypto';
 import { app, BrowserWindow, shell } from 'electron';
 import { getAdbPathSync } from '../adbPath';
 
-import { CallAudioService, parseDialingActive, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
+import { CallAudioService, isPlayable, parseDialingActive, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
 import { MirrorManager, MIRROR_OFF, type MirrorActionResult, type MirrorState } from './mirrorService';
 import { AsrQueue, createDefaultAsrPorts, type AsrQueueDeps } from './asrQueue';
 import { SummaryQueue, createDefaultSummaryDeps, type SummaryRefineResult } from './summaryQueue';
@@ -78,7 +78,7 @@ import {
 // ⑩-0A：serial⇄canonicalId 边界读（deviceRepository 是 .ts，可按本层既有约定直连
 // 同一 SQLite 文件，不构成对 .js 的反向 import）。
 import { getCanonicalByTransport, listDevices } from '../deviceIdentity/deviceRepository';
-import type { CallAudioSettings, CallAudioSettingsView, CallRecordingListOptions } from '../db/types';
+import type { CallAudioSettings, CallAudioSettingsView, CallRecordingListOptions, CallRecordingRow } from '../db/types';
 // P1 设备自适应：profile 形状归一（写侧门禁与读侧回落共用同一纯函数）与类型（ getState 投影/IPC 信封）。
 import { isAudioSource, normalizeDeviceProfile, type AudioSource, type DeviceRecordingProfile } from './deviceProfile';
 import { CalibrationService } from './calibrationService';
@@ -1166,11 +1166,76 @@ export function callAudioWriteSettings(
   return { ok: true, error: null, view: toSettingsView(after) };
 }
 
-/** 打开录音/所在目录：只允许打开 DB 登记过且已封存的路径，防任意路径打开 */
-export function callAudioOpen(id: number, mode: 'file' | 'folder'): { ok: boolean; error: string | null } {
-  const p = getCallAudio().playablePath(id);
-  if (!p) return { ok: false, error: '该录音尚未封存或已丢弃，不可播放' };
-  void shell.openPath(mode === 'folder' ? path.dirname(p) : p);
+/**
+ * 「打开文件 / 打开所在目录」的路径判定**单一出处**（L-C 评审 P1-1，2026-11-13）。
+ *
+ * 两种模式的语义本就不同，旧实现却共用一把 playablePath（播放门禁）——MIUI probe 失败行
+ * `status='failed'` + master_path 在盘（评审 P1-3 保留的证据件）在 folder 模式也被拒，
+ * 前端已把「打开所在目录」对 failed 放宽为可点 ⇒ 点了没反应（可点空操作）。
+ *
+ *  - file ＝播放语义：仍严格 isPlayable（failed 永不放行，与 appmedia/mediaProtocol
+ *    门禁同一出处；措辞与旧逐字节不变）。
+ *  - folder ＝证据定位语义：master_path 非空且（isPlayable 或 failed 且未丢弃
+ *    keep_decision!==0）⇒ 打开 master_path 的所在目录；证据文件/目录已不在盘 ⇒
+ *    结构化拒绝（绝不 openPath 一个不存在的目录）。
+ *
+ * 安全红线不变：路径只来自 call_recordings 行的 master_path，入参只收整数 id，
+ * 不接受任意路径串；mediaProtocol 可播门禁零触碰（failed 仍不可播）。
+ */
+export type OpenTargetRow = Pick<CallRecordingRow, 'status' | 'keep_decision' | 'master_path'>;
+export type OpenTarget = { ok: true; path: string } | { ok: false; error: string };
+
+/** folder 放行判据（单一出处）：有主档路径，且「可播」或「failed 但证据件未丢弃」。
+ *  keep_decision=NULL（导入件缺省态）不算丢弃——null !== 0 是刻意的三态语义。 */
+export function isFolderOpenable(row: OpenTargetRow): boolean {
+  return !!row.master_path && (isPlayable(row) || (row.status === 'failed' && row.keep_decision !== 0));
+}
+
+/** 纯路径判定：行 + 模式 + 存在性探针 → 打开目标或拒绝理由。零 IO，表驱动可测。 */
+export function resolveOpenTarget(
+  row: OpenTargetRow | null,
+  mode: 'file' | 'folder',
+  exists: (p: string) => boolean,
+): OpenTarget {
+  if (mode === 'file') {
+    // 现状逐字节保持：严格 playablePath 门禁，无存在性检查（旧行为）
+    if (!row || !isPlayable(row)) return { ok: false, error: '该录音尚未封存或已丢弃，不可播放' };
+    return { ok: true, path: row.master_path as string };
+  }
+  if (!row) return { ok: false, error: '记录不存在，无证据文件目录' };
+  if (!isFolderOpenable(row)) return { ok: false, error: '该录音尚未封存或已丢弃，无证据文件目录' };
+  const master = row.master_path as string;
+  const dir = path.dirname(master);
+  // 「文件/目录不存在」双检：证据件与所在目录都在盘才允许定位，否则给结构化错误
+  if (!exists(master) || !exists(dir)) return { ok: false, error: '证据文件目录不存在' };
+  return { ok: true, path: dir };
+}
+
+/** 可注入端口（信封可测，生产缺省 = 真 DB/fs/shell；测试注假端口钉「拒绝时绝不调 openPath」） */
+export interface CallAudioOpenDeps {
+  getRow(id: number): OpenTargetRow | null;
+  exists(p: string): boolean;
+  openPath(p: string): void;
+}
+
+const PRODUCTION_OPEN_DEPS: CallAudioOpenDeps = {
+  getRow: (id) => getCallRecording(id),
+  exists: (p) => fs.existsSync(p),
+  openPath: (p) => {
+    void shell.openPath(p);
+  },
+};
+
+/** 打开录音文件/所在目录：只允许打开 DB 登记过且过门禁的路径，防任意路径打开（判定见 resolveOpenTarget） */
+export function callAudioOpen(
+  id: number,
+  mode: 'file' | 'folder',
+  deps: CallAudioOpenDeps = PRODUCTION_OPEN_DEPS,
+): { ok: boolean; error: string | null } {
+  // 参数归一：同侪先例 Number(id)；getRow 只按整数 id 查库，路径永不受入参影响
+  const target = resolveOpenTarget(deps.getRow(Number(id)), mode, deps.exists);
+  if (!target.ok) return { ok: false, error: target.error };
+  deps.openPath(target.path);
   return { ok: true, error: null };
 }
 

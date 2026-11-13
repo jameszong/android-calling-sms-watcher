@@ -1,0 +1,527 @@
+/**
+ * 老机型兼容（L-C，2026-11-13）面向用户的文案与判据投影 —— 零运行时依赖纯函数，单一出处。
+ *
+ * 背景（docs/开发任务书-老机型兼容-Android9-2026-11-12.md §12）：后端 L-A 已把
+ * 「版本先验 + 实测证据」合成 DeviceCapabilities（唯一事实源 src/deviceCompat.ts），
+ * 同步 summary 各相位带 queryFailed/queryError；但这些结构化事实**不得**在组件里各写
+ * 一遍判定——本模块是「能力三态 → 标签/颜色/指引」「queryFailed → 同步失败汇总」
+ * 「MIUI 导入件 → 来源/单声道/转写禁用文案」的唯一出口（CLAUDE.md「一件事只允许一个出处」）。
+ *
+ * 硬性纪律：
+ *  - 组件/stores 只 import 本模块函数转发，禁止另写 capability 判定或同步失败判定；
+ *    （L-C 评审 P2-5 后「App 事件流同步完成一行」的拼装也收进本模块 syncCompletedEventParts，
+ *    App.vue 只剩转发。）
+ *  - 文案不得承诺 `pm grant` / 「USB 调试（安全设置）」可修复——Android 9 实测被拒，
+ *    工具侧不存在开通口（deviceCompat.ts 头注 D2 裁决）；
+ *  - unknown 一律中性呈现（fail-open），不得渲染成「不可用」承诺；
+ *  - 与后端固定文案同串的三个函数（miuiTranscribeDisabledReason /
+ *    miuiRecordingSingleChannelNote / MIUI_BUILTIN_AUDIO_SOURCE）由
+ *    test/rendererUtil.deviceCompatDisplay.test.ts 的字节等价/文面 pin 看住，
+ *    改一处必红另一处（D7-6B 跨模块字节等价钉先例）。
+ *
+ * type-only 导入编译期即擦除（F-6 先例）：不引入运行时依赖，vitest node 环境可直接跑。
+ */
+import type { CapabilityItem, CapabilityState } from '../deviceCompat';
+import type { SyncCompletedSummary } from '../deviceIdentity/syncProgress';
+
+/* ==================== 通用形状 ==================== */
+
+/** Element Plus el-tag 的 type 值域（渲染层零依赖声明，与 Element 对齐） */
+export type CapabilityTagTone = 'success' | 'warning' | 'danger' | 'info';
+
+/** 能力项键（与 DeviceCapabilities 的五项对齐；后端加第六项时此处编译即红由接线钉兜住） */
+export type CapabilityKind =
+  | 'smsHistory'
+  | 'callLogHistory'
+  | 'mmsHistory'
+  | 'callAudio'
+  | 'miuiRecordingImport';
+
+/** 单项能力的展示输入：kind + 三态 +（可选）后端 reason（仅排障线索，不做判定） */
+export interface CapabilityView {
+  kind: CapabilityKind;
+  state: CapabilityState;
+  reason?: string;
+}
+
+/** 一台设备能力快照的最小消费形（只声明用到的字段，便于表驱动测试构造夹具） */
+export interface CapsLike {
+  smsHistory?: CapabilityItem | null;
+  callLogHistory?: CapabilityItem | null;
+  mmsHistory?: CapabilityItem | null;
+  callAudio?: CapabilityItem | null;
+  miuiRecordingImport?: CapabilityItem | null;
+}
+
+/**
+ * call-recording 行的最小消费形（audio_source/status 是判定输入；
+ * 与 CallRecordingRow / CallRecordingListRow 结构相容，两处都能直接传）。
+ */
+export interface RowLike {
+  audio_source?: string | null;
+  status?: string | null;
+}
+
+/* ==================== 能力三态：标签 / 颜色 / 指引 ==================== */
+
+/** 每项能力的用户可见名词（标签前缀） */
+const KIND_NOUN: Record<CapabilityKind, string> = {
+  smsHistory: '短信历史',
+  callLogHistory: '通话记录',
+  mmsHistory: '彩信',
+  callAudio: '通话录音',
+  miuiRecordingImport: 'MIUI 系统录音导入',
+};
+
+/**
+ * kind × 三态标签文案表（表驱动测试逐字钉）。
+ * 措辞纪律：读取类说「可读/未读取/未检测」；录音直采说「可用/不可用/未检测」；
+ * 不写「失败」「损坏」这类会把 unknown 或系统限制说成故障的词。
+ */
+const KIND_STATE_LABEL: Record<CapabilityKind, Record<CapabilityState, string>> = {
+  smsHistory: { supported: '短信历史可读', unsupported: '短信历史不可读', unknown: '短信历史未检测' },
+  callLogHistory: { supported: '通话记录可读', unsupported: '通话记录不可读', unknown: '通话记录未检测' },
+  mmsHistory: { supported: '彩信可读', unsupported: '彩信不可读', unknown: '彩信未检测' },
+  callAudio: { supported: '录音直采可用', unsupported: '录音直采不可用', unknown: '录音直采未检测' },
+  miuiRecordingImport: {
+    supported: 'MIUI 导入可用',
+    unsupported: 'MIUI 导入不可用',
+    unknown: 'MIUI 导入未检测',
+  },
+};
+
+/**
+ * kind × unsupported 的指引（红色态下 hover/详情页的说明句）。
+ * 红线：不承诺工具侧可开通/可修复（实测被拒，工具侧无开通口）；
+ * 「新到达仍可实时采集」只对短信/通话成立（L-B 通路），彩信不承诺。
+ */
+const KIND_UNSUPPORTED_GUIDANCE: Record<CapabilityKind, string> = {
+  smsHistory:
+    '这台手机的系统不允许 ADB 读取历史短信（Android 版本限制，工具侧无法开通）。' +
+    '新到达的短信仍会实时采集入库；如需历史短信，请在手机上用系统「备份/导出」类功能处理。',
+  callLogHistory:
+    '这台手机的系统不允许 ADB 读取历史通话记录（Android 版本限制，工具侧无法开通）。' +
+    '之后新发生的通话仍会被实时监控采集。',
+  mmsHistory:
+    '这台手机的系统不允许 ADB 读取历史彩信（Android 版本限制，工具侧无法开通）。',
+  callAudio:
+    '通话录音直采需要 Android 11 及以上系统（Android 版本限制，工具侧无法开通）。' +
+    'MIUI 机型可在手机拨号器开启自动录音，改由「MIUI 系统录音导入」获取录音。',
+  miuiRecordingImport:
+    '未读到 MIUI 通话录音目录：可能是手机未在拨号器开启自动录音，或该机不是 MIUI。' +
+    '开启自动录音后可重新检测。',
+};
+
+/** unknown 中性指引：fail-open，什么都不承诺、什么都不宣判 */
+const UNKNOWN_GUIDANCE =
+  '本轮检测没有拿到有效结果（设备无响应或证据不足），暂不下结论；现有功能不受影响，可稍后点「重新检测」。';
+
+/** supported 一句话说明（给 tooltip 的确认信息，不是判定输入） */
+const KIND_SUPPORTED_NOTE: Record<CapabilityKind, string> = {
+  smsHistory: '检测可读：历史短信可同步到本机。',
+  callLogHistory: '检测可读：历史通话记录可同步到本机。',
+  mmsHistory: '检测可读：历史彩信可同步到本机。',
+  callAudio: '本机支持 scrcpy 通话音频直采。',
+  miuiRecordingImport: 'MIUI 录音目录可读，可自动/手动导入系统录音。',
+};
+
+export function capabilityLabel(view: CapabilityView): string {
+  return KIND_STATE_LABEL[view.kind]?.[view.state] ?? `${KIND_NOUN[view.kind] ?? view.kind}未检测`;
+}
+
+export function capabilityTagType(view: CapabilityView): CapabilityTagTone {
+  if (view.state === 'supported') return 'success';
+  if (view.state === 'unsupported') return 'danger';
+  return 'info';
+}
+
+export function capabilityGuidance(view: CapabilityView): string {
+  if (view.state === 'unsupported') return KIND_UNSUPPORTED_GUIDANCE[view.kind] ?? '';
+  if (view.state === 'supported') return KIND_SUPPORTED_NOTE[view.kind] ?? '';
+  return UNKNOWN_GUIDANCE;
+}
+
+/** 从能力快照取某一项的展示输入；缺项（caps 未取到）⇒ null，组件按「未检测」灰显降级 */
+export function capabilityViewOf(
+  caps: CapsLike | null | undefined,
+  kind: CapabilityKind,
+): CapabilityView | null {
+  const item = caps?.[kind];
+  if (!item || typeof item.state !== 'string') return null;
+  return { kind, state: item.state, reason: item.reason };
+}
+
+/* ==================== 通话录音合并视图（直采 × MIUI 导入） ==================== */
+
+export interface CallAudioCapabilityView {
+  /** 标签文案 */
+  text: string;
+  type: CapabilityTagTone;
+  /** 一句指引（合并态必须含「需在手机拨号器开启自动录音」） */
+  guidance: string;
+}
+
+/**
+ * 通话录音的**唯一合并口径**：callAudio=unsupported 且 miuiRecordingImport=supported
+ * ⇒ 显示「MIUI 系统录音导入」而不是「完全不可用」（直采不可是事实，导入可用也是事实，
+ * 合并呈现才是诚实的）；其余情形按 callAudio 三态原样。
+ * caps 缺失 ⇒ null（调用方灰显「未检测」，不得凭空判可用）。
+ */
+export function callAudioCapabilityView(
+  caps: CapsLike | null | undefined,
+): CallAudioCapabilityView | null {
+  const audio = capabilityViewOf(caps, 'callAudio');
+  if (!audio) return null;
+  const miui = capabilityViewOf(caps, 'miuiRecordingImport');
+  if (audio.state === 'unsupported' && miui?.state === 'supported') {
+    return {
+      text: KIND_NOUN.miuiRecordingImport,
+      type: 'warning',
+      guidance:
+        '通话音频直采不可用（Android 版本限制），本工具改从 MIUI 系统自动录音导入获取录音；' +
+        '需在手机拨号器开启自动录音，录音保留在手机，工具只复制导入。',
+    };
+  }
+  return { text: capabilityLabel(audio), type: capabilityTagType(audio), guidance: capabilityGuidance(audio) };
+}
+
+/**
+ * 设置页变体：能力还没测到时也要显示一枚中性「未检测」标签（文案出自同一张
+ * KIND_STATE_LABEL 表，组件不得另写「录音直采未检测」字面量＝双出处违宪）。
+ * 与 callAudioCapabilityView 的区别只在 caps 缺失时的兜底：null ⇒ unknown 视图。
+ */
+export function callAudioCapabilityViewOrUnknown(
+  caps: CapsLike | null | undefined,
+): CallAudioCapabilityView {
+  const view = callAudioCapabilityView(caps);
+  if (view) return view;
+  const unknown: CapabilityView = { kind: 'callAudio', state: 'unknown' };
+  return {
+    text: capabilityLabel(unknown),
+    type: capabilityTagType(unknown),
+    guidance: capabilityGuidance(unknown),
+  };
+}
+
+/* ==================== 设备行能力标签集（一次构造，组件只循环） ==================== */
+
+export interface CapabilityTagView {
+  key: string;
+  text: string;
+  type: CapabilityTagTone;
+  tooltip: string;
+}
+
+/**
+ * 设备行「能力」列要渲染的标签数组（短信历史/通话记录/彩信/通话录音=合并视图）。
+ * caps 整个缺失 ⇒ null（列显示「未检测」+ 重新检测入口）；
+ * 单项缺失 ⇒ 该项跳过（形状异常不崩表）。
+ */
+export function capabilityTags(caps: CapsLike | null | undefined): CapabilityTagView[] | null {
+  if (!caps) return null;
+  const out: CapabilityTagView[] = [];
+  for (const kind of ['smsHistory', 'callLogHistory', 'mmsHistory'] as const) {
+    const view = capabilityViewOf(caps, kind);
+    if (!view) continue;
+    out.push({
+      key: kind,
+      text: capabilityLabel(view),
+      type: capabilityTagType(view),
+      tooltip: `${capabilityGuidance(view)}${view.state === 'unsupported' && view.reason ? `\n（检测记录：${view.reason}）` : ''}`,
+    });
+  }
+  const audio = callAudioCapabilityView(caps);
+  if (audio) out.push({ key: 'callAudio', text: audio.text, type: audio.type, tooltip: audio.guidance });
+  return out;
+}
+
+/**
+ * 页头常驻 alert 的逐设备行（任务书 §12：仅**已监控**设备有 unsupported 时呈现）。
+ * unknown/supported 不产生行（A13 支持机零告警噪音红线）。
+ * 通话录音一项走**合并口径**：直采 unsupported 但 MIUI 导入 supported ⇒ 不产生
+ * 「不可读」行（能力列已橙色标「MIUI 系统录音导入」给出替代通路；页头再宣判一次
+ * 就是同一事实两种严重度，必然被读成故障）。仅无替代通路的真 unsupported 出行。
+ */
+export function unsupportedNoticeLines(
+  items: Array<{ label: string; caps: CapsLike | null | undefined }>,
+): string[] {
+  const lines: string[] = [];
+  for (const it of items) {
+    for (const kind of ['smsHistory', 'callLogHistory', 'mmsHistory'] as const) {
+      const view = capabilityViewOf(it.caps, kind);
+      if (view?.state === 'unsupported') lines.push(`${it.label}：${capabilityLabel(view)}`);
+    }
+    const audio = callAudioCapabilityView(it.caps);
+    if (audio?.type === 'danger') {
+      const view = capabilityViewOf(it.caps, 'callAudio');
+      if (view?.state === 'unsupported') lines.push(`${it.label}：${capabilityLabel(view)}`);
+    }
+  }
+  return lines;
+}
+
+/** 页头 alert 的诚实说明句（不含任何「可修复」承诺） */
+export function unsupportedAlertText(): string {
+  return (
+    '以上限制由这台手机系统的 Android 版本决定：ADB Shell 未被系统授予相应读取能力，工具侧无法开通。' +
+    '新到达的短信/通话仍会实时采集；MIUI 机型的通话录音可走「设置 → 通话录音 → MIUI 系统录音导入」。'
+  );
+}
+
+/** 录音页常驻告警的收口指引句（与上面同族措辞；出口唯一在 display，组件零自写） */
+export function unsupportedPagePointer(): string {
+  return 'MIUI 机型可在「设置 → 通话录音 → MIUI 系统录音导入」获取系统自动录音；其它机型暂无替代通路。';
+}
+
+/* ==================== 同步失败汇总（queryFailed/queryError） ==================== */
+
+export type SyncPhaseKey = 'calls' | 'sms' | 'mms';
+
+const SYNC_PHASE_NOUN: Record<SyncPhaseKey, string> = {
+  calls: '通话记录',
+  sms: '短信',
+  mms: '彩信',
+};
+
+export interface SyncFailureSummary {
+  /** 实际读取失败的相位（completed 里存在且 queryFailed===true） */
+  failedKeys: SyncPhaseKey[];
+  /** 逐相位用户句：有 queryError ⇒「通话记录：未读取（系统限制）——<首行>」；无 ⇒ 中性成因句 */
+  lines: string[];
+  /** 本轮实际跑过的相位数（completed 中存在的 calls/sms/mms 键数） */
+  attemptedCount: number;
+  /** 跑过的相位全部失败 ⇒ true（绿色成功绝不能出现） */
+  allFailed: boolean;
+}
+
+/** queryError 首行提取：后端已保证非空串时才带该键，这里仍防御性剥空行/trim */
+function firstErrorLine(text: string | undefined): string | null {
+  if (typeof text !== 'string') return null;
+  for (const line of text.split(/\r?\n/)) {
+    const t = line.trim();
+    if (t) return t;
+  }
+  return null;
+}
+
+/**
+ * 遍历 completed 中**实际存在**的 calls/sms/mms（按水位裁剪后未跑的相位没有键，
+ * 不得计入分母），收集 queryFailed 的相位与 queryError 首行。
+ * 无失败 ⇒ failedKeys/lines 为空数组。永不去猜 success 相位之外的东西。
+ * L-C 评审 P2-3：queryError 缺失时不判死「系统限制」——没拿到报错原文就说不清成因，
+ * 措辞降为中性「本轮未读到数据（连接中断或系统限制）」；有原文才归因（尾破折号带首行）。
+ */
+export function syncFailureSummary(
+  completed: SyncCompletedSummary | null | undefined,
+): SyncFailureSummary {
+  const failedKeys: SyncPhaseKey[] = [];
+  const lines: string[] = [];
+  let attemptedCount = 0;
+  if (!completed) return { failedKeys, lines, attemptedCount, allFailed: false };
+  for (const key of ['calls', 'sms', 'mms'] as const) {
+    const phase = completed[key];
+    if (!phase) continue;
+    attemptedCount += 1;
+    if (phase.queryFailed === true) {
+      failedKeys.push(key);
+      const first = firstErrorLine(phase.queryError);
+      lines.push(
+        first
+          ? `${SYNC_PHASE_NOUN[key]}：未读取（系统限制）——${first}`
+          : `${SYNC_PHASE_NOUN[key]}：未读取——本轮未读到数据（连接中断或系统限制）`,
+      );
+    }
+  }
+  return {
+    failedKeys,
+    lines,
+    attemptedCount,
+    allFailed: failedKeys.length > 0 && failedKeys.length === attemptedCount,
+  };
+}
+
+/** 全部尝试相位失败时的总标题（错误态，绝无「同步完成」字样） */
+export function syncAllFailedTitle(): string {
+  return '同步未完成：系统限制/设备不支持';
+}
+
+/** 部分失败时的总标题（警示态，不绿色） */
+export function syncPartialFailedTitle(): string {
+  return '同步结束，但部分未读取';
+}
+
+/* ==================== App 事件流「同步完成」一行（L-C 评审 P2-5） ==================== */
+
+/** 事件流列宽受限的逐相位短名词（与 SYNC_PHASE_NOUN 同族，缩略形态单源在此） */
+const SYNC_PHASE_EVENT_NOUN: Record<SyncPhaseKey, string> = {
+  calls: '通话',
+  sms: '短信',
+  mms: '彩信',
+};
+
+export interface SyncCompletedEventParts {
+  /** addEvent 的类型列：全成功=「同步完成」；存在 queryFailed 相位=「同步结束」（失败相位不配「完成」） */
+  type: string;
+  /** addEvent 的数据列：成功相位报条数；失败相位报「未读取」，绝不冒充「0 条完成」 */
+  data: string;
+}
+
+/**
+ * completed 相位投影 → App 事件流一行（单一出处，App.vue 只转发不拼装）。
+ * 零失败路径与旧内联模板串逐字节一致（`通话N 短信N 彩信N`，stores.devices.test 的
+ * eventTagType('同步完成')=info 钉不受影响）；有失败时逐相位分段，未读取相位不报数。
+ */
+export function syncCompletedEventParts(
+  completed: SyncCompletedSummary | null | undefined,
+): SyncCompletedEventParts {
+  const failed = new Set<SyncPhaseKey>(syncFailureSummary(completed).failedKeys);
+  if (failed.size === 0) {
+    return {
+      type: '同步完成',
+      data: `通话${completed?.calls?.inserted || 0} 短信${completed?.sms?.inserted || 0} 彩信${completed?.mms?.inserted || 0}`,
+    };
+  }
+  const segs: string[] = [];
+  for (const key of ['calls', 'sms', 'mms'] as const) {
+    if (!completed?.[key]) continue;
+    segs.push(
+      failed.has(key)
+        ? `${SYNC_PHASE_EVENT_NOUN[key]}未读取`
+        : `${SYNC_PHASE_EVENT_NOUN[key]}${completed[key]?.inserted || 0}`,
+    );
+  }
+  return { type: '同步结束', data: segs.join(' ') };
+}
+
+/* ==================== MIUI 导入件呈现（行级） ==================== */
+
+/**
+ * 后端 audio_source 落库值（唯一后端出处 src/db/callRecordingService.ts 的 INSERT 串）。
+ * 前端比对值必须与它逐字一致——由测试 readSrc 文面 pin 看住漂移。
+ */
+export const MIUI_BUILTIN_AUDIO_SOURCE = 'miui-builtin';
+
+/** 该行是否为 MIUI 系统录音导入件（判据唯一出处，组件/stores 不得各自散写 === 比较） */
+export function isMiuiImportedRow(row: RowLike | null | undefined): boolean {
+  return !!row && row.audio_source === MIUI_BUILTIN_AUDIO_SOURCE;
+}
+
+/** 导入件来源标签（列表/工作区；明写「单声道」，绝不写「双向」，不出声道分离徽标） */
+export function miuiRecordingSourceLabel(): string {
+  return 'MIUI 系统录音（单声道）';
+}
+
+/** 导入件来源徽标：ready ⇒ info 中性；failed/probeFailed ⇒ danger（与失败说明同色，不成假绿） */
+export function miuiRowSourceView(
+  row: RowLike | null | undefined,
+  probeFailed: boolean = false,
+): { text: string; type: CapabilityTagTone } | null {
+  if (!isMiuiImportedRow(row)) return null;
+  return {
+    text: miuiRecordingSourceLabel(),
+    type: failedEvidenceRowText(row, probeFailed) ? 'danger' : 'info',
+  };
+}
+
+/**
+ * 与后端 integrity.note 同串（src/callAudio/miuiImportService.ts 写库文案）：
+ * 「单声道系统录音，无法按声道区分说话人」。测试对该文件文面做包含钉。
+ */
+export function miuiRecordingSingleChannelNote(): string {
+  return '单声道系统录音，无法按声道区分说话人';
+}
+
+/**
+ * 转写禁用提示：与后端 MIUI_IMPORTED_ASR_NOTE（src/db/callRecordingService.ts）逐字等价，
+ * 测试 import 后端常量做 === 钉。后端已拒绝必败请求，前端只把它变成「点了也不会拒」的禁用态。
+ */
+export function miuiTranscribeDisabledReason(): string {
+  return 'MIUI 系统录音（单声道 MP3）：自动转写待后续支持';
+}
+
+/**
+ * 列表「转写」列对 MIUI 导入件 skipped 的标签（L-C 评审 P2-7）：不得说「未开启」——
+ * 「未开启」暗示有个开关可开，对它不成立；能力未排期即「不支持」，与工作区
+ * 「待后续支持」措辞同一口径（细句仍由后端 asr_error 原文呈现）。
+ */
+export function miuiAsrSkippedLabel(): string {
+  return '不支持';
+}
+
+/** 批量转写混选提示（选中里含 N 条导入件；全为导入件时按钮直接禁用，title 用上面的禁用原因） */
+export function miuiBatchTranscribeNote(miuiCount: number): string {
+  return `选中里有 ${miuiCount} 条 MIUI 系统录音：${miuiTranscribeDisabledReason()}。`;
+}
+
+/**
+ * 无波形/无分句时的时间轴**正文**如实句（系统录音没有 WAV 管线产物，绝不伪造波形或说话人分轨）。
+ * L-C 评审 P2-6：失败证据句「文件格式未识别，已保留证据（+出口指引）」**只住播放条**
+ * （miuiFailedNoPlayText）——正文与播放条各说一遍＝同一事实两句重复，正文只说分句/波形事实。
+ * 导入件在转写支持落地前恒无话轮，此句对正常件与失败件同形成立，故零入参。
+ */
+export function miuiTimelineEmptyText(): string {
+  return '系统录音：单声道，无法区分说话人/无波形，且暂无分句转写。';
+}
+
+/**
+ * 「假可播」诚实句（后端判据：MIUI 导入件 probeMp3 数不出完整帧 ⇒ status='failed'，
+ * 行与本地副本保留作证据）。非导入件失败行不在本函数射程（维持既有「失败」呈现，
+ * 「文件格式未识别」那句只对该语义成立）。
+ */
+export function failedEvidenceRowText(row: RowLike | null | undefined, probeFailed: boolean): string | null {
+  if (!isMiuiImportedRow(row)) return null;
+  if (!probeFailed && row?.status !== 'failed') return null;
+  return '文件格式未识别，已保留证据';
+}
+
+/** 失败导入件的完整行句（诚实事实 + 真实出口指路；出口按钮在两处真实存在，见接线钉） */
+export function failedEvidenceRowLine(row: RowLike | null | undefined, probeFailed: boolean): string | null {
+  const t = failedEvidenceRowText(row, probeFailed);
+  return t ? `${t}，可在「更多 → 打开所在目录」查看留存文件` : null;
+}
+
+/**
+ * 复核工作区「录到了谁」的一句注：正常件说单声道事实（后端 integrity.note 同串），
+ * 失败件说证据保留事实（工作区自己的「打开所在目录」按钮就是出口，不指「更多」路）。
+ */
+export function miuiWorkspaceNote(row: RowLike | null | undefined, probeFailed: boolean): string {
+  const ev = failedEvidenceRowText(row, probeFailed);
+  return ev ? `${ev}，可用下方「打开所在目录」查看留存文件` : miuiRecordingSingleChannelNote();
+}
+
+/** 时间轴播放区对失败导入件的诚实句：绝不出现播放器假承诺；证据出口=工作区侧栏真实按钮 */
+export function miuiFailedNoPlayText(row: RowLike | null | undefined, probeFailed: boolean): string | null {
+  const ev = failedEvidenceRowText(row, probeFailed);
+  return ev ? `${ev}，不提供播放器；留存文件可在工作区侧栏「打开所在目录」查看。` : null;
+}
+
+/* ==================== MIUI 导入设置面文案（设置页卡片） ==================== */
+
+/** 使用前提与数据去向说明（任务书拍板句 + 「不删原件」诚实补全） */
+export function miuiImportHowToNote(): string {
+  return (
+    '需在手机拨号器开启自动录音。录音原件保留在手机，工具只复制导入本机（不移动、不删除设备端文件）；' +
+    '导入件以「MIUI 系统录音（单声道）」呈现。'
+  );
+}
+
+/** 开关回读失败提示（后端 isEnabled 缺省为开：读不回不静默判关，也不谎称已验证） */
+export function miuiEnabledDefaultNote(): string {
+  return '未能读回开关状态，按后端默认「开启」显示；保存一次开关即可确认真实状态。';
+}
+
+/** 扫描摘要 → 一行结果文案（数字来自后端 MiuiScanSummary，本函数只做措辞，零判定改写） */
+export function miuiScanSummaryText(summary: {
+  scanned: number;
+  imported: number;
+  skipped: number;
+  errorCount: number;
+}): string {
+  const parts = [
+    `扫描 ${summary.scanned} 个文件`,
+    `导入 ${summary.imported} 条`,
+    `跳过 ${summary.skipped} 条`,
+  ];
+  if (summary.errorCount > 0) parts.push(`失败 ${summary.errorCount} 条`);
+  return parts.join('，');
+}

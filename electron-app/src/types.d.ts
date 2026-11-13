@@ -44,6 +44,10 @@ import type {
 // 评审轮 P2：只转发渲染层消费的顶层形状（CapabilityItem/CapabilityState 曾 import
 // 后未使用，删除——成员类型经 DeviceCapabilities 结构化推导即得）。
 import type { DeviceCapabilities as _DeviceCapabilities } from './deviceCompat';
+// L-C 评审 P1-2（2026-11-13）：sync-completed 各相位形状单一出处＝src/deviceIdentity/syncProgress.ts
+// 的 SyncCompletedSummary（含 queryFailed/queryError）。曾手抄窄形状丢两键 ⇒ 事件流/对话框
+// 把「未读取」说成绿色 0；改为 type-only 转发，形状权威恒在 syncProgress 层（不手抄，防漂移）。
+import type { SyncCompletedSummary as _SyncCompletedSummary } from './deviceIdentity/syncProgress';
 // ④a 通信组形状（第五红线同口径）：唯一事实源＝src/db/types.ts，
 // 这里只做别名转发进全局，渲染层不得 import ../db/*。
 import type {
@@ -189,8 +193,8 @@ interface ElectronAPI {
    */
   /** T15a：返回反订阅函数 */
   onSyncProgress: (callback: (data: { serial: string; canonicalId?: string | null; phase: string; current: number; total: number; pdfCount?: number }) => void) => () => void;
-  /** T15a：返回反订阅函数 */
-  onSyncCompleted: (callback: (data: { serial: string; canonicalId?: string | null; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => () => void;
+  /** T15a：返回反订阅函数；L-C 评审 P1-2：completed 各相位=_SyncCompletedSummary 转发形状（queryFailed/queryError 不得在消费端重建时丢弃） */
+  onSyncCompleted: (callback: (data: _SyncCompletedSummary & { serial: string; canonicalId?: string | null }) => void) => () => void;
   /** T15a：返回反订阅函数 */
   onSyncError: (callback: (data: { serial: string; canonicalId?: string | null; error: string }) => void) => () => void;
   // ③b parity 摘除（2026-09-18）：getCourtDocuments / getCourtDocumentsCount 成员声明已删

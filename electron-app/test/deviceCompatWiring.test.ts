@@ -101,11 +101,14 @@ describe('L-A 行为接线在源码现场（不是只活在测试里）', () => 
 
 describe('红线残留扫描（全 src 文面唯一性）', () => {
   it('MIUI 诚实文案：实现侧唯一出处=callAudioService.ts 常量；types.d.ts 只许 JSDoc 引用（禁第二实现拷贝）', () => {
-    const hits = countInSrc('工具直采不可用，已切换 MIUI 系统录音导入（M1）');
+    // L-C 评审 P1-2 后新串（不含「（M1）」后缀）；types.d.ts JSDoc 仍旧措辞——新串是其子串，
+    // 计数形态不变；JSDoc 刷新归 L-C 前端卡（types.d.ts 由 Mary 在途），本卡只钉实现侧干净。
+    const hits = countInSrc('工具直采不可用，已切换 MIUI 系统录音导入');
     expect([...hits].sort((a, b) => a.rel.localeCompare(b.rel))).toEqual([
       { rel: 'callAudio/callAudioService.ts', n: 1 },
       { rel: 'types.d.ts', n: 1 },
     ]);
+    expect(serviceSrc).not.toContain('工具直采不可用，已切换 MIUI 系统录音导入（M1）'); // 实现侧里程碑后缀已摘
     const typesLine = typesSrc.split('\n').find((l) => l.includes('工具直采不可用'));
     expect(typesLine?.trim().startsWith('*')).toBe(true); // 文档引用非代码
   });
@@ -120,20 +123,33 @@ describe('红线残留扫描（全 src 文面唯一性）', () => {
     expect(line).toContain('没有'); // 声明「没有 repairable 字段」的注释，不是字段本身
     expect(compatSrc).not.toMatch(/repairable\s*[?:]/); // 禁任何形式的字段/类型成员
   });
-  it('src 全仓无 pm grant 实际调用（唯一命中=deviceCompat.ts 禁令注释，钉住豁免面）', () => {
+  it('src 全仓无 pm grant 实际调用（命中=两处禁令注释：deviceCompat.ts + L-C display 头注，钉住豁免面）', () => {
     const hits = countInSrc('pm grant');
-    expect(hits).toEqual([{ rel: 'deviceCompat.ts', n: 1 }]);
+    expect([...hits].sort((a, b) => a.rel.localeCompare(b.rel))).toEqual([
+      { rel: 'deviceCompat.ts', n: 1 },
+      { rel: 'rendererUtil/deviceCompatDisplay.ts', n: 1 },
+    ]);
     const line = read('deviceCompat.ts').split('\n').find((l) => l.includes('pm grant'));
     expect(line).toContain('没有'); // 否定式声明，不是调用点
-  });
-  it('不虚构前端消费者：components/stores 尚不得引用 deviceCapabilities（L-C 另卡）', () => {
+    const dispLine = read('rendererUtil/deviceCompatDisplay.ts').split('\n').find((l) => l.includes('pm grant'));
+    expect(dispLine?.trim().startsWith('*')).toBe(true); // 头注释禁令引用非代码
+    expect(dispLine).toContain('不得承诺');
+  });  it('L-C 接线落地：deviceCapabilities 引用只许住 stores/devices.ts（组件仍 0＝「组件不直调 IPC」红线不变）', () => {
     const frontend = FILES.filter(
       (f) => f.includes(`${path.sep}components${path.sep}`) || f.includes(`${path.sep}stores${path.sep}`),
     );
+    let consumers = 0;
     for (const f of frontend) {
-      expect(fs.readFileSync(f, 'utf8')).not.toContain('deviceCapabilities');
+      const rel = f.split(path.sep).slice(-2).join('/');
+      const src = fs.readFileSync(f, 'utf8');
+      if (rel === 'stores/devices.ts') {
+        expect(src).toContain('deviceCapabilities'); // L-C 唯一消费者（envelope 直用 + refresh 透传）
+        consumers += 1;
+      } else {
+        expect(src, `deviceCapabilities 泄漏进 ${rel}`).not.toContain('deviceCapabilities');
+      }
     }
-    expect(frontend.length).toBeGreaterThan(0); // 扫描面本身别是空的
+    expect(consumers).toBe(1); // 前端消费面确有且仅有一处，别退回空扫描
   });
   it('评审轮 P2：设备够不着口径唯一（特征正则只住 miuiRecorder.ts，probe 复用 import 禁复刻）', () => {
     const miuiSrc = read('callAudio/miuiRecorder.ts');
