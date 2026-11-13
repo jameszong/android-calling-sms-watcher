@@ -19,6 +19,11 @@
  *  - 组件/stores 只 import 本模块函数转发，禁止另写 capability 判定或同步失败判定；
  *    （L-C 评审 P2-5 后「App 事件流同步完成一行」的拼装也收进本模块 syncCompletedEventParts，
  *    App.vue 只剩转发。）
+ *  - **B2 辅助 APK（APM 辅助读取器）呈现同样单源在本模块**：helper 状态四态判定
+ *    （已授权/待授权/未安装/未检测）、via='helper' 能力项标签后缀、系统通道被拒时的
+ *    「辅助 APK 可读（授权后）」指引句、应用名/包名常量，组件零字面量（L-C 前端卡）。
+ *    红线：available=false（本轮够不着设备）绝不渲染成「未安装/未授权」——后端
+ *    decideHelperItem 把无证据归 unknown，本模块对应物是「未检测」中性态（不伪造）。
  *  - 文案不得承诺 `pm grant` / 「USB 调试（安全设置）」可修复——Android 9 实测被拒，
  *    工具侧不存在开通口（deviceCompat.ts 头注 D2 裁决）；
  *  - unknown 一律中性呈现（fail-open），不得渲染成「不可用」承诺；
@@ -51,6 +56,26 @@ export interface CapabilityView {
   kind: CapabilityKind;
   state: CapabilityState;
   reason?: string;
+  /** B2：该项 supported 的实际出处是辅助 APK 通道（判据唯一出处 deviceCompat.applyHelperOverlay） */
+  via?: 'helper';
+}
+
+/**
+ * B2 辅助 APK 条目的最小消费形（与 deviceCompat.ts HelperCapabilityInfo 结构相容，
+ * 只声明呈现用到的判定输入；字段全可选＝表驱动测试可构造残缺夹具）。
+ * 判定纪律：providerOk=已授权；available=false＝够不着设备（**不是**未安装）；
+ * installed∧¬providerOk＝装而未授权；available∧¬installed＝证实未安装。
+ */
+export interface HelperLike {
+  available?: boolean;
+  installed?: boolean;
+  providerOk?: boolean;
+  /** 后端 decideHelperItem 的权威判定（supported/unsupported/unknown；呈现侧以其为准细分四态） */
+  state?: string;
+  /** 后端 /status 聚合读数（-1/缺省＝该侧未授权或聚合失败，不得渲染成计数 0） */
+  smsCount?: number | null;
+  callCount?: number | null;
+  reason?: string;
 }
 
 /** 一台设备能力快照的最小消费形（只声明用到的字段，便于表驱动测试构造夹具） */
@@ -60,6 +85,8 @@ export interface CapsLike {
   mmsHistory?: CapabilityItem | null;
   callAudio?: CapabilityItem | null;
   miuiRecordingImport?: CapabilityItem | null;
+  /** B2：辅助 APK 条目；旧缓存快照无此键 ⇒ undefined（helper 呈现整体缺席，零新告警） */
+  helper?: HelperLike | null;
 }
 
 /**
@@ -134,7 +161,31 @@ const KIND_SUPPORTED_NOTE: Record<CapabilityKind, string> = {
   miuiRecordingImport: 'MIUI 录音目录可读，可自动/手动导入系统录音。',
 };
 
+/**
+ * via='helper' 项标签（任务书①示例逐字：名词+「（辅助 APK）」后缀）。
+ * 只有 smsHistory/callLogHistory 可能被 applyHelperOverlay 标 via（mms/callAudio/miui
+ * 永不）；表外的 kind 落回缺省标签＝保留既有 via 缺省逻辑（直采/系统）。
+ */
+const KIND_HELPER_LABEL: Partial<Record<CapabilityKind, string>> = {
+  smsHistory: '短信历史（辅助 APK）',
+  callLogHistory: '通话记录（辅助 APK）',
+};
+/**
+ * via='helper' 项指引（任务书④：该态**不得**再说「不可读/系统限制」——能力已实际可读；
+ * 「已授权」字样也不在此重复，helper 自身状态由 helper 标签行说）。
+ */
+const KIND_HELPER_GUIDANCE: Partial<Record<CapabilityKind, string>> = {
+  smsHistory: '短信历史辅助 APK 可读（授权后）：历史短信经只读辅助通道同步到本机，工具自动走该通道。',
+  callLogHistory: '通话记录辅助 APK 可读（授权后）：历史通话记录经只读辅助通道同步到本机，工具自动走该通道。',
+};
+
 export function capabilityLabel(view: CapabilityView): string {
+  // via='helper' 只在 supported 态生效（后端 applyHelperOverlay 只产出 supported+via；
+  // 脏组合 unsupported+via 不得渲染成「不可读（辅助 APK）」自相矛盾串）
+  if (view.via === 'helper' && view.state === 'supported') {
+    const viaLabel = KIND_HELPER_LABEL[view.kind];
+    if (viaLabel) return viaLabel;
+  }
   return KIND_STATE_LABEL[view.kind]?.[view.state] ?? `${KIND_NOUN[view.kind] ?? view.kind}未检测`;
 }
 
@@ -145,6 +196,10 @@ export function capabilityTagType(view: CapabilityView): CapabilityTagTone {
 }
 
 export function capabilityGuidance(view: CapabilityView): string {
+  if (view.via === 'helper' && view.state === 'supported') {
+    const viaNote = KIND_HELPER_GUIDANCE[view.kind];
+    if (viaNote) return viaNote;
+  }
   if (view.state === 'unsupported') return KIND_UNSUPPORTED_GUIDANCE[view.kind] ?? '';
   if (view.state === 'supported') return KIND_SUPPORTED_NOTE[view.kind] ?? '';
   return UNKNOWN_GUIDANCE;
@@ -157,7 +212,141 @@ export function capabilityViewOf(
 ): CapabilityView | null {
   const item = caps?.[kind];
   if (!item || typeof item.state !== 'string') return null;
-  return { kind, state: item.state, reason: item.reason };
+  return {
+    kind,
+    state: item.state,
+    reason: item.reason,
+    // B2：via 只认后端唯一生产者（applyHelperOverlay）写的 'helper'，脏值一律丢回缺省逻辑
+    via: item.via === 'helper' ? 'helper' : undefined,
+  };
+}
+
+/* ==================== B2 辅助 APK（APM 辅助读取器） ==================== */
+
+/** 应用名（与 B1 产物 helper-apk/res/values/strings.xml app_name 同串，readSrc 文面钉看住） */
+export const HELPER_APP_NAME = 'APM 辅助读取器';
+/** 包名（与 src/helper/helperClient.ts HELPER_PACKAGE 字节等价，双端文面钉；改一处必红另一处） */
+export const HELPER_PACKAGE_NAME = 'com.zongxin.androidphonemonitor.helper';
+
+/** 授权路径句（任务书逐字措辞；pending 指引 / 信息卡「授权路径」行的唯一文案出处） */
+export function helperGrantPath(): string {
+  return '请在手机设置→应用管理→APM 辅助读取器→权限，允许短信/通话记录';
+}
+
+/** 能力通道说明（诚实口径：B1 provider 只读且只暴露 /sms /calllog——**无**发送短信、无录音；
+ *  声称「发送短信」＝伪造能力，红线，见测试防复活钉） */
+export function helperChannelNote(): string {
+  return '通过只读 ContentProvider 读取短信历史与通话记录（不发送短信、不录音、不修改设备端任何数据）';
+}
+
+/** 安装事实句（APK 随包、工具不静默安装、授权由用户手机端一次性完成；未安装态与卡面共用） */
+export function helperInstallNote(): string {
+  return (
+    `APK 已随本工具分发，不会自动安装：请在手机上安装「${HELPER_APP_NAME}」，` +
+    `然后${helperGrantPath()}，老机型的历史短信/通话记录即可读取`
+  );
+}
+
+export type HelperStatusKey = 'ready' | 'pending' | 'absent' | 'unknown';
+
+export interface HelperStatusView {
+  key: HelperStatusKey;
+  /** 标签全文（「辅助 APK：…」族，组件零字面量） */
+  text: string;
+  type: CapabilityTagTone;
+  guidance: string;
+}
+
+const HELPER_READY_VIEW: HelperStatusView = {
+  key: 'ready',
+  text: '辅助 APK：已授权',
+  type: 'success',
+  guidance: '辅助 APK 已授权可读：历史短信/通话记录经辅助 APK 通道同步，工具自动走该通道。',
+};
+const HELPER_PENDING_VIEW: HelperStatusView = {
+  key: 'pending',
+  text: '辅助 APK：待授权',
+  type: 'warning',
+  guidance: `${helperGrantPath()}；授权后历史短信/通话记录即可经辅助 APK 读取，工具会自动走该通道。`,
+};
+const HELPER_ABSENT_VIEW: HelperStatusView = {
+  key: 'absent',
+  text: '辅助 APK：未安装',
+  type: 'info',
+  guidance: `辅助 APK 未安装——${helperInstallNote()}`,
+};
+/** 无证据态（够不着设备/本轮未探）：后端 decideHelperItem 归 unknown，呈现侧对应物
+ *  必须也是中性「未检测」——把它渲染成「未安装/待授权」就是伪造授权状态（红线） */
+const HELPER_UNKNOWN_VIEW: HelperStatusView = {
+  key: 'unknown',
+  text: '辅助 APK：未检测',
+  type: 'info',
+  guidance: '本轮未能确认辅助 APK 状态（设备无响应或未探测），不代表未安装或未授权；设备连接后可「重新检测」。',
+};
+
+/**
+ * helper 条目 → 四态呈现。判定**以 state 为权威**（deviceCompat.decideHelperItem 是唯一
+ * 判据出处），installed 只用于把后端的 unknown 细分成「待授权（装而未授权）」与
+ * 「未检测（够不着/无证据）」——这正是不伪造红线的分界，不重算 providerOk 组合条件。
+ * helper 键缺失（B2 之前的旧缓存快照）⇒ null（消费方整体缺席 helper 呈现，零新告警）。
+ */
+export function helperStatusView(helper: HelperLike | null | undefined): HelperStatusView | null {
+  if (!helper || typeof helper !== 'object') return null;
+  if (helper.providerOk === true || helper.state === 'supported') return HELPER_READY_VIEW;
+  if (helper.state === 'unsupported') return HELPER_ABSENT_VIEW;
+  if (helper.installed === true) return HELPER_PENDING_VIEW;
+  return HELPER_UNKNOWN_VIEW;
+}
+
+/** 信息卡变体：helper 缺键/无快照也必出中性「未检测」（与上表同源，组件零兜底字面量） */
+export function helperStatusViewOrUnknown(caps: CapsLike | null | undefined): HelperStatusView {
+  return helperStatusView(caps?.helper) ?? HELPER_UNKNOWN_VIEW;
+}
+
+/** 卡面空态引导（无设备/该设备未探能力两种；措辞唯一出处） */
+export function helperNoDeviceHint(): string {
+  return '尚未发现设备：连接手机（USB 调试）并在设备列表点「重新检测」后，这里会显示辅助 APK 状态。';
+}
+export function helperProbeHint(): string {
+  return '该设备尚未完成能力检测：在上方设备列表点「重新检测」（或开启监控后自动检测），检完即显示辅助 APK 状态。';
+}
+
+/**
+ * 历史读取项被系统拒 × helper 可救 ⇒ 能力项 tooltip 的救援补句（任务书②④）。
+ * helper 已授权时该项已被改写为 supported+via（不走本句）；ready/unknown 返回空串
+ * （unknown＝够不着设备，无证据不指路＝fail-open）。mms/callAudio/miui 无 helper 通道 ⇒ 空串。
+ */
+export function helperRescueLine(kind: CapabilityKind, status: HelperStatusKey): string {
+  if (kind !== 'smsHistory' && kind !== 'callLogHistory') return '';
+  if (status === 'pending') return `如需历史数据：辅助 APK 可读（授权后）——${helperGrantPath()}。`;
+  if (status === 'absent') return `如需历史数据：辅助 APK 可读（安装并授权后）——${helperInstallNote()}`;
+  return '';
+}
+
+/**
+ * 页头 alert 的逐设备 helper 指引行（空串 ⇒ 不出行）。
+ * **调用侧门控**（unsupportedNoticeLines）：仅当该机 sms/call 确有系统 unsupported 项
+ * 且 helper 处于 pending/absent 才产行——helper 已授权（无 unsupported）或 A13 支持机
+ * （helper 未装也无妨）都不出行＝零新告警噪音红线。
+ */
+export function helperAlertLine(label: string, status: HelperStatusKey): string {
+  if (status === 'pending') {
+    return `${label}：辅助 APK 待授权——${helperGrantPath()}；授权后历史短信/通话记录即可经辅助 APK 读取，工具会自动走该通道。`;
+  }
+  if (status === 'absent') return `${label}：辅助 APK 未安装——${helperInstallNote()}`;
+  return '';
+}
+
+/**
+ * /status 读数行（providerOk 才谈计数；单侧 null＝该侧未授权/聚合失败，
+ * **不冒充 0**；全缺给可读事实句，绝不造数）。
+ */
+export function helperCountsText(helper: HelperLike | null | undefined): string {
+  if (!helper || helper.providerOk !== true) return '';
+  const parts: string[] = [];
+  if (typeof helper.smsCount === 'number' && Number.isFinite(helper.smsCount)) parts.push(`短信 ${helper.smsCount} 条`);
+  if (typeof helper.callCount === 'number' && Number.isFinite(helper.callCount)) parts.push(`话单 ${helper.callCount} 条`);
+  return parts.length > 0 ? `辅助最近读数：${parts.join('、')}` : '辅助通道可读（本轮读数未返回计数）';
 }
 
 /* ==================== 通话录音合并视图（直采 × MIUI 导入） ==================== */
@@ -222,25 +411,32 @@ export interface CapabilityTagView {
 }
 
 /**
- * 设备行「能力」列要渲染的标签数组（短信历史/通话记录/彩信/通话录音=合并视图）。
+ * 设备行「能力」列要渲染的标签数组（短信历史/通话记录/彩信/通话录音=合并视图 ＋ B2 辅助 APK 行）。
  * caps 整个缺失 ⇒ null（列显示「未检测」+ 重新检测入口）；
- * 单项缺失 ⇒ 该项跳过（形状异常不崩表）。
+ * 单项缺失 ⇒ 该项跳过（形状异常不崩表）；helper 键缺失（旧缓存）⇒ 不出该行（零新告警）。
  */
 export function capabilityTags(caps: CapsLike | null | undefined): CapabilityTagView[] | null {
   if (!caps) return null;
   const out: CapabilityTagView[] = [];
+  const helper = helperStatusView(caps.helper);
   for (const kind of ['smsHistory', 'callLogHistory', 'mmsHistory'] as const) {
     const view = capabilityViewOf(caps, kind);
     if (!view) continue;
+    // 系统通道被拒 × helper 可救（待授权/未安装）⇒ tooltip 补救援句（任务书④：不止宣判「不可读」）
+    const rescue = view.state === 'unsupported' && helper ? helperRescueLine(kind, helper.key) : '';
     out.push({
       key: kind,
       text: capabilityLabel(view),
       type: capabilityTagType(view),
-      tooltip: `${capabilityGuidance(view)}${view.state === 'unsupported' && view.reason ? `\n（检测记录：${view.reason}）` : ''}`,
+      tooltip:
+        `${capabilityGuidance(view)}` +
+        `${rescue ? `\n${rescue}` : ''}` +
+        `${view.state === 'unsupported' && view.reason ? `\n（检测记录：${view.reason}）` : ''}`,
     });
   }
   const audio = callAudioCapabilityView(caps);
   if (audio) out.push({ key: 'callAudio', text: audio.text, type: audio.type, tooltip: audio.guidance });
+  if (helper) out.push({ key: 'helper', text: helper.text, type: helper.type, tooltip: helper.guidance });
   return out;
 }
 
@@ -250,20 +446,33 @@ export function capabilityTags(caps: CapsLike | null | undefined): CapabilityTag
  * 通话录音一项走**合并口径**：直采 unsupported 但 MIUI 导入 supported ⇒ 不产生
  * 「不可读」行（能力列已橙色标「MIUI 系统录音导入」给出替代通路；页头再宣判一次
  * 就是同一事实两种严重度，必然被读成故障）。仅无替代通路的真 unsupported 出行。
+ * B2 追加：该机短信/话单确被系统拒 ∧ helper 待授权/未安装 ⇒ 末尾补一条指引行
+ * （helper 已授权＝项已 supported+via 不出行；unknown/与短信话单无关 ⇒ 不出行）。
  */
 export function unsupportedNoticeLines(
   items: Array<{ label: string; caps: CapsLike | null | undefined }>,
 ): string[] {
   const lines: string[] = [];
   for (const it of items) {
+    let historyBlocked = false;
     for (const kind of ['smsHistory', 'callLogHistory', 'mmsHistory'] as const) {
       const view = capabilityViewOf(it.caps, kind);
-      if (view?.state === 'unsupported') lines.push(`${it.label}：${capabilityLabel(view)}`);
+      if (view?.state === 'unsupported') {
+        lines.push(`${it.label}：${capabilityLabel(view)}`);
+        if (kind === 'smsHistory' || kind === 'callLogHistory') historyBlocked = true;
+      }
     }
     const audio = callAudioCapabilityView(it.caps);
     if (audio?.type === 'danger') {
       const view = capabilityViewOf(it.caps, 'callAudio');
       if (view?.state === 'unsupported') lines.push(`${it.label}：${capabilityLabel(view)}`);
+    }
+    if (historyBlocked) {
+      const helper = helperStatusView(it.caps?.helper);
+      if (helper) {
+        const line = helperAlertLine(it.label, helper.key);
+        if (line) lines.push(line);
+      }
     }
   }
   return lines;

@@ -1,7 +1,7 @@
 <!--
   DevicePage（⑤b，原型屏 8「设备与采集」）：
   topbar（ADB 诊断 / 重新扫描 / 投影 / ＋无线配对）+ DeviceListPanel 主视图
-  + iPhone 备份导入卡 + 采集事件日志卡。
+  + B2 辅助 APK 信息卡 + iPhone 备份导入卡 + 采集事件日志卡。
   legacy 裸 serial 表不迁直接删（A 裁决，原型 note①）。
   组件零直调 IPC（不变量 12）：全部经 stores/devices 与 stores/iosImport；
   同步对话框编排留 App.vue（L 裁决），本组件只上抛 @sync/@cancel-sync。
@@ -24,6 +24,9 @@
 
     <!-- T4 物理设备折叠视图（主视图）；断开操作在面板行内（⑤b N/屏8） -->
     <DeviceListPanel @sync="(t: string) => emit('sync', t)" @cancel-sync="(t: string) => emit('cancel-sync', t)" />
+
+    <!-- B2/L-C：辅助 APK 信息卡——老机型历史读取通道的状态与授权指引（判据/文案单源 display） -->
+    <HelperApkCard />
 
     <!-- ===== iPhone 备份导入卡 ===== -->
     <div class="ios-card">
@@ -190,6 +193,7 @@
 import { reactive, ref, onMounted } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import DeviceListPanel from './DeviceListPanel.vue';
+import HelperApkCard from './HelperApkCard.vue';
 import MirrorModeControl from './MirrorModeControl.vue';
 import { useDevicesStore, eventTagType } from '../stores/devices';
 import type { IosDeviceRow } from '../stores/iosImport';

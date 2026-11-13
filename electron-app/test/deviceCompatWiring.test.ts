@@ -99,6 +99,59 @@ describe('L-A 行为接线在源码现场（不是只活在测试里）', () => 
   });
 });
 
+describe('B2 辅助 APK 接线（2026-11-13，五层链之外的后端三处）', () => {
+  const syncSrc = read('syncManager.js');
+  const helperSrc = read('helper/helperClient.ts');
+  const probeSrc = read('deviceCompatProbe.ts');
+  it('main.js：helperQueries 组装在位并注入 startPhysicalDevice（注册点零逻辑：只绑适配器）', () => {
+    expect(mainSrc).toContain("from './helper/helperClient'");
+    expect(mainSrc).toContain('const helperQueries = {');
+    expect(mainSrc).toContain('queryHelperSms(serial, sinceId, deviceCompatProbeRunAdb, opts)');
+    expect(mainSrc).toContain('helperQueries,'); // 注入监控启动（与 capabilityProbe 同列）
+  });
+  it('deviceMonitor：路由三点在位（sms 轮询先 helper 后 L-A；calls 收尾 helper；syncAllHistory 组装）', () => {
+    expect(monitorSrc).toContain("this._helperReads('sms')");
+    expect(monitorSrc).toContain("this._helperReads('calls')");
+    expect(monitorSrc).toContain('await this.checkSmsViaHelper(serial)');
+    expect(monitorSrc).toContain('await this.fetchAndSaveCallLogViaHelper(serial)');
+    expect(monitorSrc).toContain('const helper = this._helperSyncOptions(capsForHelper);');
+    expect(monitorSrc).toContain('...(helper ? { helper } : {})');
+    // helper 启用时禁 notif 双链：helper 失败分支不得回落通知栏（谓词文件里无 checkSmsViaNotification 调用）
+    const helperSmsBlock = monitorSrc.slice(
+      monitorSrc.indexOf('async checkSmsViaHelper'),
+      monitorSrc.indexOf('async fetchAndSaveCallLogViaHelper'),
+    );
+    expect(helperSmsBlock).not.toContain('checkSmsViaNotification');
+  });
+  it('syncManager：按类启用 + helper: 前缀唯一出处在编排层（两处 batch 各一）', () => {
+    expect(syncSrc).toContain("typeof this.helper.querySms === 'function'");
+    expect(syncSrc).toContain("typeof this.helper.queryCalls === 'function'");
+    expect(syncSrc.split("'helper:' + row._id").length - 1).toBe(2); // sms/calls 各一，不再多
+  });
+  it('deviceCompatProbe：probeHelper 每轮取证并送进 decide', () => {
+    expect(probeSrc).toContain("import { probeHelper } from './helper/helperClient'");
+    expect(probeSrc).toContain('const helper = await probeHelper(trimmed, runAdb)');
+    expect(probeSrc).toMatch(/\n\s*helper,\n\s*checkedAt/);
+  });
+  it('helperClient 契约常量与 B1 APK 逐字一致；写端点严禁（只读红线：文件内不得出现 insert/delete/update 命令词）', () => {
+    expect(helperSrc).toContain("'com.zongxin.androidphonemonitor.helper'");
+    expect(helperSrc).toContain("'com.zongxin.androidphonemonitor.helper.exports'");
+    expect(helperSrc).toContain("['shell', 'pm', 'path', HELPER_PACKAGE]");
+    expect(helperSrc).not.toMatch(/content', '(insert|delete|update)/);
+    expect(helperSrc).not.toContain('pm grant'); // 开通道归手机端，工具零变更类命令
+    // authority 字面量全仓唯一（住 helperClient.ts；deviceMonitor/syncManager 不抄 URI）
+    const hits = countInSrc('helper.exports');
+    expect(hits.map((h) => h.rel).sort()).toEqual(['helper/helperClient.ts']);
+  });
+  it('判定唯一出处：providerOk/overlay 只住 deviceCompat.ts；historyReadViaHelper 消费点=deviceMonitor', () => {
+    expect(monitorSrc).toContain('historyReadViaHelper');
+    // SyncManager 不做能力判定：不碰 caps/helper 证据（providerOk 字样只许出现在解释性注释）
+    expect(syncSrc).not.toContain('caps.helper');
+    expect(syncSrc).not.toContain('.providerOk');
+    expect(monitorSrc).not.toContain('providerOk === true'); // 消费侧不重抄判据（overlay 蕴含于谓词）
+  });
+});
+
 describe('红线残留扫描（全 src 文面唯一性）', () => {
   it('MIUI 诚实文案：实现侧唯一出处=callAudioService.ts 常量；types.d.ts 只许 JSDoc 引用（禁第二实现拷贝）', () => {
     // L-C 评审 P1-2 后新串（不含「（M1）」后缀）；types.d.ts JSDoc 仍旧措辞——新串是其子串，

@@ -48,7 +48,9 @@
 
     <!-- L-C 页头 alert：仅当**已监控**设备存在实测 unsupported 时出现
          （Android 13 支持机零告警噪音红线）。判定与措辞唯一出处
-         rendererUtil/deviceCompatDisplay；不承诺工具侧可开通可修。 -->
+         rendererUtil/deviceCompatDisplay；不承诺工具侧可开通可修。
+         B2（辅助 APK）：短信/话单被系统拒且辅助通道处于待授权/未安装时，
+         display 在同一条 alert 里追加逐设备指引行；已授权/够不着（未检测）不出行。 -->
     <el-alert
       v-if="compatNoticeLines.length > 0"
       type="warning"

@@ -18,6 +18,8 @@ import {
   miuiRecordingSingleChannelNote,
   syncAllFailedTitle,
   syncPartialFailedTitle,
+  helperGrantPath,
+  helperStatusView,
 } from '../src/rendererUtil/deviceCompatDisplay';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -29,6 +31,8 @@ const settings = readSrc('src/components/CallRecordingSettings.vue');
 const page = readSrc('src/components/CallRecordingsPage.vue');
 const workspace = readSrc('src/components/CallRecordingWorkspace.vue');
 const timeline = readSrc('src/components/CallTranscriptTimeline.vue');
+const helperCard = readSrc('src/components/HelperApkCard.vue');
+const devicePage = readSrc('src/components/DevicePage.vue');
 
 /* ==================== ① 零双出处 ==================== */
 
@@ -40,6 +44,8 @@ describe('L-C · 判定/文案零双出处（负向钉）', () => {
     ['CallRecordingsPage.vue', page],
     ['CallRecordingWorkspace.vue', workspace],
     ['CallTranscriptTimeline.vue', timeline],
+    ['HelperApkCard.vue', helperCard],
+    ['DevicePage.vue', devicePage],
   ];
   const banned = [
     miuiRecordingSourceLabel(), // MIUI 系统录音（单声道）
@@ -56,6 +62,18 @@ describe('L-C · 判定/文案零双出处（负向钉）', () => {
     '本轮未读到数据（连接中断或系统限制）',
     'miui-builtin',
     '按后端默认「开启」显示',
+    // B2（辅助 APK，2026-11-13）：helper 呈现族唯一出处=deviceCompatDisplay（任务书①措辞逐字钉）
+    helperGrantPath(),
+    '短信历史（辅助 APK）',
+    '通话记录（辅助 APK）',
+    '辅助 APK 可读（授权后）',
+    '辅助 APK 待授权',
+    '辅助 APK：待授权',
+    '辅助 APK：未安装',
+    '辅助 APK：已授权',
+    '辅助 APK：未检测',
+    'APM 辅助读取器',
+    'com.zongxin.androidphonemonitor.helper',
   ];
   for (const [name, src] of components) {
     for (const s of banned) {
@@ -84,6 +102,8 @@ describe('L-C · MIUI/能力三面全部经 store（组件零 electronAPI 直调
     ['CallRecordingsPage.vue', page],
     ['CallRecordingWorkspace.vue', workspace],
     ['CallTranscriptTimeline.vue', timeline],
+    ['HelperApkCard.vue', helperCard],
+    ['DevicePage.vue', devicePage],
   ] as Array<[string, string]>) {
     it(`${name} 无 window.electronAPI 直调、无 callAudioMiui/deviceCapabilities 裸调用`, () => {
       expect(src).not.toContain('window.electronAPI.');
@@ -224,6 +244,48 @@ describe('L-C · 录音呈现三面接线', () => {
     }
   });
 });
+
+/* ==================== ⑧ B2 辅助 APK 前端接线（L-C 前端卡，2026-11-13） ==================== */
+
+describe('B2 · 辅助 APK 呈现接线', () => {
+  it('helper 状态行只经 capabilityTags 增发出（DeviceListPanel 模板零 helper 专属分支＝判定单源在 display）', () => {
+    // 面板消费的是 capabilityTags(...) 全量数组；helper 键的标签在 display 里追加，
+    // 面板源码不得出现 helperStatusView 或 helper 字样的独立判定路径。
+    expect(panel).toContain('capabilityTags(store.capabilities.get(capsKey(row))) ?? []');
+    expect(panel).not.toContain('helperStatusView');
+  });
+  it('页头 alert 仍只由 unsupportedNoticeLines 行数门控（helper 指引行也在该函数内追加，A13 零噪音的结构保证不变）', () => {
+    expect(panel).toMatch(/v-if="compatNoticeLines\.length > 0"/);
+    expect(panel).toContain('unsupportedNoticeLines(');
+  });
+  it('HelperApkCard：判据/措辞全 import display（helperStatusView/helperCountsText/helperProbeHint），零 IPC 零安装按钮', () => {
+    expect(helperCard).toContain('helperStatusView');
+    expect(helperCard).toContain('helperCountsText');
+    expect(helperCard).toContain('helperGrantPath');
+    expect(helperCard).toContain('helperInstallNote');
+    // 能力检测经 store.loadCapabilities（组件不碰 electronAPI/不新增 IPC）
+    expect(helperCard).toContain('store.loadCapabilities(');
+    expect(helperCard).not.toMatch(/electronAPI\s*\.\s*deviceCapabilities/);
+    // 无安装/授权按钮（APK 随包、授权手机端手动；「刷新状态」是唯一按钮）
+    expect(helperCard).not.toMatch(/<el-button[^>]*@click="(?!refreshAll)/);
+  });
+  it('helperStatusView 四态出口形状稳定（ready/pending/absent/unknown ⇒ text/type/guidance，卡片行只消费不派生）', () => {
+    const ready = helperStatusView({ available: true, installed: true, providerOk: true, state: 'supported' });
+    const pending = helperStatusView({ available: true, installed: true, providerOk: false, state: 'unknown' });
+    const absent = helperStatusView({ available: true, installed: false, providerOk: false, state: 'unsupported' });
+    const unknown = helperStatusView({ available: false, installed: false, providerOk: false, state: 'unknown' });
+    expect(ready?.type).toBe('success');
+    expect(pending?.type).toBe('warning');
+    expect(absent?.type).toBe('info');
+    expect(unknown?.type).toBe('info');
+    expect(unknown?.text).toBe('辅助 APK：未检测'); // 够不着设备 ≠ 未安装（不伪造红线）
+  });
+  it('DevicePage 挂载 HelperApkCard（信息卡住设备域，不塞 CallRecordingSettings 扩面）', () => {
+    expect(devicePage).toContain("import HelperApkCard from './HelperApkCard.vue';");
+    expect(devicePage).toContain('<HelperApkCard />');
+  });
+});
+
 
 /* ==================== ⑦ L-C 评审修复轮（P1-1/P2-3/P2-5/P2-6/P2-8） ==================== */
 

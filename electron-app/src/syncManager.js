@@ -97,6 +97,19 @@ const PROGRESS_THROTTLE_MS = 250;
  * `_emitThrottledProgress` 限频（首帧/终帧 force 必发）；mms Phase 2 的
  * `_sleep(200)` **原样保留**（每轮 addr/parts/附件下载是真实设备 IO，全文件唯一
  * 保护设备的 sleep）。
+ *
+ * B2（老机型兼容，2026-11-13）：构造 options 新增 `helper?: { querySms?, queryCalls? }`
+ * ——**按类**启用辅助 APK 通道（deviceMonitor 只在系统 provider 该类判 unsupported
+ * 且 helper providerOk 时放入对应键；两个键都没有 ⇒ 逐字节现行行为）。
+ *  - syncSms/syncCalls 见对应键 ⇒ 走 `_syncXxxViaHelper`：`_id > cursor` 分页拉全量
+ *    （queryHelperSms/Calls 内部 200 行/页），每行 android_id = `'helper:' + _id`
+ *    （来源可识别；与 `notif:`/`live:` 合成 id 永不撞，同 _id 空间跨轮幂等）；
+ *  - 增量后处理（forward+法院文书）与 provider 链共用同一 chunk-insert/派发方法
+ *    （_insertSmsRecords/_insertCallRecords 单源）；pushNotification 照旧不跑；
+ *  - 分页 error（权限/超时/游标不前进/触顶）⇒ 已收行照常入库、**queryFailed=true**
+ *    不写水位（下次续拉由 android_id 去重吸收）；「查通 0 行」⇒ queryFailed=false；
+ *  - mms **恒走 provider 路径**（B1 辅助 APK 无彩信通道）；日期游标（T7a）在
+ *    helper 分支不参与（分页键是 _id 而非 date，全量重拉幂等）。
  */
 class SyncManager extends EventEmitter {
   constructor(serialOrOptions) {
@@ -126,6 +139,11 @@ class SyncManager extends EventEmitter {
     this._now = Date.now;
     /** T7b：批/明细循环内上次 progress 发射时刻；每阶段开始重置（各阶段窗口互不串扰） */
     this._progressLastEmit = null;
+    /**
+     * B2：辅助 APK 通道（形如 { querySms?, queryCalls? }，按类启用；见文件头说明）。
+     * null / 缺键 ⇒ 对应类恒走现行 provider 路径（红线：A13 与未接线场景逐字节不变）。
+     */
+    this.helper = null;
     if (options) {
       const id = options.canonicalId == null ? null : String(options.canonicalId);
       // 与 DeviceMonitor 同口径：只认真合法形态，非法值退回 legacy 写入（fail-closed，
@@ -145,6 +163,10 @@ class SyncManager extends EventEmitter {
       }
       if (typeof options.now === 'function') {
         this._now = options.now;
+      }
+      // B2：helper 通道注入（deviceMonitor._helperSyncOptions 组装，判定在 deviceCompat）
+      if (options.helper && typeof options.helper === 'object' && !Array.isArray(options.helper)) {
+        this.helper = options.helper;
       }
     }
     this.cancelled = false;
@@ -334,6 +356,11 @@ class SyncManager extends EventEmitter {
     }
     const columns = this._canonicalColumns();
 
+    // B2：本类被判定走辅助 APK（系统 call_log 不可读且 helper providerOk）
+    if (this.helper && typeof this.helper.queryCalls === 'function') {
+      return await this._syncCallsViaHelper(serial, columns);
+    }
+
     const cmd = this._contentQueryCommand(
       serial,
       'content://call_log/calls',
@@ -370,9 +397,20 @@ class SyncManager extends EventEmitter {
       return { inserted: 0, skipped: 0, queryFailed: false, maxDate: null };
     }
 
+    // B2：chunk-insert 循环与 helper 分支共用唯一出处（行为与原 syncCalls 内联逐字等价）
+    const totals = await this._insertCallRecords(records);
+    console.log(`[Sync:${this.label}] Calls: ${totals.inserted} inserted, ${totals.skipped} skipped`);
+    return { inserted: totals.inserted, skipped: totals.skipped, queryFailed: false, maxDate: this._maxRawDate(records) };
+  }
+
+  /**
+   * calls 阶段分块入库（1000/块）——**唯一出处**（B2 从 syncCalls 原样搬出，
+   * provider 与 helper 分支共用，防两处各抄一份必分叉）。
+   * @returns {Promise<{inserted:number,skipped:number}>}
+   */
+  async _insertCallRecords(records) {
     this.emit('progress', { phase: 'calls', current: 0, total: records.length });
 
-    // Batch insert in chunks of 1000
     const BATCH_SIZE = 1000;
     let totalInserted = 0;
     let totalSkipped = 0;
@@ -392,9 +430,67 @@ class SyncManager extends EventEmitter {
       // T7b：批间让出事件循环——10 万条连续同步插入会把主进程堵死数秒（假死主因）
       await this._yieldToEventLoop();
     }
+    return { inserted: totalInserted, skipped: totalSkipped };
+  }
 
-    console.log(`[Sync:${this.label}] Calls: ${totalInserted} inserted, ${totalSkipped} skipped`);
-    return { inserted: totalInserted, skipped: totalSkipped, queryFailed: false, maxDate: this._maxRawDate(records) };
+  /**
+   * B2：calls 阶段走辅助 APK（`_id > cursor` 分页全量拉取，页窗 200）。
+   * 行形状复用 _insertCallRecords；android_id = 'helper:'+_id（来源可识别、跨轮幂等，
+   * 与 notif:/live: 合成 id 永不撞）。
+   * 分页早停（权限/超时/游标不前进/触顶/异常）⇒ 已收行照常入库但 **queryFailed=true**
+   * 不写水位（与 provider 失败类同纪律；重跑由 helper: 去重吸收，零脏数据）。
+   * 「查通 0 行」⇒ queryFailed=false（空库是事实，不是失败——红线：不伪造也不谎败）。
+   * @returns {Promise<object>} 与 syncCalls 同形状
+   */
+  async _syncCallsViaHelper(serial, columns) {
+    let r = null;
+    try {
+      r = await this.helper.queryCalls(serial, null, {
+        shouldStop: () => this.cancelled,
+        // 分页期 total=已拉取数（总量未知占位帧，限频走）；入库后终帧仍是精确值
+        onPage: (totalRows) => this._emitThrottledProgress({ phase: 'calls', current: totalRows, total: totalRows }),
+      });
+    } catch (e) {
+      console.error(`[Sync:${this.label}] helper calls 查询抛错:`, e && e.message);
+    }
+    if (!r || !Array.isArray(r.rows)) {
+      this.emit('progress', { phase: 'calls', current: 0, total: 0 });
+      return { inserted: 0, skipped: 0, queryFailed: true, maxDate: null, queryError: '辅助 APK 查询未返回结果' };
+    }
+
+    const records = [];
+    let dropped = 0;
+    for (const row of r.rows) {
+      // _id 提不出数字 ⇒ 无溯源无去重键的行，丢弃（红线：绝不写脏行）
+      if (!row || !row._id) { dropped++; continue; }
+      records.push({
+        ...(columns || {}),
+        time: row.formatted_time || new Date().toISOString(),
+        direction: row.direction || '未知',
+        number: row.number || '未知',
+        duration: row.formatted_duration || '0:00:00',
+        device_id: serial,
+        recording_file: null,
+        android_id: 'helper:' + row._id,
+        _rawDate: row.rawDate,
+      });
+    }
+    if (dropped > 0) console.log(`[Sync:${this.label}] helper calls 丢弃 ${dropped} 行脏数据（无数字 _id）`);
+
+    const totals = records.length > 0 ? await this._insertCallRecords(records) : null;
+    const inserted = totals ? totals.inserted : 0;
+    const skipped = totals ? totals.skipped : 0;
+    if (records.length === 0) this.emit('progress', { phase: 'calls', current: 0, total: 0 });
+
+    if (r.error) {
+      console.log(`[Sync:${this.label}] helper calls 分页早停（${r.error}）：入库 ${inserted} 行，本轮不写话单水位`);
+      return {
+        inserted, skipped, queryFailed: true, maxDate: this._maxRawDate(records),
+        queryError: String(r.error).slice(0, 200),
+      };
+    }
+    console.log(`[Sync:${this.label}] Calls(helper): ${inserted} inserted, ${skipped} skipped, pages=${r.pages}`);
+    return { inserted, skipped, queryFailed: false, maxDate: this._maxRawDate(records) };
   }
 
   /**
@@ -410,6 +506,11 @@ class SyncManager extends EventEmitter {
       return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true, maxDate: null };
     }
     const columns = this._canonicalColumns();
+
+    // B2：本类被判定走辅助 APK（系统 sms provider 不可读且 helper providerOk）
+    if (this.helper && typeof this.helper.querySms === 'function') {
+      return await this._syncSmsViaHelper(serial, columns);
+    }
 
     const cmd = this._contentQueryCommand(
       serial,
@@ -443,9 +544,20 @@ class SyncManager extends EventEmitter {
       return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: false, maxDate: null };
     }
 
+    // B2：chunk-insert 循环与 helper 分支共用唯一出处（行为与原 syncSms 内联逐字等价）
+    const totals = await this._insertSmsRecords(records, serial);
+    console.log(`[Sync:${this.label}] SMS: ${totals.inserted} inserted, ${totals.skipped} skipped, ${totals.pdfCount} PDFs`);
+    return { inserted: totals.inserted, skipped: totals.skipped, pdfCount: totals.pdfCount, queryFailed: false, maxDate: this._maxRawDate(records) };
+  }
+
+  /**
+   * sms 阶段分块入库（500/块）+ 增量后处理派发——**唯一出处**（B2 从 syncSms 原样
+   * 搬出，provider 与 helper 分支共用，防两处各抄一份必分叉）。
+   * @returns {Promise<{inserted:number,skipped:number,pdfCount:number}>}
+   */
+  async _insertSmsRecords(records, serial) {
     this.emit('progress', { phase: 'sms', current: 0, total: records.length });
 
-    // Batch insert in chunks of 500 (SMS content can be larger)
     const BATCH_SIZE = 500;
     let totalInserted = 0;
     let totalSkipped = 0;
@@ -493,9 +605,61 @@ class SyncManager extends EventEmitter {
       // 渲染层 IPC 照常得到处理，且不再多花一秒。
       await this._yieldToEventLoop();
     }
+    return { inserted: totalInserted, skipped: totalSkipped, pdfCount: totalPdfCount };
+  }
 
-    console.log(`[Sync:${this.label}] SMS: ${totalInserted} inserted, ${totalSkipped} skipped, ${totalPdfCount} PDFs`);
-    return { inserted: totalInserted, skipped: totalSkipped, pdfCount: totalPdfCount, queryFailed: false, maxDate: this._maxRawDate(records) };
+  /**
+   * B2：sms 阶段走辅助 APK（`_id > cursor` 分页全量拉取，页窗 200；含**发送的短信**
+   * type=2——历史批量方向口径与 provider 链同源，后处理管线在 _insertSmsRecords
+   * 内已按「历史不推送」纪律统一，不区分方向）。
+   * android_id = 'helper:'+_id（来源可识别、跨轮幂等）。
+   * 分页早停 ⇒ 已收行照常入库 + **queryFailed=true** 不写水位；查通 0 行 ⇒ false。
+   * @returns {Promise<object>} 与 syncSms 同形状
+   */
+  async _syncSmsViaHelper(serial, columns) {
+    let r = null;
+    try {
+      r = await this.helper.querySms(serial, null, {
+        shouldStop: () => this.cancelled,
+        onPage: (totalRows) => this._emitThrottledProgress({ phase: 'sms', current: totalRows, total: totalRows }),
+      });
+    } catch (e) {
+      console.error(`[Sync:${this.label}] helper sms 查询抛错:`, e && e.message);
+    }
+    if (!r || !Array.isArray(r.rows)) {
+      this.emit('progress', { phase: 'sms', current: 0, total: 0 });
+      return { inserted: 0, skipped: 0, pdfCount: 0, queryFailed: true, maxDate: null, queryError: '辅助 APK 查询未返回结果' };
+    }
+
+    const records = [];
+    let dropped = 0;
+    for (const row of r.rows) {
+      if (!row || !row._id) { dropped++; continue; } // 无数字 _id ⇒ 无溯源无去重键，丢弃脏行
+      records.push({
+        ...(columns || {}),
+        time: row.formatted_time || new Date().toISOString(),
+        direction: row.direction || '未知',
+        number: row.number || '未知',
+        content: row.body || '',
+        device_id: serial,
+        android_id: 'helper:' + row._id,
+        _rawDate: row.rawDate,
+      });
+    }
+    if (dropped > 0) console.log(`[Sync:${this.label}] helper sms 丢弃 ${dropped} 行脏数据（无数字 _id）`);
+
+    const totals = records.length > 0 ? await this._insertSmsRecords(records, serial) : { inserted: 0, skipped: 0, pdfCount: 0 };
+    if (records.length === 0) this.emit('progress', { phase: 'sms', current: 0, total: 0 });
+
+    if (r.error) {
+      console.log(`[Sync:${this.label}] helper sms 分页早停（${r.error}）：入库 ${totals.inserted} 行，本轮不写短信水位`);
+      return {
+        inserted: totals.inserted, skipped: totals.skipped, pdfCount: totals.pdfCount,
+        queryFailed: true, maxDate: this._maxRawDate(records), queryError: String(r.error).slice(0, 200),
+      };
+    }
+    console.log(`[Sync:${this.label}] SMS(helper): ${totals.inserted} inserted, ${totals.skipped} skipped, ${totals.pdfCount} PDFs, pages=${r.pages}`);
+    return { inserted: totals.inserted, skipped: totals.skipped, pdfCount: totals.pdfCount, queryFailed: false, maxDate: this._maxRawDate(records) };
   }
 
   /**

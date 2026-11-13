@@ -817,6 +817,10 @@ interface ElectronAPI {
    * 音频直采、MIUI 导入五项）。input.target = canonicalId | 裸 serial；
    * refresh=true 丢弃缓存重探。形状唯一事实源＝src/deviceCompat.ts（type-only 转发）。
    * 离线/探测失败 ⇒ {ok:false,error}，永不 reject。渲染层消费者在 L-C 卡接入（本卡零前端）。
+   * B2（2026-11-13）：capabilities 追加 **helper** 字段（辅助 APK 通道条目：
+   * state/installed/providerOk/counts/maxIds/reason，type-only 自动随 DeviceCapabilities
+   * 流到这里，渲染层按需消费归 Mary 另卡）；smsHistory/callLogHistory 经 helper 授权时
+   * 会带 `via:'helper'` 标记（判据唯一出处 deviceCompat.historyReadViaHelper）。
    */
   deviceCapabilities: (input: { target: string; refresh?: boolean }) => Promise<
     { ok: true; capabilities: _DeviceCapabilities } | { ok: false; error: string }

@@ -42,9 +42,22 @@ import {
   miuiImportHowToNote,
   miuiEnabledDefaultNote,
   miuiScanSummaryText,
+  HELPER_APP_NAME,
+  HELPER_PACKAGE_NAME,
+  helperGrantPath,
+  helperChannelNote,
+  helperInstallNote,
+  helperStatusView,
+  helperStatusViewOrUnknown,
+  helperCountsText,
+  helperNoDeviceHint,
+  helperProbeHint,
+  helperRescueLine,
+  helperAlertLine,
   type CapabilityKind,
   type CapabilityView,
   type CapsLike,
+  type HelperLike,
 } from '../src/rendererUtil/deviceCompatDisplay';
 import type { CapabilityItem } from '../src/deviceCompat';
 
@@ -410,7 +423,296 @@ describe('deviceCompatDisplay · MIUI 导入件呈现', () => {
   });
 });
 
-/* ==================== ⑤ 跨模块字节等价 / 文面漂移钉 ==================== */
+/* ==================== ⑥ B2 辅助 APK（L-C 前端，2026-11-13） ==================== */
+
+/** helper 条目夹具：默认「装而未授权」（available∧installed∧¬providerOk＝后端归 unknown 的 pending 面） */
+const hlp = (over: Partial<HelperLike> = {}): HelperLike => ({
+  available: true,
+  installed: true,
+  providerOk: false,
+  state: 'unknown',
+  ...over,
+});
+
+describe('deviceCompatDisplay · B2 helperStatusView 四态（逐字钉＋不伪造钉）', () => {
+  it('providerOk ⇒ 已授权 success；装而未授权 ⇒ 待授权 warning＋任务书逐字指引', () => {
+    const ready = helperStatusView(hlp({ providerOk: true, state: 'supported' }))!;
+    expect(ready).toEqual({
+      key: 'ready',
+      text: '辅助 APK：已授权',
+      type: 'success',
+      guidance: '辅助 APK 已授权可读：历史短信/通话记录经辅助 APK 通道同步，工具自动走该通道。',
+    });
+    const pending = helperStatusView(hlp())!;
+    expect(pending.key).toBe('pending');
+    expect(pending.text).toBe('辅助 APK：待授权');
+    expect(pending.type).toBe('warning');
+    expect(pending.guidance).toBe(
+      `${helperGrantPath()}；授权后历史短信/通话记录即可经辅助 APK 读取，工具会自动走该通道。`,
+    );
+    expect(helperGrantPath()).toBe('请在手机设置→应用管理→APM 辅助读取器→权限，允许短信/通话记录');
+  });
+
+  it('证实未安装 ⇒ 未安装 info；够不着设备 ⇒ 中性未检测（**不得**谎成未安装/待授权＝不伪造红线）', () => {
+    const absent = helperStatusView(hlp({ installed: false, state: 'unsupported' }))!;
+    expect(absent.key).toBe('absent');
+    expect(absent.text).toBe('辅助 APK：未安装');
+    expect(absent.type).toBe('info');
+    const unknown = helperStatusView(hlp({ available: false, installed: false, state: 'unknown' }))!;
+    expect(unknown.key).toBe('unknown');
+    expect(unknown.text).toBe('辅助 APK：未检测');
+    expect(unknown.type).toBe('info');
+    expect(unknown.guidance).toContain('不代表未安装或未授权');
+  });
+
+  it('helper 键缺失（B2 前旧缓存快照）⇒ null（呈现整体缺席）；OrUnknown 变体恒出未检测（组件零兜底字面量）', () => {
+    expect(helperStatusView(undefined)).toBeNull();
+    expect(helperStatusView(null)).toBeNull();
+    expect(helperStatusViewOrUnknown(null)).toEqual(helperStatusView(hlp({ available: false, installed: false }))!);
+    expect(helperStatusViewOrUnknown({ helper: hlp({ providerOk: true, state: 'supported' }) }).key).toBe('ready');
+  });
+
+  it('helperCountsText：providerOk 才谈计数；0 如实显 0（空库可读）；单侧 null 不冒充 0；未授权 ⇒ 空串', () => {
+    expect(helperCountsText(hlp({ providerOk: true, state: 'supported', smsCount: 128, callCount: 0 }))).toBe(
+      '辅助最近读数：短信 128 条、话单 0 条',
+    );
+    expect(helperCountsText(hlp({ providerOk: true, state: 'supported', smsCount: null, callCount: 5 }))).toBe(
+      '辅助最近读数：话单 5 条',
+    );
+    expect(helperCountsText(hlp({ providerOk: true, state: 'supported' }))).toBe('辅助通道可读（本轮读数未返回计数）');
+    expect(helperCountsText(hlp())).toBe('');
+    expect(helperCountsText(null)).toBe('');
+  });
+});
+
+describe('deviceCompatDisplay · B2 via=helper 能力项标签与指引（任务书①④）', () => {
+  const viaSms: CapabilityView = { kind: 'smsHistory', state: 'supported', via: 'helper' };
+  const viaCall: CapabilityView = { kind: 'callLogHistory', state: 'supported', via: 'helper' };
+
+  it('标签＝名词+「（辅助 APK）」后缀（任务书示例逐字）；颜色 success', () => {
+    expect(capabilityLabel(viaSms)).toBe('短信历史（辅助 APK）');
+    expect(capabilityLabel(viaCall)).toBe('通话记录（辅助 APK）');
+    expect(capabilityTagType(viaSms)).toBe('success');
+    expect(capabilityTagType(viaCall)).toBe('success');
+  });
+
+  it('指引＝「辅助 APK 可读（授权后）」族：零「不可读」、零「系统限制」（任务书④负向钉）', () => {
+    for (const v of [viaSms, viaCall]) {
+      const g = capabilityGuidance(v);
+      expect(g).toContain('辅助 APK 可读（授权后）');
+      expect(g).not.toContain('不可读');
+      expect(g).not.toContain('系统限制');
+      expect(g).not.toContain('备份/导出'); // 旧无 helper 时代的劝退句不得再出现
+    }
+  });
+
+  it('缺省逻辑保留：无 via / 脏 via / 脏组合 unsupported+via 全落回原三态表（含 mms 无 helper 通道）', () => {
+    expect(capabilityLabel({ kind: 'smsHistory', state: 'supported' })).toBe('短信历史可读');
+    expect(capabilityLabel({ kind: 'smsHistory', state: 'unsupported', via: 'helper' })).toBe('短信历史不可读');
+    expect(capabilityLabel({ kind: 'mmsHistory', state: 'supported', via: 'helper' })).toBe('彩信可读');
+    expect(capabilityGuidance({ kind: 'mmsHistory', state: 'supported', via: 'helper' })).toBe(
+      KIND_SUPPORTED_NOTE_TEXT,
+    );
+  });
+
+  it('capabilityViewOf 透传 via；非 helper 脏值丢回缺省', () => {
+    const caps = {
+      smsHistory: { ...item('supported'), via: 'helper' },
+      callLogHistory: { ...item('supported'), via: 'x' },
+    } as unknown as CapsLike;
+    expect(capabilityViewOf(caps, 'smsHistory')!.via).toBe('helper');
+    expect(capabilityViewOf(caps, 'callLogHistory')!.via).toBeUndefined();
+  });
+});
+
+/** 缺省 supported 说明句（引用实现再比对＝只钉「via 脏值不得劫持缺省句」这一事实） */
+const KIND_SUPPORTED_NOTE_TEXT = '检测可读：历史彩信可同步到本机。';
+
+describe('deviceCompatDisplay · B2 capabilityTags helper 行＋救援句', () => {
+  const a9 = (helper: HelperLike | undefined): CapsLike => ({
+    smsHistory: item('unsupported', '系统拒绝了 ADB Shell 读取短信（content query 报权限错误）'),
+    callLogHistory: item('unsupported', 'r2'),
+    mmsHistory: item('unsupported', 'r3'),
+    callAudio: item('supported'),
+    miuiRecordingImport: item('unsupported'),
+    ...(helper !== undefined ? { helper } : {}),
+  });
+
+  it('helper 行排在标签集末尾（key=helper）；无 helper 键的旧快照零 helper 行（回归）', () => {
+    const keys = capabilityTags(a9(hlp()))!.map((t) => t.key);
+    expect(keys).toEqual(['smsHistory', 'callLogHistory', 'mmsHistory', 'callAudio', 'helper']);
+    expect(capabilityTags(a9(undefined))!.map((t) => t.key)).toEqual([
+      'smsHistory',
+      'callLogHistory',
+      'mmsHistory',
+      'callAudio',
+    ]);
+  });
+
+  it('待授权：不可读项 tooltip 补「辅助 APK 可读（授权后）」＋授权路径；mms 项不补（无 helper 通道）', () => {
+    const tags = capabilityTags(a9(hlp()))!;
+    const sms = tags.find((t) => t.key === 'smsHistory')!;
+    expect(sms.type).toBe('danger');
+    expect(sms.tooltip).toContain('辅助 APK 可读（授权后）');
+    expect(sms.tooltip).toContain(helperGrantPath());
+    expect(sms.tooltip).toMatch(/（检测记录：系统拒绝了 ADB Shell 读取短信/); // 救援句插在检测记录之前，旧尾巴形状不变
+    expect(tags.find((t) => t.key === 'mmsHistory')!.tooltip).not.toContain('辅助 APK 可读');
+    expect(tags.find((t) => t.key === 'helper')!.text).toBe('辅助 APK：待授权');
+  });
+
+  it('未安装：tooltip 补「安装并授权后」句；helper 行未安装 info', () => {
+    const tags = capabilityTags(a9(hlp({ installed: false, state: 'unsupported' })))!;
+    expect(tags.find((t) => t.key === 'smsHistory')!.tooltip).toContain('辅助 APK 可读（安装并授权后）');
+    expect(tags.find((t) => t.key === 'helper')!.text).toBe('辅助 APK：未安装');
+  });
+
+  it('已授权（via 改写面）：项标签带后缀 success、无救援句；helper 行已授权 success', () => {
+    const caps: CapsLike = {
+      smsHistory: { ...item('supported'), via: 'helper' },
+      callLogHistory: { ...item('supported'), via: 'helper' },
+      mmsHistory: item('unsupported', 'r3'),
+      callAudio: item('supported'),
+      miuiRecordingImport: item('unsupported'),
+      helper: hlp({ providerOk: true, state: 'supported', smsCount: 9, callCount: 4 }),
+    };
+    const tags = capabilityTags(caps)!;
+    expect(tags[0].text).toBe('短信历史（辅助 APK）');
+    expect(tags[0].tooltip).not.toContain('如需历史数据');
+    expect(tags.find((t) => t.key === 'helper')!.type).toBe('success');
+  });
+});
+
+describe('deviceCompatDisplay · B2 页头 alert 门控（任务书②：A13 不误报，已授权不出噪音）', () => {
+  const base = (over: Partial<CapsLike>): CapsLike => ({
+    smsHistory: item('supported'),
+    callLogHistory: item('supported'),
+    mmsHistory: item('supported'),
+    callAudio: item('supported'),
+    miuiRecordingImport: item('unsupported'),
+    ...over,
+  });
+
+  it('A13 全 supported × helper 未安装/待授权 ⇒ 零行（helper 与该机无关，不出指引）', () => {
+    for (const helper of [hlp({ installed: false, state: 'unsupported' }), hlp()]) {
+      expect(unsupportedNoticeLines([{ label: 'Pixel 8', caps: base({ helper }) }])).toEqual([]);
+    }
+  });
+
+  it('A9 短信/话单被系统拒 × 待授权 ⇒ 逐能力行后追加一条 helper 指引行（pending 逐字）', () => {
+    const caps = base({
+      smsHistory: item('unsupported'),
+      callLogHistory: item('unsupported'),
+      helper: hlp(),
+    });
+    expect(unsupportedNoticeLines([{ label: '红米 Note 3', caps }])).toEqual([
+      '红米 Note 3：短信历史不可读',
+      '红米 Note 3：通话记录不可读',
+      `红米 Note 3：辅助 APK 待授权——${helperGrantPath()}；授权后历史短信/通话记录即可经辅助 APK 读取，工具会自动走该通道。`,
+    ]);
+    expect(unsupportedNoticeLines([{ label: '红米 Note 3', caps }])[2]).toContain('辅助 APK 待授权');
+  });
+
+  it('未安装同门出行；仅彩信 unsupported（helper 救不了彩信）⇒ 不出 helper 行；helper 未检测 ⇒ 无行（fail-open）', () => {
+    const absentCaps = base({ smsHistory: item('unsupported'), helper: hlp({ installed: false, state: 'unsupported' }) });
+    const lines = unsupportedNoticeLines([{ label: 'D', caps: absentCaps }]);
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain('辅助 APK 未安装——');
+    // 只有彩信被拒：短信/话单可读 ⇒ helper 不相关 ⇒ 彩信行照出、helper 行不出
+    expect(unsupportedNoticeLines([{ label: 'D', caps: base({ mmsHistory: item('unsupported'), helper: hlp() }) }])).toEqual([
+      'D：彩信不可读',
+    ]);
+    // 够不着设备（unknown）：无证据不指路
+    expect(
+      unsupportedNoticeLines([
+        { label: 'D', caps: base({ smsHistory: item('unsupported'), helper: hlp({ available: false, installed: false }) }) },
+      ]),
+    ).toEqual(['D：短信历史不可读']);
+  });
+
+  it('helper 已授权（via 改写，项无 unsupported）⇒ helper 指引零行（已授权不出噪音）', () => {
+    const caps = base({
+      smsHistory: { ...item('supported'), via: 'helper' } as never,
+      callLogHistory: { ...item('supported'), via: 'helper' } as never,
+      mmsHistory: item('unsupported'),
+      helper: hlp({ providerOk: true, state: 'supported' }),
+    });
+    expect(unsupportedNoticeLines([{ label: '红米 Note 3', caps }])).toEqual(['红米 Note 3：彩信不可读']);
+  });
+});
+
+describe('deviceCompatDisplay · B2 单源函数直钉＋红线①扩展', () => {
+  it('helperRescueLine：只认 sms/call × pending/absent 两态；ready/unknown 与 mms/callAudio/miui 恒空串', () => {
+    expect(helperRescueLine('smsHistory', 'pending')).toContain('辅助 APK 可读（授权后）');
+    expect(helperRescueLine('callLogHistory', 'absent')).toContain('辅助 APK 可读（安装并授权后）');
+    for (const k of ['ready', 'unknown'] as const) {
+      expect(helperRescueLine('smsHistory', k)).toBe('');
+      expect(helperRescueLine('callLogHistory', k)).toBe('');
+    }
+    for (const kind of ['mmsHistory', 'callAudio', 'miuiRecordingImport'] as CapabilityKind[]) {
+      expect(helperRescueLine(kind, 'pending')).toBe('');
+    }
+  });
+
+  it('helperAlertLine：ready/unknown ⇒ 空串（调用方不出行）', () => {
+    expect(helperAlertLine('X', 'ready')).toBe('');
+    expect(helperAlertLine('X', 'unknown')).toBe('');
+    expect(helperAlertLine('X', 'pending')).toBe(
+      `X：辅助 APK 待授权——${helperGrantPath()}；授权后历史短信/通话记录即可经辅助 APK 读取，工具会自动走该通道。`,
+    );
+  });
+
+  it('红线①扩展：helper 全句族零「pm grant / 安全设置 / 开发者选项 / 一键」承诺（授权只可能是用户手机端手动）', () => {
+    const sentences = [
+      helperGrantPath(),
+      helperChannelNote(),
+      helperInstallNote(),
+      helperNoDeviceHint(),
+      helperProbeHint(),
+      helperStatusView(hlp({ providerOk: true, state: 'supported' }))!.guidance,
+      helperStatusView(hlp())!.guidance,
+      helperStatusView(hlp({ installed: false, state: 'unsupported' }))!.guidance,
+      helperStatusView(hlp({ available: false, installed: false }))!.guidance,
+      helperRescueLine('smsHistory', 'pending'),
+      helperRescueLine('smsHistory', 'absent'),
+      helperAlertLine('X', 'pending'),
+      helperAlertLine('X', 'absent'),
+      capabilityGuidance({ kind: 'smsHistory', state: 'supported', via: 'helper' }),
+      capabilityGuidance({ kind: 'callLogHistory', state: 'supported', via: 'helper' }),
+    ];
+    for (const s of sentences) {
+      expect(s).not.toMatch(/pm\s+grant/i);
+      expect(s).not.toContain('安全设置');
+      expect(s).not.toContain('开发者选项');
+      expect(s).not.toContain('一键');
+    }
+  });
+});
+
+describe('deviceCompatDisplay · B2 跨模块同串/防伪造钉', () => {
+  it('HELPER_PACKAGE_NAME 与 src/helper/helperClient.ts HELPER_PACKAGE 字节等价（改一处必红另一处）', () => {
+    expect(HELPER_PACKAGE_NAME).toBe('com.zongxin.androidphonemonitor.helper');
+    expect(readSrc('src/helper/helperClient.ts')).toContain(
+      `export const HELPER_PACKAGE = '${HELPER_PACKAGE_NAME}';`,
+    );
+  });
+
+  it('HELPER_APP_NAME 与 B1 APK strings.xml app_name 同串', () => {
+    expect(HELPER_APP_NAME).toBe('APM 辅助读取器');
+    expect(readSrc('helper-apk/res/values/strings.xml')).toContain(
+      `<string name="app_name">${HELPER_APP_NAME}</string>`,
+    );
+  });
+
+  it('防伪造：helper 是只读通道——卡面文案零「发送短信」承诺，且 B1 manifest 至今无 SEND_SMS（任务书草稿口径纠偏钉）', () => {
+    expect(helperChannelNote()).toContain('不发送短信');
+    expect(readSrc('helper-apk/AndroidManifest.xml')).not.toContain('SEND_SMS');
+    expect(readSrc('src/helper/helperClient.ts')).toContain(
+      `export const HELPER_AUTHORITY = '${HELPER_PACKAGE_NAME}.exports';`,
+    );
+  });
+});
+
+/* ==================== ⑤ 跨模块字节等价 / 文面漂移钉（既有 MIUI 同串族） ==================== */
 
 describe('deviceCompatDisplay · 与后端同串钉（改一处必红另一处）', () => {
   it('M2 翻案：前端不再镜像 MIUI_IMPORTED_ASR_NOTE 展示串（后端常量只剩存量迁移识别键）', () => {

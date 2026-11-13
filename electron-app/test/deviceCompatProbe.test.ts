@@ -196,6 +196,69 @@ describe('dumpsys 权限快照采信守卫', () => {
   });
 });
 
+/* ==================== B2：helper 取证接线（2026-11-13） ==================== */
+
+const PM_INSTALLED = { ok: true, output: 'package:/data/app/~~x==/com.zongxin.androidphonemonitor.helper-1/base.apk\n' };
+const HELPER_STATUS_OK = { ok: true, output: 'Row: 0 sms_max_id=312, sms_count=89, call_max_id=44, call_count=12\n' };
+
+describe('B2 probeDeviceCapabilities 的辅助 APK 取证', () => {
+  it('A9 + helper 已授权 ⇒ sms/callLog overlay 成 supported(via=helper)，mms 不动（B1 无彩信通道）', async () => {
+    const { runAdb } = fakeAdb(a9Table({ 'pm path': PM_INSTALLED, 'helper.exports/status': HELPER_STATUS_OK }));
+    const caps = await probeDeviceCapabilities('S', runAdb);
+    expect(caps.helper).toMatchObject({ state: 'supported', installed: true, providerOk: true, smsMaxId: 312, callCount: 12 });
+    expect(caps.smsHistory.state).toBe('supported');
+    expect(caps.smsHistory.via).toBe('helper');
+    expect(caps.callLogHistory.state).toBe('supported');
+    expect(caps.callLogHistory.via).toBe('helper');
+    expect(caps.mmsHistory.state).toBe('unsupported');
+    expect(caps.mmsHistory.via).toBeUndefined();
+  });
+
+  it('命令形状：pm path 8s；已装才补 status（10s）；未安装只发一条（省必败 adb）', async () => {
+    const { runAdb, calls } = fakeAdb(a9Table({ 'pm path': { ok: true, output: '' } }));
+    const caps = await probeDeviceCapabilities('S', runAdb);
+    expect(caps.helper).toMatchObject({ state: 'unsupported', installed: false, providerOk: false });
+    const pmCall = calls.find((c) => c.args.join(' ').includes('pm path'));
+    expect(pmCall?.args).toEqual(['shell', 'pm', 'path', 'com.zongxin.androidphonemonitor.helper']);
+    expect(pmCall?.timeoutSec).toBe(8);
+    expect(calls.some((c) => c.args.join(' ').includes('helper.exports/status'))).toBe(false);
+  });
+
+  it('helper 装而未授权（status 全 -1）⇒ caps.helper unknown、五项判定与 L-A 逐字一致（不误报可读）', async () => {
+    const { runAdb } = fakeAdb(a9Table({
+      'pm path': PM_INSTALLED,
+      'helper.exports/status': { ok: true, output: 'Row: 0 sms_max_id=-1, sms_count=-1, call_max_id=-1, call_count=-1\n' },
+    }));
+    const caps = await probeDeviceCapabilities('S', runAdb);
+    expect(caps.helper).toMatchObject({ state: 'unknown', installed: true, providerOk: false });
+    expect(caps.helper.reason).toContain('权限中心');
+    expect(caps.smsHistory.state).toBe('unsupported');
+    expect(caps.callLogHistory.state).toBe('unsupported');
+    expect(caps.smsHistory.via).toBeUndefined();
+  });
+
+  it('helper 探测并入既有纪律：adb 全抛 ⇒ helper unknown（不假定罪）；A13 supported 不因 helper 在场改道', async () => {
+    const boom: ProbeRunAdb = async () => { throw new Error('adb exploded'); };
+    const caps1 = await probeDeviceCapabilities('S', boom);
+    expect(caps1.helper.state).toBe('unknown');
+    expect(isAllUnknownCaps(caps1)).toBe(true);
+    const { runAdb } = fakeAdb({
+      'ro.build.version.sdk': { ok: true, output: '33\n' },
+      'dumpsys package com.android.shell': { ok: true, output: A9_SHELL_DUMP },
+      'content://sms ': { ok: true, output: 'Row: 0 _id=1\n' },
+      'content://call_log/calls': { ok: true, output: 'Row: 0 _id=2\n' },
+      'content://mms ': { ok: true, output: 'Row: 0 _id=3\n' },
+      'shell ls': { ok: false, output: 'No such file or directory' },
+      'pm path': PM_INSTALLED,
+      'helper.exports/status': HELPER_STATUS_OK,
+    });
+    const caps2 = await probeDeviceCapabilities('S', runAdb);
+    expect(caps2.smsHistory.state).toBe('supported');
+    expect(caps2.smsHistory.via).toBeUndefined(); // 系统通道本来就通 ⇒ 不借 helper 改道（零回归）
+    expect(caps2.callAudio.state).toBe('unknown'); // INTERNET-only dump ⇒ 维持 L-A 原判定
+  });
+});
+
 describe('makeRunAdbProbeAdapter：形状转换', () => {
   it('success/output → ok/output；缺省 timeoutSec=10，serial 进 options', async () => {
     const seen: Array<{ cmdArgs: string[]; options: { serial?: string; timeout?: number } }> = [];

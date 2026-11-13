@@ -9,6 +9,14 @@ import { DeviceMonitorManager } from './deviceMonitor.js';
 // L-A（老机型兼容，2026-11-12）：设备能力探测与共享缓存接线。判定/模型在 deviceCompat.ts、
 // IO 在 deviceCompatProbe.ts、缓存在 deviceCompatCache.ts，本文件只做注入与 IPC 注册（第 5 条纪律）。
 import { probeDeviceCapabilities, makeRunAdbProbeAdapter } from './deviceCompatProbe';
+// B2（老机型兼容，2026-11-13）：辅助 APK 读取端口（纯接线：绑定同一 runAdb 适配器，
+// 零逻辑；判定/分页/解析全在 src/helper/helperClient.ts 与 deviceCompat.ts）
+import {
+  queryHelperSms,
+  queryHelperCalls,
+  queryHelperSmsMaxId,
+  queryHelperCallsMaxId,
+} from './helper/helperClient';
 import { getSharedCompatCache } from './deviceCompatCache';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
 // T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
@@ -742,6 +750,14 @@ ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName)
 // 这里只绑定 adb.js 的真实执行器——接线零逻辑）。
 const deviceCompatProbeRunAdb = makeRunAdbProbeAdapter(runAdbCommand);
 const probeDeviceCompat = (serial) => probeDeviceCapabilities(serial, deviceCompatProbeRunAdb);
+// B2：辅助 APK 读取端口（与能力探测共用同一 adb 适配器；helperClient 只发
+// pm path/content query 两类只读命令，分页与解析在其内部完成）。
+const helperQueries = {
+  querySms: (serial, sinceId, opts) => queryHelperSms(serial, sinceId, deviceCompatProbeRunAdb, opts),
+  queryCalls: (serial, sinceId, opts) => queryHelperCalls(serial, sinceId, deviceCompatProbeRunAdb, opts),
+  querySmsMax: (serial) => queryHelperSmsMaxId(serial, deviceCompatProbeRunAdb),
+  queryCallsMax: (serial) => queryHelperCallsMaxId(serial, deviceCompatProbeRunAdb),
+};
 // L-A 评审轮 P2：device:capabilities 直连兜底路径的有界等待上限（ms，与缓存层
 // waitMs 语义一致：超时返回、在途不打断、完成后照常回填）。
 const CAPABILITY_IPC_WAIT_MS = 8000;
@@ -769,6 +785,9 @@ function startMonitoringInternal(target) {
         // L-A：能力探测端口（deviceMonitor 在首个可用通道上异步探一次；
         // 结果进共享缓存，与 device:capabilities IPC / callAudio 直采闸三方合流）
         capabilityProbe: probeDeviceCompat,
+        // B2：辅助 APK 读取端口（仅当能力快照判定系统通道不可读且 helper providerOk
+        // 时被消费；capabilityProbe 已在探测里带出 helper 证据，此处只提供查询通道）
+        helperQueries,
         getEpoch: () => {
           try {
             return deviceRepository.getDevice(target)?.identity_epoch ?? 0;

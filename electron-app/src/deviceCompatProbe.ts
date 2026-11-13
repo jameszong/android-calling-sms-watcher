@@ -15,6 +15,9 @@
  */
 // L-A 评审轮 P2：looksDeviceError 复用 miuiRecorder 的全仓唯一定义（曾两处逐字节复刻）。
 import { MIUI_RECORD_DIR, quoteShellArg, looksDeviceError } from './callAudio/miuiRecorder';
+// B2（老机型兼容，2026-11-13）：辅助 APK 取证（pm path + /status 两条只读命令；
+// providerOk 与否的**判定**在 deviceCompat.applyHelperOverlay，这里只搬证据）。
+import { probeHelper } from './helper/helperClient';
 import {
   classifyContentQueryFailure,
   decideDeviceCapabilities,
@@ -130,6 +133,9 @@ function extractPermissions(r: { ok: boolean; output: string }): ShellPermission
 /**
  * 探测一台设备的能力快照。**永不 reject**：单条命令失败只让对应证据缺失，
  * 全部失败也不过是整份 unknown（缓存层据此不写条目，见 isAllUnknownCaps）。
+ * B2：每轮追加 probeHelper（pm path 1 条；installed 才补 /status 1 条——未安装
+ * 设备只多一条轻量 pm path，A13 行为面零变化，helper 条目 state='unsupported'
+ * 不影响五项判定）。
  */
 export async function probeDeviceCapabilities(
   serial: string,
@@ -160,6 +166,10 @@ export async function probeDeviceCapabilities(
 
   const miuiDirOk = await probeMiuiDir(runAdb, trimmed);
 
+  // B2：辅助 APK 取证（probeHelper 自带兜底永不 reject；空 serial 时它返回
+  // available=false「不表态」，与其余证据缺失形态同纪律）
+  const helper = await probeHelper(trimmed, runAdb);
+
   return decideDeviceCapabilities({
     serial: trimmed || null,
     sdk,
@@ -169,6 +179,7 @@ export async function probeDeviceCapabilities(
     granted: perms ? perms.granted : null,
     contentProbes,
     miuiDirOk,
+    helper,
     checkedAt: now(),
   });
 }
