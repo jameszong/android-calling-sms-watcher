@@ -1,11 +1,13 @@
 /**
- * M1 导入件持久层单测（2026-11-12）：临时 SQLite + 最小 calls/settings 表，
- * 零真实设备/网络。钉 insertImportedRecording 行形状与幂等、calls.recording_file
- * 回填的「已有值绝不覆盖」、listImportedRemoteKeys 按设备取键与脏 json 容错、
- * readMiuiImportEnabled 裸键口径（缺省开）、findImportedIdBySha 预检，以及
- * **pendingAsrIds 的 miui 豁免**（任务书 asr_status='skipped' 防自动入队的真实落点）。
- * 评审修复轮追加：probeFailed⇒status='failed' 且双闸仍认领（P1-3 方案 A）、
- * truncated 透传列（P1-3）、callAudioTranscribe 对导入行的行为级拒绝（P1-3b）。
+ * M1 导入件持久层单测（2026-11-12）＋ M2 契约翻案（2026-11-13）：临时 SQLite + 最小
+ * calls/settings 表，零真实设备/网络。钉 insertImportedRecording 行形状与幂等、
+ * calls.recording_file 回填的「已有值绝不覆盖」、listImportedRemoteKeys 按设备取键与
+ * 脏 json 容错、readMiuiImportEnabled 裸键口径（缺省开）、findImportedIdBySha 预检。
+ * **M2 翻案**：新行 `asr_status='none'`+`asr_error=NULL`（不再 skipped+占位文案）、
+ * pendingAsrIds **不再豁免** miui 行（MP3 切片转写已接通）、
+ * M1 存量占位行由 ensureCallRecordingSchema 幂等翻回 'none'、
+ * callAudioTranscribe 对导入行**不再拒绝**（与自动窗语义对齐）。
+ * 评审修复轮追加：probeFailed⇒status='failed' 且双闸仍认领（P1-3 方案 A）、truncated 透传列。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'node:crypto';
@@ -89,8 +91,8 @@ function baseInput(over: Partial<InsertImportedInput> = {}): InsertImportedInput
   };
 }
 
-describe('insertImportedRecording 行形状（任务书列清单逐键钉）', () => {
-  it('落行后回读：ready/miui-builtin/skipped+固定文案/无 raw_path/keep NULL/integrity 全账', () => {
+describe('insertImportedRecording 行形状（任务书列清单逐键钉；M2 起 asr 进自动窗）', () => {
+  it('落行后回读：ready/miui-builtin/**none+NULL asr**/无 raw_path/keep NULL/integrity 全账', () => {
     const id = insertImportedRecording(baseInput());
     const row = getCallRecording(id)!;
     expect(row).toBeTruthy();
@@ -99,8 +101,9 @@ describe('insertImportedRecording 行形状（任务书列清单逐键钉）', (
     expect(row.raw_path).toBeNull();
     expect(row.truncated).toBe(0);
     expect(row.keep_decision).toBeNull();
-    expect(row.asr_status).toBe('skipped');
-    expect(row.asr_error).toBe(MIUI_IMPORTED_ASR_NOTE);
+    // M2：与 scrcpy 封存件同一自动转写起点——'none' 且不带任何占位文案
+    expect(row.asr_status).toBe('none');
+    expect(row.asr_error).toBeNull();
     expect(row.captured_sec).toBe(13.944);
     expect(row.call_end_ms).toBe(1763000119944);
     expect(row.sample_rate).toBe(48000);
@@ -151,11 +154,11 @@ describe('insertImportedRecording 行形状（任务书列清单逐键钉）', (
   });
 });
 
-describe('pendingAsrIds 的 miui 豁免（skipped≠自动入队的真实落点）', () => {
-  it('scrcpy 行 skipped 仍取；miui 导入行不取（WAV 管线吃 MP3 必败）', () => {
-    const miuiId = insertImportedRecording(baseInput());
+describe('pendingAsrIds M2 起纳入 MIUI 导入件（豁免撤销）', () => {
+  it('ready+none 的 miui 行会被取；scrcpy 行语义不变；failed 状态/丢弃/无主档仍不取', () => {
+    const miuiId = insertImportedRecording(baseInput()); // ready + none + 有主档
     const db = new Database(dbFile);
-    const info = db
+    const scrcpy = db
       .prepare(
         `INSERT INTO call_recordings (
            device_serial, call_start_ms, status, audio_source, master_path, master_sha256,
@@ -163,13 +166,92 @@ describe('pendingAsrIds 的 miui 豁免（skipped≠自动入队的真实落点�
          ) VALUES ('1a80ac91', 1, 'finalized', 'voice-call', ?, 'wavsha', NULL, 'skipped', '2026-11-12', '2026-11-12')`,
       )
       .run(path.join(tmpDir, 'scrcpy.wav'));
+    // 探针失败件：status='failed' ⇒ 即使 asr 'none' 也不进自动窗（取数窗 status 谓词单源）
+    const brokenId = insertImportedRecording(
+      baseInput({ master_sha256: shaOf('broken-mp3'), integrity: { ...baseInput().integrity!, probeFailed: true } }),
+    );
+    // 丢弃件：keep_decision=0 ⇒ 不取
+    const discardedId = insertImportedRecording(baseInput({ master_sha256: shaOf('discarded-mp3') }));
+    db.prepare('UPDATE call_recordings SET keep_decision = 0 WHERE id = ?').run(discardedId);
+    // 无主档的 miui 行（脏形）⇒ 不取（F-2a 硬前提对两条链同权）
+    db.prepare(
+      `INSERT INTO call_recordings (device_serial, call_start_ms, status, audio_source, master_path, asr_status, created_at, updated_at)
+       VALUES ('1a80ac91', 9, 'ready', 'miui-builtin', '', 'none', '2026-11-13', '2026-11-13')`,
+    ).run();
     db.close();
-    const scrcpyId = Number(info.lastInsertRowid);
     const taken = pendingAsrIds(50);
-    // 两行其他条件全同（ready/finalized、有路径、keep NULL、asr 'skipped'），
-    // 唯一差异是 audio_source ⇒ 差异必须体现在取数窗上
-    expect(taken).toContain(scrcpyId);
-    expect(taken).not.toContain(miuiId);
+    expect(taken).toContain(miuiId);
+    expect(taken).toContain(Number(scrcpy.lastInsertRowid)); // scrcpy skipped 仍可补跑（既有语义不变）
+    expect(taken).not.toContain(brokenId);
+    expect(taken).not.toContain(discardedId);
+  });
+});
+
+describe('M2 存量迁移：M1 占位行翻回 none（幂等；只吃这一批）', () => {
+  /** 直接按 M1 当时的 INSERT 形状造旧行（asr_status='skipped' + 固定文案） */
+  function seedLegacyRow(opts: {
+    asrStatus?: string;
+    asrError?: string | null;
+    source?: string;
+    master?: string | null;
+  } = {}): number {
+    const db = new Database(dbFile);
+    const info = db
+      .prepare(
+        `INSERT INTO call_recordings (
+           device_serial, call_start_ms, status, audio_source, master_path, master_sha256,
+           keep_decision, asr_status, asr_error, created_at, updated_at
+         ) VALUES ('1a80ac91', 1, 'ready', ?, ?, 'legacy-sha', NULL, ?, ?, '2026-11-12', '2026-11-12')`,
+      )
+      .run(
+        opts.source ?? 'miui-builtin',
+        opts.master ?? path.join(tmpDir, 'legacy.mp3'),
+        opts.asrStatus ?? 'skipped',
+        opts.asrError === undefined ? MIUI_IMPORTED_ASR_NOTE : opts.asrError,
+      );
+    db.close();
+    return Number(info.lastInsertRowid);
+  }
+
+  function reopenAndMigrate(): void {
+    const db = new Database(dbFile);
+    ensureCallRecordingSchema(db); // boot 走的就是这个函数（幂等三步 + 存量回填 + M2 迁移）
+    db.close();
+  }
+
+  it('旧占位行（skipped+固定文案）⇒ none+NULL；重跑为 no-op 且不动 updated_at', () => {
+    const legacy = seedLegacyRow();
+    reopenAndMigrate();
+    let row = getCallRecording(legacy)!;
+    expect(row.asr_status).toBe('none');
+    expect(row.asr_error).toBeNull();
+    const before = row.updated_at;
+    reopenAndMigrate(); // 第二次：谓词不再命中
+    row = getCallRecording(legacy)!;
+    expect(row.asr_status).toBe('none');
+    expect(row.updated_at).toBe(before); // 维护性迁移不动审计时间（F-2c 先例）
+  });
+
+  it('用户/门禁 skipped（asr_error≠固定文案）、scrcpy 行、done 行：一概不碰', () => {
+    const userSkipped = seedLegacyRow({ asrError: '门禁未通过：noApiKey' });
+    const noErrSkipped = seedLegacyRow({ asrError: null, master: path.join(tmpDir, 'b.mp3') });
+    const scrcpyLegacy = seedLegacyRow({ source: 'voice-call', master: path.join(tmpDir, 'c.wav') });
+    const done = seedLegacyRow({ asrStatus: 'done', asrError: null, master: path.join(tmpDir, 'd.mp3') });
+    reopenAndMigrate();
+    expect(getCallRecording(userSkipped)!.asr_status).toBe('skipped');
+    expect(getCallRecording(userSkipped)!.asr_error).toBe('门禁未通过：noApiKey');
+    expect(getCallRecording(noErrSkipped)!.asr_status).toBe('skipped'); // 无固定文案 ⇒ 不在射程
+    expect(getCallRecording(scrcpyLegacy)!.asr_status).toBe('skipped'); // 非 miui ⇒ 不在射程
+    expect(getCallRecording(done)!.asr_status).toBe('done');
+  });
+
+  it('迁移后行形状=新契约形状且进自动取数窗（迁移与取数两改动合流钉）', () => {
+    const legacy = seedLegacyRow();
+    reopenAndMigrate();
+    const row = getCallRecording(legacy)!;
+    expect(row.asr_status).toBe('none');
+    expect(row.asr_error).toBeNull();
+    expect(pendingAsrIds(50)).toContain(legacy);
   });
 });
 
@@ -284,7 +366,9 @@ describe('probeFailed 行＝status failed 但证据保留（P1-3 方案 A）', (
     expect(row.master_size).toBe(55776);
     // 可播性天然为假：appmedia 门禁与列表 PLAYABLE_STATUS 只认 finalized/ready
     expect(row.status).not.toBe('ready');
-    expect(row.asr_error).toBe(MIUI_IMPORTED_ASR_NOTE);
+    // M2：failed 行的 asr 两列与新契约同形（'none'+NULL）；不进自动窗的判据只有 status
+    expect(row.asr_status).toBe('none');
+    expect(row.asr_error).toBeNull();
     expect(JSON.parse(row.integrity_json!).probeFailed).toBe(true);
   });
 
@@ -311,30 +395,29 @@ describe('probeFailed 行＝status failed 但证据保留（P1-3 方案 A）', (
   });
 });
 
-/* ==================== 评审 P1-3b：手动转写拒绝 miui 导入行（行为测试） ==================== */
+/* ==================== M2（2026-11-13）：P1-3b 拒绝分支退役——miui 行手动入口与 scrcpy 同权 ==================== */
 
 // bootstrap.ts / adbPath.ts 顶层 import electron；本用例只测 callAudioTranscribe 的
-// 行门禁分支，不启动任何服务 ⇒ 假 electron 足够，queue 恒 null（未启动态）。
+// 入队分派，不启动任何服务 ⇒ 假 electron 足够，queue 恒 null（未启动态）。
 vi.mock('electron', () => ({
   app: { getAppPath: () => '/fake/app', getPath: () => '/tmp/fake-userdata' },
   BrowserWindow: class {},
   shell: {},
 }));
 
-describe('callAudioTranscribe 对 miui 导入行的手动拒绝（P1-3b）', () => {
-  it('miui-builtin 行（含 now:true）⇒ {ok:false, error=固定文案}，asr 两列分毫不动', async () => {
+describe('callAudioTranscribe：所有行一律入队（M2 撤销 miui 拒绝）', () => {
+  it('miui-builtin 行不再收 MIUI 拒绝信封：与 scrcpy 行同走队列分支（队列未启动⇒{ok:false} 且无 error）', async () => {
     const { callAudioTranscribe } = await import('../../src/callAudio/bootstrap');
     const id = insertImportedRecording(baseInput());
-    const before = getCallRecording(id)!;
     const res = callAudioTranscribe(id, { now: true });
-    expect(res).toEqual({ ok: false, error: MIUI_IMPORTED_ASR_NOTE });
+    // 关键差异（与 M1 逐字相反的钉）：不再是 {ok:false, error:MIUI_IMPORTED_ASR_NOTE}
+    expect(res).toEqual({ ok: false });
+    expect(res.error).toBeUndefined();
     const after = getCallRecording(id)!;
-    // enqueueNow 若先被触，泵最终会把 asr_error 覆盖成 '音频不可解析或长度为 0'——
-    // 拒绝必须先于入队（守卫测试另钉源码顺序），这里钉行为结果
-    expect(after.asr_status).toBe(before.asr_status);
-    expect(after.asr_error).toBe(MIUI_IMPORTED_ASR_NOTE);
-    // 直调路径同样拒绝（不带 now）
-    expect(callAudioTranscribe(id)).toEqual({ ok: false, error: MIUI_IMPORTED_ASR_NOTE });
+    // 未启动态零副作用：入队意图不落库、不覆盖 asr 两列
+    expect(after.asr_status).toBe('none');
+    expect(after.asr_error).toBeNull();
+    expect(callAudioTranscribe(id)).toEqual({ ok: false });
   });
 
   it('普通 scrcpy 行不受影响：走的仍是队列分支（此处队列未启动⇒{ok:false} 且无 MIUI 文案）', async () => {
@@ -352,15 +435,16 @@ describe('callAudioTranscribe 对 miui 导入行的手动拒绝（P1-3b）', () 
     const scrcpyId = Number(info.lastInsertRowid);
     const res = callAudioTranscribe(scrcpyId, { now: true });
     expect(res.ok).toBe(false); // 队列未启动（本套测试不 boot bootstrap）
-    expect(res.error).toBeUndefined(); // 关键差异：不是 MIUI 拒绝信封
-  });
-
-  it('不存在的 id ⇒ 非 MIUI 拒绝（row null 落回队列分支）', async () => {
-    const { callAudioTranscribe } = await import('../../src/callAudio/bootstrap');
-    const res = callAudioTranscribe(999999, { now: true });
     expect(res.error).toBeUndefined();
   });
+
+  it('不存在的 id ⇒ 同样落回队列分支（M1 的 row 预读已随拒绝分支一并退役，信封形状不变）', async () => {
+    const { callAudioTranscribe } = await import('../../src/callAudio/bootstrap');
+    const res = callAudioTranscribe(999999, { now: true });
+    expect(res).toEqual({ ok: false });
+  });
 });
+
 
 /* ==================== L-C：MIUI 导入开关写接口的信封（2026-11-13） ==================== */
 

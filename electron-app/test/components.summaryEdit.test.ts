@@ -154,8 +154,8 @@ describe('D9-1 · 编辑中禁用其他操作', () => {
     // editingDecideTitle 四处同源：保存/丢弃两钮 + 顶栏两个 back 钮（F-1 补锁），不外扩
     expect(WS.match(/:title="editingDecideTitle"/g)?.length).toBe(4);
     expect(WS).toContain(':disabled="!canTranscribe || isEditing"');
-    // L-C：重新转写 title 升级为分层 computed transcribeTitle——编辑中仍原样落回
-    // editingTranscribeTitle（本卡不变量），非编辑期才让位给 MIUI 导入件禁用原因。
+    // L-C→M2（2026-11-13）：transcribeTitle 分层 computed 保留——编辑中仍原样落回
+    // editingTranscribeTitle（本卡不变量）；非编辑期的 MIUI 导入件禁用原因已随 M2 转写解禁退役。
     expect(WS).toContain(':title="transcribeTitle"');
     expect(WS).toContain('if (isEditing.value) return editingTranscribeTitle.value;');
     // 两个理由都是编辑中才给的（非编辑态 title 为 null，属性不渲染）

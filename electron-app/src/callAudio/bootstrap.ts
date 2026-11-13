@@ -51,7 +51,6 @@ import {
   listImportedRemoteKeys,
   readMiuiImportEnabled,
   writeMiuiImportEnabled,
-  MIUI_IMPORTED_ASR_NOTE,
   listAbortedForRepair,
   listCallRecordings,
   markAbortedOnBoot,
@@ -335,6 +334,9 @@ function buildAsrQueue(): AsrQueue {
         channelPeaks,
         asr_dialogue_json: r.asr_dialogue_json ?? null,
         asr_task_id: r.asr_task_id ?? null,
+        // M2（2026-11-13）：主档来源透传——'miui-builtin' 行由 transcribeOne 分派到
+        // MP3 帧切片路径（不进 WAV 管线/分轨对话）；scrcpy 行为 null/其它值，路径不变。
+        audio_source: r.audio_source ?? null,
       };
     },
     requeueStale: (maxAgeMs) => requeueStaleAsr(maxAgeMs),
@@ -969,21 +971,19 @@ export function callAudioAssignCase(id: number, caseId: number | null): { ok: bo
 /**
  * 手动触发/重试转写（`callAudio:transcribe` 后端）。
  *
- * **M1 豁免（评审 P1-3b）**：`audio_source='miui-builtin'` 的导入行一律拒绝——
- * 自动取数窗（pendingAsrIds）已排除这类行，但手动入口经 `queue.enqueueNow` 会绕过
- * 取数窗直入泵，把单声道 MP3 喂进 WAV 管线：必败之外还会用 `failed + '音频不可解析
- * 或长度为 0'` 覆盖掉固定文案 MIUI_IMPORTED_ASR_NOTE（“待后续支持”的谎随覆盖消失）。
- * 拒绝返回结构化 {ok:false, error:MIUI_IMPORTED_ASR_NOTE}，文案单一出处不在此复制。
- * 其余行语义逐字节不变（队列未启动仍回 {ok:false}，与旧 boolean false 包壳等价）。
+ * **M2（2026-11-13）撤销 M1 豁免（评审 P1-3b 的拒绝分支退役）**：
+ * `audio_source='miui-builtin'` 导入行已接通 MP3 帧切片转写路径
+ * （asrQueue.transcribeOne 按 audio_source 分派，见 M2），手动入口与自动取数窗
+ * （pendingAsrIds）两侧语义对齐——**所有行一律入队**，成败由 transcribeOne 如实记账
+ * （门禁不过 ⇒ skipped；probeFailed 坏件 ⇒ '音频不可解析或长度为 0'，不谎报）。
+ * MIUI_IMPORTED_ASR_NOTE 只剩存量迁移识别键一个出处（M1 的前端禁用文案钉已随转写
+ * 解禁退役），此处不再引用。
+ * 队列未启动仍回 {ok:false}，与旧 boolean false 包壳等价。
  */
 export function callAudioTranscribe(
   id: number,
   opts: { now?: boolean } = {},
 ): { ok: boolean; error?: string } {
-  const row = getCallRecording(Number(id));
-  if (row && row.audio_source === 'miui-builtin') {
-    return { ok: false, error: MIUI_IMPORTED_ASR_NOTE };
-  }
   if (!queue) return { ok: false };
   if (opts.now) queue.enqueueNow(id);
   else queue.enqueue(id);

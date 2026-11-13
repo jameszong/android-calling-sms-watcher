@@ -8,8 +8,9 @@
  *  ③ scanMiuiNow：在途守卫；ok:false 也照带回显 summary（信封口径）；扫后回读持久状态
  *     并 refresh 列表；失败落 warn notice 原文；
  *  ④ setMiuiImportEnabled：生效值以写后**回显**为准；失败保持原值（UI 自动回弹）+ saving 复位；
- *  ⑤ L-C 评审 P2-7：ASR 列对导入件 skipped 出「不支持」（不说「未开启」）；批量转写发出前
- *     滤掉 MIUI 导入件（后端必败拒绝聚成「失败 N 条」是把不支持说成故障）；notice 前缀用
+ *  ⑤ M2（2026-11-13）翻案：ASR 列对导入件**不再按来源出特例标签**（skipped 只剩门禁/
+ *     无语音两类通用口径，其余一律真实状态）；批量转写**不再滤掉** MIUI 导入件
+ *     （后端 MP3 帧切片照常转写，过滤反而悄悄藏掉可转的行）；notice 前缀用
  *     devices store labelFor 的设备展示名（未知 serial 原样返回，不编名）。
  * mock window.electronAPI（environment=node），零真实 IPC。
  */
@@ -17,7 +18,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
 import { useCallRecordingsStore } from '../src/stores/callRecordings';
 import { useDevicesStore } from '../src/stores/devices';
-import { miuiAsrSkippedLabel, miuiEnabledDefaultNote } from '../src/rendererUtil/deviceCompatDisplay';
+import { miuiEnabledDefaultNote } from '../src/rendererUtil/deviceCompatDisplay';
 
 let prevWindow: unknown;
 
@@ -226,9 +227,9 @@ describe('callRecordings store · L-C MIUI 导入面', () => {
   });
 });
 
-/* ==================== L-C 评审 P2-7：导入件转写口径与 notice 设备名 ==================== */
+/* ==================== M2 翻案：导入件转写口径与 notice 设备名 ==================== */
 
-describe('callRecordings store · L-C 评审 P2-7', () => {
+describe('callRecordings store · M2 导入件转写口径（原 L-C 评审 P2-7 特例退役）', () => {
   beforeEach(() => {
     prevWindow = (globalThis as Record<string, unknown>).window;
     setActivePinia(createPinia());
@@ -237,27 +238,31 @@ describe('callRecordings store · L-C 评审 P2-7', () => {
     (globalThis as Record<string, unknown>).window = prevWindow;
   });
 
-  it('ASR 列 skipped：MIUI 导入件⇒「不支持」（有开关可开的暗示是谎）；非导入件旧口径不变', () => {
+  it('ASR 列按真实状态呈现导入件（M2：来源特例「不支持」退役；skipped 只剩两类通用口径）', () => {
     mockElectronAPI(quietBase());
     const store = useCallRecordingsStore();
-    expect(store.asrStateText({ asr_status: 'skipped', audio_source: 'miui-builtin', asr_error: 'MIUI 系统录音导入件，暂不支持转写' } as never)).toBe(
-      miuiAsrSkippedLabel(),
-    );
+    // 生命周期各态与直采件同表（导入件走 MP3 帧切片照常成败）
+    expect(store.asrStateText({ asr_status: 'none', audio_source: 'miui-builtin' } as never)).toBe('未转写');
+    expect(store.asrStateText({ asr_status: 'queued', audio_source: 'miui-builtin' } as never)).toBe('排队中');
+    expect(store.asrStateText({ asr_status: 'running', audio_source: 'miui-builtin' } as never)).toBe('转写中');
+    expect(store.asrStateText({ asr_status: 'done', audio_source: 'miui-builtin' } as never)).toBe('已完成');
+    expect(store.asrStateText({ asr_status: 'failed', audio_source: 'miui-builtin', asr_error: '音频不可解析或长度为 0' } as never)).toBe('失败');
+    // skipped：不再按 audio_source 分叉；两类成因口径对任何来源一致
+    expect(store.asrStateText({ asr_status: 'skipped', audio_source: 'miui-builtin', asr_error: '门禁未通过：未配置 API Key' } as never)).toBe('未开启');
+    expect(store.asrStateText({ asr_status: 'skipped', audio_source: 'miui-builtin', asr_error: '有效语音不足' } as never)).toBe('无语音（未送转写）');
     expect(store.asrStateText({ asr_status: 'skipped', audio_source: 'scrcpy', asr_error: '有效语音不足' } as never)).toBe('无语音（未送转写）');
     expect(store.asrStateText({ asr_status: 'skipped', audio_source: 'scrcpy', asr_error: '' } as never)).toBe('未开启');
-    // 非 skipped 态不受 audio_source 影响（分支只在 skipped 内插入）
-    expect(store.asrStateText({ asr_status: 'queued', audio_source: 'miui-builtin', asr_error: '' } as never)).toBe('排队中');
   });
 
-  it('批量转写混选：导入件在发出前被滤除（不再逐条后端拒绝聚成「失败 N 条」）；列表查不到的 id 保守放行', async () => {
+  it('批量转写混选：导入件照送（M2 翻案：真实转写，不再发出前滤除）；列表查不到的 id 保守放行', async () => {
     const sent: number[] = [];
     const SEED_ROWS = [
-      { id: 1, audio_source: 'miui-builtin', asr_status: 'skipped' },
+      { id: 1, audio_source: 'miui-builtin', asr_status: 'none' },
       { id: 2, audio_source: 'scrcpy', asr_status: 'none' },
     ];
     mockElectronAPI(
       quietBase({
-        // runBatch 末尾 refresh 会重载列表：让列表源保持种子，两个入口共用同一过滤
+        // runBatch 末尾 refresh 会重载列表：让列表源保持种子，两个入口共用同一发出集
         callAudioList: async () => ({ ok: true, rows: SEED_ROWS }),
         callAudioTranscribe: async (id: number) => {
           sent.push(id);
@@ -269,12 +274,12 @@ describe('callRecordings store · L-C 评审 P2-7', () => {
     store.rows = SEED_ROWS as unknown as typeof store.rows;
     store.selectedIds = [1, 2, 99];
     const r = await store.batchTranscribe();
-    expect(sent).toEqual([2, 99]); // 1=导入件发出前滤除；99 列表查无=保守放行交后端裁决
-    expect(r).toEqual({ done: 2, failed: [] });
+    expect(sent).toEqual([1, 2, 99]); // 全部发出；99 列表查无=保守放行交后端裁决
+    expect(r).toEqual({ done: 3, failed: [] });
     sent.length = 0;
-    const r2 = await store.batchTranscribe([1]); // 显式 ids 走同一过滤（两个入口零双口径）
-    expect(sent).toEqual([]);
-    expect(r2).toEqual({ done: 0, failed: [] });
+    const r2 = await store.batchTranscribe([1]); // 显式 ids 走同一发出集（两个入口零双口径）
+    expect(sent).toEqual([1]);
+    expect(r2).toEqual({ done: 1, failed: [] });
   });
 
   it('notice 前缀=设备展示名（devices store labelFor 单源）；未登记 serial 原样返回不编名', async () => {

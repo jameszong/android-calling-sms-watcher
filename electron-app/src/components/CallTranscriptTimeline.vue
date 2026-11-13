@@ -477,10 +477,12 @@ import {
 // appmedia 契约：媒体 URL 唯一出处（只传整数 id，禁手拼 file://）
 import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 import { formatDateTime } from '../rendererUtil/format';
-// L-C：MIUI 导入件的时间轴如实呈现（无波形/无分句/失败证据），判据文案单源
+// L-C：MIUI 导入件的时间轴如实呈现（无波形/无分句/失败证据），判据文案单源；
+// M2（2026-11-13）转写接通后空态句只让位于「尚无正文」，有整片正文走单声道提示句
 import {
   isMiuiImportedRow,
   miuiTimelineEmptyText,
+  miuiTimelineMonoText,
   miuiFailedNoPlayText,
 } from '../rendererUtil/deviceCompatDisplay';
 import { useCallRecordingsStore } from '../stores/callRecordings';
@@ -582,11 +584,14 @@ const totalLabel = computed(() => {
 const emptyHint = computed(() => {
   const r = props.row;
   if (!r) return '没有可复核的录音行。';
-  // L-C：MIUI 导入件恒不进分段管线——如实说「单声道/无波形/暂无分句」，
-  // 绝不指「转写完成后自动出现」（那是已排期能力，说成马上会到就是画饼）。
-  // L-C 评审 P2-6：正文只说分句/波形事实；「文件格式未识别已保留证据」两句重复中的
-  // 一份留在播放条（miuiFailedNoPlayText），此处不再前置证据句。
-  if (isMiuiImportedRow(r)) return miuiTimelineEmptyText();
+  // L-C/M2（2026-11-13）：MIUI 导入件恒无话轮（mono 结构是容器事实，不是缺能力）——
+  // 有整片正文时走单声道提示句并指到正文真实出口（空态句不得盖住已产出的转写正文），
+  // 尚无正文（未转写/排队/门禁 skipped/坏件失败）才落空态句；两句都不承诺「分句会出现」。
+  // L-C 评审 P2-6：「文件格式未识别已保留证据」两句重复中的一份留在播放条
+  // （miuiFailedNoPlayText），此处不再前置证据句。
+  if (isMiuiImportedRow(r)) {
+    return (r.asr_text ?? '').trim() ? miuiTimelineMonoText() : miuiTimelineEmptyText();
+  }
   if (r.asr_status !== 'done') return '本条还没有分句转写，时间轴暂无内容（转写完成后自动出现）。';
   const d = monoDegradeInfo(r.asr_dialogue_json);
   if (d) return dialogueFallbackText(d.reason || null, { tried: d.tried, budget: d.budget });

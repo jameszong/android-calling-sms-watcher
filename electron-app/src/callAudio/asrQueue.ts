@@ -71,6 +71,7 @@ import {
   newTaskId,
 } from './doubaoAsr';
 import { encodeMp3FromPcm } from './mp3Encode';
+import { probeMp3, splitMp3ByDurationDetailed } from './mp3Util';
 import { resolveAsrKey } from './asrProvider';
 import type { DoubaoQueryOutcome, DoubaoSubmitResult, FetchLike as DoubaoFetchLike, HttpRequestSpec } from './doubaoAsr';
 import type { AsrStatus, CallAudioSettings } from '../db/types';
@@ -163,6 +164,12 @@ export interface AsrJobRow {
   asr_dialogue_json?: string | null;
   /** 豆包任务 UUID（重启续查；已存在则只 query 不重提） */
   asr_task_id?: string | null;
+  /**
+   * 主档来源（db 列 audio_source）。`'miui-builtin'` ＝ MIUI 系统录音导入件
+   * （外部单声道 MP3）：M2 分派走 MP3 帧边界切片路径，**不进 WAV 管线、不进分轨对话**；
+   * 缺失/null ⇒ scrcpy 采集链（既有语义逐字节不变）。
+   */
+  audio_source?: string | null;
 }
 
 export type AsrPhase =
@@ -316,6 +323,14 @@ export async function transcribeOne(
     return finish(false, '', msg, 0);
   }
 
+  // **M2 分派（老机型兼容）**：MIUI 导入件的主档是设备端系统录音的原生单声道 MP3，
+  // 时长/切片必须按 MP3 帧头走（wavDurationSec 对 MP3 恒 0——正是 M1 时代必败的根因）。
+  // 放在三重门禁与主档路径检查**之后**：门禁/路径语义与既有链路完全一致；
+  // 放 provider 分发与 WAV 声道解析**之前**：单声道外部件不进分轨/对话式路径。
+  if (row.audio_source === 'miui-builtin') {
+    return await transcribeMiuiMp3(row, ports, cfg, buf, asrKey, safe, base, finish);
+  }
+
   const duration = wavDurationSec(buf);
   if (duration <= 0) {
     const msg = '音频不可解析或长度为 0';
@@ -372,6 +387,53 @@ export async function transcribeOne(
   }
 
   const plans = planAsrChunks(duration, cfg.asrMaxSec);
+  return await transcribeMonoChunks({
+    row, ports, cfg, apiKey: asrKey, safe, base, finish,
+    count: plans.length,
+    format: 'wav',
+    marker: monoMarker(decision),
+    getPiece: (i) => ({
+      // 先切片再混单声道：立体声主档（L=我方/R=对方）直传会使 base64 翻倍，
+      // 180s@16k 立体声≈15.4MB，直接超出接口 10MB 硬上限。
+      buf: toMonoWavForAsr(sliceWav(buf, plans[i].startSec, plans[i].endSec)),
+      sec: plans[i].endSec - plans[i].startSec,
+    }),
+  });
+}
+
+/* ==================== MiMo 整片单声道公共循环（WAV 与 MIUI MP3 单源，M2） ==================== */
+
+interface MonoChunkArgs {
+  row: AsrJobRow;
+  ports: AsrPorts;
+  cfg: CallAudioSettings;
+  /** 门禁已放行的 MiMo key（resolveAsrKey 结果；与豆包路径同法穿透，取键唯一出处） */
+  apiKey: string;
+  safe: (s: string | null | undefined) => string;
+  base: Omit<TranscribeOutcome, 'ok' | 'text' | 'error' | 'chunks'>;
+  finish: (
+    ok: boolean,
+    text: string,
+    error: string | null,
+    chunks: number,
+    extra?: Partial<TranscribeOutcome>,
+  ) => TranscribeOutcome;
+  /** 片数（asr_chunks 与 start/done 事件 chunkCount 同源） */
+  count: number;
+  format: 'wav' | 'mp3';
+  /** running 与 done 两处写的 mono 标记（WAV 路径＝阶梯降级决策；MP3 路径＝miui-external-mp3） */
+  marker: DialogueTranscript;
+  /** 取第 i 片的原始字节与时长（秒）。内部抛错 ⇒ 归一为该分片不可重试失败（旧路径语义逐字一致） */
+  getPiece(i: number): { buf: Buffer; sec: number };
+}
+
+/**
+ * MiMo 整片路径的**唯一循环体**（M1 时代的 transcribeOne 尾部逐行收编，事件序 /
+ * updateAsr 字段 / 退避记账与改前逐字节一致；M2 的 MIUI MP3 分片走同一函数，
+ * 失败/重试语义天然与既有 ASR 一致，不存在第二套）。
+ */
+async function transcribeMonoChunks(a: MonoChunkArgs): Promise<TranscribeOutcome> {
+  const { row, ports, cfg, apiKey, safe, base, finish, count, format, marker, getPiece } = a;
   ports.updateAsr(row.id, {
     asr_status: 'running',
     asr_requested_at: ports.now(),
@@ -379,35 +441,34 @@ export async function transcribeOne(
     asr_provider: DEFAULT_ASR_PROVIDER,
     asr_model: cfg.asrModel || DEFAULT_ASR_MODEL,
     asr_language: cfg.asrLanguage,
-    asr_chunks: plans.length,
+    asr_chunks: count,
     // 重新转写先清掉旧的对话结构：否则界面上会拿着上一版的分段配新一版文本
-    asr_dialogue_json: JSON.stringify(monoMarker(decision)),
+    asr_dialogue_json: JSON.stringify(marker),
   });
-  ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'start', chunkCount: plans.length });
+  ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'start', chunkCount: count });
 
   const texts: string[] = [];
   const chunkSeconds: number[] = [];
   let seconds = 0;
   let tokens = 0;
 
-  for (let i = 0; i < plans.length; i++) {
-    const plan = plans[i];
-    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'chunk-start', chunkIndex: i, chunkCount: plans.length });
+  for (let i = 0; i < count; i++) {
+    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'chunk-start', chunkIndex: i, chunkCount: count });
     let parsed: AsrParsed;
+    let pieceSec = 0;
     try {
-      // 先切片再混单声道：立体声主档（L=我方/R=对方）直传会使 base64 翻倍，
-      // 180s@16k 立体声≈15.4MB，直接超出接口 10MB 硬上限。
-      const chunkBuf = toMonoWavForAsr(sliceWav(buf, plan.startSec, plan.endSec));
-      if (base64Length(chunkBuf.length) > MIMO_BASE64_LIMIT) {
+      const piece = getPiece(i);
+      pieceSec = piece.sec;
+      if (base64Length(piece.buf.length) > MIMO_BASE64_LIMIT) {
         throw new Error(`分片 ${i + 1} 超出 base64 上限，需调小 asrMaxSec`);
       }
       const spec = buildAsrRequest({
         base: cfg.asrBase,
         // 用门禁放行的那把（resolveAsrKey 结果，修复轮 Tom D4）：不在此自行取键
-        apiKey: asrKey,
+        apiKey,
         model: cfg.asrModel,
-        wavBase64: chunkBuf.toString('base64'),
-        format: 'wav',
+        wavBase64: piece.buf.toString('base64'),
+        format,
         language: cfg.asrLanguage,
       });
       parsed = await ports.request(spec);
@@ -437,10 +498,10 @@ export async function transcribeOne(
     }
 
     texts.push(parsed.text || '');
-    chunkSeconds.push(Math.round((plan.endSec - plan.startSec) * 10) / 10);
+    chunkSeconds.push(Math.round(pieceSec * 10) / 10);
     if (typeof parsed.seconds === 'number') seconds += parsed.seconds;
     if (typeof parsed.tokens === 'number') tokens += parsed.tokens;
-    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'chunk-done', chunkIndex: i, chunkCount: plans.length });
+    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'chunk-done', chunkIndex: i, chunkCount: count });
   }
 
   const text = joinChunkTexts(texts);
@@ -448,10 +509,10 @@ export async function transcribeOne(
     asr_status: 'done',
     asr_text: text,
     asr_error: null,
-    asr_chunks: plans.length,
+    asr_chunks: count,
     // 整片路径完成时也要留下“为什么不是对话”的标记（含阶梯试过哪些阈值），
     // UI 与事后读库都得能回答“为什么这条不是气泡”。
-    asr_dialogue_json: JSON.stringify(monoMarker(decision)),
+    asr_dialogue_json: JSON.stringify(marker),
     asr_attempts: base.attemptsUsed + 1,
     asr_next_retry_ms: null,
     asr_completed_at: ports.now(),
@@ -459,8 +520,76 @@ export async function transcribeOne(
     asr_tokens: tokens,
     integrity: { chunkSeconds },
   });
-  ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'done', chunkCount: plans.length });
-  return finish(true, text, null, plans.length, { seconds, tokens, attemptsUsed: base.attemptsUsed + 1 });
+  ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'done', chunkCount: count });
+  return finish(true, text, null, count, { seconds, tokens, attemptsUsed: base.attemptsUsed + 1 });
+}
+
+/**
+ * MIUI 外部 MP3 路径的 mono 标记（M2）。
+ * ⚠ 前提声明：MIUI 自动录音是**单声道系统录音**（真机取证 §10.1），容器层无法分离
+ * 说话人——mono 是事实，不是降级。`'miui-external-mp3'` 尚未进 dialogue.ts 的
+ * DialogueFallbackReason 联合（该文件不在本卡清单，单写纪律）⇒ 此处**单点 cast**，
+ * 运行期形状与 monoMarker 完全同构；后续卫生卡把该 reason 与 dialogueFallbackText
+ * 专属文案并入（现阶段落 default 句，不算谎：确实未走分轨路径）。
+ */
+function miuiMonoMarker(): DialogueTranscript {
+  return {
+    mode: 'mono',
+    reason: 'miui-external-mp3' as DialogueFallbackReason,
+    segments: [],
+  };
+}
+
+/**
+ * MIUI 导入件（外部单声道 MP3）转写入口（M2）。
+ *  - 时长判据＝probeMp3 完整帧累加（与切片共用 mp3Util 单源）；数不出帧 ⇒ 与 WAV
+ *    路径逐字同文案的终态失败；
+ *  - MiMo：按 cfg.asrMaxSec 沿 **MP3 帧边界**切片逐片送（format:'mp3'，零解码零再编码），
+ *    base64 上限校验与 mono 标记进公共循环；
+ *  - 豆包：整份 MP3 直传（audioOverride），不再 parseWav/encodeMp3FromPcm——
+ *    submit/query/幂等/重试/停机逻辑与 WAV 路径同一函数体逐字节复用；
+ *  - 纪要触发不在这里（D-SUM 裁决 2：done→纪要唯一出口在队列泵）。
+ */
+async function transcribeMiuiMp3(
+  row: AsrJobRow,
+  ports: AsrPorts,
+  cfg: CallAudioSettings,
+  buf: Buffer,
+  apiKey: string,
+  safe: (s: string | null | undefined) => string,
+  base: Omit<TranscribeOutcome, 'ok' | 'text' | 'error' | 'chunks'>,
+  finish: (
+    ok: boolean,
+    text: string,
+    error: string | null,
+    chunks: number,
+    extra?: Partial<TranscribeOutcome>,
+  ) => TranscribeOutcome,
+): Promise<TranscribeOutcome> {
+  const probe = probeMp3(buf);
+  const duration = probe?.durationSec ?? 0;
+  if (duration <= 0) {
+    // 与 WAV 路径同文案（诚实优先：判据不同、口径同一）
+    const msg = '音频不可解析或长度为 0';
+    ports.updateAsr(row.id, { asr_status: 'failed', asr_error: msg });
+    ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'failed', error: msg });
+    return finish(false, '', msg, 0);
+  }
+  if (cfg.asrProvider !== 'mimo') {
+    return await transcribeDoubao(row, ports, cfg, buf, duration, apiKey, {
+      dataB64: buf.toString('base64'),
+      format: 'mp3',
+      channels: 1,
+    });
+  }
+  const slices = splitMp3ByDurationDetailed(buf, cfg.asrMaxSec);
+  return await transcribeMonoChunks({
+    row, ports, cfg, apiKey, safe, base, finish,
+    count: slices.length,
+    format: 'mp3',
+    marker: miuiMonoMarker(),
+    getPiece: (i) => ({ buf: slices[i].data, sec: slices[i].durationSec }),
+  });
 }
 
 /**
@@ -516,12 +645,67 @@ export async function napInterruptible(
  *
  * 默认提交 MP3（体积 ≈ PCM 5%，几乎所有通话「一通一任务」）；
  * MP3 编码失败则回退 WAV（base64 较大，超大文件后续走分片）。
+ *
+ * M2 重构：本函数只剩「准备容器 → 委托 runDoubaoSubmitQuery」两步；
+ * submit/query/幂等/退避/停机/终态清理逻辑收进后者**唯一一份**，
+ * WAV 链（现编容器）与 MIUI 链（audioOverride 原始 MP3 直传）共用同一实现体——
+ * 两条链的行为差异被压缩到容器准备一处，其余逐字节同源。
  */
 async function transcribeDoubao(
   row: AsrJobRow,
   ports: AsrPorts,
   cfg: CallAudioSettings,
   buf: Buffer,
+  duration: number,
+  /** 门禁已放行的豆包 key（resolveAsrKey 的结果；此处不再自行取键，杜绝第二出处） */
+  apiKey: string,
+  /**
+   * M2：MIUI 外部 MP3 的容器参数（原始字节 base64、format:'mp3'、channel:1）。
+   * 传入即**跳过 parseWav/encodeMp3FromPcm**（对 MP3 跑 WAV 解析正是 M1 必败根因）；
+   * 不传 = WAV 采集链，编码/回退行为逐字节不变。
+   */
+  audioOverride?: DoubaoAudio,
+): Promise<TranscribeOutcome> {
+  const audio = audioOverride ?? await prepareDoubaoAudio(ports, buf);
+  return await runDoubaoSubmitQuery(row, ports, cfg, audio, duration, apiKey);
+}
+
+/** 豆包请求的音频容器参数（M2 公共化的接缝：WAV 编码产物 / MIUI 原始 MP3 都归一到这一个形状） */
+interface DoubaoAudio {
+  /** 音频 base64（无 data: 前缀） */
+  dataB64: string;
+  format: 'wav' | 'mp3';
+  /** 主档声道数（2 ⇒ submit channel=2 且按 channel 口径映射说话人；其余按 cluster） */
+  channels: number;
+}
+
+/** WAV 主档 → 豆包容器：优先 MP3 编码，失败回退 WAV（回退仍需 parseWav 拿声道数；
+ *  解析抛错向上传由队列捕获——旧语义原样）。 */
+async function prepareDoubaoAudio(ports: AsrPorts, buf: Buffer): Promise<DoubaoAudio> {
+  try {
+    const info = parseWav(buf);
+    const pcm = readPcm16(buf, info);
+    // 默认码率：立体声 48/单声道 24（kbps=总码率）。
+    // 必须 await：编码器内部按块让出 event loop（D8-0 假死修复），漏 await 就退回同步阻塞
+    const mp3Buf = await encodeMp3FromPcm({ channels: info.channels, sampleRate: info.sampleRate, samples: pcm });
+    return { dataB64: mp3Buf.toString('base64'), format: 'mp3', channels: info.channels };
+  } catch (e) {
+    ports.log(`豆包路径 MP3 编码失败，回退 WAV：${e instanceof Error ? e.message : String(e)}`);
+    const info = parseWav(buf);   // 回退路径仍需声道信息；若解析失败会向上抛出由队列捕获
+    return { dataB64: buf.toString('base64'), format: 'wav', channels: info.channels };
+  }
+}
+
+/**
+ * 豆包 submit→query 全生命周期（**唯一实现体**）：幂等 task_id、三终态清号、
+ * 自适应轮询、可中断停机、数据面身份红线（cluster 不翻译成人）全部原样收编自 M2 前
+ * 的 transcribeDoubao，两链共用，禁止再复制第二份。
+ */
+async function runDoubaoSubmitQuery(
+  row: AsrJobRow,
+  ports: AsrPorts,
+  cfg: CallAudioSettings,
+  audio: DoubaoAudio,
   duration: number,
   /** 门禁已放行的豆包 key（resolveAsrKey 的结果；此处不再自行取键，杜绝第二出处） */
   apiKey: string,
@@ -541,27 +725,6 @@ async function transcribeDoubao(
     return finish(false, '', '门禁未通过：noApiKey', 0);
   }
 
-  /* ---- 准备音频容器：优先 MP3 ---- */
-  let dataB64: string;
-  let format: 'wav' | 'mp3';
-  let info: ReturnType<typeof parseWav>;
-  let pcm: Int16Array;
-  try {
-    info = parseWav(buf);
-    pcm = readPcm16(buf, info);
-    const channels = info.channels;
-    // 默认码率：立体声 48/单声道 24（kbps=总码率）。
-    // 必须 await：编码器内部按块让出 event loop（D8-0 假死修复），漏 await 就退回同步阻塞
-    const mp3Buf = await encodeMp3FromPcm({ channels, sampleRate: info.sampleRate, samples: pcm });
-    dataB64 = mp3Buf.toString('base64');
-    format = 'mp3';
-  } catch (e) {
-    ports.log(`豆包路径 MP3 编码失败，回退 WAV：${e instanceof Error ? e.message : String(e)}`);
-    info = parseWav(buf);   // 回退路径仍需声道信息；若解析失败会向上抛出由队列捕获
-    dataB64 = buf.toString('base64');
-    format = 'wav';
-  }
-
   /* ---- submit ----
    * **幂等契约（D-ASR 裁决 5）：task_id 只在发送成功后落库。**
    * 旧实现在 submit 前就写 asr_task_id ⇒ 一次瞬时网络错就让该行带着一个服务端
@@ -577,8 +740,8 @@ async function transcribeDoubao(
   if (!taskId) {
     taskId = newTaskId();
     const spec = buildDoubaoSubmit({
-      apiKey, taskId, data: dataB64, format,
-      channel: (info.channels === 2 ? 2 : 1) as 1 | 2,
+      apiKey, taskId, data: audio.dataB64, format: audio.format,
+      channel: (audio.channels === 2 ? 2 : 1) as 1 | 2,
       language: cfg.asrLanguage === 'en' ? 'en-US' : cfg.asrLanguage === 'zh' ? 'zh-CN' : undefined,
       req: {
         speakerInfo: cfg.asrSpeakerInfo,
@@ -672,7 +835,7 @@ async function transcribeDoubao(
      * **数据面身份红线（D-ASR 裁决 7）**：cluster 模式下 `additions.speaker` 只是聚类号，
      * ch 0/1 仅是展示槽位（首现序），**不得**被翻译成「我方/对方」——rawSpeaker 原样随
      * 句落库，身份呈现（「说话人N（身份待确认）」）归 UI 层（D-UI 卡）。 */
-    const isStereo = info.channels === 2;
+    const isStereo = audio.channels === 2;
     const segments = utterancesToSegments(q.utterances, isStereo ? 'channel' : 'cluster');
     const t: DialogueTranscript = {
       mode: 'dialogue', provider: 'doubao', resourceId: 'volc.seedasr.auc',

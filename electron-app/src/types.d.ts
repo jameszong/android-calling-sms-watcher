@@ -622,8 +622,9 @@ interface ElectronAPI {
   callAudioAssignCase: (id: number, caseId: number | null) => Promise<{ ok: boolean; error: string | null }>;
   /**
    * 触发/重试一次转写。后端门禁不满足回 gating 原因，不发网络请求。
-   * M1（评审 P1-3b）：`audio_source='miui-builtin'` 导入行一律拒绝
-   * `{ok:false, error:MIUI_IMPORTED_ASR_NOTE}`——MP3 进 WAV 管线必败且会覆盖固定文案。
+   * M2（2026-11-13）：`audio_source='miui-builtin'` 导入行**不再被拒**——MP3 按帧边界
+   * 切片直送用户配置的 ASR（单声道，无分轨对话）；M1 时代的
+   * `{ok:false, error:MIUI_IMPORTED_ASR_NOTE}` 拒绝信封已退役，成败由 asr_status/asr_error 如实记账。
    */
   callAudioTranscribe: (id: number, opts?: { now?: boolean }) => Promise<{ ok: boolean; error?: string }>;
   callAudioDelete: (id: number) => Promise<{ ok: boolean; error?: string; rawPath?: string | null; masterPath?: string | null }>;

@@ -573,11 +573,19 @@ describe('M1 接线守卫（readSrc）', () => {
     expect(DB).toMatch(/probeFailed\s*\?\s*'failed'\s*:\s*'ready'/);
   });
 
-  it('P1-3b：手动转写在触队列之前拒绝 miui 导入行；main.js 直传信封不再包壳', () => {
+  it('M2（2026-11-13）：P1-3b 拒绝分支退役＋MP3 分派接线在位（缺一环即静默回退 M1 行为）', () => {
+    const ASRQ = readSrc('src/callAudio/asrQueue.ts');
     const fn = /export function callAudioTranscribe\([\s\S]*?\n\}\n/.exec(BOOT)?.[0] ?? '';
-    expect(fn).toContain("audio_source === 'miui-builtin'");
-    expect(fn).toContain('MIUI_IMPORTED_ASR_NOTE');
-    expect(fn.indexOf('miui-builtin')).toBeLessThan(fn.indexOf('enqueueNow'));
+    // ① 手动入口：函数体内不再出现 miui 拒绝（与行为测试互为内外钉）
+    expect(fn).not.toContain('miui-builtin');
+    expect(fn).not.toContain('MIUI_IMPORTED_ASR_NOTE');
+    // ② bootstrap 取数投影必须把 audio_source 交给 transcribeOne（分派的前提）
+    expect(BOOT).toContain('audio_source: r.audio_source ?? null');
+    // ③ asrQueue 按 audio_source 分派到 MP3 路径（不是按字节嗅探）
+    expect(ASRQ).toContain("row.audio_source === 'miui-builtin'");
+    // ④ DB 取数窗的 M1 豁免不得复活；迁移函数在位（存量行进窗的另一半）
+    expect(DB).not.toContain("audio_source <> 'miui-builtin'");
+    expect(DB).toContain('migrateMiuiSkippedPlaceholders');
     expect(MAIN).not.toMatch(/\{\s*ok:\s*callAudioTranscribe\(/);
   });
 

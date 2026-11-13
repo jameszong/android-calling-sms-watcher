@@ -38,6 +38,12 @@ import {
   notifAndroidId,
 } from './liveSmsNotification';
 import { parseLiveCallMeta, formatLiveCallDurationHms } from './liveCallMeta';
+// A1（2026-11-13 任务）：telecom 方向补全（零 IO 纯函数；只读 dumpsys 接线在本文件）
+import {
+  parseTelecomCalls,
+  pickTelecomCallForWindow,
+  telecomDirectionOf,
+} from './liveCallTelecom';
 
 /**
  * 生产环境的 device_sync_state 端口（短连接，与 deviceRepository 其余函数一致）。
@@ -125,11 +131,21 @@ class DeviceMonitor extends EventEmitter {
     /**
      * L-B（实时通话兜底）：本实例在途通话台账（null = 无在途）。
      * 由 checkCallState 每轮按 parseLiveCallMeta 更新，IDLE 收尾（fetchAndSaveCallLog
-     * 失败且能力 callLogHistory=unsupported）时消费生成兜底话单行并清空。
+     * 失败且（能力 callLogHistory=unsupported **或** 本轮查询被权限拒绝））时消费
+     * 生成兜底话单行并清空。
      * 字段：startMs（首次观测到 state>0 的墙钟）、incomingNumber（非空才覆盖）、
      * sawRinging/sawDialing（方向证据累积）、offhookAtMs（首次 state===2 的墙钟）。
      */
     this.liveCall = null;
+    /**
+     * L-B 呼出修复（任务书 §4 任务 2，2026-11-13）：本通电话收尾轮的
+     * call_log content query 是否被系统**显式权限拒绝**（classifyContentQueryFailure
+     * === 'permission-denied'）。这是兜底话单的第二触发证据：能力快照可能还是
+     * unknown/过期，但本轮查询亲口被拒 ⇒ 真话单这轮必没落库，补兜底行不会重复。
+     * 纪律：每通电话**建账时**（_trackLiveCall）与**收尾消费时**（_finalizeLiveCall）
+     * 双重复位，绝不跨通话残留。
+     */
+    this._lastCallLogPermissionDenied = false;
     this.lastSmsData = null;
     this.lastCallData = null;
     /**
@@ -576,10 +592,13 @@ class DeviceMonitor extends EventEmitter {
             // 不再让 fetchAndSaveCallLog 二次取 currentSerial（两次取值可跨切换窗口）。
             const fetched = await this.fetchAndSaveCallLog(serial);
             // L-B：IDLE 收尾消费在途台账——fetch 成功 ⇒ 真话单已落，清账即走；
-            // fetch 失败**且**能力判 callLogHistory=unsupported ⇒ 才用台账写兜底行
-            //（supported/unknown 一律不兜底，避免与真实话单重复，见方法注释）。
+            // fetch 失败**且**（能力判 callLogHistory=unsupported **或** 本轮查询被
+            // 权限拒绝）⇒ 才用台账写兜底行（supported+unknown 且无权限拒绝证据一律
+            // 不兜底，避免与真实话单重复，见方法注释）。
             // 放在 emit 之前：lastCallData 已被兜底路径更新，既有 emit 照常带出，**无双 emit**。
-            this._finalizeLiveCall(serial, fetched);
+            // A1（2026-11-13）：改为 async 并 await——兜底行方向证据不足时收尾**一次**
+            // dumpsys telecom 只读补全；发射顺序不变（finalize 完成后才 emit 同一次）。
+            await this._finalizeLiveCall(serial, fetched);
             this.emit('callStateChanged', state, this.lastCallData);
           } else {
             this.lastCallState = state;
@@ -599,81 +618,116 @@ class DeviceMonitor extends EventEmitter {
 
   /**
    * L-B：每轮按 parseLiveCallMeta 更新在途通话台账 this.liveCall（纯旁账，不发事件不写库）。
-   *  - state>0：无 pending ⇒ 建账（startMs=观测时刻；sawRinging=state===1；
-   *    sawDialing=dialing；state===2 当场记 offhookAtMs）；有 pending ⇒ 累积
+   * parseLiveCallMeta 现按 AOSP 0..8 全枚举解析（任务书 §4 任务 2 呼出修复）：
+   *  - state>0（含 3..8）：无 pending ⇒ 建账（startMs=观测时刻，并复位上一通的
+   *    _lastCallLogPermissionDenied；sawRinging=meta.ringing（state 1/5）；
+   *    sawDialing=meta.dialing（state 3 或 mForegroundCallState=3）；meta.offhook
+   *    （state 2）当场记 offhookAtMs）；有 pending ⇒ 累积
    *    （号码非空才覆盖——idle 空值不许洗掉已拿到的号码；旗标只置真不置假；
-   *    offhookAtMs 首次为 2 时记，之后不动）。
+   *    offhookAtMs 首次为 2 时记，之后不动）。4/6/7/8 不置任何方向证据，
+   *    但保证「呼出一接通（甚至只观测到 ALERTING/WAITING）就能落 pending」。
    *  - state===0：**不清账**。收尾统一走 IDLE 翻转分支的 _finalizeLiveCall
    *    （那里才有「先试真话单、失败才兜底」的顺序），防双写。
    *  - state===-1（脏 dump 无意见）：不动。
    * @private
    */
   _trackLiveCall(meta) {
-    if (!meta || meta.state < 0) return;
-    if (meta.state === 0) return;
+    if (!meta || meta.state <= 0) return;
     const nowMs = Date.now();
     if (!this.liveCall) {
+      // 新一通电话开始：上一轮收尾的消费残留证据不得跨通话泄漏
+      this._lastCallLogPermissionDenied = false;
       this.liveCall = {
         startMs: nowMs,
         incomingNumber: meta.incomingNumber || null,
-        sawRinging: meta.state === 1,
+        sawRinging: meta.ringing === true,
         sawDialing: meta.dialing === true,
-        offhookAtMs: meta.state === 2 ? nowMs : null,
+        offhookAtMs: meta.offhook === true ? nowMs : null,
       };
       return;
     }
     const pending = this.liveCall;
     if (meta.incomingNumber) pending.incomingNumber = meta.incomingNumber;
-    if (meta.state === 1) pending.sawRinging = true;
+    if (meta.ringing) pending.sawRinging = true;
     if (meta.dialing) pending.sawDialing = true;
-    if (meta.state === 2 && pending.offhookAtMs === null) pending.offhookAtMs = nowMs;
+    if (meta.offhook && pending.offhookAtMs === null) pending.offhookAtMs = nowMs;
   }
 
   /**
    * L-B：IDLE 收尾消费在途台账。任何路径都**清空台账**（fetched=true 时真话单已
-   * 落库，兜底账作废；残留会把下一通电话的账混进上一通）。
+   * 落库，兜底账作废；残留会把下一通电话的账混进上一通），并**复位本轮消费的
+   * _lastCallLogPermissionDenied**（与 _trackLiveCall 建账复位构成双闸门）。
    * 兜底行写入门槛（全部满足才写）：
-   *  1. 有台账（没观测到 state>0 就没有这通电话的账，宁缺毋造）；
+   *  1. 有台账（没观测到 state>0 就没有这通电话的账，宁缺毋造；state 现按 0..8
+   *     全枚举解析，呼出链只观测到 3..8 也建账——任务书 §4 任务 2 呼出修复）；
    *  2. fetchAndSaveCallLog 本轮返回 false（真话单没拿到——true 时绝不补第二行）；
-   *  3. 能力快照**显式**判 callLogHistory=unsupported（_capabilityUnsupported('calls')）。
-   *     unknown/supported 不兜底：unknown 只是本轮没探到，supported 下 fetch 真失败
-   *     也只保留现有行为（重试语义/防与 provider 行重复，任务书「以 capability 为准」）；
+   *  3. 能力快照**显式**判 callLogHistory=unsupported（_capabilityUnsupported('calls')）
+   *     **或** 本轮查询被系统权限拒绝（_lastCallLogPermissionDenied 证据，
+   *     任务书 §4 任务 2：unknown 能力 + query 成功不兜底，unknown + 亲见 Permission
+   *     Denial 才兜底——真话单这轮必没落库，补行不会重复；provider-error/超时等
+   *     其它失败类不兜底，保留现有重试语义）；
    *  4. 本轮 serial 可用（_hasSerial；绝不写 device_id NULL 的溯源行，T5b2 P2-4 同纪律）。
    * 字段口径：missed = sawRinging && offhookAtMs===null（响铃但从未接通，用户报修
    * 2026-11-13）；direction = missed ? '未接'（与 provider 行 type=3 的中文口径同源，
    * deviceMonitor 话单 typeMap）: sawRinging ? '呼入' : (sawDialing ? '呼出' : '未知')
-   * ——任务书严格口径「先见 RINGING⇒呼入；先见 dialing⇒呼出；其余未知」，offhook 本身
-   * **不是**方向证据（L-B 评审轮 P1-2）；number = incomingNumber || '未知'；
-   * duration = missed ? '0:00:00'（未接通话未开始计费，振铃时长不是通话时长）
-   * : (offhookAtMs ?? startMs)→现在的墙钟（h:mm:ss，与 provider 行同格式）；
+   * ——任务书严格口径「先见 RINGING⇒呼入；先见 dialing⇒呼出；其余未知（仍写行，
+   * 方向未知不等于丢行）」，offhook 本身**不是**方向证据（L-B 评审轮 P1-2）；
+   * number = incomingNumber || '未知'；
+   * duration = (本地 missed **或** A1 telecom 补出「未接」) ? '0:00:00'
+   *   （未接通话未开始计费，振铃时长不是通话时长；2026-11-13 收口小修：补全口径与
+   *   本地未接同源）: (offhookAtMs ?? startMs)→现在的墙钟（h:mm:ss，与 provider 行同格式；
+   *   补全为 呼入/呼出 时仍保留墙钟，不受影响）；
    * time = new Date(startMs).toISOString()；
    * android_id = 'live:' + startMs（前缀可识别，红线；与 provider 纯数字 _id 永不撞）；
    * isNew ⇒ pushNotification('📞 通话记录') 与 fetchAndSaveCallLog 同形状。
+   * A1 方向补全（2026-11-13 任务）：上面口径算出 direction 仍为「未知」（既无 ringing
+   * 也无 dialing 证据，只观测到 offhook/4..8）时，收尾**一次** `dumpsys telecom` 只读
+   * 补全（_telecomDirectionFor，零轮询增频；supported 机走真话单路径不达此处）：
+   * OUTGOING⇒呼出、INCOMING⇒呼入、INCOMING+MISSED⇒未接（优先级 未接>呼入/呼出）。
+   * 补全只动方向与「未接」时长：号码仍 '未知'（dump 里被掩码，红线不伪造）；
+   * 补出「未接」⇒ 时长归零 '0:00:00'（2026-11-13 收口小修：与本地未接口径同源，
+   * 旧「不强制归零勿顺手改」措辞作废）；补全为 呼入/呼出 ⇒ 时长仍按墙钟口径不动。
+   * 读取失败/超时/无匹配/方向 UNKNOWN ⇒ 保持「未知」，兜底行照常写，永不阻断。
    * 已知边界（3s 轮询的固有盲区，如实记录勿「修回」）：接通且挂断都发生在相邻两轮
    * 采样之间（极短通话）⇒ 只观测到 ringing、从未见到 state===2 ⇒ 误判「未接 0:00:00」；
    * 反向不可能误判（offhook 一经观测即定格，不会把已接通判成未接）。
    * @param {string|null} serial 本轮已解析的 active serial（与 fetch 同源）
    * @param {boolean} fetched fetchAndSaveCallLog 的返回
+   * @returns {Promise<void>} 清账与证据复位为同步段；仅兜底写行与 telecom 补全是 await
    * @private
    */
-  _finalizeLiveCall(serial, fetched) {
+  async _finalizeLiveCall(serial, fetched) {
     const pending = this.liveCall;
+    const permDenied = this._lastCallLogPermissionDenied;
+    // 收尾复位（无论走到哪个分支）：证据只属于本通话轮次
+    this._lastCallLogPermissionDenied = false;
     if (!pending) return;
     this.liveCall = null;
     if (fetched) return;
-    if (!this._capabilityUnsupported('calls')) return;
+    if (!this._capabilityUnsupported('calls') && !permDenied) return;
     if (!this._hasSerial(serial)) return;
     try {
       const nowMs = Date.now();
       // 未接判定只在「响过铃且从未接通」时成立（呼出未接通仍记呼出，见 JSDoc）
       const missed = pending.sawRinging && pending.offhookAtMs === null;
-      const direction = missed
+      let direction = missed
         ? '未接'
         : (pending.sawRinging
             ? '呼入'
             : (pending.sawDialing ? '呼出' : '未知'));
+      // A1（2026-11-13）：本地方向证据不足（仍「未知」）⇒ 收尾一次 dumpsys telecom
+      // 只读补全。既有证据充分（呼入/未接/呼出）绝不覆盖；补全失败保持「未知」。
+      // 收口小修（2026-11-13）：补出「未接」时时长与本地 missed 同口径归零（telecomMissed）。
+      let telecomMissed = false;
+      if (direction === '未知') {
+        const telecomDir = await this._telecomDirectionFor(serial, pending.startMs, nowMs);
+        if (telecomDir) {
+          direction = telecomDir;
+          telecomMissed = telecomDir === '未接';
+        }
+      }
       const number = pending.incomingNumber || '未知';
-      const duration = missed
+      const duration = missed || telecomMissed
         ? '0:00:00'
         : formatLiveCallDurationHms(pending.offhookAtMs ?? pending.startMs, nowMs);
       const time = new Date(pending.startMs).toISOString();
@@ -710,6 +764,34 @@ class DeviceMonitor extends EventEmitter {
       }
     } catch (error) {
       console.error(`[${this.serial}] Error saving live call fallback:`, error);
+    }
+  }
+
+  /**
+   * A1（2026-11-13 任务）：兜底收尾**一次**的 `dumpsys telecom` 方向补全（零 IO 解析在
+   * liveCallTelecom.ts，这里只做只读接线）。仅在本地方向证据算出「未知」时被调用——
+   * 不新增轮询频率、supported 机不达（真话单路径提前返回）。
+   * 读取失败 / 超时 / 无匹配 / 方向 UNKNOWN ⇒ null（调用方保持「未知」）；
+   * 本方法**永不 throw**，绝不阻断兜底行写入。
+   * 红线：不解析号码（dump 中被掩码 `tel:***********`，不可得 ⇒ 绝不伪造）。
+   * @param {string|null} serial 本轮已解析的 active serial
+   * @param {number} startMs 台账振铃/首观测起点
+   * @param {number} endMs 收尾墙钟（选「最接近挂断时刻」的一条）
+   * @returns {Promise<'未接'|'呼入'|'呼出'|null>}
+   * @private
+   */
+  async _telecomDirectionFor(serial, startMs, endMs) {
+    try {
+      const { success, output } = await runAdbCommand(
+        ['shell', 'dumpsys', 'telecom'],
+        { serial }
+      );
+      if (!success || !output) return null;
+      const hit = pickTelecomCallForWindow(parseTelecomCalls(output), startMs, endMs);
+      return hit ? telecomDirectionOf(hit) : null;
+    } catch (error) {
+      console.error(`[${this.serial}] Telecom direction lookup failed:`, error && error.message);
+      return null;
     }
   }
 
@@ -1805,6 +1887,8 @@ class DeviceMonitor extends EventEmitter {
    * 已解析值），默认参数保留旧行为；返回值与 sms/mms 统一成布尔口径：
    * **false = 本轮根本没采到**（无通道 / 查询失败 / 解析失败），调用方据此
    * 可以保留重试；true = 采过（已写库或已存在），话单无需游标所以目前仅测试断言。
+   * L-B 呼出修复副作用：查询失败且归类为 permission-denied 时置
+   * `_lastCallLogPermissionDenied = true`（由 _finalizeLiveCall 收尾消费并复位）。
    * @param {string|null} [serial] 本轮已解析的 active serial
    * @returns {Promise<boolean>}
    */
@@ -1823,7 +1907,16 @@ class DeviceMonitor extends EventEmitter {
 
     const { success, output } = await this.runShellCommand(cmd);
 
-    if (!success || !output || !output.includes('Row: 0')) return false; // 查询失败 / 无行
+    if (!success || !output || !output.includes('Row: 0')) {
+      // L-B 呼出修复（任务书 §4 任务 2）：被系统**显式权限拒绝**是一等证据，记账
+      // 供 _finalizeLiveCall 消费（能力缓存 unknown/过期时兜底链照样闭合）。
+      // 归类谓词与通知栏回退同一出处（deviceCompat.classifyContentQueryFailure）；
+      // provider-error/超时/无行等其它失败类不记（防与「稍后可重试拿到的真话单」重复）。
+      if (classifyContentQueryFailure(output) === 'permission-denied') {
+        this._lastCallLogPermissionDenied = true;
+      }
+      return false;
+    }
     try {
       const logData = this.parseCallLog(output);
       if (!logData) return false; // 解析失败

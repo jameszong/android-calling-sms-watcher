@@ -90,11 +90,14 @@ export type TransportState = 'available' | 'unavailable';
 
 /**
  * L-B（实时通话兜底）：在途通话台账形状（DeviceMonitor.liveCall）。
- * 墙钟毫秒记账；offhookAtMs 首次观测到 state===2 时定格，null = 尚未接通。
- * 方向口径（L-B 评审轮 P1-2 严格化 + 2026-11-13 未接口径）：
+ * 墙钟毫秒记账；offhookAtMs 首次观测到 offhook（mCallState=2）时定格，null = 尚未接通。
+ * 方向口径（L-B 评审轮 P1-2 严格化 + 2026-11-13 未接口径 + 任务书 §4 任务 2 呼出修复）：
+ *  sawRinging = mCallState 1(RINGING)/5(INCOMING)；sawDialing = mCallState 3(DIALING)
+ *  或 mForegroundCallState=3；4/6/7/8（ALERTING/WAITING/DISCONNECTED/DISCONNECTING）
+ *  只建账不置证据旗标；
  *  sawRinging 且 offhookAtMs===null ⇒ 未接（时长记 0:00:00，振铃不是通话）；
- *  否则 sawRinging ⇒ 呼入；否则 sawDialing（mForegroundCallState=3，AOSP DIALING）
- * ⇒ 呼出；其余 ⇒ 未知（offhook 本身不是方向证据）。
+ *  否则 sawRinging ⇒ 呼入；否则 sawDialing ⇒ 呼出；其余 ⇒ 未知（仍写行，不丢账；
+ *  A1 2026-11-13：收尾用 dumpsys telecom 只读补全一次方向，号码仍未知不伪造）。
  */
 export interface LiveCallPending {
   startMs: number;
@@ -189,6 +192,13 @@ export class DeviceMonitor extends EventEmitter {
    * _trackLiveCall 更新，IDLE 收尾经 _finalizeLiveCall 消费并清空。
    */
   liveCall: LiveCallPending | null;
+  /**
+   * L-B 呼出修复（任务书 §4 任务 2）：本通电话收尾轮的 call_log content query
+   * 是否被系统显式权限拒绝（classifyContentQueryFailure === 'permission-denied'，
+   * fetchAndSaveCallLog 记账）。兜底话单第二触发证据：能力=unsupported **或** 本旗标
+   * ⇒ 兜底；建账（_trackLiveCall）与收尾消费（_finalizeLiveCall）双重复位。
+   */
+  _lastCallLogPermissionDenied: boolean;
 
   // ---- 执行瞬间解析 ----
   /** 执行瞬间 active transport serial；canonical 全离线时为 null，legacy 回退 this.serial */
@@ -238,12 +248,25 @@ export class DeviceMonitor extends EventEmitter {
   /** L-B：按 parseLiveCallMeta 结果更新在途通话台账 liveCall（纯旁账，不发事件不写库） */
   _trackLiveCall(meta: import('./liveCallMeta').LiveCallMeta): void;
   /**
-   * L-B：IDLE 收尾消费台账。任何路径都清空 liveCall；仅当 fetched=false **且**
-   * 能力显式 unsupported('calls') **且** serial 可用时写 `live:<startMs>` 兜底话单行。
-   * 方向/时长口径（含 2026-11-13「未接＝响过铃且从未 offhook，时长 0:00:00」）见
-   * LiveCallPending 注释与实现侧 JSDoc。
+   * L-B：IDLE 收尾消费台账。任何路径都清空 liveCall 并复位 _lastCallLogPermissionDenied
+   * （清账/复位为同步段）；仅当 fetched=false **且**（能力显式 unsupported('calls') **或**
+   * 本轮查询被权限拒绝）**且** serial 可用时写 `live:<startMs>` 兜底话单行。
+   * 方向/时长口径（含 2026-11-13「未接＝响过铃且从未 offhook，时长 0:00:00」与
+   * 任务书 §4 任务 2「方向未知仍写行」）见 LiveCallPending 注释与实现侧 JSDoc。
+   * A1（2026-11-13）：方向仍「未知」时收尾**一次** _telecomDirectionFor 只读补全
+   * （OUTGOING⇒呼出／INCOMING⇒呼入／INCOMING+MISSED⇒未接；不补号码、不改时长），
+   * 故返回 Promise；读取失败/无匹配保持「未知」，兜底行照常写。
    */
-  _finalizeLiveCall(serial: string | null, fetched: boolean): void;
+  _finalizeLiveCall(serial: string | null, fetched: boolean): Promise<void>;
+  /**
+   * A1：dumpsys telecom 只读方向补全（仅本地证据「未知」时被 _finalizeLiveCall 调用，
+   * 零轮询增频；supported 机不达）。失败/超时/无匹配 ⇒ null，永不 throw。
+   */
+  _telecomDirectionFor(
+    serial: string | null,
+    startMs: number,
+    endMs: number,
+  ): Promise<import('./liveCallTelecom').TelecomDirectionZh | null>;
   checkMmsState(serial?: string | null): Promise<boolean>;
   /**
    * T5c-0b 复审第 8 条：serial 由 checkCallState 透传（缺省才读 currentSerial）。

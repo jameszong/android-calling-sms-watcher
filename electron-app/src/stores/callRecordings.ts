@@ -30,8 +30,9 @@ import {
 import type { MirrorState } from '../callAudio/mirrorService';
 // L-C：MIUI 导入回显/扫描摘要的形状（type-only，编译期擦除，不把主进程代码带进渲染层）
 import type { MiuiImportStateView, MiuiScanSummary } from '../callAudio/miuiImportService';
-// L-C：开关读回失败/导入件 skipped 标签的用户文案唯一出处（store 只转发，不写文案）
-import { isMiuiImportedRow, miuiAsrSkippedLabel, miuiEnabledDefaultNote } from '../rendererUtil/deviceCompatDisplay';
+// L-C：开关读回失败提示的用户文案唯一出处（store 只转发，不写文案。
+// M2 转写解禁后「导入件 skipped 特例标签」文案族已随 display 退役，ASR 列按真实状态呈现）
+import { miuiEnabledDefaultNote } from '../rendererUtil/deviceCompatDisplay';
 
 /** 后端未就绪时的空态（与 mirrorService 的 MIRROR_OFF 同形状；type-only 导入不进运行时） */
 const MIRROR_OFF_STATE: MirrorState = {
@@ -382,18 +383,17 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   }
 
   /**
-   * 转写状态的人话。`skipped` 的原因有三类（用户 09-15 Q6 + L-C 评审 P2-7），
-   * 混成一个标签会让人以为「功能坏了」或「我忘了开」：
-   *  - MIUI 导入件（audio_source=miui-builtin）→ 「不支持」（待后续支持，无开关可开；
-   *    判据 isMiuiImportedRow 单源 display，细句由后端 asr_error 原文呈现）
+   * 转写状态的人话。`skipped` 的原因有两类（用户 09-15 Q6）：
    *  - 门禁未过（没开/没配 key/没勾合规）→ 未开启
    *  - 本条没采到有效语音（静音/未接通）→ 无语音，不该送云端
+   * M2（2026-11-13）：MIUI 导入件与直采件同一条转写链（MP3 帧切片），
+   * L-C 评审 P2-7 的「来源特例标签（不支持）」随占位形状退役——所有行一律按真实
+   * asr_status 呈现，skipped 不再按 audio_source 分叉。
    */
   function asrStateText(row: CallRecordingListRow): string {
     if (row.asr_status !== 'skipped') {
       return ({ none: '未转写', queued: '排队中', running: '转写中', done: '已完成', failed: '失败' } as Record<string, string>)[row.asr_status] || row.asr_status;
     }
-    if (isMiuiImportedRow(row)) return miuiAsrSkippedLabel();
     return /有效语音|人声|静音|coverage=silent/.test(row.asr_error || '') ? '无语音（未送转写）' : '未开启';
   }
 
@@ -1103,14 +1103,13 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   }
 
   /**
-   * 批量转写。L-C 评审 P2-7：mixed 选择里先滤掉 MIUI 导入件（audio_source 判据单源
-   * display）——后端对它们是必败请求（MIUI_IMPORTED_ASR_NOTE 拒），逐条拒再聚成
-   * 「失败 N 条」toast 是把已知不支持说成故障。列表查不到的 id 保守放行（交后端裁决）。
+   * 批量转写。M2（2026-11-13）：L-C 评审 P2-7 的「发出前滤掉 MIUI 导入件」退役——
+   * 后端 callAudioTranscribe 已对所有行一律入队、asrQueue 按 audio_source 分派 MP3 帧
+   * 切片路径，导入件与直采件同一条成败记账（过滤反而会把可转的行悄悄藏掉）。
+   * 列表查不到的 id 保守放行（交后端裁决，口径与旧一致）。
    */
   async function batchTranscribe(ids?: number[]) {
-    const byId = new Map(rows.value.map((r) => [r.id, r] as const));
-    const send = targets(ids).filter((id) => !isMiuiImportedRow(byId.get(id)));
-    return runBatch(send, (id) => transcribeQuiet(id));
+    return runBatch(targets(ids), (id) => transcribeQuiet(id));
   }
 
   /** 批量里不逐条刷新运行态，避免 N 次 IPC；统一交给 runBatch 末尾的 refresh */

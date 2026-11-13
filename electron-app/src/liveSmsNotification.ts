@@ -86,13 +86,35 @@ function extractKey(head: string): string | null {
  * 通知（Wearable/系统折叠桶「N 条消息」聚合文本），**本身不是短信**——落库会产出一条
  * 正文残缺的假短信。块内出现 `flags=0x…` 且该位非 0 ⇒ 跳过整块；
  * 块内**没有** flags 字段 ⇒ 不表态照收（fail-open：旧 ROM/格式变体不得被误杀）。
+ *
+ * Android `Notification.FLAG_FOREGROUND_SERVICE` = 0x40（2026-11-13 假短信任务）：
+ * 前台服务常驻通知。A9/MIUI 生产库实证——com.android.mms 的 `Mms_Default` 前台服务
+ * 通知（flags 0x40/0x62）正文「点按即可了解详情或停止应用。」被当短信落库。收到短信
+ * 的正文通知**不会**带此位（0x40 只属于服务常驻通知）⇒ 命中即跳过整块；
+ * 无 flags 字段同前 fail-open 照收。
  */
 const FLAG_GROUP_SUMMARY = 0x200;
+const FLAG_FOREGROUND_SERVICE = 0x40;
 
-function blockIsGroupSummary(block: string[]): boolean {
+/**
+ * MIUI com.android.mms 前台服务通知频道名（真机取证 2026-11-13）：`channel=Mms_Default`。
+ * 该频道**整族**都是服务占位（与 flags 0x40 互为冗余防线，两类各挡一种 dump 变体）。
+ * 精确词匹配：正常接收通知频道是 `Channel_Msg_Default`（不含 `Mms_Default` 子串）——
+ * 绝不误杀；`Mms_Default2` 之类变体靠 `\b` 不命中（不表态照收，fail-open）。
+ */
+const MMS_SERVICE_CHANNEL_RE = /channel=Mms_Default\b/;
+
+function blockHasFlag(block: string[], bit: number): boolean {
   for (const line of block) {
     const m = line.match(/flags=0x([0-9a-fA-F]+)\b/);
-    if (m && (parseInt(m[1], 16) & FLAG_GROUP_SUMMARY) !== 0) return true;
+    if (m && (parseInt(m[1], 16) & bit) !== 0) return true;
+  }
+  return false;
+}
+
+function blockHasMmsServiceChannel(block: string[]): boolean {
+  for (const line of block) {
+    if (MMS_SERVICE_CHANNEL_RE.test(line)) return true;
   }
   return false;
 }
@@ -103,6 +125,9 @@ function blockIsGroupSummary(block: string[]): boolean {
  *    一块，两块内容相同 ⇒ 末尾按整项 JSON 去重折叠成一条）；
  *  - pkg 不在 allowlist ⇒ 丢弃；块内 flags 命中 FLAG_GROUP_SUMMARY(0x200) ⇒ 丢弃
  *   （分组摘要占位不是短信本体；无 flags 字段 fail-open 照收）；
+ *  - 块内 flags 命中 FLAG_FOREGROUND_SERVICE(0x40) **或** channel=Mms_Default ⇒ 丢弃
+ *   （前台服务占位通知，2026-11-13 假短信「点按即可了解详情或停止应用。」根修；
+ *   正常接收通知 Channel_Msg_Default 不含该词、不带 0x40 ⇒ 不误杀）；
  *  - text 与 ticker 都为空 ⇒ 丢弃（无名通知/已清除的残留块）；
  *  - 输出顺序 = dump 顺序（调用方用 pickLatest / 指纹自行消费，不依赖本函数排序）。
  * 脏输入（null/非串/无块）⇒ 空数组，永不抛。
@@ -130,7 +155,9 @@ export function parseSmsNotifications(dump: string | null | undefined): SmsNotif
     if (!pkgMatch) continue;
     const pkg = pkgMatch[1];
     if (SMS_NOTIFICATION_PACKAGES.indexOf(pkg) === -1) continue;
-    if (blockIsGroupSummary(block)) continue;
+    if (blockHasFlag(block, FLAG_GROUP_SUMMARY)) continue;
+    if (blockHasFlag(block, FLAG_FOREGROUND_SERVICE)) continue;
+    if (blockHasMmsServiceChannel(block)) continue;
 
     const title = unwrapCharSequence(firstGroup(block, /^\s*(?:android\.)?title=(.*)$/));
     const text = unwrapCharSequence(firstGroup(block, /^\s*(?:android\.)?text=(.*)$/));

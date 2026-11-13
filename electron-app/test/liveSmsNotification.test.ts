@@ -321,6 +321,81 @@ describe('MIUI 聚合计数前缀剥离（用户报修② 2026-11-13：正文行
   });
 });
 
+describe('前台服务占位通知过滤（假短信 2026-11-13 用户报修）', () => {
+  // 生产库实证（A9/MIUI）：sms 39536 正文「点按即可了解详情或停止应用。」来自
+  // com.android.mms 的 Mms_Default 前台服务通知（channel=Mms_Default，flags 0x40/0x62），
+  // 被 parseSmsNotifications 当短信落库 ⇒ 两类判据各自独立跳过整块。
+  it('A9 真机形态：channel=Mms_Default + flags=0x62（含 0x40）⇒ 正文再像短信也不落库', () => {
+    const dump = [
+      'NotificationRecord(0x1: pkg=com.android.mms user=UserHandle{0} id=900 tag=null importance=4 key=0|com.android.mms|900|null|10048: Notification(channel=Mms_Default shortcut=null defaults=0x0 flags=0x62 vis=PRIVATE))',
+      '  tickerText=点按即可了解详情或停止应用。',
+      '  extras= Bundle[{',
+      '    android.text=String (点按即可了解详情或停止应用。)',
+      '  }]',
+    ].join('\n');
+    expect(parseSmsNotifications(dump)).toEqual([]);
+  });
+
+  it('flags 含 0x40（FLAG_FOREGROUND_SERVICE）即跳过，与频道名无关；0x40 单位也跳', () => {
+    const dump = [
+      'NotificationRecord(0x1: pkg=com.android.mms id=901 key=0|com.android.mms|901|null|10048: Notification(channel=whatever flags=0x40))',
+      '  android.text=String (服务占位另一变体)',
+      'NotificationRecord(0x2: pkg=com.android.mms id=902 key=0|com.android.mms|902|null|10048: Notification(flags=0x62))',
+      '  android.text=String (ONGOING|NO_CLEAR|FGS 组合)',
+    ].join('\n');
+    expect(parseSmsNotifications(dump)).toEqual([]);
+  });
+
+  it('channel=Mms_Default 但 flags 不含 0x40 ⇒ 同样跳过（两道防线彼此独立）', () => {
+    const dump = [
+      'NotificationRecord(0x1: pkg=com.android.mms id=903 key=0|com.android.mms|903|null|10048: Notification(channel=Mms_Default flags=0x12))',
+      '  android.text=String (MIUI 某轮 flags 变体)',
+    ].join('\n');
+    expect(parseSmsNotifications(dump)).toEqual([]);
+  });
+
+  it('不误杀正常接收：Channel_Msg_Default flags=0x1000013 照收；无 flags 照收；同形名 Mms_Default2 不命中', () => {
+    const dump = [
+      'NotificationRecord(0x1: pkg=com.android.mms id=910 key=0|com.android.mms|910|null|10048: Notification(channel=Channel_Msg_Default defaults=0x0 flags=0x1000013 vis=PRIVATE))',
+      '  android.title=String (13900000000)',
+      '  android.text=String (正常接收)',
+      'NotificationRecord(0x2: pkg=com.android.mms id=911 key=0|com.android.mms|911|null|10048: Notification(channel=Channel_Msg_Default))',
+      '  android.text=String (无flags接收)',
+      'NotificationRecord(0x3: pkg=com.android.mms id=912 key=0|com.android.mms|912|null|10048: Notification(channel=Mms_Default2 flags=0x12))',
+      '  android.text=String (同形名不连坐)',
+    ].join('\n');
+    const items = parseSmsNotifications(dump);
+    expect(items.map((i) => i.text)).toEqual(['正常接收', '无flags接收', '同形名不连坐']);
+  });
+
+  it('fail-open 语义不变：title/ticker 都空、只有 text 的块仍收（本卡只加两类过滤，不收紧既有口径）', () => {
+    const dump = [
+      'NotificationRecord(0x1: pkg=com.android.mms id=913 key=0|com.android.mms|913|null|10048: Notification(channel=Channel_Msg_Default flags=0x10))',
+      '  android.title=null',
+      '  android.text=String (只有text的接收块)',
+      '  tickerText=null',
+    ].join('\n');
+    const items = parseSmsNotifications(dump);
+    expect(items).toHaveLength(1);
+    expect(items[0].text).toBe('只有text的接收块');
+  });
+
+  it('混合 dump：假短信 + 分组摘要 + 正常短信同屏 ⇒ 只剩正常一条（三类过滤互不互踩）', () => {
+    const dump = [
+      'NotificationRecord(0x1: pkg=com.android.mms id=900 key=0|com.android.mms|900|null|10048: Notification(channel=Mms_Default flags=0x62))',
+      '  android.text=String (点按即可了解详情或停止应用。)',
+      'NotificationRecord(0x2: pkg=com.android.mms id=400 key=0|com.android.mms|400|null|10048: Notification(channel=x flags=0x200))',
+      '  android.text=String (3 条消息)',
+      'NotificationRecord(0x3: pkg=com.android.mms id=920 key=0|com.android.mms|920|null|10048: Notification(channel=Channel_Msg_Default flags=0x1000013))',
+      '  android.title=String (13900000000)',
+      '  android.text=String (收到了谢谢)',
+    ].join('\n');
+    const items = parseSmsNotifications(dump);
+    expect(items).toHaveLength(1);
+    expect(items[0].text).toBe('收到了谢谢');
+  });
+});
+
 describe('notifAndroidId：notif: 前缀 + sha1 前 16 hex（兜底行可识别红线）', () => {
   const mk = (over: Partial<SmsNotificationItem>): SmsNotificationItem => ({
     pkg: 'com.android.mms', key: null, title: '', text: '', ticker: '', ...over,

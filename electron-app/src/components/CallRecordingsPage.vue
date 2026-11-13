@@ -123,16 +123,14 @@
     <!-- 批量操作 -->
     <div v-if="store.selectedIds.length" class="cr-batch">
       已选 <b>{{ store.selectedIds.length }}</b> 条：
-      <!-- L-C：全为 MIUI 导入件时禁用（点了必被后端拒＝必败请求不发），
-           title 给出与后端等价的禁用原因；混选保持可点（其余照常转），行内说明导入件会被跳 -->
+      <!-- M2（2026-11-13）：MIUI 导入件走 MP3 帧切片转写，与直采件同一条成败记账——
+           L-C 时代的「全导入件禁用 / 混选计数提示」必败请求前提撤销，按钮恒可点。 -->
       <el-button
         size="small"
         :loading="batching"
-        :disabled="batchTranscribeAllMiui"
-        :title="batchTranscribeAllMiui ? miuiTranscribeDisabledReason() : '把选中录音提交云端转写'"
+        title="把选中录音提交云端转写"
         @click="doBatch('transcribe')"
       >批量转写</el-button>
-      <span v-if="selectedMiuiCount > 0 && !batchTranscribeAllMiui" class="cr-sub">{{ miuiBatchTranscribeNote(selectedMiuiCount) }}</span>
       <el-button size="small" :loading="batching" @click="doBatch('keep')">批量确认保存</el-button>
       <el-button size="small" :loading="batching" @click="doBatch('discard')">批量丢弃</el-button>
       <el-select v-model="batchCaseId" size="small" style="width: 220px" placeholder="批量归入案件" clearable filterable
@@ -409,15 +407,14 @@ import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspa
 // D7-6：分段拼接/缺口/在采实时态的**判据与文案唯一出处**（零依赖纯函数，表驱动单测钉；
 // 与后端 callAudioService 的拼接记账同源形状——见 spliceDisplay.ts 头注三条口径纪律）
 import { spliceDisplayOf } from '../callAudio/spliceDisplay';
-// L-C：老机型兼容呈现面（能力/导入件/失败证据的判据与文案唯一出处）
+// L-C：老机型兼容呈现面（能力/导入件/失败证据的判据与文案唯一出处；
+// M2 转写解禁后「禁用原因/混选计数」两串已随 display 退役，此处不再 import）
 import {
   isMiuiImportedRow,
   miuiRowSourceView,
   miuiRecordingSingleChannelNote,
   failedEvidenceRowText,
   failedEvidenceRowLine,
-  miuiTranscribeDisabledReason,
-  miuiBatchTranscribeNote,
   unsupportedPagePointer,
 } from '../rendererUtil/deviceCompatDisplay';
 import type { CallRecordingRow } from '../db/types';
@@ -808,15 +805,6 @@ function miuiViewOf(row: CallRecordingRow): { text: string; type: 'success' | 'w
 /** 常驻告警逐设备行：显示名走 labelOf 单源，reason 用后端原文（零改写=零第二口径） */
 const unsupportedLines = computed(() =>
   [...store.unsupportedSerials.entries()].map(([serial, reason]) => `${labelOf(serial)}：${reason}`),
-);
-
-/** 选中集里的 MIUI 导入件数（行集与勾选同源：当前页 rows ∩ selectedIds） */
-const selectedMiuiCount = computed(
-  () => store.rows.filter((r) => store.selectedIds.includes(r.id) && isMiuiImportedRow(r)).length,
-);
-/** 全为导入件 ⇒ 批量转写必被后端逐条拒 ⇒ 按钮禁用（不发必败请求） */
-const batchTranscribeAllMiui = computed(
-  () => store.selectedIds.length > 0 && selectedMiuiCount.value === store.selectedIds.length,
 );
 
 /**

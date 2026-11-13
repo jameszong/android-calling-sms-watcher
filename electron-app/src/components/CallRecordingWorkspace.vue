@@ -321,8 +321,6 @@
             {{ row.asr_status === 'done' ? '重新转写' : row.asr_status === 'failed' ? '重试' : '转写' }}
           </el-button>
         </div>
-        <!-- L-C：MIUI 导入件的 skipped 原因（与后端 asr_error 记载同源同串，见 miuiAsrNote） -->
-        <div v-if="miuiAsrNote" class="crw-sub">{{ miuiAsrNote }}</div>
 
         <!-- 无分段老录音：整片 textarea 是唯一校对面（用户拍板①，行为零变更）；
              有分段时**不渲染**（内联校对＝唯一校订写路径，灭双写覆盖分叉陷阱）。 -->
@@ -412,12 +410,12 @@ import { commDirectionLabel } from './caseDisplay';
 import { ASR_SKIPPED_HINT, formatDateTime } from '../rendererUtil/format';
 // 2026-11-06 跨页刷新唯一编排口：保存/丢弃成功后重取已打开的案件工作区（时间轴+通信）
 import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspace';
-// L-C：老机型兼容呈现面（MIUI 导入件判据与文案唯一出处；本组件零本地措辞零本地判定）
+// L-C：老机型兼容呈现面（MIUI 导入件判据与文案唯一出处；本组件零本地措辞零本地判定。
+// M2 转写解禁后只剩来源徽标/来源标签/单声道注三处消费，「禁用原因」文案族已随 display 退役）
 import {
   isMiuiImportedRow,
   miuiRowSourceView,
   miuiRecordingSourceLabel,
-  miuiTranscribeDisabledReason,
   miuiWorkspaceNote,
 } from '../rendererUtil/deviceCompatDisplay';
 import type { CallRecordingRow } from '../db/types';
@@ -661,14 +659,15 @@ const asrPlaceholder = computed(() =>
 );
 const canTranscribe = computed(() => {
   const r = row.value;
-  // L-C：MIUI 导入件后端必拒（转写待后续支持），前端不发必败请求——禁用态 + title 说明
+  // M2（2026-11-13）：MIUI 导入件已接通 MP3 帧切片转写（asrQueue 按 audio_source 分派），
+  // L-C 时代的「导入件必被后端拒⇒前端不发必败请求」禁用闸随之后端撤销而退役；
+  // 保留的闸只有既有三条：采集未封存不转、queued/running 在途不重复提交。
   return (
     !!r &&
     r.status !== 'capturing' &&
     r.status !== 'captured' &&
     r.asr_status !== 'running' &&
-    r.asr_status !== 'queued' &&
-    !isMiuiImportedRow(r)
+    r.asr_status !== 'queued'
   );
 });
 
@@ -683,11 +682,6 @@ const rowProbeFailed = computed(() => {
 /** 导入件来源徽标（非导入件 ⇒ null ⇒ 模板落回 coverage 分支） */
 const miuiSrcView = computed(() => (row.value ? miuiRowSourceView(row.value, rowProbeFailed.value) : null));
 
-/** 导入件 skipped 的行内解释（后端把同一句话写进 asr_error；这里同函数产同串，不嗅探字符串） */
-const miuiAsrNote = computed(() => {
-  const r = row.value;
-  return r && isMiuiImportedRow(r) && r.asr_status === 'skipped' ? miuiTranscribeDisabledReason() : null;
-});
 const discardHint = computed(() => {
   const days = store.state?.settings?.rawKeepDays ?? 7;
   return `「标记丢弃」只是软删：仅从待处理列表移出，文件仍保留 ${days} 天后才清理，可随时改回保存`;
@@ -874,12 +868,12 @@ const editingTranscribeTitle = computed(() =>
   isEditing.value ? '纪要正在编辑中：重新转写会重新生成纪要，可能覆盖你正在编辑的内容' : null);
 
 /**
- * L-C 转写钮 title：编辑中提示优先（会覆盖在编纪要），其次导入件禁用原因
- * （与后端 skipped 记载同串——同函数产同句，不嗅探字符串）。
+ * 转写钮 title：只剩「纪要编辑中」一种理由（重新转写会重新生成纪要，可能覆盖在编内容）。
+ * M2（2026-11-13）：MIUI 导入件禁用原因退役——导入件转写照常成败，按钮对它不再禁用；
+ * 存量 skipped 行（迁移在 boot 已完成，理论瞬时态）的行内细句由后端 asr_error 原文呈现。
  */
 const transcribeTitle = computed(() => {
   if (isEditing.value) return editingTranscribeTitle.value;
-  if (row.value && isMiuiImportedRow(row.value)) return miuiTranscribeDisabledReason();
   return null;
 });
 

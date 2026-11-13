@@ -297,125 +297,23 @@ export function pullMiuiRecording(
   });
 }
 
-/* ==================== MP3 帧头探测（纯函数，零依赖） ==================== */
-
-export interface MiuiMp3Probe {
-  durationSec: number;
-  sampleRate: number;
-  /** 1=单声道（MIUI 自动录音恒为此值，但按帧头 mode 位实测写） */
-  channels: 1 | 2;
-  /** 首帧头声明码率 kbps（CBR 即全程；VBR 时是标称值，时长仍按逐帧累加） */
-  bitrateKbps: number;
-  frameCount: number;
-  /** 末尾帧不完整（截断）⇒ true；帧数只计完整帧 */
-  truncated: boolean;
-}
-
-/** MPEG-1 Layer III 帧头 bitrate 索引表（idx 1..14；0=free、15=bad） */
-const BITRATE_MPEG1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
-/** MPEG-2 / 2.5 Layer III */
-const BITRATE_MPEG2_L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
-const SR_MPEG1 = [44100, 48000, 32000];
-const SR_MPEG2 = [22050, 24000, 16000];
-/** MPEG-2.5 中间档＝**12000**（评审 P2：旧值 12250 不在 ISO 11172/ISO 13818-3 表上） */
-const SR_MPEG25 = [11025, 12000, 8000];
-const MAX_FRAMES = 2_000_000;
-
-/** 解析一个候选帧头（≥4 字节）；非法 ⇒ null */
-function readFrameHeader(buf: Buffer, pos: number): {
-  frameLen: number; samplesPerFrame: number; sampleRate: number; bitrateKbps: number; channels: 1 | 2;
-} | null {
-  const b1 = buf[pos + 1];
-  const b2 = buf[pos + 2];
-  const b3 = buf[pos + 3];
-  // 版本 2bit：11=MPEG1, 10=MPEG2, 00=MPEG2.5, 01=保留
-  const ver = (b1 >> 3) & 0x03;
-  if (ver === 1) return null;
-  // 层 2bit：只收 Layer III（01）；本工具面对的 MIUI 产物恒为 L3
-  const layer = (b1 >> 1) & 0x03;
-  if (layer !== 0x01) return null;
-  const brIdx = (b2 >> 4) & 0x0f;
-  const srIdx = (b2 >> 2) & 0x03;
-  const pad = (b2 >> 1) & 0x01;
-  if (srIdx === 0x03 || brIdx === 0 || brIdx === 0x0f) return null; // free 头不可算长度
-  const brTable = ver === 3 ? BITRATE_MPEG1_L3 : BITRATE_MPEG2_L3;
-  const srTable = ver === 3 ? SR_MPEG1 : ver === 2 ? SR_MPEG2 : SR_MPEG25;
-  const bitrate = brTable[brIdx];
-  const sampleRate = srTable[srIdx];
-  const samplesPerFrame = ver === 3 ? 1152 : 576;
-  const frameLen = Math.floor((samplesPerFrame / 8) * bitrate * 1000 / sampleRate) + pad;
-  if (!(frameLen >= 24)) return null;
-  const mode = (b3 >> 6) & 0x03;
-  return { frameLen, samplesPerFrame, sampleRate, bitrateKbps: bitrate, channels: mode === 3 ? 1 : 2 };
-}
-
-/**
- * MP3 探测：跳过 ID3v2 头，剥离 ID3v1 尾标，遍历 Layer III 帧头累加时长。
- * CBR/VBR 都按帧头逐帧计算（时长＝Σ samplesPerFrame/sampleRate）。
- * 一个完整帧都数不出来 ⇒ null（调用方如实呈现，绝不猜时长）。
+/* ==================== MP3 帧头探测（收编为转发） ====================
+ *
+ * ⚠ M2（2026-11-13）：帧头解析/帧遍历/时长数学的**唯一出处已迁入 `mp3Util.ts`**
+ * （M2 的按帧切分与 M1 的探测必须共用同一张 bitrate/采样率表——「一件事只允许一个
+ * 出处」）。本文件按 caseNumber.ts 先例**原样转发**，既有 import 路径
+ * （miuiImportService、各测试）与 probeMp3 行为零改动；**禁止在本文件恢复第二份帧长表**。
  */
-export function probeMp3(buffer: Buffer | null | undefined): MiuiMp3Probe | null {
-  if (!buffer || buffer.length < 4) return null;
-  let start = 0;
-  // ID3v2：'ID3' + ver + flags + synchsafe size
-  if (buffer.length >= 10 && buffer[0] === 0x49 && buffer[1] === 0x44 && buffer[2] === 0x33) {
-    const size =
-      ((buffer[6] & 0x7f) << 21) |
-      ((buffer[7] & 0x7f) << 14) |
-      ((buffer[8] & 0x7f) << 7) |
-      (buffer[9] & 0x7f);
-    const footer = buffer[3] >= 4 && (buffer[5] & 0x10) !== 0 ? 10 : 0;
-    start = 10 + size + footer;
-  }
-  let end = buffer.length;
-  // ID3v1：尾部 128 字节 'TAG'
-  if (end - start > 128 && buffer[end - 128] === 0x54 && buffer[end - 127] === 0x41 && buffer[end - 126] === 0x47) {
-    end -= 128;
-  }
+export {
+  probeMp3,
+  readMp3FrameHeader,
+  walkMp3Frames,
+  splitMp3ByDuration,
+  splitMp3ByDurationDetailed,
+  type MiuiMp3Probe,
+  type Mp3FrameInfo,
+  type Mp3Slice,
+  type Mp3WalkedFrame,
+  type Mp3WalkResult,
+} from './mp3Util';
 
-  let pos = start;
-  let frameCount = 0;
-  let durationSec = 0;
-  let sampleRate = 0;
-  let channels: 1 | 2 = 1;
-  let bitrateKbps = 0;
-  let truncated = false;
-
-  while (pos + 4 <= end && frameCount < MAX_FRAMES) {
-    const b0 = buffer[pos];
-    const b1 = buffer[pos + 1];
-    const syncOk = b0 === 0xff && (b1 & 0xe0) === 0xe0;
-    const hdr = syncOk ? readFrameHeader(buffer, pos) : null;
-    if (!hdr) {
-      // 找下一个同步点（跳过 ID3 残块/噪声字节；正常流里几乎不进这里）
-      let next = pos + 1;
-      while (next + 4 <= end && !(buffer[next] === 0xff && (buffer[next + 1] & 0xe0) === 0xe0)) next++;
-      if (next + 4 > end) break;
-      pos = next;
-      continue;
-    }
-    if (pos + hdr.frameLen > end) {
-      truncated = true; // 末尾帧不完整：截断件，只计已完整的帧
-      break;
-    }
-    if (frameCount === 0) {
-      sampleRate = hdr.sampleRate;
-      channels = hdr.channels;
-      bitrateKbps = hdr.bitrateKbps;
-    }
-    frameCount++;
-    durationSec += hdr.samplesPerFrame / hdr.sampleRate;
-    pos += hdr.frameLen;
-  }
-
-  if (frameCount === 0) return null;
-  // 首帧后仍一路有效，但流里若存在双采样率跳变（罕见），sampleRate 以首帧如实报
-  return {
-    durationSec: Math.round(durationSec * 1000) / 1000,
-    sampleRate,
-    channels,
-    bitrateKbps,
-    frameCount,
-    truncated,
-  };
-}

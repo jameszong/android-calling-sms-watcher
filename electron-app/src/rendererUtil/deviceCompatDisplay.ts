@@ -5,7 +5,15 @@
  * 「版本先验 + 实测证据」合成 DeviceCapabilities（唯一事实源 src/deviceCompat.ts），
  * 同步 summary 各相位带 queryFailed/queryError；但这些结构化事实**不得**在组件里各写
  * 一遍判定——本模块是「能力三态 → 标签/颜色/指引」「queryFailed → 同步失败汇总」
- * 「MIUI 导入件 → 来源/单声道/转写禁用文案」的唯一出口（CLAUDE.md「一件事只允许一个出处」）。
+ * 「MIUI 导入件 → 来源/单声道/时间轴呈现文案」的唯一出口（CLAUDE.md「一件事只允许一个出处」）。
+ *
+ * **M2 语义翻案（2026-11-13）**：后端 asrQueue 接通 MIUI 导入件的 MP3 帧切片转写
+ * （存量 skipped 占位行启动迁移翻回 'none' 并入自动取数窗，见
+ * src/db/callRecordingService.migrateMiuiSkippedPlaceholders），本模块「导入件不可转写」
+ * 文案族（miuiTranscribeDisabledReason / miuiAsrSkippedLabel / miuiBatchTranscribeNote）
+ * **整体退役**——复活它们即回归（test/components.lcCompatWiring.test.ts 文面禁词钉）。
+ * 保留的 MIUI 呈现面全是 M2 后依然成立的事实：来源徽标、单声道注、时间轴空态/整片提示句、
+ * 失败证据句与不冒充可播句。
  *
  * 硬性纪律：
  *  - 组件/stores 只 import 本模块函数转发，禁止另写 capability 判定或同步失败判定；
@@ -14,10 +22,11 @@
  *  - 文案不得承诺 `pm grant` / 「USB 调试（安全设置）」可修复——Android 9 实测被拒，
  *    工具侧不存在开通口（deviceCompat.ts 头注 D2 裁决）；
  *  - unknown 一律中性呈现（fail-open），不得渲染成「不可用」承诺；
- *  - 与后端固定文案同串的三个函数（miuiTranscribeDisabledReason /
- *    miuiRecordingSingleChannelNote / MIUI_BUILTIN_AUDIO_SOURCE）由
- *    test/rendererUtil.deviceCompatDisplay.test.ts 的字节等价/文面 pin 看住，
- *    改一处必红另一处（D7-6B 跨模块字节等价钉先例）。
+ *  - 与后端固定文案同串的两个出口（miuiRecordingSingleChannelNote /
+ *    MIUI_BUILTIN_AUDIO_SOURCE）由
+ *    test/rendererUtil.deviceCompatDisplay.test.ts 的文面 pin 看住，
+ *    改一处必红另一处（D7-6B 跨模块字节等价钉先例；M2 起第三串
+ *    miuiTranscribeDisabledReason 随转写解禁退役）。
  *
  * type-only 导入编译期即擦除（F-6 先例）：不引入运行时依赖，vitest node 环境可直接跑。
  */
@@ -432,35 +441,34 @@ export function miuiRecordingSingleChannelNote(): string {
 }
 
 /**
- * 转写禁用提示：与后端 MIUI_IMPORTED_ASR_NOTE（src/db/callRecordingService.ts）逐字等价，
- * 测试 import 后端常量做 === 钉。后端已拒绝必败请求，前端只把它变成「点了也不会拒」的禁用态。
+ * 【M2 退役说明】L-C（M1）时代的三个「导入件不可转写」文案
+ * `miuiTranscribeDisabledReason` / `miuiAsrSkippedLabel` / `miuiBatchTranscribeNote`
+ * 已整体删除：后端 MP3 帧切片转写照常成败、ASR 列按真实 asr_status 呈现、
+ * 批量转写不再过滤导入件（三者的后端同串 MIUI_IMPORTED_ASR_NOTE 只剩存量迁移识别键，
+ * 不再是展示文案）。文面禁词守卫在 test/components.lcCompatWiring.test.ts。
  */
-export function miuiTranscribeDisabledReason(): string {
-  return 'MIUI 系统录音（单声道 MP3）：自动转写待后续支持';
-}
 
 /**
- * 列表「转写」列对 MIUI 导入件 skipped 的标签（L-C 评审 P2-7）：不得说「未开启」——
- * 「未开启」暗示有个开关可开，对它不成立；能力未排期即「不支持」，与工作区
- * 「待后续支持」措辞同一口径（细句仍由后端 asr_error 原文呈现）。
- */
-export function miuiAsrSkippedLabel(): string {
-  return '不支持';
-}
-
-/** 批量转写混选提示（选中里含 N 条导入件；全为导入件时按钮直接禁用，title 用上面的禁用原因） */
-export function miuiBatchTranscribeNote(miuiCount: number): string {
-  return `选中里有 ${miuiCount} 条 MIUI 系统录音：${miuiTranscribeDisabledReason()}。`;
-}
-
-/**
- * 无波形/无分句时的时间轴**正文**如实句（系统录音没有 WAV 管线产物，绝不伪造波形或说话人分轨）。
+ * 无波形/无分句且**尚无整片正文**（none/queued/running/skipped 未产出 asr_text）时
+ * 时间轴的**空态**如实句（系统录音没有 WAV 管线产物，绝不伪造波形或说话人分轨）。
  * L-C 评审 P2-6：失败证据句「文件格式未识别，已保留证据（+出口指引）」**只住播放条**
  * （miuiFailedNoPlayText）——正文与播放条各说一遍＝同一事实两句重复，正文只说分句/波形事实。
- * 导入件在转写支持落地前恒无话轮，此句对正常件与失败件同形成立，故零入参。
+ * M2（2026-11-13）起转写已接通：本句不再承载「能力未排期」语义，「暂无分句转写」对
+ * 单声道恒真（mono 结构就没有分句）；done 出正文后由 miuiTimelineMonoText 接管，
+ * 空态不得盖住正文。
  */
 export function miuiTimelineEmptyText(): string {
   return '系统录音：单声道，无法区分说话人/无波形，且暂无分句转写。';
+}
+
+/**
+ * M2 整片转写落库后（mono 结构恒无话轮、asr_text 有正文）时间轴的提示句：
+ * 明写「单声道转写（无法区分说话人）」——mono 是容器事实不是降级，绝不伪造说话人分轨；
+ * 正文的真实出口＝工作区右侧「校对 / 编辑整片文本」（无分段行的 textarea 本就渲染该行
+ * asr_text，与非导入件的整片行同一族措辞，指路不落空）。
+ */
+export function miuiTimelineMonoText(): string {
+  return '单声道转写（无法区分说话人），时间轴无话轮；正文见复核工作区右侧「校对 / 编辑整片文本」。';
 }
 
 /**

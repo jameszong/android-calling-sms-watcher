@@ -15,7 +15,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   miuiRecordingSourceLabel,
-  miuiTranscribeDisabledReason,
   miuiRecordingSingleChannelNote,
   syncAllFailedTitle,
   syncPartialFailedTitle,
@@ -44,7 +43,9 @@ describe('L-C · 判定/文案零双出处（负向钉）', () => {
   ];
   const banned = [
     miuiRecordingSourceLabel(), // MIUI 系统录音（单声道）
-    miuiTranscribeDisabledReason(), // …自动转写待后续支持
+    // M2 语义翻案：后端 MIUI_IMPORTED_ASR_NOTE 的展示措辞禁词（防「不可转写」假禁用复活；
+    // 该串合法出处只剩 src/db/callRecordingService.ts 的存量迁移识别键）
+    '自动转写待后续支持',
     miuiRecordingSingleChannelNote(), // 单声道系统录音，无法按声道区分说话人
     syncAllFailedTitle(),
     syncPartialFailedTitle(),
@@ -183,32 +184,36 @@ describe('L-C · 录音呈现三面接线', () => {
     expect(page).toContain('store.unsupportedSerials');
     expect(page).toContain('unsupportedPagePointer()');
   });
-  it('列表页：批量转写全导入件禁用态带 title 原因；混选态有计数说明；禁用与说明互斥覆盖全场景', () => {
-    expect(page).toContain(':disabled="batchTranscribeAllMiui"');
-    expect(page).toContain(`:title="batchTranscribeAllMiui ? miuiTranscribeDisabledReason() : '把选中录音提交云端转写'"`);
-    expect(page).toContain('v-if="selectedMiuiCount > 0 && !batchTranscribeAllMiui"');
-    expect(page).toContain('{{ miuiBatchTranscribeNote(selectedMiuiCount) }}');
+  it('列表页：批量转写对导入件不禁用、不混选计数（M2 翻案：与直采件同样真实转写，「必败请求不发」闸退役）仍恒可点+有 title', () => {
+    expect(page).toContain('title="把选中录音提交云端转写"');
     expect(page).toContain('@click="doBatch(\'transcribe\')"');
+    // 防复活：假禁用/计数态整套标识符不得再出现在列表页
+    expect(page).not.toContain('batchTranscribeAllMiui');
+    expect(page).not.toContain('selectedMiuiCount');
+    expect(page).not.toContain('miuiBatchTranscribeNote');
+    expect(page).not.toContain('miuiTranscribeDisabledReason');
   });
   it('列表页：失败导入件不冒充可播——「打开文件」仍走 canPlay，「打开所在目录」走 folderReachable（证据出口真实）', () => {
     expect(page).toContain('command="file" :disabled="!canPlay(row)"');
     expect(page).toContain('command="folder" :disabled="!folderReachable(row)"');
     expect(page).toMatch(/function folderReachable[\s\S]{0,220}isMiuiImportedRow\(row\)/);
   });
-  it('工作区：canTranscribe 排除导入件（不发必败请求）；禁用 title 与 skipped 行内注同函数产同串', () => {
-    expect(workspace).toMatch(/const canTranscribe = computed\(\(\) => \{[\s\S]*?!isMiuiImportedRow\(r\)\s*\);/);
-    expect(workspace).toContain('isMiuiImportedRow(row.value)) return miuiTranscribeDisabledReason()');
+  it('工作区：canTranscribe 不再排除导入件（M2 翻案：转写照常成败，禁用闸随后端撤销）；title 只剩「纪要编辑中」一闸', () => {
+    expect(workspace).toMatch(/const canTranscribe = computed\(\(\) => \{[\s\S]*?r\.asr_status !== 'queued'\s*\);/);
+    expect(workspace).not.toMatch(/const canTranscribe = computed\(\(\) => \{[\s\S]*?isMiuiImportedRow/);
+    expect(workspace).not.toContain('miuiTranscribeDisabledReason');
+    expect(workspace).not.toContain('miuiAsrNote');
     expect(workspace).toContain(':title="transcribeTitle"');
-    expect(workspace).toContain('r.asr_status === \'skipped\' ? miuiTranscribeDisabledReason()');
+    expect(workspace).toContain('if (isEditing.value) return editingTranscribeTitle.value;');
   });
   it('工作区：「录到了谁」导入件分支（danger/info 徽标 + 单声道注句），非导入件落回 coverage 分支', () => {
     expect(workspace).toContain('<template v-if="miuiSrcView">');
     expect(workspace).toContain('miuiWorkspaceNote(row, rowProbeFailed)');
     expect(workspace).toContain('miuiRowSourceView(row.value, rowProbeFailed.value)');
   });
-  it('时间轴：导入件正文走 miuiTimelineEmptyText（L-C 评审 P2-6 后零入参，证据句只住播放条）；失败件 noPlayText 前置诚实句（不出现播放器承诺）', () => {
-    expect(timeline).toContain('if (isMiuiImportedRow(r)) return miuiTimelineEmptyText();');
-    expect(timeline).not.toMatch(/miuiTimelineEmptyText\(\s*r\s*,/);
+  it('时间轴：导入件有整片正文走 miuiTimelineMonoText（M2：空态不得盖住正文）、无正文才走空态句；失败件 noPlayText 前置诚实句（不出现播放器承诺）', () => {
+    expect(timeline).toContain("? miuiTimelineMonoText() : miuiTimelineEmptyText();");
+    expect(timeline).not.toMatch(/if \(isMiuiImportedRow\(r\)\) return miuiTimelineEmptyText\(\);/);
     expect(timeline).toContain('const ev = miuiFailedNoPlayText(props.row, rowProbeFailed.value);');
     expect(timeline).toMatch(/if \(ev\) return ev;[\s\S]{0,120}封存完成后此处才会出现播放器/);
   });

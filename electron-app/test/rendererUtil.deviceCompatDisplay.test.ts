@@ -1,7 +1,8 @@
 /**
  * L-C 老机型兼容用户面 · rendererUtil/deviceCompatDisplay.ts 表驱动钉 + 跨模块字节等价钉
- * （D7-6B / coverageDisplay 先例：文案唯一出口由逐字钉看住；与后端同串的三条由
- *  import 常量 === 钉 / readSrc 文面包含钉看住，改一处必红另一处）。
+ * （D7-6B / coverageDisplay 先例：文案唯一出口由逐字钉看住；与后端同串的两处由
+ *  readSrc 文面包含钉看住，改一处必红另一处。M2 起第三串 miuiTranscribeDisabledReason
+ *  随「导入件不可转写」语义退役，本测试同步翻案）。
  *
  * 另钉三条红线（本卡验收判据）：
  *  ① 任何用户可见句不得承诺 pm grant / 「安全设置」可修（Android 9 实测被拒，工具侧无开通口）；
@@ -32,10 +33,8 @@ import {
   miuiRecordingSourceLabel,
   miuiRowSourceView,
   miuiRecordingSingleChannelNote,
-  miuiTranscribeDisabledReason,
-  miuiAsrSkippedLabel,
-  miuiBatchTranscribeNote,
   miuiTimelineEmptyText,
+  miuiTimelineMonoText,
   failedEvidenceRowText,
   failedEvidenceRowLine,
   miuiWorkspaceNote,
@@ -47,7 +46,6 @@ import {
   type CapabilityView,
   type CapsLike,
 } from '../src/rendererUtil/deviceCompatDisplay';
-import { MIUI_IMPORTED_ASR_NOTE } from '../src/db/callRecordingService';
 import type { CapabilityItem } from '../src/deviceCompat';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -120,7 +118,7 @@ describe('deviceCompatDisplay · 能力三态表（逐字钉）', () => {
       unsupportedPagePointer(),
       miuiImportHowToNote(),
       miuiEnabledDefaultNote(),
-      miuiTranscribeDisabledReason(),
+      miuiTimelineMonoText(),
     ];
     for (const kind of kinds) {
       for (const state of states) {
@@ -374,24 +372,31 @@ describe('deviceCompatDisplay · MIUI 导入件呈现', () => {
     expect(miuiWorkspaceNote(miui('failed'), false)).not.toContain('更多');
   });
 
-  it('时间轴（P2-6 去重后）：正文句恒只说分句/波形事实（证据句唯一住播放条 noPlayText）；正常件 noPlayText=null 不抢封存句', () => {
+  it('时间轴（M2 翻案后）：空态句只在尚无整片正文时呈现（P2-6 去重不回归，证据句唯一住播放条）；有正文走单声道提示句', () => {
+    // 空态句字节不变（P2-6 的射程只是「何时才用它」变了，措辞无「待支持」语义残留）
     expect(miuiTimelineEmptyText()).toBe('系统录音：单声道，无法区分说话人/无波形，且暂无分句转写。');
     // 两句重复的回归门：正文不得再夹带「文件格式未识别/不提供播放器」（同一事实两处各说一遍＝必漂移）
     expect(miuiTimelineEmptyText()).not.toContain('文件格式未识别');
     expect(miuiTimelineEmptyText()).not.toContain('不提供播放器');
+    // M2：done 出正文后的提示句——明写单声道事实（红线：绝不伪造说话人区分）、指真实出口
+    expect(miuiTimelineMonoText()).toContain('单声道转写（无法区分说话人）');
+    expect(miuiTimelineMonoText()).toContain('校对 / 编辑整片文本');
+    expect(miuiTimelineMonoText()).not.toContain('待后续支持');
+    expect(miuiTimelineMonoText()).not.toContain('转写完成后自动出现');
     expect(miuiFailedNoPlayText(miui(), false)).toBeNull();
     expect(miuiFailedNoPlayText(miui('failed'), false)).toContain('不提供播放器');
     expect(miuiFailedNoPlayText(miui('failed'), false)).toContain('文件格式未识别');
   });
 
-  it('ASR 列 skipped（P2-7）：MIUI 导入件说「不支持」而非「未开启」；细句由后端 asr_error 原文呈现', () => {
-    expect(miuiAsrSkippedLabel()).toBe('不支持');
-    // 「待后续支持」的口径一致性：禁用原因句仍在，skipped 标签与其不矛盾
-    expect(miuiTranscribeDisabledReason()).toContain('待后续支持');
+  it('M2 语义翻案防复活：「不可转写」文案族的**导出**全部消失（说明注释点名不构成违规，export 形态才红）', () => {
+    const src = readSrc('src/rendererUtil/deviceCompatDisplay.ts');
+    for (const gone of ['miuiTranscribeDisabledReason', 'miuiAsrSkippedLabel', 'miuiBatchTranscribeNote']) {
+      expect(src).not.toMatch(new RegExp(`export function ${gone}\\s*\\(`));
+    }
+    expect(src).not.toContain('待后续支持');
   });
 
-  it('批量转写混选句与开关回读提示逐字钉', () => {
-    expect(miuiBatchTranscribeNote(2)).toBe(`选中里有 2 条 MIUI 系统录音：${miuiTranscribeDisabledReason()}。`);
+  it('开关回读提示逐字钉', () => {
     expect(miuiEnabledDefaultNote()).toContain('按后端默认「开启」显示');
   });
 
@@ -408,17 +413,22 @@ describe('deviceCompatDisplay · MIUI 导入件呈现', () => {
 /* ==================== ⑤ 跨模块字节等价 / 文面漂移钉 ==================== */
 
 describe('deviceCompatDisplay · 与后端同串钉（改一处必红另一处）', () => {
-  it('miuiTranscribeDisabledReason() === 后端 MIUI_IMPORTED_ASR_NOTE（逐字节）', () => {
-    expect(miuiTranscribeDisabledReason()).toBe(MIUI_IMPORTED_ASR_NOTE);
+  it('M2 翻案：前端不再镜像 MIUI_IMPORTED_ASR_NOTE 展示串（后端常量只剩存量迁移识别键）', () => {
+    // 只钉「串已消失」，不钉符号名（display 的退役说明注释合法点名后端常量）
+    const src = readSrc('src/rendererUtil/deviceCompatDisplay.ts');
+    expect(src).not.toContain('MIUI 系统录音（单声道 MP3）：自动转写待后续支持');
   });
 
   it('miuiRecordingSingleChannelNote() 与 miuiImportService 写库 integrity.note 文面同串（包含钉）', () => {
     expect(readSrc('src/callAudio/miuiImportService.ts')).toContain(`'${miuiRecordingSingleChannelNote()}'`);
   });
 
-  it('MIUI_BUILTIN_AUDIO_SOURCE 与后端 INSERT 落库值同串（callRecordingService 文面包含钉）', () => {
+  it('MIUI_BUILTIN_AUDIO_SOURCE 与后端落库/分派值同串（M2：拒绝分支退役，字面量锚点随分派移入 asrQueue）', () => {
     expect(MIUI_BUILTIN_AUDIO_SOURCE).toBe('miui-builtin');
     expect(readSrc('src/db/callRecordingService.ts')).toContain(`'${MIUI_BUILTIN_AUDIO_SOURCE}',`);
-    expect(readSrc('src/callAudio/bootstrap.ts')).toContain(`row.audio_source === '${MIUI_BUILTIN_AUDIO_SOURCE}'`);
+    // M1 时代锚在 bootstrap.callAudioTranscribe 的拒绝分支；M2 撤销拒绝后，
+    // 全仓唯一的运行期判定＝asrQueue 的 MP3 路径分派（意图不变：改串必红）。
+    expect(readSrc('src/callAudio/asrQueue.ts')).toContain(`row.audio_source === '${MIUI_BUILTIN_AUDIO_SOURCE}'`);
+    expect(readSrc('src/callAudio/bootstrap.ts')).not.toContain(`row.audio_source === '${MIUI_BUILTIN_AUDIO_SOURCE}'`);
   });
 });

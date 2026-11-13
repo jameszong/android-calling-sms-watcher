@@ -4,8 +4,9 @@
  * mock 头克隆自 test/deviceIdentity/deviceMonitorCompat.test.ts（adb/child_process/
  * electron/database/pusher/deviceLabels/courtPdfDownloader/deviceRepository/
  * SyncManager 全假），差异：
- *  - runAdbCommand 的 dumpsys 通道分流：`notification` 吃 notifDumpOut，其余 dumpsys
- *    （telephony.registry）吃 dumpsysOut——短信通知与通话实况各自可控；并计数
+ *  - runAdbCommand 的 dumpsys 通道分流：`notification` 吃 notifDumpOut，`telecom` 吃
+ *    telecomDumpOut（A1 方向补全，先于泛 dumpsys 截流并计数 telecomCalls），其余 dumpsys
+ *    （telephony.registry）吃 dumpsysOut——短信通知/通话实况/telecom 各自可控；并计数
  *    notifCalls（红线对照：supported Row:0 路径必须恒 0 次通知 dumpsys）；
  *  - 注入 capabilityProbe + 私有 DeviceCompatCache，模拟 A9 unsupported 快照。
  * 钉两面：
@@ -13,6 +14,9 @@
  *     双闸去重、同组动作 push/forward/court、smsArrived 只一次、Row:0 正路零变化）；
  *  B. 通话 IDLE 兜底话单（仅 capability unsupported 才写；supported/unknown/未接线
  *     零兜底；fetched=true 零兜底；重复 IDLE 不重复；状态翻转/发射节奏零改动）。
+ *  B+. A1（2026-11-13）：telecom 方向补全（仅本地证据「未知」时收尾一次只读；
+ *     OUTGOING/INCOMING/MISSED 三映射；失败/无匹配保持未知；证据充分恒零调用；
+ *     收口小修：MISSED 补出「未接」⇒ 时长归零 0:00:00，呼入/呼出保留墙钟）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { promisify } from 'node:util';
@@ -32,6 +36,12 @@ const adbState = vi.hoisted(() => ({
   notifDumpOut: '' as string,
   /** notification dumpsys 调用计数（Row:0 成功路径红线必须恒 0） */
   notifCalls: 0,
+  /** A1：dumpsys telecom 输出（兜底收尾方向补全消费；'' = 无匹配保持未知） */
+  telecomDumpOut: '' as string,
+  /** A1：dumpsys telecom 调用计数（红线：本地证据充分/supported 机必须恒 0） */
+  telecomCalls: 0,
+  /** A1：true ⇒ telecom 读取失败（success:false），兜底行方向保持未知 */
+  telecomFail: false,
   execCmds: [] as string[],
 }));
 
@@ -44,6 +54,13 @@ vi.mock('../../src/adb.js', () => ({
     if (cmdArgs.includes('notification')) {
       adbState.notifCalls += 1;
       return { success: true, output: adbState.notifDumpOut };
+    }
+    // A1：`dumpsys telecom` 必须先于泛 dumpsys 分支截流（否则误吃 telephony.registry 样本）
+    if (cmdArgs.includes('telecom')) {
+      adbState.telecomCalls += 1;
+      return adbState.telecomFail
+        ? { success: false, output: '' }
+        : { success: true, output: adbState.telecomDumpOut };
     }
     if (cmdArgs.includes('dumpsys')) {
       return { success: true, output: adbState.dumpsysOut };
@@ -227,6 +244,9 @@ beforeEach(() => {
   adbState.dumpsysOut = '';
   adbState.notifDumpOut = '';
   adbState.notifCalls = 0;
+  adbState.telecomDumpOut = '';
+  adbState.telecomCalls = 0;
+  adbState.telecomFail = false;
   adbState.serialsSeen.length = 0;
   adbState.execCmds.length = 0;
   adbState.rowsByUri.clear();
@@ -829,6 +849,7 @@ describe('L-B 通话兜底（capability callLogHistory=unsupported）', () => {
     await monitor.checkCallState(USB);
     expect(monitor.liveCall).toBeNull();
     expect(dbSpy.addCall).toHaveBeenCalledTimes(1); // 只有 provider 行，无兜底第二行
+    expect(adbState.telecomCalls).toBe(0); // A1 红线：真话单到手（supported 正路）绝不烧 telecom
     const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
     expect(row.android_id).toBe('777');
     expect(String(row.android_id)).not.toMatch(/^live:/);
@@ -878,9 +899,10 @@ describe('L-B 通话兜底（capability callLogHistory=unsupported）', () => {
     adbState.dumpsysOut = ringingDump();
     await monitor.checkCallState(USB);
     expect(monitor.liveCall).not.toBeNull();
-    monitor._finalizeLiveCall(null, false); // 模拟 fetch 与收尾跨通道切换
+    await monitor._finalizeLiveCall(null, false); // 模拟 fetch 与收尾跨通道切换（A1 起 async；无 serial 守卫在同步段提前返回，零 telecom）
     expect(monitor.liveCall).toBeNull();
     expect(dbSpy.addCall).not.toHaveBeenCalled();
+    expect(adbState.telecomCalls).toBe(0); // 无通道绝不烧 telecom 读取
   });
 
   it('台账旁路不碰活动判定语义：在途=活动、IDLE 稳态=不活动（自适应节奏输入零变化）', async () => {
@@ -896,3 +918,331 @@ describe('L-B 通话兜底（capability callLogHistory=unsupported）', () => {
     await expect(monitor.checkCallState(USB)).resolves.toBe(false); // IDLE 稳态
   });
 });
+
+/* ==================== B+. 呼出修复（任务书 §4 任务 2，2026-11-13） ==================== */
+
+/** A9/MIUI 真机形态：provider 前缀报错 + SecurityException 权限拒绝（归类第一分支胜出） */
+const DENY_CALL_LOG_OUTPUT =
+  'Error while accessing provider:call_log\njava.lang.SecurityException: Permission Denial: access to content://call_log/calls requires android.permission.READ_CALL_LOG';
+/** provider 报错但非权限成因 ⇒ 不记证据旗标（防过度触发，保留重试语义） */
+const PROVIDER_ERR_CALL_LOG_OUTPUT =
+  'Error while accessing provider:call_log\nandroid.database.SQLException: temporary failure';
+
+function stateDump(state: number, number = '') {
+  return `Phone Id=0\n  mCallState=${state}\n  mCallIncomingNumber=${number}\nPhone Id=1\n  mCallState=0\n  mCallIncomingNumber=`;
+}
+
+describe('L-B 呼出修复（AOSP 3..8 建账 + permission-denied 兜底触发）', () => {
+  it.each([
+    { state: 3, want: '呼出' },
+    { state: 4, want: '未知' },
+    { state: 5, want: '未接' }, // ringing 证据（1/5 同权）且从未 offhook ⇒ 未接口径不变
+    { state: 6, want: '未知' },
+    { state: 7, want: '未知' },
+    { state: 8, want: '未知' },
+  ])('只观测到 mCallState=$state 的一通电话 ⇒ 建账 + 兜底行照写（方向「$want」）；能力 unknown + 查询 Permission Denial 触发', async ({ state, want }) => {
+    const monitor = makeMonitor(CAPS_ALL_UNKNOWN);
+    await monitor.getCapabilities();
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    adbState.rowsByUri.set('content://call_log/calls', DENY_CALL_LOG_OUTPUT);
+
+    adbState.dumpsysOut = stateDump(state, '13900000040');
+    await expect(monitor.checkCallState(USB)).resolves.toBe(true);
+    expect(monitor.liveCall).not.toBeNull(); // 呼出修复红线：3..8 不再「无意见」
+    if (state === 3) expect(monitor.liveCall).toMatchObject({ sawDialing: true, sawRinging: false, offhookAtMs: null });
+
+    vi.setSystemTime(T0 + 30_000);
+    adbState.dumpsysOut = idleDump();
+    await expect(monitor.checkCallState(USB)).resolves.toBe(true);
+
+    expect(dbSpy.addCall).toHaveBeenCalledTimes(1);
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(String(row.android_id)).toBe(`live:${T0}`);
+    expect(row.direction).toBe(want);
+    expect(row.number).toBe('13900000040'); // 方向未知≠丢行，号码照记
+    expect(row.device_id).toBe(USB);
+    expect(monitor.liveCall).toBeNull();
+    expect((monitor as any)._lastCallLogPermissionDenied).toBe(false); // 收尾即消费复位
+  });
+
+  it('unknown 能力 + query 成功（Row:0）⇒ 只落真话单一行，无 live: 重复兜底（任务书「query 成功不兜底」）', async () => {
+    const monitor = makeMonitor(CAPS_ALL_UNKNOWN);
+    await monitor.getCapabilities();
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    adbState.rowsByUri.set(
+      'content://call_log/calls',
+      'Row: 0 _id=888, date=1700000000000, type=2, number=13900000041, duration=33',
+    );
+    adbState.dumpsysOut = stateDump(3);
+    await monitor.checkCallState(USB);
+    vi.setSystemTime(T0 + 40_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    expect(dbSpy.addCall).toHaveBeenCalledTimes(1); // 只有 provider 行
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(row.android_id).toBe('888');
+    expect(String(row.android_id)).not.toMatch(/^live:/);
+    expect((monitor as any)._lastCallLogPermissionDenied).toBe(false);
+  });
+
+  it('provider-error（非 permission 类）+ unknown ⇒ 不记证据旗标、不兜底（防过度触发，保留重试语义）', async () => {
+    const monitor = makeMonitor(CAPS_ALL_UNKNOWN);
+    await monitor.getCapabilities();
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    adbState.rowsByUri.set('content://call_log/calls', PROVIDER_ERR_CALL_LOG_OUTPUT);
+    adbState.dumpsysOut = stateDump(4, '13900000042');
+    await monitor.checkCallState(USB);
+    vi.setSystemTime(T0 + 20_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    expect(dbSpy.addCall).not.toHaveBeenCalled();
+    expect(monitor.liveCall).toBeNull(); // 账照清
+    expect((monitor as any)._lastCallLogPermissionDenied).toBe(false);
+  });
+
+  it('证据旗标不跨通话泄漏：A 通 denied（兜底行写入）⇒ B 通 provider-error（不再补行）', async () => {
+    const monitor = makeMonitor(CAPS_ALL_UNKNOWN);
+    await monitor.getCapabilities();
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    adbState.rowsByUri.set('content://call_log/calls', DENY_CALL_LOG_OUTPUT);
+    adbState.dumpsysOut = stateDump(3);
+    await monitor.checkCallState(USB);
+    vi.setSystemTime(T0 + 30_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    expect(dbSpy.addCall).toHaveBeenCalledTimes(1);
+
+    adbState.rowsByUri.set('content://call_log/calls', PROVIDER_ERR_CALL_LOG_OUTPUT);
+    vi.setSystemTime(T0 + 100_000);
+    adbState.dumpsysOut = stateDump(3);
+    await monitor.checkCallState(USB);
+    expect(monitor.liveCall).not.toBeNull();
+    vi.setSystemTime(T0 + 120_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    expect(dbSpy.addCall).toHaveBeenCalledTimes(1); // B 通不因 A 通的 denied 残留而误兜底
+  });
+
+  it('仅 offhook（mCallState=2、foreground=1=ACTIVE）、无 ringing/dialing ⇒ 方向「未知」仍写行（用户报修「呼出要有记录」）', async () => {
+    const monitor = makeMonitor(CAPS_ALL_UNKNOWN);
+    await monitor.getCapabilities();
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    adbState.rowsByUri.set('content://call_log/calls', DENY_CALL_LOG_OUTPUT);
+    adbState.dumpsysOut = 'mCallState=2\nmForegroundCallState=1\nmCallIncomingNumber=13900000043';
+    await monitor.checkCallState(USB);
+    expect(monitor.liveCall).toMatchObject({ sawRinging: false, sawDialing: false, offhookAtMs: T0 });
+    vi.setSystemTime(T0 + 25_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    expect(dbSpy.addCall).toHaveBeenCalledTimes(1);
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(row.direction).toBe('未知');
+    expect(row.number).toBe('13900000043');
+    expect(row.duration).toBe('0:00:25'); // offhook 起点照常（未接才 0:00:00）
+    expect(String(row.android_id)).toBe(`live:${T0}`);
+  });
+
+  it('supported 能力 + 本轮 query 被显式拒绝 ⇒ 仍兜底（任务书 OR 口径：该轮真话单必没落库，补行不重复）【Tom 评审重点】', async () => {
+    const monitor = makeMonitor(CAPS_ALL_SUPPORTED);
+    await monitor.getCapabilities();
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    adbState.rowsByUri.set('content://call_log/calls', DENY_CALL_LOG_OUTPUT);
+    adbState.dumpsysOut = ringingDump('13900000044');
+    await monitor.checkCallState(USB);
+    vi.setSystemTime(T0 + 10_000);
+    adbState.dumpsysOut = offhookDump('13900000044', 1);
+    await monitor.checkCallState(USB);
+    vi.setSystemTime(T0 + 60_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    expect(dbSpy.addCall).toHaveBeenCalledTimes(1);
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(String(row.android_id)).toBe(`live:${T0}`);
+    expect(row.direction).toBe('呼入');
+    expect(row.duration).toBe('0:00:50'); // offhook(T0+10s)→挂断(T0+60s)
+  });
+
+  it('unsupported 能力老场景零回归：query 被短路不烧、permission-denied 旗标不置（兜底走能力分支）', async () => {
+    const monitor = makeMonitor(CAPS_CALLS_UNSUPPORTED);
+    await monitor.getCapabilities();
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    adbState.rowsByUri.set('content://call_log/calls', DENY_CALL_LOG_OUTPUT);
+    adbState.dumpsysOut = stateDump(3);
+    await monitor.checkCallState(USB);
+    vi.setSystemTime(T0 + 30_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    expect(dbSpy.addCall).toHaveBeenCalledTimes(1); // 兜底行来自能力 unsupported 分支
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(row.direction).toBe('呼出');
+    expect(adbState.execCmds.filter((c) => c.includes('content://call_log'))).toHaveLength(0);
+    expect((monitor as any)._lastCallLogPermissionDenied).toBe(false);
+  });
+});
+
+/* ==================== C. A1 telecom 方向补全（2026-11-13 任务） ==================== */
+
+/**
+ * 本地证据不足的「未知」台账（Jerry A9 呼出场景复刻）：首见即 offhook（mCallState=2、
+ * foreground=1=ACTIVE 非 DIALING）⇒ 无 ringing/dialing 证据、无号码（呼出 mCallIncomingNumber 空）。
+ * 隔离基线（收口小修 2026-11-13）：建实例后**先挂调用方监听器**、再做一次静默 IDLE
+ * 首读（-1→0 产品口径不 emit，钉「初始读数不产假事件」）⇒ 此后 0→2（在途）与 2→0
+ * （收尾）两拍必然各 emit 恰一次，不依赖全量运行中前序用例的相对时序。
+ * @param {(state: unknown, data: unknown) => void} [onEvent] 在首读之前挂载的
+ *   callStateChanged 监听器；不传 ⇒ 行为同旧 helper。
+ */
+async function unknownDirMonitor(
+  onEvent?: (state: unknown, data: unknown) => void,
+) {
+  const monitor = makeMonitor(CAPS_CALLS_UNSUPPORTED);
+  if (onEvent) monitor.on('callStateChanged', onEvent);
+  await monitor.getCapabilities();
+  vi.useFakeTimers();
+  vi.setSystemTime(T0);
+  adbState.dumpsysOut = idleDump();
+  await monitor.checkCallState(USB); // 基线静默首读（lastCallState -1→0，不 emit）
+  adbState.dumpsysOut = 'mCallState=2\nmForegroundCallState=1\nmCallIncomingNumber=';
+  await monitor.checkCallState(USB); // 0→2 ⇒ emit(2)
+  expect(monitor.liveCall).toMatchObject({ sawRinging: false, sawDialing: false, offhookAtMs: T0 });
+  return monitor;
+}
+
+describe('A1 telecom 方向补全（兜底收尾一次、只读、失败不阻断）', () => {
+  it('呼出链：本地「未知」+ telecom OUTGOING ⇒ 补全「呼出」；号码仍未知、时长/时间/android_id 口径不变、无双 emit（Jerry 28174 场景）', async () => {
+    const events: unknown[][] = [];
+    const monitor = await unknownDirMonitor((state, data) => events.push([state, data]));
+    adbState.telecomDumpOut = `Call TC@7: { endTime: ${T0 + 50_000}, direction: OUTGOING, DisconnectCause LOCAL }`;
+    vi.setSystemTime(T0 + 50_000);
+    adbState.dumpsysOut = idleDump();
+    await expect(monitor.checkCallState(USB)).resolves.toBe(true);
+    expect(adbState.telecomCalls).toBe(1);
+
+    expect(dbSpy.addCall).toHaveBeenCalledTimes(1);
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(row.direction).toBe('呼出');
+    expect(row.number).toBe('未知'); // 红线：dump 里号码被掩码 ⇒ 不解析、不伪造
+    expect(row.duration).toBe('0:00:50'); // 时长仍 offhook→now 墙钟（补全只动方向；非未接不归零）
+    expect(String(row.android_id)).toBe(`live:${T0}`);
+    expect((monitor as any).lastCallData).toMatchObject({ direction: '呼出' });
+    // 发射钉（收口小修 2026-11-13 隔离基线）：监听器在首读前挂载 ⇒ 恰好捕获
+    // 0→2（在途）与 2→0（收尾，带 completed lastCallData）两拍各一次；
+    // 基线 IDLE 首读静默不 emit（多任何一发即红）。完整 [1,2,0] 序列由 B 区既有用例钉
+    expect(events.map((e) => e[0])).toEqual([2, 0]);
+    expect(events[1][1]).toBe((monitor as any).lastCallData);
+    const [title, dict] = pushSpy.pushNotification.mock.calls.at(-1) as [string, Record<string, string>];
+    expect(title).toBe('📞 通话记录');
+    expect(dict['方向']).toBe('呼出');
+    expect(monitor.liveCall).toBeNull();
+  });
+
+  it('telecom INCOMING + DisconnectCause MISSED ⇒「未接」且时长归零 0:00:00（优先级 未接>呼入；2026-11-13 收口小修：与本地 sawRinging 无 offhook 未接口径同源）', async () => {
+    const monitor = await unknownDirMonitor();
+    adbState.telecomDumpOut = `Call TC@3: { direction: INCOMING, DisconnectCause MISSED, endTime: ${T0 + 20_000} }`;
+    vi.setSystemTime(T0 + 20_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(row.direction).toBe('未接');
+    expect(row.duration).toBe('0:00:00'); // 补全未接 ⇒ 未开始计费，观测墙钟不是通话时长
+    // 不变量：time/android_id 仍取首观测起点（归零只动 duration，其余口径不动）
+    expect(String(row.android_id)).toBe(`live:${T0}`);
+    expect(row.time).toBe(new Date(T0).toISOString());
+  });
+
+  it('telecom INCOMING（非 MISSED cause）⇒「呼入」，时长保留墙钟（归零只属未接一支）', async () => {
+    const monitor = await unknownDirMonitor();
+    adbState.telecomDumpOut = `Call TC@4: { endTime: ${T0 + 35_000}, direction: INCOMING, DisconnectCause REMOTE }`;
+    vi.setSystemTime(T0 + 35_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(row.direction).toBe('呼入');
+    expect(row.duration).toBe('0:00:35'); // offhook(T0)→now(T0+35s) 墙钟，不受未接归零波及
+  });
+
+  it('读取失败（success:false）⇒ 保持「未知」，兜底行照常写（telecom 永不阻断落库）', async () => {
+    const monitor = await unknownDirMonitor();
+    adbState.telecomFail = true;
+    vi.setSystemTime(T0 + 40_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    expect(adbState.telecomCalls).toBe(1);
+    expect(dbSpy.addCall).toHaveBeenCalledTimes(1);
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(row.direction).toBe('未知');
+    expect(row.duration).toBe('0:00:40'); // 「未知」不在归零射程（归零仅 telecom 补出未接一支）
+  });
+
+  it('无匹配（空 dump / 仅窗口外旧通话记录）⇒ 保持「未知」，绝不拿历史通话冒充本通', async () => {
+    const m1 = await unknownDirMonitor();
+    adbState.telecomDumpOut = '';
+    vi.setSystemTime(T0 + 15_000);
+    adbState.dumpsysOut = idleDump();
+    await m1.checkCallState(USB);
+    expect((dbSpy.addCall.mock.calls[0] as [Record<string, unknown>])[0].direction).toBe('未知');
+
+    dbSpy.addCall.mockClear();
+    const m2 = await unknownDirMonitor();
+    adbState.telecomDumpOut = `Call TC@6: { endTime: ${T0 - 600_000}, direction: INCOMING, DisconnectCause LOCAL }`;
+    vi.setSystemTime(T0 + 600_000);
+    adbState.dumpsysOut = idleDump();
+    await m2.checkCallState(USB);
+    expect(adbState.telecomCalls).toBe(2); // 两通各一次，未增频
+    expect((dbSpy.addCall.mock.calls[0] as [Record<string, unknown>])[0].direction).toBe('未知');
+  });
+
+  it('unknown 能力 + 本轮 Permission Denial 触发同样补全；台账已有号码不被补全动碰', async () => {
+    const monitor = makeMonitor(CAPS_ALL_UNKNOWN);
+    await monitor.getCapabilities();
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    adbState.rowsByUri.set('content://call_log/calls', DENY_CALL_LOG_OUTPUT);
+    adbState.dumpsysOut = stateDump(4, '13900000046'); // 只观测到 ALERTING ⇒ 本地方向未知
+    await monitor.checkCallState(USB);
+    adbState.telecomDumpOut = `Call TC@7: { endTime: ${T0 + 30_000}, direction: OUTGOING, DisconnectCause LOCAL }`;
+    vi.setSystemTime(T0 + 30_000);
+    adbState.dumpsysOut = idleDump();
+    await monitor.checkCallState(USB);
+    const row = dbSpy.addCall.mock.calls[0][0] as Record<string, unknown>;
+    expect(row.direction).toBe('呼出');
+    expect(row.number).toBe('13900000046'); // 号码来自 telephony.registry，补全只动方向
+    expect(adbState.telecomCalls).toBe(1);
+  });
+
+  it('红线：本地证据充分绝不触发 telecom（未接/呼出 decoy dump 既不发读也不覆盖）', async () => {
+    // A：ringing→IDLE ⇒ 未接（现有口径），decoy OUTGOING dump 在场也绝不读、不改
+    const m1 = makeMonitor(CAPS_CALLS_UNSUPPORTED);
+    await m1.getCapabilities();
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    adbState.dumpsysOut = ringingDump('13900000045');
+    await m1.checkCallState(USB);
+    adbState.telecomDumpOut = `Call TC@7: { endTime: ${T0 + 30_000}, direction: OUTGOING, DisconnectCause LOCAL }`;
+    vi.setSystemTime(T0 + 30_000);
+    adbState.dumpsysOut = idleDump();
+    await m1.checkCallState(USB);
+    expect((dbSpy.addCall.mock.calls[0] as [Record<string, unknown>])[0].direction).toBe('未接');
+    expect(adbState.telecomCalls).toBe(0);
+
+    // B：dialing 证据（foreground=3）⇒ 呼出，连读取都不发
+    dbSpy.addCall.mockClear();
+    const m2 = makeMonitor(CAPS_CALLS_UNSUPPORTED);
+    await m2.getCapabilities();
+    vi.setSystemTime(T0 + 100_000);
+    adbState.dumpsysOut = 'mCallState=2\nmForegroundCallState=3\nmCallIncomingNumber=';
+    await m2.checkCallState(USB);
+    vi.setSystemTime(T0 + 140_000);
+    adbState.dumpsysOut = idleDump();
+    await m2.checkCallState(USB);
+    expect((dbSpy.addCall.mock.calls[0] as [Record<string, unknown>])[0].direction).toBe('呼出');
+    expect(adbState.telecomCalls).toBe(0);
+  });
+});
+
