@@ -93,3 +93,6 @@ out/
 
 # 通话录音：scrcpy 随包目录（二进制不入库，见 docs/开发任务书-通话录音.md §2.1）
 resources/scrcpy/
+
+# 辅助 APK 构建中间产物（源码/脚本/keystore/产物体在 helper-apk；仅忽略 build/）
+helper-apk/build/
