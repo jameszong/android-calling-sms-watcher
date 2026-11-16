@@ -112,6 +112,19 @@ describe('buildCompletedEntry（res.summary 直接落终态，交接文档:184�
   it('可选 serial 记录到条目', () => {
     expect(buildCompletedEntry({ calls: { inserted: 1, skipped: 0 } }, 'S1').serial).toBe('S1');
   });
+
+  it('E3A：skippedByCapability 随 completed 透传；被剔除类仍 0/0（skip ≠ queryFailed）', () => {
+    const e = buildCompletedEntry({
+      calls: { inserted: 12, skipped: 3 },
+      sms: { inserted: 40, skipped: 0 },
+      skippedByCapability: ['mms'],
+    });
+    expect(e.completed?.skippedByCapability).toEqual(['mms']);
+    // mms 没有 phase 键 ⇒ 0/0，与 queryFailed 同列但语义不同（前端靠
+    // skippedByCapability 分开展现「跳过」中性 tag，不进失败告警）
+    expect(e.mms).toEqual({ current: 0, total: 0 });
+    expect(e.calls).toEqual({ current: 15, total: 15 });
+  });
 });
 
 describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', () => {

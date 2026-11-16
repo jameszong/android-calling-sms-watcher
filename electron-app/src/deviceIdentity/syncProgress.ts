@@ -25,6 +25,13 @@ export interface SyncCompletedSummary {
   mms?: { inserted?: number; skipped?: number; queryFailed?: boolean; queryError?: string };
   cancelled?: boolean;
   error?: string;
+  /**
+   * E3A（2026-11-16）：本轮被能力判定**显式 unsupported** 而剔除的类型
+   *（manual syncAllHistory canonical 分支注入；数组内元素恒为三类之一）。
+   * capability-skip ≠ queryFailed：被剔除类**从未发起查询**，不是失败——
+   * 不进失败告警、不写水位（phase 键天然缺席），前端按中性「跳过」呈现。
+   */
+  skippedByCapability?: Array<'calls' | 'sms' | 'mms'>;
 }
 
 /** syncProgress[target] 条目（store 持有，事件逐次更新） */

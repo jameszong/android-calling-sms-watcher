@@ -357,14 +357,16 @@ describe('L-A 自动同步裁剪（只裁显式 unsupported，unknown fail-open�
     }
   });
 
-  it('全 unknown ⇒ 不裁剪（三类照发）且**不落缓存**：两次调用探两次（防假化石）', async () => {
+  it('全 unknown ⇒ 不裁剪（三类照发）且**不落缓存**：多次调用多次探（防假化石）', async () => {
     const { monitor } = makeMonitor({ caps: CAPS_ALL_UNKNOWN });
     await monitor._maybeAutoSync(USB);
     const arg = syncState.constructedArgs[0] as { types?: string[] };
     expect(arg.types).toEqual(['calls', 'sms', 'mms']);
-    expect(probeState.calls.length).toBe(1);
-    await monitor.getCapabilities();
+    // E3A 后 _maybeAutoSync 内部 syncAllHistory 也会取一次快照：全 unknown 不落
+    // 缓存 ⇒ 两次取数各起一探（自动路径一次 + 手动路径一次），共 2 次。
     expect(probeState.calls.length).toBe(2);
+    await monitor.getCapabilities();
+    expect(probeState.calls.length).toBe(3);
   });
 
   it('全 supported ⇒ 不裁剪、只探一次（第二次吃缓存）', async () => {
@@ -592,5 +594,130 @@ describe('L-A 探测闩与启动触发', () => {
     expect(store.resetSyncState).toHaveBeenCalledWith(CANON, 'sms');
     expect((monitor as any)._capabilityResolved).toBe(true);
     expect((monitor as any)._capabilityUnsupported('sms')).toBe(true);
+  });
+});
+
+/* ==================== E3A：手动同步按能力裁剪（2026-11-16 任务书 §4） ==================== */
+
+/** A9 实测形态：仅彩信被系统判 unsupported（短信/通话 helper 可绕或实测可读） */
+const CAPS_MMS_UNSUPPORTED = caps({
+  sdk: 28,
+  contentProbes: { sms: 'ok', callLog: 'ok', mms: 'permission-denied' },
+});
+/** 短信+通话同时被拒、彩信可读（双剔除极端） */
+const CAPS_SMS_CALLS_UNSUPPORTED = caps({
+  sdk: 28,
+  contentProbes: { sms: 'permission-denied', callLog: 'permission-denied', mms: 'ok' },
+});
+
+const mmsQueriesExec = () => adbState.execCmds.filter((c) => c.includes('content://mms')).length;
+const smsQueriesExec2 = () => adbState.execCmds.filter((c) => c.includes('content://sms')).length;
+const callLogQueriesExec = () => adbState.execCmds.filter((c) => c.includes('content://call_log')).length;
+
+describe('E3A 手动同步按能力裁剪（syncAllHistory canonical 分支）', () => {
+  it('mmsHistory=unsupported ⇒ SyncManager.types 不含 mms、mms 零查询、summary 带 skippedByCapability', async () => {
+    const { monitor } = makeMonitor({ caps: CAPS_MMS_UNSUPPORTED });
+    adbState.execCmds.length = 0;
+
+    const summary = await monitor.syncAllHistory(USB) as Record<string, unknown>;
+
+    const arg = syncState.constructedArgs[0] as { types?: string[] | null };
+    expect(arg.types).toEqual(['calls', 'sms']); // wanted=三类全集，剔除 mms 后传可跑数组
+    expect(syncState.ranTypes).toEqual(['calls', 'sms']);
+    expect(summary.skippedByCapability).toEqual(['mms']);
+    // 事件与返回值同一对象 ⇒ 同字段（store 兜底/前端跳过分区都吃这份）
+    expect(summary.calls).toEqual({ inserted: 12, skipped: 3 });
+    expect(summary.mms).toBeUndefined(); // 被剔除类永不出现 phase 键
+    // 零查询红线：被剔除类型不得出现在任何已发命令里（含 SyncManager 阶段查询；
+    // 本套件 SyncManager 是假件，能发 content query 的只有探测面——探测只读
+    // sms/calllog/mms 的 capabilityProbe 假件零 adb，故 mms 查询恒为 0）
+    expect(mmsQueriesExec()).toBe(0);
+  });
+
+  it('caller 显式 types=[sms,mms] + mms unsupported ⇒ 只跑 sms，水位不写 mms', async () => {
+    const { monitor, syncStore } = makeMonitor({ caps: CAPS_MMS_UNSUPPORTED });
+    const summary = await monitor.syncAllHistory(USB, { types: ['sms', 'mms'] }) as Record<string, unknown>;
+
+    const arg = syncState.constructedArgs[0] as { types?: string[] };
+    expect(arg.types).toEqual(['sms']);
+    expect(syncState.ranTypes).toEqual(['sms']);
+    expect(summary.skippedByCapability).toEqual(['mms']);
+    // 写水位唯一出口只认实际跑过的 phase 键：mms 绝不误写 completed
+    monitor.recordSyncWatermark(summary, ['sms', 'mms']);
+    const mmsWrites = syncStore.upsertSyncState.mock.calls.filter((c: any) => c[1] === 'mms');
+    expect(mmsWrites).toHaveLength(0);
+    expect(syncStore.upsertSyncState).toHaveBeenCalledWith(CANON, 'sms', expect.objectContaining({ completed: true }));
+  });
+
+  it('三类全被剔除 ⇒ 不构造 SyncManager、零查询、正常终态（summary 只有 skippedByCapability）', async () => {
+    const { monitor } = makeMonitor({ caps: CAPS_UNSUPPORTED_ALL });
+    adbState.execCmds.length = 0;
+    const completedEvents: unknown[] = [];
+    const errorEvents: unknown[] = [];
+    monitor.on('syncCompleted', (s) => completedEvents.push(s));
+    monitor.on('syncError', (e) => errorEvents.push(e));
+
+    const summary = await monitor.syncAllHistory(USB) as Record<string, unknown>;
+
+    expect(syncState.constructedArgs).toHaveLength(0); // SyncManager 根本未构造
+    expect(syncState.ranTypes).toEqual([]);
+    expect(summary).toEqual({ skippedByCapability: ['calls', 'sms', 'mms'] });
+    expect(completedEvents).toEqual([summary]); // 正常终态落地：同一对象进事件
+    expect(errorEvents).toHaveLength(0); // 绝不报红
+    expect(mmsQueriesExec()).toBe(0);
+    expect(smsQueriesExec2()).toBe(0);
+    expect(callLogQueriesExec()).toBe(0);
+  });
+
+  it('sms+calls 双剔除（mms 可读）⇒ 只跑 mms、skippedByCapability 登记两类、水位只写 mms', async () => {
+    const { monitor, syncStore } = makeMonitor({ caps: CAPS_SMS_CALLS_UNSUPPORTED });
+    const summary = await monitor.syncAllHistory(USB) as Record<string, unknown>;
+
+    const arg = syncState.constructedArgs[0] as { types?: string[] };
+    expect(arg.types).toEqual(['mms']);
+    expect(syncState.ranTypes).toEqual(['mms']);
+    expect(summary.skippedByCapability).toEqual(['calls', 'sms']);
+    expect(smsQueriesExec2()).toBe(0);
+    expect(callLogQueriesExec()).toBe(0);
+    monitor.recordSyncWatermark(summary);
+    expect(syncStore.upsertSyncState).toHaveBeenCalledWith(CANON, 'mms', expect.objectContaining({ completed: true }));
+    const skippedWrites = syncStore.upsertSyncState.mock.calls.filter((c: any) => c[1] !== 'mms');
+    expect(skippedWrites).toHaveLength(0);
+  });
+
+  it('A13 supported ⇒ types 保持 null 全跑、summary 无 skippedByCapability 键（零变化红线）', async () => {
+    const { monitor } = makeMonitor({ caps: CAPS_ALL_SUPPORTED });
+    const summary = await monitor.syncAllHistory(USB) as Record<string, unknown>;
+
+    const arg = syncState.constructedArgs[0] as { types?: string[] | null };
+    expect(arg.types).toBeNull(); // caller 未给 types ⇒ 原样 null，绝不退化成数组
+    expect(syncState.ranTypes).toEqual(['calls', 'sms', 'mms']);
+    expect(summary).toEqual(validSummary()); // 成功对象零新键（前端 toEqual 兼容前提）
+  });
+
+  it('全 unknown ⇒ fail-open 不裁剪（types=null 三类全跑、summary 无新键）', async () => {
+    const { monitor } = makeMonitor({ caps: CAPS_ALL_UNKNOWN });
+    const summary = await monitor.syncAllHistory(USB) as Record<string, unknown>;
+
+    const arg = syncState.constructedArgs[0] as { types?: string[] | null };
+    expect(arg.types).toBeNull();
+    expect(syncState.ranTypes).toEqual(['calls', 'sms', 'mms']);
+    expect(summary.skippedByCapability).toBeUndefined();
+  });
+
+  it('capabilityProbe 未接线（老部署形态）⇒ 不取快照不裁剪，行为逐字节不变', async () => {
+    const { monitor } = makeMonitor(); // 无 probe
+    const summary = await monitor.syncAllHistory(USB) as Record<string, unknown>;
+
+    const arg = syncState.constructedArgs[0] as { types?: string[] | null };
+    expect(arg.types).toBeNull();
+    expect(summary.skippedByCapability).toBeUndefined();
+  });
+
+  it('caller 显式 types 且部分被剔除 ⇒ 传可跑数组（不等同「caller 给了就原样直传」）', async () => {
+    const { monitor } = makeMonitor({ caps: CAPS_MMS_UNSUPPORTED });
+    await monitor.syncAllHistory(USB, { types: ['calls', 'mms'] });
+    const arg = syncState.constructedArgs[0] as { types?: string[] };
+    expect(arg.types).toEqual(['calls']);
   });
 });

@@ -317,7 +317,9 @@ describe('B3 接线：helper 全量完成后清理', () => {
       throw new Error('SQLITE_BUSY');
     };
     const monitor = makeMonitor();
-    await expect(monitor.syncAllHistory(USB)).resolves.toEqual({});
+    // E3A：CAPS_HELPER_ON 里 mms 恒 unsupported（helper 无彩信通道）⇒ 手动全量被
+    // 裁剪，summary 如实带 skippedByCapability；本例钉的是「清理抛错仍返回、不上抛」。
+    await expect(monitor.syncAllHistory(USB)).resolves.toEqual({ skippedByCapability: ['mms'] });
     expect(dedupeSpy.calls).toEqual([USB]);
   });
 
