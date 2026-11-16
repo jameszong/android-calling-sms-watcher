@@ -64,11 +64,20 @@ const DEFAULT_SYNC_STATE_STORE = {
 const execAsync = promisify(exec);
 
 /**
- * L-A：自动同步起跑前对能力快照的**有界等待**上限（ms）。
+ * L-A：自动/手动同步起跑前对能力快照的**有界等待**上限（ms）。
  * 探不到就按 unknown 走现行路径（fail-open），绝不因为探测把首次同步拖慢；
  * 探测本身继续完成并回填共享缓存（水位去毒挂在全量 Promise 上，不随等待超时丢失）。
+ *
+ * E4A（2026-11-16）：2000 → 15000。Jerry 真机实测（任务书 §8.1）：A9 能力探测
+ * 单轮 5608–6368ms（冷启动逐条合计 9438ms、单条 adb 最慢 1574ms），而启动时
+ * `_kickCapabilityProbe()` 与 `_maybeAutoSync()` 紧邻、合流同一在途探测 ⇒ 旧 2s
+ * 上限**必**超时拿 null：mms 不被裁剪、`_helperSyncOptions(null)` 也不接辅助 APK，
+ * 三个 provider 裸查询全被 SecurityException 拒 ⇒ 同步对话框红色彩信行且 mms 无
+ * 水位每次启动重试。15s = 冷启动实测上限 9.4s + 慢机余量；仍是有界等待（探测吊死
+ * 不会把同步永久挂住），超时后 fail-open 旧行为原样保留，兜底转换见
+ * _postSyncConvertUnsupportedMms。
  */
-const CAPABILITY_SYNC_WAIT_MS = 2000;
+const CAPABILITY_SYNC_WAIT_MS = 15000;
 
 /**
  * L-A 评审轮 P2：轮询热路径窥视缓存落空（TTL 10 分钟过期且无在途）时的**低频续探**
@@ -194,6 +203,28 @@ class DeviceMonitor extends EventEmitter {
      */
     this._chainGen = 0;
     this.syncManager = null; // For historical sync
+    /**
+     * E4C（2026-11-16，修正 E4A 闩语义）：手动同步意图旗标。进入 syncAllHistory 的
+     * canonical 准备区时置位（try/finally 覆盖全部出口——异常、空集早退与「自动
+     * 让路后本次已退」也必清，绝不留成下一次进入的脏旗标）。用途单一：**让**
+     * **已等过能力快照、还没构造 SyncManager 的自动同步**看见用户点了「同步历史」
+     * ⇒ 自动静默让路（见下方调用来源约定）。
+     *
+     * 为什么不是 E4A 那种「准备中闩」：启动自动同步会在能力等待窗口里停 6–9s，
+     * 占着闩的这段时间用户点「同步历史」会被「同步已在进行中」误挡——E4A 的
+     * _syncPreparing 已废除。新语义换成「手动进入即声明意图」：真正已在
+     * running 的第二路由 syncManager.running 检查兜住（双路收敛见 syncAllHistory），
+     * 自动让路窗口只剩「快照已到手还没 new」这一小段同步代码。
+     */
+    this._manualSyncRequested = false;
+    /**
+     * E4C：与 _manualSyncRequested 同纪律的**构造段微闩**。只在 await 快照之后的
+     * 同步构造段内置位（不跨 await），用途是防「同一同步段内第二路并发构造」——
+     * 理论上单线程 JS 里这一段不会有第二个调用插进来，但保留它作为构造段边界
+     * 的显式标注与最后一道闸（finally 必清）。绝不跨 await：跨 await 就退化成
+     * E4A 那种把手动挡在门外的长闩。
+     */
+    this._syncConstructing = false;
     /**
      * T5c-1：device_sync_state 读端口（canonical 实例的水位唯一来源）。
      * 默认走 deviceRepository（真库），单测注入假端口。
@@ -1843,6 +1874,10 @@ class DeviceMonitor extends EventEmitter {
    *    不再永久丢补）；
    *  - 本实例已有 SyncManager 在跑 ⇒ **静默保留上膛**（不退膛，也不走
    *    syncAllHistory 的「已在进行」报错分支）⇒ 手动全量结束后通道再恢复仍会补差；
+   *    E4C（2026-11-16）：第二种让路——自动路停在自己的能力等待窗口里时用户点了
+   *    「同步历史」，syncAllHistory 内部等完快照后读到 _manualSyncRequested ⇒ 静默
+   *    return null（不构第二路、不弹错），此处 summary 为 null ⇒ written 空 ⇒
+   *    按既有「未补齐」分支处理（armed/attempts 语义不变，绝不误退膛）；
    *  - 无效完成（早退/异常/仍有失败类）⇒ `_autoSyncAttempts < 3` 时重新上膛，
    *    等下一次 transport-restored 或进程重启，不无限重跑。
    *
@@ -2202,12 +2237,27 @@ class DeviceMonitor extends EventEmitter {
    *   null。调用处：_maybeAutoSync / main.js startSync 据此逐类写水位。
    */
   async syncAllHistory(serial = this.currentSerial, options = {}) {
+    // E4C 调用来源约定（钉死，不新增 IPC/参数）：
+    //   auto   = options.types 是数组——只有 _maybeAutoSync 会带着「缺水位类型清单」进来；
+    //   manual = options.types 不是数组——runManualSync 与「同步历史」按钮的唯一形态
+    //            （main.js manualSyncInternal → runManualSync → monitor.syncAllHistory()
+    //            不带 options）。这条约定是本方法里 auto/manual 分叉的唯一依据。
+    const isAuto = Array.isArray(options.types);
     if (!this._hasSerial(serial)) {
       console.log(`[${this.label}] 当前无可用通道，拒绝启动历史同步`);
       this.emit('syncError', '设备当前无可用通道，请在通道恢复后重试');
       return null;
     }
+    // E4C 双路收敛第一闸（入口、同步段）：真已在 running ⇒
+    //   manual ⇒ 既有「同步已在进行中」文案原样保留（前端弹框靠它收尾）；
+    //   auto   ⇒ 静默 return null——自动路不该给用户弹错（_maybeAutoSync 自己那道
+    //            running 检查已先挡过一轮，这里兜的是「检查完之后又有新一路起跑」的缝）。
+    // 注意：E4A 的 _syncPreparing 已废除——它在能力等待窗口里把手动挡在门外是错的。
     if (this.syncManager && this.syncManager.running) {
+      if (isAuto) {
+        console.log(`[${this.label}] 检测到在途同步（自动路让路，不构第二路）`);
+        return null;
+      }
       console.log(`[${this.label}] Sync already in progress`);
       this.emit('syncError', '同步已在进行中');
       return null;
@@ -2219,60 +2269,100 @@ class DeviceMonitor extends EventEmitter {
     // E3A（2026-11-16）：本轮被能力判定显式剔除的类型（canonical 专属；透传进 summary）
     let skippedByCapability = [];
     if (this.canonicalId) {
-      // T7a-sync-cursor：逐类读 date 水位组装 cursors（undefined = 全量，旧行为不变）；
-      // _maybeAutoSync 走同一入口，补跑失败类时天然享受游标。
-      const wantedTypes = Array.isArray(options.types) ? options.types : [...SYNC_DATA_TYPES];
-      // E3A + B2：能力快照（有界等待 ≤CAPABILITY_SYNC_WAIT_MS；缓存命中零成本；
-      // 超时按 unknown fail-open=不裁剪 + 全走 provider 现行路径，与 L-A 自动同步
-      // 同纪律）。探测端口接线即取（helper 未接线也要拿快照做能力裁剪）；探测本身
-      // 照常回填缓存。手动「同步历史」在能力探测完成前点击也能拿到正确路由/裁剪。
-      // 变量名保留 B2 原样 capsForHelper（deviceCompatWiring「组装在位」守卫钉字面量；
-      // E3A 起它同时兼任能力裁剪快照——同一份 _ensureCapabilities 结果两吃，不重探）。
-      const capsForHelper = this.capabilityProbe
-        ? await this._ensureCapabilities({ waitMs: CAPABILITY_SYNC_WAIT_MS, serial })
-        : null;
-      // E3A：显式 unsupported 的 wanted 类剔除——不再发起注定失败的 content query
-      // （老机型 mms 权限被拒的红色「未读取（系统限制）」即源于此）。判定唯一出处
-      // = _unsupportedHistoryTypes（与自动同步裁剪/水位去毒同一谓词，不抄第二份）；
-      // unknown/supported 一律 fail-open 不裁。
-      const unsupported = capsForHelper ? this._unsupportedHistoryTypes(capsForHelper) : [];
-      skippedByCapability = wantedTypes.filter((type) => unsupported.includes(type));
-      const runnableTypes = skippedByCapability.length > 0
-        ? wantedTypes.filter((type) => skippedByCapability.indexOf(type) === -1)
-        : wantedTypes;
-      if (skippedByCapability.length > 0) {
-        console.log(
-          `[${this.label}] 能力判定不支持，手动同步跳过 [${skippedByCapability.join(',')}]（不发起注定失败的查询；如实记入 summary.skippedByCapability）`,
-        );
+      // E4C：手动进入即声明意图——等能力快照那段窗口里若有一路**自动**同步正停着，
+      // 它醒来看到本旗标就会静默让路（见下方快照返回后的检查）。try/finally 覆盖
+      // 全部出口：正常构造、空集早退、取快照/构造抛错、以及「自己是自动路、检测到
+      // 手动意图后让路 return」那条——旗标都属于「这一次进入」，绝不残留成脏旗标。
+      const declaredManualIntent = !isAuto;
+      if (declaredManualIntent) this._manualSyncRequested = true;
+      try {
+        // T7a-sync-cursor：逐类读 date 水位组装 cursors（undefined = 全量，旧行为不变）；
+        // _maybeAutoSync 走同一入口，补跑失败类时天然享受游标。
+        const wantedTypes = Array.isArray(options.types) ? options.types : [...SYNC_DATA_TYPES];
+        // E3A + B2：能力快照（有界等待 ≤CAPABILITY_SYNC_WAIT_MS；缓存命中零成本；
+        // 超时按 unknown fail-open=不裁剪 + 全走 provider 现行路径，与 L-A 自动同步
+        // 同纪律）。探测端口接线即取（helper 未接线也要拿快照做能力裁剪）；探测本身
+        // 照常回填缓存。手动「同步历史」在能力探测完成前点击也能拿到正确路由/裁剪。
+        // 变量名保留 B2 原样 capsForHelper（deviceCompatWiring「组装在位」守卫钉字面量；
+        // E3A 起它同时兼任能力裁剪快照——同一份 _ensureCapabilities 结果两吃，不重探）。
+        const capsForHelper = this.capabilityProbe
+          ? await this._ensureCapabilities({ waitMs: CAPABILITY_SYNC_WAIT_MS, serial })
+          : null;
+
+        // E4C 双路收敛第二闸（快照返回后、构造前，同一段同步代码内）：
+        //  ① 自动路先查手动意图——await 期间用户点了「同步历史」⇒ 静默 return null
+        //     让位（不 emit syncError、不 new 第二路；上膛语义由 _maybeAutoSync 的
+        //     armed 逻辑保留，通道下次恢复照样补同步）。手动意图旗标由 finally 清，
+        //     它属于手动那一路的「这一次进入」；
+        //  ② 再查 running——等快照期间另有一路（无论来源）真的跑起来了 ⇒
+        //     auto 静默让路 / manual 走既有报错文案。两闸都在同一个同步段里，
+        //     任何一路穿过它们到 new SyncManager 都是独占的（JS 单线程保证）。
+        if (isAuto && this._manualSyncRequested) {
+          console.log(`[${this.label}] 检测到手动同步意图，自动路静默让路（保持上膛，不构第二路）`);
+          return null;
+        }
+        if (this.syncManager && this.syncManager.running) {
+          if (isAuto) {
+            console.log(`[${this.label}] 检测到在途同步（自动路让路，不构第二路）`);
+            return null;
+          }
+          console.log(`[${this.label}] Sync already in progress`);
+          this.emit('syncError', '同步已在进行中');
+          return null;
+        }
+
+        // E3A：显式 unsupported 的 wanted 类剔除——不再发起注定失败的 content query
+        // （老机型 mms 权限被拒的红色「未读取（系统限制）」即源于此）。判定唯一出处
+        // = _unsupportedHistoryTypes（与自动同步裁剪/水位去毒同一谓词，不抄第二份）；
+        // unknown/supported 一律 fail-open 不裁。
+        const unsupported = capsForHelper ? this._unsupportedHistoryTypes(capsForHelper) : [];
+        skippedByCapability = wantedTypes.filter((type) => unsupported.includes(type));
+        const runnableTypes = skippedByCapability.length > 0
+          ? wantedTypes.filter((type) => skippedByCapability.indexOf(type) === -1)
+          : wantedTypes;
+        if (skippedByCapability.length > 0) {
+          console.log(
+            `[${this.label}] 能力判定不支持，${isAuto ? '自动' : '手动'}同步跳过 [${skippedByCapability.join(',')}]（不发起注定失败的查询；如实记入 summary.skippedByCapability）`,
+          );
+        }
+        if (runnableTypes.length === 0) {
+          // E3A：三类全被剔除 ⇒ 不构造 SyncManager、不跑任何阶段、不发任何 content
+          // query，直接以正常终态返回（事件链与返回值为同一对象）。skippedByCapability
+          // 非 phase 对象 ⇒ 写水位唯一出口 recordSyncCompletion 只认三类 phase 键，
+          // 天然不会把被剔除类写成 completed（零额外改动）。
+          const summary = { skippedByCapability: [...skippedByCapability] };
+          this.emit('syncCompleted', summary);
+          return summary;
+        }
+        const helper = this._helperSyncOptions(capsForHelper);
+        // B3：同一份判定抄给清理接线用（helperChannel 非 null ⇒ 本轮确经辅助 APK 拉历史；
+        // 变量名保持 B2 原样，deviceCompatWiring 的「组装在位」守卫钉的是这两行字面量）
+        helperCaps = capsForHelper;
+        helperChannel = helper;
+        // E4C 微闩：构造段边界标注（同步段、不跨 await、finally 必清；防任何未来
+        // 改动在这一段里意外引入 await 而造成双构造，闩会让第二路在下一闸被拦）。
+        this._syncConstructing = true;
+        try {
+          this.syncManager = new SyncManager({
+            // 阶段开始时现取 active serial（通道切换后不会打到死 serial）
+            getSerial: () => this.currentSerial,
+            canonicalId: this.canonicalId,
+            // epoch 取值走 canonicalWriteColumns（与实时写入同一口径/同一容错）
+            epoch: () => this.canonicalWriteColumns()?.identity_epoch ?? 0,
+            // E3A：有剔除 ⇒ 只传可跑类数组（SyncManager 只跑这些阶段）；无剔除 ⇒ 保持
+            // 现状口径（caller 未给 types ⇒ null 全跑；caller 给了 ⇒ 原数组直传）。
+            types: skippedByCapability.length > 0
+              ? runnableTypes
+              : (Array.isArray(options.types) ? options.types : null),
+            cursors: this._cursorsForSync(runnableTypes),
+            ...(helper ? { helper } : {}),
+          });
+        } finally {
+          this._syncConstructing = false;
+        }
+      } finally {
+        if (declaredManualIntent) this._manualSyncRequested = false;
       }
-      if (runnableTypes.length === 0) {
-        // E3A：三类全被剔除 ⇒ 不构造 SyncManager、不跑任何阶段、不发任何 content
-        // query，直接以正常终态返回（事件链与返回值为同一对象）。skippedByCapability
-        // 非 phase 对象 ⇒ 写水位唯一出口 recordSyncCompletion 只认三类 phase 键，
-        // 天然不会把被剔除类写成 completed（零额外改动）。
-        const summary = { skippedByCapability: [...skippedByCapability] };
-        this.emit('syncCompleted', summary);
-        return summary;
-      }
-      const helper = this._helperSyncOptions(capsForHelper);
-      // B3：同一份判定抄给清理接线用（helperChannel 非 null ⇒ 本轮确经辅助 APK 拉历史；
-      // 变量名保持 B2 原样，deviceCompatWiring 的「组装在位」守卫钉的是这两行字面量）
-      helperCaps = capsForHelper;
-      helperChannel = helper;
-      this.syncManager = new SyncManager({
-        // 阶段开始时现取 active serial（通道切换后不会打到死 serial）
-        getSerial: () => this.currentSerial,
-        canonicalId: this.canonicalId,
-        // epoch 取值走 canonicalWriteColumns（与实时写入同一口径/同一容错）
-        epoch: () => this.canonicalWriteColumns()?.identity_epoch ?? 0,
-        // E3A：有剔除 ⇒ 只传可跑类数组（SyncManager 只跑这些阶段）；无剔除 ⇒ 保持
-        // 现状口径（caller 未给 types ⇒ null 全跑；caller 给了 ⇒ 原数组直传）。
-        types: skippedByCapability.length > 0
-          ? runnableTypes
-          : (Array.isArray(options.types) ? options.types : null),
-        cursors: this._cursorsForSync(runnableTypes),
-        ...(helper ? { helper } : {}),
-      });
     } else {
       // legacy：裸 serial 冻结构造、无 canonical 水位 ⇒ 永远全量（旧行为不变）。
       // E3A 只覆盖 canonical（新 UI 按物理设备同步）；裸 serial 调试表保持现状。
@@ -2290,6 +2380,9 @@ class DeviceMonitor extends EventEmitter {
       if (skippedByCapability.length > 0 && summary && typeof summary === 'object') {
         summary.skippedByCapability = [...skippedByCapability];
       }
+      // E4A：未知窗口起跑（起跑时 caps=null）且快照现已就绪 ⇒ mms 的 queryFailed
+      // 如实改判「能力跳过」（事件转发前转换，渲染层/写水位吃到的都是同一份对象）。
+      this._postSyncConvertUnsupportedMms(summary, serial);
       console.log(`[${this.label}] Historical sync completed:`, summary);
       this.emit('syncCompleted', summary);
       this.syncManager = null;
@@ -2314,6 +2407,10 @@ class DeviceMonitor extends EventEmitter {
       if (skippedByCapability.length > 0 && summary && typeof summary === 'object' && !summary.skippedByCapability) {
         summary.skippedByCapability = [...skippedByCapability];
       }
+      // E4A：与 'completed' 处理器同一转换在返回路径再跑一次——覆盖 syncAll 不发
+      // 'completed' 的分支（取消/error；mock SyncManager 也不发事件）。方法内幂等
+      //（mms 已删/已并入 skipped 后第二趟恒不动作），两次调用语义不重叠。
+      this._postSyncConvertUnsupportedMms(summary, serial);
       // B3（2026-11-13）：本轮历史确实经辅助 APK 入库 ⇒ 清掉此前 L-B 兜底链留下的
       // notif:/live: 重复行与 MIUI 假短信（一次性、幂等、纯本地 SQL，内部吞错只 log，
       // 绝不影响 summary 与水位写入）。自动补同步与手动「同步历史」都走本入口
@@ -2332,6 +2429,48 @@ class DeviceMonitor extends EventEmitter {
       this.syncManager = null;
       return null;
     }
+  }
+
+  /**
+   * E4A（2026-11-16）：完成态兜底转换——未知窗口起跑的同步，跑完后能力快照
+   * 已就绪且判 mmsHistory=unsupported ⇒ mms 那行 queryFailed 如实改判为
+   * 「能力跳过」而非「查询失败」：
+   *  - 同步起跑时 caps=null（探测比 CAPABILITY_SYNC_WAIT_MS 还慢/尚未回填）⇒
+   *    mms 未被裁剪，provider 裸查询被 SecurityException 拒 ⇒ summary.mms
+   *    .queryFailed=true 的红行；同步耗时给了探测完成窗口，此刻 peek 常已就绪；
+   *  - 转换=同一 summary 对象上 delete mms 键 + 把 'mms' 并入 skippedByCapability
+   *    （syncCompleted 事件转发前与 syncAll() 返回后各调一次 ⇒ 事件面与返回值
+   *    同一对象同字段；mms 无 phase 键 ⇒ recordSyncCompletion 天然不写水位，
+   *    也就终结「无水位 ⇒ 每次启动重跑 mms 全量 ⇒ 红行循环」的回路）；
+   *  - **仅 mms**：E4A 任务书明确不转换 sms/calls——那时失败是诚实结果（helper
+   *    通道可救的两类失败不该伪装成跳过）；caps 仍 null / mms 非 unsupported /
+   *    mms 无 queryFailed ⇒ 一律不动作；
+   *  - 幂等：mms 键已删或 'mms' 已在 skippedByCapability ⇒ 第二趟恒不动作；
+   *    E3A 起跑即剔除的路径（skippedByCapability 已有 mms、summary 无 mms 键）
+   *    经本方法是纯 no-op。
+   * @param {object|null|undefined} summary SyncManager.syncAll() 的 summary
+   * @param {string|null} serial 本轮同步入口的 transport serial（peek 键与探测同源）
+   * @private
+   */
+  _postSyncConvertUnsupportedMms(summary, serial = this.currentSerial) {
+    if (!this.canonicalId || !this.capabilityProbe) return;
+    if (!summary || typeof summary !== 'object') return;
+    const mms = summary.mms;
+    if (!mms || typeof mms !== 'object' || mms.queryFailed !== true) return;
+    const caps = this._compat().peek(
+      this.canonicalId,
+      this._hasSerial(serial) ? serial : null,
+    );
+    if (!caps || caps.mmsHistory?.state !== 'unsupported') return;
+    delete summary.mms;
+    const skipped = Array.isArray(summary.skippedByCapability)
+      ? summary.skippedByCapability
+      : (summary.skippedByCapability = []);
+    if (!skipped.includes('mms')) skipped.push('mms');
+    console.log(
+      `[${this.label}] 完成态兜底转换：能力快照已就绪（mmsHistory=unsupported），` +
+        `本轮 mms 查询失败如实改判为「能力跳过」（skippedByCapability 并入 mms，不写水位）`,
+    );
   }
 
   /**
