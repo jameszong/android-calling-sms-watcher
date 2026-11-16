@@ -658,7 +658,12 @@ export const useDevicesStore = defineStore('devices', () => {
     } else if (kind === 'completed') {
       const d = data as SyncCompletedEventData;
       entry.phase = 'completed';
-      entry.completed = { calls: d.calls, sms: d.sms, mms: d.mms, cancelled: d.cancelled };
+      // E4B（2026-11-16）：解构掉传输壳 serial/canonicalId 后，完整 summary
+      // 整体落入 entry.completed，**不得再手工挑键**——手工挑键正是曾把 E3A
+      // 的 skippedByCapability 弄丢的事故形状（事件路径灰「已跳过」行永不显示）；
+      // 之后任何 additive 字段（queryError/未来新增）都必须自动透传。
+      const { serial: _serial, canonicalId: _canonicalId, ...summary } = d;
+      entry.completed = summary;
     } else {
       const d = data as SyncErrorEventData;
       entry.phase = 'error';
