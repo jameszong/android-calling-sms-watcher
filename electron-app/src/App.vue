@@ -253,14 +253,22 @@ const mmsHooks = { onMmsArrived: onMmsArrivedUi }
 
 // --- Sync Operations（T1：后端 resolveSyncMonitor 双支持，进度事件键 = canonicalId||serial） ---
 const startSyncDevice = async (target: string) => {
+  // E4D（2026-11-16）：先开窗再 await——syncHistory 要等主进程能力快照
+  //（A9 实测 6-9s）甚至整轮同步才 resolve，旧口径「成功才开窗」让用户点了
+  // 数秒无反馈。空 progress 时对话框显示「正在准备同步...」（SyncProgressDialog
+  // 空态分支既有）；自动同步的事件驱动开窗路径不动。
+  currentSyncTarget.value = target
+  showSyncDialog.value = true
   const r = await physicalDevices.syncHistory(target)
-  if (r.ok) {
-    // 快速同步无进度事件时 IPC resolve 即终态也要打开对话框（T5c-1r1 口径）
-    currentSyncTarget.value = target
-    showSyncDialog.value = true
-  } else {
+  if (!r.ok) {
+    // 失败才考虑关窗：该 target 有非终态进度（同步中集合命中=另一轮同步在跑）
+    // ⇒ 窗留展示在途进度；无在途进度 ⇒ 关闭，避免「准备中」空窗挂着。
+    if (!physicalDevices.syncingDevices.has(target)) {
+      showSyncDialog.value = false
+    }
     ElMessage.warning(r.error || '启动同步失败')
   }
+  // r.ok：窗已开着，无需重复置位（快速同步无进度事件时 resolve 即终态，窗同样成立）
 }
 
 const cancelSyncDevice = async (target: string) => {
