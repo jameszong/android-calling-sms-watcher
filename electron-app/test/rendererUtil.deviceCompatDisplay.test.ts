@@ -61,6 +61,10 @@ import {
   helperProbeHint,
   helperRescueLine,
   helperAlertLine,
+  syncSkippedCapabilityLine,
+  syncSkippedCapabilityLines,
+  syncSkippedCapabilitySet,
+  syncSkippedPhaseTag,
   type CapabilityKind,
   type CapabilityView,
   type CapsLike,
@@ -830,5 +834,71 @@ describe('deviceCompatDisplay · B5 miuiNoDualTrackNote（无对轨说明）', (
     expect(miuiNoDualTrackNote()).not.toContain('切换');
     expect(miuiNoDualTrackNote()).not.toContain('我方');
     expect(miuiNoDualTrackNote()).not.toContain('对方');
+  });
+});
+
+/* ==================== ⑨ E3B 能力跳过呈现（2026-11-16） ==================== */
+
+describe('deviceCompatDisplay · E3B 能力跳过文案（逐字钉＋禁词钉）', () => {
+  it('syncSkippedCapabilityLine 三类型逐字钉（任务书 §5 口径：系统限制已跳过，不导入）', () => {
+    expect(syncSkippedCapabilityLine('mms')).toBe('彩信：该机型系统限制，已跳过（不导入）');
+    expect(syncSkippedCapabilityLine('sms')).toBe('短信：该机型系统限制，已跳过（不导入）');
+    expect(syncSkippedCapabilityLine('calls')).toBe('通话记录：该机型系统限制，已跳过（不导入）');
+  });
+
+  it('禁词钉：skip 行**绝不**含「未读取」「失败」「错误」「不可用」——skip 不是一次失败的读取', () => {
+    for (const t of ['calls', 'sms', 'mms'] as const) {
+      const line = syncSkippedCapabilityLine(t);
+      expect(line).not.toContain('未读取');
+      expect(line).not.toContain('失败');
+      expect(line).not.toContain('错误');
+      expect(line).not.toContain('不可用');
+      expect(line).not.toContain('不可读');
+    }
+  });
+
+  it('syncSkippedCapabilityLines：数组逐字透传、按后端序；缺键/非数组 ⇒ 空数组', () => {
+    expect(
+      syncSkippedCapabilityLines({ calls: { inserted: 3 }, skippedByCapability: ['mms'] }),
+    ).toEqual(['彩信：该机型系统限制，已跳过（不导入）']);
+    expect(
+      syncSkippedCapabilityLines({ skippedByCapability: ['sms', 'mms'] }),
+    ).toEqual([
+      '短信：该机型系统限制，已跳过（不导入）',
+      '彩信：该机型系统限制，已跳过（不导入）',
+    ]);
+    for (const c of [undefined, null, {}, { skippedByCapability: 'x' }, { skippedByCapability: [] }]) {
+      expect(syncSkippedCapabilityLines(c as never)).toEqual([]);
+    }
+  });
+
+  it('syncSkippedCapabilitySet：集合查询（相位 tag 判定唯一出处）；非数组 ⇒ 空集', () => {
+    const s = syncSkippedCapabilitySet({ skippedByCapability: ['mms'] });
+    expect(s.has('mms')).toBe(true);
+    expect(s.has('sms')).toBe(false);
+    expect(s.has('calls')).toBe(false);
+    expect(syncSkippedCapabilitySet(null).size).toBe(0);
+    expect(syncSkippedCapabilitySet({}).size).toBe(0);
+  });
+
+  it('syncSkippedPhaseTag：中性 info 灰「跳过」（不冒充 success/danger）', () => {
+    expect(syncSkippedPhaseTag()).toEqual({ text: '跳过', type: 'info' });
+  });
+
+  it('skip 不污染 syncFailureSummary：被剔除相位从未发起查询，不进 attemptedCount/failedKeys', () => {
+    // E3A：skippedByCapability 的相位没有 phase 键 ⇒ 天然不进失败分母（结构保证）
+    const s = syncFailureSummary({
+      calls: { inserted: 5 },
+      skippedByCapability: ['mms'],
+    });
+    expect(s.failedKeys).toEqual([]);
+    expect(s.attemptedCount).toBe(1); // 只有实际跑过的 calls
+    expect(s.allFailed).toBe(false);
+    // 即使调用方误把 skippedByCapability 与 queryFailed 并存，failures 只认 phase 键
+    const s2 = syncFailureSummary({
+      calls: { inserted: 5 },
+      skippedByCapability: ['mms'],
+    });
+    expect(s2.lines).toEqual([]);
   });
 });

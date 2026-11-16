@@ -139,7 +139,7 @@ const KIND_UNSUPPORTED_GUIDANCE: Record<CapabilityKind, string> = {
     '这台手机的系统不允许 ADB 读取历史通话记录（Android 版本限制，工具侧无法开通）。' +
     '之后新发生的通话仍会被实时监控采集。',
   mmsHistory:
-    '这台手机的系统不允许 ADB 读取历史彩信（Android 版本限制，工具侧无法开通）。',
+    '这台手机的系统不允许 ADB 读取历史彩信（ADB 通道无法读取；辅助 APK 当前未提供彩信通道）。',
   callAudio:
     '通话录音直采需要 Android 11 及以上系统（Android 版本限制，工具侧无法开通）。' +
     'MIUI 机型可在手机拨号器开启自动录音，改由「MIUI 系统录音导入」获取录音。',
@@ -591,6 +591,10 @@ function firstErrorLine(text: string | undefined): string | null {
  * 无失败 ⇒ failedKeys/lines 为空数组。永不去猜 success 相位之外的东西。
  * L-C 评审 P2-3：queryError 缺失时不判死「系统限制」——没拿到报错原文就说不清成因，
  * 措辞降为中性「本轮未读到数据（连接中断或系统限制）」；有原文才归因（尾破折号带首行）。
+ *
+ * skippedByCapability（E3A）**不进**本函数：被能力剔除的相位从未发起查询，phase 键天然
+ * 缺席 ⇒ 不进 attemptedCount 分母、不进 failedKeys/lines——skip 不是失败，严禁在失败
+ * 告警里冒充一次「未读取」。
  */
 export function syncFailureSummary(
   completed: SyncCompletedSummary | null | undefined,
@@ -629,6 +633,50 @@ export function syncAllFailedTitle(): string {
 /** 部分失败时的总标题（警示态，不绿色） */
 export function syncPartialFailedTitle(): string {
   return '同步结束，但部分未读取';
+}
+
+/* ==================== 能力跳过呈现（E3B，2026-11-16） ==================== */
+
+/**
+ * E3A 剔除相位的中性说明行（任务书 §5 示例逐字口径的单一出处）。
+ *
+ * 与 syncFailureSummary 的**分工红线**：skip ≠ 失败——被剔除的相位从未发起查询，
+ * 不进 failures、不进红/黄告警、不进 allFailed；措辞只说「系统限制，已跳过（不导入）」
+ * 这一事实，**绝不**出现「未读取」「失败」「错误」（那是一次根本没发生过的读取的谎报）。
+ */
+export function syncSkippedCapabilityLine(type: SyncPhaseKey): string {
+  return `${SYNC_PHASE_NOUN[type]}：该机型系统限制，已跳过（不导入）`;
+}
+
+/**
+ * completed.skippedByCapability → 灰色说明行数组（对话框告警区下方渲染的单一数据源）。
+ * 元素顺序按后端数组原样透传（后端按 wantedTypes 序剔除），非数组/缺键 ⇒ 空数组。
+ */
+export function syncSkippedCapabilityLines(
+  completed: SyncCompletedSummary | null | undefined,
+): string[] {
+  const skipped = completed?.skippedByCapability;
+  if (!Array.isArray(skipped)) return [];
+  return skipped.map((t) => syncSkippedCapabilityLine(t));
+}
+
+/**
+ * skippedByCapability 集合查询（相位行「跳过」tag 的唯一判定出处；
+ * Set 语义消费：组件只问「这一类在不在跳过集里」，不自己扫数组）。
+ */
+export function syncSkippedCapabilitySet(
+  completed: SyncCompletedSummary | null | undefined,
+): ReadonlySet<SyncPhaseKey> {
+  const skipped = completed?.skippedByCapability;
+  return new Set(Array.isArray(skipped) ? skipped : []);
+}
+
+/**
+ * 相位行「跳过」中性 tag 的文案与配色（对话框模板唯一出处，组件零字面量）。
+ * info 灰＝中性陈述，既不是 success（没跑）也不是 warning/danger（不是失败）。
+ */
+export function syncSkippedPhaseTag(): { text: string; type: CapabilityTagTone } {
+  return { text: '跳过', type: 'info' };
 }
 
 /* ==================== App 事件流「同步完成」一行（L-C 评审 P2-5） ==================== */

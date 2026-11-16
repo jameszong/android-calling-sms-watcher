@@ -15,8 +15,13 @@
         <div style="display:flex;align-items:center;gap:8px;">
           <span>📞 通话记录:</span>
           <span>{{ progress.calls?.current || 0 }} / {{ progress.calls?.total || 0 }}</span>
-          <el-tag v-if="(progress.calls?.total ?? 0) > 0 && (progress.calls?.current ?? 0) >= (progress.calls?.total ?? 0)" size="small" type="success">✓</el-tag>
-          <el-tag v-else-if="progress.phase === 'calls'" size="small" type="warning">⏳</el-tag>
+          <!-- E3B：能力跳过相位 ⇒ 中性「跳过」tag（0/0 保留计数，tag 解释为何是 0）；
+               判定唯一出处 syncSkippedCapabilitySet，不是失败也不冒充 ✓/⏳ -->
+          <el-tag v-if="skipped.has('calls')" size="small" :type="skipTag.type">{{ skipTag.text }}</el-tag>
+          <template v-else>
+            <el-tag v-if="(progress.calls?.total ?? 0) > 0 && (progress.calls?.current ?? 0) >= (progress.calls?.total ?? 0)" size="small" type="success">✓</el-tag>
+            <el-tag v-else-if="progress.phase === 'calls'" size="small" type="warning">⏳</el-tag>
+          </template>
         </div>
       </div>
 
@@ -25,8 +30,11 @@
         <div style="display:flex;align-items:center;gap:8px;">
           <span>💬 短信记录:</span>
           <span>{{ progress.sms?.current || 0 }} / {{ progress.sms?.total || 0 }}</span>
-          <el-tag v-if="(progress.sms?.total ?? 0) > 0 && (progress.sms?.current ?? 0) >= (progress.sms?.total ?? 0)" size="small" type="success">✓</el-tag>
-          <el-tag v-else-if="progress.phase === 'sms'" size="small" type="warning">⏳</el-tag>
+          <el-tag v-if="skipped.has('sms')" size="small" :type="skipTag.type">{{ skipTag.text }}</el-tag>
+          <template v-else>
+            <el-tag v-if="(progress.sms?.total ?? 0) > 0 && (progress.sms?.current ?? 0) >= (progress.sms?.total ?? 0)" size="small" type="success">✓</el-tag>
+            <el-tag v-else-if="progress.phase === 'sms'" size="small" type="warning">⏳</el-tag>
+          </template>
         </div>
         <div v-if="(progress.pdfCount || 0) > 0" style="margin-left: 28px; font-size: 12px; color: #909399;">
           └ 法院PDF: {{ progress.pdfCount }} 个已下载
@@ -38,8 +46,11 @@
         <div style="display:flex;align-items:center;gap:8px;">
           <span>📷 彩信记录:</span>
           <span>{{ progress.mms?.current || 0 }} / {{ progress.mms?.total || 0 }}</span>
-          <el-tag v-if="(progress.mms?.total ?? 0) > 0 && (progress.mms?.current ?? 0) >= (progress.mms?.total ?? 0)" size="small" type="success">✓</el-tag>
-          <el-tag v-else-if="progress.phase === 'mms'" size="small" type="warning">⏳</el-tag>
+          <el-tag v-if="skipped.has('mms')" size="small" :type="skipTag.type">{{ skipTag.text }}</el-tag>
+          <template v-else>
+            <el-tag v-if="(progress.mms?.total ?? 0) > 0 && (progress.mms?.current ?? 0) >= (progress.mms?.total ?? 0)" size="small" type="success">✓</el-tag>
+            <el-tag v-else-if="progress.phase === 'mms'" size="small" type="warning">⏳</el-tag>
+          </template>
         </div>
       </div>
 
@@ -69,6 +80,15 @@
             已导入：通话{{ progress.completed?.calls?.inserted || 0 }}条，短信{{ progress.completed?.sms?.inserted || 0 }}条，彩信{{ progress.completed?.mms?.inserted || 0 }}条
           </div>
         </template>
+        <!-- E3B：能力跳过行——灰色说明，独立于失败/成功 alert（skip 不是失败；
+             数据源唯一＝completed.skippedByCapability 经 syncSkippedCapabilityLines，
+             与失败行「未读取」措辞永不相交） -->
+        <div v-if="skippedLines.length > 0" style="margin-top: 6px;">
+          <div v-for="(line, li) in skippedLines" :key="li"
+            style="font-size: 12px; color: #909399; line-height: 1.7;">
+            {{ line }}
+          </div>
+        </div>
       </template>
       <el-alert v-if="progress.phase === 'completed' && progress.completed?.cancelled"
         title="同步已被取消" type="warning" :closable="false" show-icon style="margin-top:8px;" />
@@ -100,6 +120,9 @@ import {
   syncFailureSummary,
   syncAllFailedTitle,
   syncPartialFailedTitle,
+  syncSkippedCapabilityLines,
+  syncSkippedCapabilitySet,
+  syncSkippedPhaseTag,
 } from '../rendererUtil/deviceCompatDisplay';
 
 const props = defineProps<{
@@ -122,6 +145,12 @@ const successTitle = computed(
       props.progress?.completed?.sms?.inserted || 0
     }条，彩信${props.progress?.completed?.mms?.inserted || 0}条`,
 );
+// E3B：能力跳过派生——判定/文案零本地复制，全部出自 display 模块；
+// skipped（相位 tag 判定）与 skippedLines（说明行数据源）同根（同一 skippedByCapability
+// 数组），各自独立消费，skip 不污染 failures/三态。
+const skipped = computed(() => syncSkippedCapabilitySet(props.progress?.completed));
+const skippedLines = computed(() => syncSkippedCapabilityLines(props.progress?.completed));
+const skipTag = syncSkippedPhaseTag();
 
 const emit = defineEmits<{
   (e: 'update:visible', v: boolean): void;
