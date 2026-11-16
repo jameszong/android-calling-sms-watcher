@@ -33,7 +33,10 @@ import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encry
 import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, addSms, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, querySms, queryCalls, queryMms, queryMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
-// 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
+// 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路）。
+// E1（2026-11-16，默认开监控）：D6「仅识别不自动监控」已废止——registry 只出事件，
+// 是否自动 startMonitoring 由下方 autoMonitorPolicy 纯函数按「默认开 + 用户抑制」裁定，
+// registryHost 自身仍不做任何监控动作（职责单一保持）。
 import {
   initRegistryHost,
   bindRendererEmitter,
@@ -75,6 +78,10 @@ import { initHearingReminder, startHearingReminder, stopHearingReminder } from '
 // 统一 appmedia://<kind>/<id>。实现在 mediaProtocol.ts，本文件只做两处接线（ready 前注册
 // 特权 scheme、ready 后挂 handler），零逻辑。
 import { registerAppMediaScheme, setupAppMediaProtocol } from './mediaProtocol';
+// E1（2026-11-16，默认开监控）：判定唯一出处在 deviceIdentity/autoMonitorPolicy.ts，
+// 本文件只做「事件/枚举 → decideAutoMonitor → startMonitoringInternal」薄转发；
+// 抑制集合的迁移规则（stop 加入 / manualStart|offline 移除）也收在该模块。
+import { decideAutoMonitor, nextSuppressed } from './deviceIdentity/autoMonitorPolicy';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
@@ -360,7 +367,9 @@ function scheduleDeferredServices() {
   // persistOwnership 走 setSetting）。
   deferredServicesTimer = setTimeout(() => {
     try {
-      // T4（D6）：身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring。
+      // T4（D6→E1 演进）：身份识别轮询（5s）只识别折叠；E1（2026-11-16）起
+      // 默认开监控改为「registry 出事件 → autoMonitorPolicy 判定 → startMonitoringInternal」，
+      // 旧「绝不自动 startMonitoring」口径作废（保留本注释作历史留痕）。
       // T2-adb-rescan：注入 ADB server 治理适配器——
       //  · persistOwnership：「server 由本应用拉起」归属落盘（T4 退出受控 kill-server 读）；
       //  · guards：rescan 禁止触发守卫——callAudio 录音活跃（scrcpy 走 adb 通道）
@@ -380,13 +389,70 @@ function scheduleDeferredServices() {
       });
       // T4 r2：设备离线 / 上线 / 故障切换后回收旧 serial 上的僵尸监控（不做热迁移）。
       // device-pending（未授权/冲突中）不触发：设备可能本来就在线，误停监控。
+      // E1：同一处理器内先 reconcile，再按 autoMonitorPolicy 自动 startMonitoring
+      // （默认开；device-pending 永不启动；用户 monitorStop 抑制生效；退出中不启动）。
       onRegistryEvent((event) => {
-        if (event && (event.type === 'device-offline' || event.type === 'device-online' || event.type === 'transport-changed')) {
+        if (!event) return;
+        if (event.type === 'device-offline' || event.type === 'device-online' || event.type === 'transport-changed') {
           void reconcileStaleMonitors(event.type);
+        }
+        // E1：默认开监控——device-offline 还要顺带迁移抑制集合（拔插＝默认开恢复）；
+        // 其余事件交 decideAutoMonitor 判定（含 pending/重复事件/抑制/退出守卫）。
+        if (event.type === 'device-offline') {
+          const id = event.canonicalId;
+          if (id) autoMonitorSuppressed = nextSuppressed(autoMonitorSuppressed, 'device-offline', id);
+          return;
+        }
+        const decision = decideAutoMonitor({
+          kind: event.type,
+          canonicalId: event.canonicalId,
+          isMonitored: Boolean(event.canonicalId && monitorManager.getPhysicalMonitor(event.canonicalId)),
+          suppressed: autoMonitorSuppressed,
+          quitting: autoMonitorQuitting,
+        });
+        if (decision.action === 'start' && event.canonicalId) {
+          console.log(`[Monitor] 自动开启监控: ${event.canonicalId}（触发: ${decision.reason === 'boot' ? 'boot' : 'event'}）`);
+          try {
+            startMonitoringInternal(event.canonicalId);
+          } catch (e) {
+            console.error(`[Monitor] 自动开启监控失败: ${event.canonicalId}`, e && e.message);
+          }
+        } else if (decision.action === 'none' && decision.reason === 'suppressed') {
+          console.log(`[Monitor] 自动开启监控跳过: ${event.canonicalId}（原因: suppressed，用户已手动停止）`);
         }
       });
     } catch (e) {
       console.error('[Main] 设备识别服务初始化失败:', e && e.message);
+    }
+
+    // E1 启动枚举兜底：首帧 device-online 可能早于监听器注册，registryHost 就绪后
+    // 对已在线 canonical 各判一次「默认开」。逐台 try/catch，单台失败只记日志。
+    try {
+      const views = getPhysicalDevices();
+      if (views.ok) {
+        for (const dev of views.devices) {
+          if (!dev || !dev.online || !dev.canonicalId) continue;
+          const decision = decideAutoMonitor({
+            kind: 'boot',
+            canonicalId: dev.canonicalId,
+            isMonitored: Boolean(monitorManager.getPhysicalMonitor(dev.canonicalId)),
+            suppressed: autoMonitorSuppressed,
+            quitting: autoMonitorQuitting,
+          });
+          if (decision.action === 'start') {
+            console.log(`[Monitor] 自动开启监控: ${dev.canonicalId}（触发: boot）`);
+            try {
+              startMonitoringInternal(dev.canonicalId);
+            } catch (e) {
+              console.error(`[Monitor] 自动开启监控失败: ${dev.canonicalId}`, e && e.message);
+            }
+          } else if (decision.action === 'none' && decision.reason === 'suppressed') {
+            console.log(`[Monitor] 自动开启监控跳过: ${dev.canonicalId}（原因: suppressed，用户已手动停止）`);
+          }
+        }
+      }
+    } catch (e) {
+      console.error('[Main] 启动枚举兜底失败:', e && e.message);
     }
     // ⑤a（J 裁决）：开庭提醒 08:30 轮询——触发期才读 settings/开庭表；
     // 开关默认 'false'，未配置即纯空转。before-quit 对称停止（见下方 stopHearingReminder）。
@@ -541,6 +607,12 @@ const quitAdbCleanup = createQuitAdbCleanup({
 });
 
 let quitCleanupDone = false;
+// E1：默认开监控的两份本进程态——
+//  · autoMonitorSuppressed：用户经 device:monitorStop 显式停止的 canonicalId 集；
+//    manualStart / device-offline 会移除（规则唯一出处 autoMonitorPolicy.nextSuppressed）。
+//  · autoMonitorQuitting：before-quit 置 true 后不再自动 startMonitoring。
+let autoMonitorSuppressed = new Set();
+let autoMonitorQuitting = false;
 app.on('before-quit', async (e) => {
   // Electron 不会 await 异步的 before-quit handler：不 preventDefault 就是在和
   // 进程终止赛跑。Windows 下 scrcpy 子进程不随父进程退出，会留下最长 4 小时
@@ -548,6 +620,8 @@ app.on('before-quit', async (e) => {
   if (quitCleanupDone) return;
   e.preventDefault();
   quitCleanupDone = true;
+  // E1：退出闩——此后 registry 事件/兜底一律不再自动 startMonitoring（防与 adb 收尾赛跑）。
+  autoMonitorQuitting = true;
   // 任务 F：取消尚未执行的延迟批——否则退出期间可能突然 spawn `adb start-server`、
   // 装托盘、起 60s 定时器，与下方的 adb 收尾/shutdown 赛跑。
   // 同时放行等待中的 device:* 调用方（否则它们的 Promise 永久挂起、渲染层 loading 不落）。
@@ -909,13 +983,24 @@ async function deviceMonitorStopChannel(target) {
 
 // 任务 F：这四个通道按 canonical id 分流（isKnownCanonicalId 在 registry 未就绪时恒 false），
 // 过早调用会把 canonical id 误当 legacy 裸 serial 起错监控实例 ⇒ 先等延迟批落定。
+// E1：start/stop 注册点顺带迁移抑制集合（只对 canonical target 生效；legacy 裸 serial
+// 调试表不参与抑制）。manualStart 清除抑制（用户手动开＝默认开恢复）；manualStop 加入
+// （守住用户关闭，之后 transport-changed 不得偷偷重开）。
 ipcMain.handle('device:monitorStart', async (_e, input) => {
   await whenDeferredServicesReady();
-  return deviceMonitorStartChannel(input && input.target);
+  const target = input && input.target;
+  if (isKnownCanonicalId(target)) {
+    autoMonitorSuppressed = nextSuppressed(autoMonitorSuppressed, 'manualStart', target);
+  }
+  return deviceMonitorStartChannel(target);
 });
 ipcMain.handle('device:monitorStop', async (_e, input) => {
   await whenDeferredServicesReady();
-  return deviceMonitorStopChannel(input && input.target);
+  const target = input && input.target;
+  if (isKnownCanonicalId(target)) {
+    autoMonitorSuppressed = nextSuppressed(autoMonitorSuppressed, 'manualStop', target);
+  }
+  return deviceMonitorStopChannel(target);
 });
 
 // L-A（老机型兼容）：设备能力读取通道 {target, refresh?} → {ok, capabilities} | {ok:false, error}。
