@@ -1,7 +1,8 @@
 <!--
   DevicePage（⑤b，原型屏 8「设备与采集」）：
-  topbar（ADB 诊断 / 重新扫描 / 投影 / ＋无线配对）+ DeviceListPanel 主视图
+  topbar（ADB 诊断 / 重新扫描 / ＋无线配对）+ DeviceListPanel 主视图
   + B2 辅助 APK 信息卡 + iPhone 备份导入卡 + 采集事件日志卡。
+  （E2：投影入口已迁首页「采集状态」卡，本页不再挂投影控件）
   legacy 裸 serial 表不迁直接删（A 裁决，原型 note①）。
   组件零直调 IPC（不变量 12）：全部经 stores/devices 与 stores/iosImport；
   同步对话框编排留 App.vue（L 裁决），本组件只上抛 @sync/@cancel-sync。
@@ -11,11 +12,6 @@
     <div class="page-header">
       <h2>设备管理</h2>
       <div class="topbar-actions">
-        <!-- TODO(⑤b 偏差)：MirrorModeControl 的投影目标下拉耦合录音域 store 的
-             deviceOptions（callRecordings），未接本屏设备视图——任务书 §5.2.1
-             明示「若耦合报偏差留 TODO，不扩范围」。故本组件只在页面级挂一个
-             开关（单实例语义禁止逐行复制）。 -->
-        <MirrorModeControl />
         <el-button size="small" :loading="adbChecking" @click="checkAdb">ADB 诊断</el-button>
         <el-button size="small" :loading="store.loading" @click="rescan">重新扫描</el-button>
         <el-button size="small" type="primary" @click="showConnectDialog = true">＋ 无线配对</el-button>
@@ -194,7 +190,6 @@ import { reactive, ref, onMounted } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import DeviceListPanel from './DeviceListPanel.vue';
 import HelperApkCard from './HelperApkCard.vue';
-import MirrorModeControl from './MirrorModeControl.vue';
 import { useDevicesStore, eventTagType } from '../stores/devices';
 import type { IosDeviceRow } from '../stores/iosImport';
 import { useIosImportStore } from '../stores/iosImport';
