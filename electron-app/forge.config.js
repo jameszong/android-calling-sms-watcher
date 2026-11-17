@@ -246,6 +246,16 @@ module.exports = {
         ['better-sqlite3-multiple-ciphers', 'better-sqlite3-multiple-ciphers — MIT'],
         // 不在 vite external 但随包分发（build/packageGuards.ts 的 NATIVE_MODULES_OUTSIDE_EXTERNAL）
         ['node-addon-api', 'node-addon-api — MIT'],
+        // v1.1.0 验收补登（2026-11-18）：前端 bundle / 主进程 bundle 分发但此前漏登的组件。
+        // title 的许可证名一律读各包 package.json 的 license 字段，不得手猜。
+        ['vue', 'vue — MIT'],
+        ['element-plus', 'element-plus — MIT'],
+        ['pinia', 'pinia — MIT'],
+        ['@vueuse/core', '@vueuse/core — MIT'],
+        ['@breezystack/lamejs', '@breezystack/lamejs — LGPL-3.0'],
+        ['plist', 'plist — MIT'],
+        ['electron-squirrel-startup', 'electron-squirrel-startup — Apache-2.0'],
+        ['dayjs', 'dayjs — MIT'],
       ];
       const indexLines = ['# 第三方组件与许可证', '', '本程序为纯本地单机应用，不外发任何用户数据。随包分发的第三方组件：', ''];
       for (const [mod, title] of licenses) {
