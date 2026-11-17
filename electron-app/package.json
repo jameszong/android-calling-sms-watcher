@@ -1,7 +1,7 @@
 {
   "name": "android-phone-monitor",
   "productName": "Android Phone Monitor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Android Phone Monitor - Electron + Vue3",
   "main": ".vite/build/main.js",
   "private": true,
