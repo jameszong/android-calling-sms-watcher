@@ -32,6 +32,9 @@ import type { CallState } from '../src/callAudio/callAudioService.js';
 import type { CaptureSession } from '../src/callAudio/scrcpyRunner.js';
 import type { DeviceRecordingProfile } from '../src/callAudio/deviceProfile.js';
 import type { CallAudioSettings, CallRecordingRow } from '../src/db/types.js';
+// L-A 直采闸：能力快照假件**用真 decide 纯函数造**（不手抄 DeviceCapabilities 形状，防漂移；
+// 判定语义本身另有 test/deviceCompat.test.ts 表驱动钉）
+import { decideDeviceCapabilities, type DeviceCapabilities } from '../src/deviceCompat';
 import crypto from 'node:crypto';
 import path from 'node:path';
 
@@ -193,6 +196,11 @@ interface Options {
    * 走 deps.readDeviceProfileOverride 端口，与生产 bootstrap 同一形状（边界解析归接线层，服务零 DB）。
    */
   deviceProfile?: Record<string, DeviceRecordingProfile | null>;
+  /**
+   * L-A（老机型兼容）：直采能力端口。未提供 ⇒ deps.deviceCapabilities 缺席
+   *（闸全旁路，既有 85K 用例逐字节不变）；提供 ⇒ 走真实闸判定。
+   */
+  deviceCapabilities?: (serial: string) => Promise<import('../src/deviceCompat').DeviceCapabilities | null>;
 }
 
 type SettingsLike = Partial<CallAudioSettings>;
@@ -413,6 +421,8 @@ function makeFake(opts: Options = {}) {
     emit: (ev) => events.push(ev),
     pollMs: 500,
   };
+  // L-A 直采闸端口：**只在假件提供时挂上**——缺席=闸旁路，既有全部用例零变化
+  if (opts.deviceCapabilities) deps.deviceCapabilities = opts.deviceCapabilities;
   const advanceClock = (ms: number): void => { clockMs += ms; };
   return { advanceClock, deps, files, rows, inserted, patches, events, timers, enqueued, sessions, micSessions, db, fds };
 }
@@ -1846,5 +1856,151 @@ describe('CallAudioService P3 校准 arm 暂停（内存态、只挡起录、不
     svc.pauseArm('A');
     await svc.shutdown();
     expect(svc.isArmPaused('A')).toBe(false);
+  });
+});
+
+/* ============================ L-A 直采能力闸（老机型兼容） ============================ */
+
+describe('CallAudioService 直采能力闸', () => {
+  /** 造能力快照：只给证据，判定走 decide 真函数（callAudio 项由 sdk/授予推导） */
+  const caps = (e: {
+    sdk: number | null;
+    captureGranted?: boolean;
+    miuiDirOk?: boolean | null;
+  }): DeviceCapabilities =>
+    decideDeviceCapabilities({
+      sdk: e.sdk,
+      requested: new Set(e.sdk !== null && e.sdk >= 30 ? ['RECORD_AUDIO', 'CAPTURE_AUDIO_OUTPUT'] : []),
+      granted: new Set(e.sdk !== null && e.sdk >= 30 && e.captureGranted !== false ? ['RECORD_AUDIO', 'CAPTURE_AUDIO_OUTPUT'] : []),
+      contentProbes: null,
+      miuiDirOk: e.miuiDirOk ?? null,
+      checkedAt: 1,
+    });
+  /** A9（Mi Note 3 实测形态）：sdk<30 ⇒ callAudio unsupported */
+  const A9_MIUI = caps({ sdk: 28, miuiDirOk: true });
+  const A9_NO_MIUI = caps({ sdk: 28, miuiDirOk: false });
+  /** 全无线索 ⇒ unknown */
+  const UNKNOWN = caps({ sdk: null });
+  /** A13 支持机：sdk≥30 + 授予 ⇒ supported（现行路径逐字节不变） */
+  const A13 = caps({ sdk: 33 });
+
+  it('假件能力快照自证（A9=unsupported / A13=supported / 无线索=unknown）', () => {
+    expect(A9_MIUI.callAudio.state).toBe('unsupported');
+    expect(A13.callAudio.state).toBe('supported');
+    expect(UNKNOWN.callAudio.state).toBe('unknown');
+    expect(A9_MIUI.miuiRecordingImport.state).toBe('supported');
+  });
+
+  async function armWith(capsPort: DeviceCapabilities | null) {
+    const f = makeFake({ deviceCapabilities: async () => capsPort });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.RINGING);
+    return { f, svc };
+  }
+
+  it('unsupported + MIUI 导入可用 ⇒ 零插行零采集，一条诚实事件（切换措辞·无内部里程碑后缀）', async () => {
+    const { f } = await armWith(A9_MIUI);
+    expect(f.inserted).toHaveLength(0);
+    expect(f.sessions).toHaveLength(0); // 不起 scrcpy ⇒ 不插行不采集（9s 产字节等待随之零发生）
+    const uns = f.events.filter((e) => e.type === 'unsupported');
+    expect(uns).toHaveLength(1);
+    // L-C 评审 P1-2：用户可见文案去「（M1）」后缀（里程碑词不得进用户界面）
+    expect((uns[0] as { reason: string }).reason)
+      .toBe('工具直采不可用，已切换 MIUI 系统录音导入');
+    expect((uns[0] as { reason: string }).reason).not.toContain('（M1）');
+    // 语义钉（评审红线原文）：不得把「直采不可用」说成「录音全废」
+    expect((uns[0] as { reason: string }).reason).not.toMatch(/录音完全不可用|录音全废/);
+    expect(f.events.some((e) => e.type === 'capturing')).toBe(false);
+    expect(f.events.some((e) => e.type === 'capture-failed')).toBe(false);
+  });
+
+  it('同机第二通电话不重复发 unsupported 事件；挂断不产假失败', async () => {
+    const { f, svc } = await armWith(A9_MIUI);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    await svc.onCallState('A', CALL_STATE.RINGING);
+    expect(f.events.filter((e) => e.type === 'unsupported')).toHaveLength(1);
+    await svc.onCallState('A', CALL_STATE.IDLE);
+    expect(f.events.filter((e) => e.type === 'capture-failed')).toHaveLength(0);
+    expect(f.inserted).toHaveLength(0);
+  });
+
+  it('unsupported 且 MIUI 导入不可用 ⇒ reason 用能力项原文（不谎称已切换）', async () => {
+    const { f } = await armWith(A9_NO_MIUI);
+    const uns = f.events.filter((e) => e.type === 'unsupported');
+    expect(uns).toHaveLength(1);
+    const reason = (uns[0] as { reason: string }).reason;
+    expect(reason).toContain('SDK 28');
+    expect(reason).not.toContain('MIUI');
+  });
+
+  it.each([
+    ['unknown（证据不足）', UNKNOWN],
+    ['supported（A13）', A13],
+    ['null（探测失败）', null],
+  ])('能力=%s ⇒ 现行采集路径逐字节不变（fail-open）', async (_name, c) => {
+    const { f } = await armWith(c);
+    expect(f.inserted).toHaveLength(1);
+    expect(f.sessions).toHaveLength(1);
+    expect(f.events.filter((e) => e.type === 'unsupported')).toHaveLength(0);
+  });
+
+  it('端口缺席 ⇒ 闸整体旁路（makeFake 默认形态，与既有全部用例同路径）', async () => {
+    const f = makeFake();
+    expect(f.deps.deviceCapabilities).toBeUndefined();
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    await svc.onCallState('A', CALL_STATE.RINGING);
+    expect(f.inserted).toHaveLength(1);
+  });
+
+  /* ---------- 评审轮 P1：能力闸第一个 await 的窗口竞态（防僵尸 capturing） ---------- */
+
+  /**
+   * P1-1：能力闸 await（≤2s）期间观测到 IDLE ⇒ 纪元作废，放弃起录。
+   * 闸 parked 后即便回授 supported 快照（A13 正常会插行起录）也不得续跑——
+   * 否则通话已结束还插 capturing 行，st===prev 每拍 noop、永不 finalize（僵尸行）。
+   */
+  it('评审轮 P1：能力闸 await 期间 onCallState(IDLE) ⇒ 放弃起录（零插行零会话，防僵尸 capturing）', async () => {
+    let resolveGate: ((c: DeviceCapabilities | null) => void) | null = null;
+    const f = makeFake({
+      deviceCapabilities: () => new Promise<DeviceCapabilities | null>((r) => { resolveGate = r; }),
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    const armP = svc.onCallState('A', CALL_STATE.RINGING);
+    expect(resolveGate).not.toBeNull(); // 证明确实停在闸内第一个 await
+    await svc.onCallState('A', CALL_STATE.IDLE); // await 窗口内通话结束 ⇒ 纪元 +1
+    resolveGate!(A13); // 回授「支持直采」快照也必须被作废（不是靠能力拦下）
+    await armP;
+    expect(f.inserted).toHaveLength(0);
+    expect(f.sessions).toHaveLength(0);
+    expect(f.events.some((e) => e.type === 'capturing')).toBe(false);
+    expect(f.events.filter((e) => e.type === 'capture-failed')).toHaveLength(0);
+    expect(f.events.filter((e) => e.type === 'unsupported')).toHaveLength(0);
+  });
+
+  /**
+   * P1-2：能力闸 await 期间 shutdown ⇒ disposed 复核作废，同样不得插行/起会话。
+   */
+  it('评审轮 P1：能力闸 await 期间 shutdown ⇒ 放弃起录（disposed 复核作废）', async () => {
+    let resolveGate: ((c: DeviceCapabilities | null) => void) | null = null;
+    const f = makeFake({
+      deviceCapabilities: () => new Promise<DeviceCapabilities | null>((r) => { resolveGate = r; }),
+    });
+    const svc = new CallAudioService(f.deps);
+    await svc.boot();
+    svc.trackDevice('A');
+    const armP = svc.onCallState('A', CALL_STATE.RINGING);
+    expect(resolveGate).not.toBeNull();
+    await svc.shutdown(); // await 窗口内服务退出
+    resolveGate!(A13);
+    await armP;
+    expect(f.inserted).toHaveLength(0);
+    expect(f.sessions).toHaveLength(0);
+    expect(f.events.some((e) => e.type === 'capturing')).toBe(false);
   });
 });

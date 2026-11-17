@@ -130,6 +130,7 @@ import { useMmsStore } from './stores/mms'
 import { useSmsStore, type SmsEventOptions } from './stores/sms'
 import { useWorkbenchStore } from './stores/workbench'
 import { describeExtractOutcome, type HearingToast } from './rendererUtil/hearingExtractDisplay'
+import { syncCompletedEventParts } from './rendererUtil/deviceCompatDisplay'
 
 // --- State：各域唯一读写面（IPC/事件订阅在属主 store，本文件只编排） ---
 const activeTab = ref('dashboard')
@@ -175,9 +176,8 @@ const iosImport = useIosImportStore() // §2-H onIosImportProgress 订阅归队
 const showSyncDialog = ref(false)
 const currentSyncTarget = ref('')
 const syncProgress = computed(() => physicalDevices.syncProgress)
-const syncOverallPercentage = computed(() =>
-  calcSyncOverallPercentage(physicalDevices.syncProgress[currentSyncTarget.value]),
-) // §2-J 算术归 devices store 纯导出，这里只剩一行转发
+// §2-J 算术归 devices store 纯导出，这里只剩一行转发（L-C 行数对冲：多行箭头折单行，语义逐字不变）
+const syncOverallPercentage = computed(() => calcSyncOverallPercentage(physicalDevices.syncProgress[currentSyncTarget.value]))
 
 // 子菜单自动展开（当前 tab 是子项时）
 const SETTINGS_CHILDREN = ['devices', 'settings', 'court-library'], COMM_CHILDREN = ['calls', 'sms', 'mms', 'call-recordings']
@@ -253,21 +253,27 @@ const mmsHooks = { onMmsArrived: onMmsArrivedUi }
 
 // --- Sync Operations（T1：后端 resolveSyncMonitor 双支持，进度事件键 = canonicalId||serial） ---
 const startSyncDevice = async (target: string) => {
+  // E4D（2026-11-16）：先开窗再 await——syncHistory 要等主进程能力快照
+  //（A9 实测 6-9s）甚至整轮同步才 resolve，旧口径「成功才开窗」让用户点了
+  // 数秒无反馈。空 progress 时对话框显示「正在准备同步...」（SyncProgressDialog
+  // 空态分支既有）；自动同步的事件驱动开窗路径不动。
+  currentSyncTarget.value = target
+  showSyncDialog.value = true
   const r = await physicalDevices.syncHistory(target)
-  if (r.ok) {
-    // 快速同步无进度事件时 IPC resolve 即终态也要打开对话框（T5c-1r1 口径）
-    currentSyncTarget.value = target
-    showSyncDialog.value = true
-  } else {
+  if (!r.ok) {
+    // 失败才考虑关窗：该 target 有非终态进度（同步中集合命中=另一轮同步在跑）
+    // ⇒ 窗留展示在途进度；无在途进度 ⇒ 关闭，避免「准备中」空窗挂着。
+    if (!physicalDevices.syncingDevices.has(target)) {
+      showSyncDialog.value = false
+    }
     ElMessage.warning(r.error || '启动同步失败')
   }
+  // r.ok：窗已开着，无需重复置位（快速同步无进度事件时 resolve 即终态，窗同样成立）
 }
 
 const cancelSyncDevice = async (target: string) => {
   const r = await physicalDevices.cancelSync(target)
-  if (r.ok) {
-    ElMessage.info('正在取消同步...')
-  }
+  if (r.ok) ElMessage.info('正在取消同步...')
 }
 
 const closeSyncDialog = () => {
@@ -313,7 +319,8 @@ onMounted(() => {
   }))
 
   // 同步事件：状态写入唯一入口在 devices store handleSyncEvent（T11a），
-  // 以下回调只剩 App 自持 UI 副作用：事件流 / 数据刷新 / 对话框自动打开 / 错误 toast
+  // 以下回调只剩 App 自持 UI 副作用：事件流（L-C P2-5：同步完成一行文本单源 syncCompletedEventParts，
+  // queryFailed 相位不再谎报「完成 0」）/ 数据刷新 / 对话框自动打开 / 错误 toast
   physicalDevices.attach({
     onSyncProgress: (data, key) => {
       if (!showSyncDialog.value && data.phase !== 'completed' && data.phase !== 'error') {
@@ -322,7 +329,8 @@ onMounted(() => {
       }
     },
     onSyncCompleted: (data, key) => {
-      physicalDevices.addEvent('同步完成', key, `通话${data.calls?.inserted || 0} 短信${data.sms?.inserted || 0} 彩信${data.mms?.inserted || 0}`)
+      const ev = syncCompletedEventParts(data)
+      physicalDevices.addEvent(ev.type, key, ev.data)
       // 通信三域刷新已随各自 store attach 订阅（不留第二调用点）；传票短信可生成开庭 → 单读面
       void documentsStore.refreshPage()
       void hearingsStore.refresh()

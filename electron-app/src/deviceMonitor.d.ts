@@ -29,6 +29,11 @@ export interface SyncPhaseSummary {
    */
   queryFailed?: boolean;
   /**
+   * L-A（老机型兼容）：查询报错（权限拒绝 / provider 报错特征命中）时的首行摘录。
+   * 只在 queryFailed=true 且命中归类时出现；成功对象零新键（既有 toEqual 兼容前提）。
+   */
+  queryError?: string;
+  /**
    * T7a-sync-cursor：本阶段设备原始 date（epoch ms）最大值；失败/0 行/全部缺 date
    * ⇒ null。写位与合并口径见 deviceIdentity/syncWatermark.ts（recordSyncCompletion）。
    */
@@ -71,9 +76,62 @@ export interface DeviceMonitorOptions {
    * （真库），单测注入假端口；类型与判定规则见 deviceIdentity/syncWatermark.ts。
    */
   syncStateStore?: import('./deviceIdentity/syncWatermark').SyncStateStore;
+  /**
+   * L-A（老机型兼容）：设备能力探测端口（生产接线＝deviceCompatProbe.
+   * probeDeviceCapabilities 的偏函数包装，main.js 注入）。不传 ⇒ 本实例
+   * 能力逻辑全旁路，行为与接入前逐字节一致。
+   */
+  capabilityProbe?: (serial: string) => Promise<import('./deviceCompat').DeviceCapabilities | null | undefined>;
+  /** 能力缓存实例注入点（单测隔离用）；缺省共享进程级单例（同机合流一次探测） */
+  compatCache?: import('./deviceCompatCache').DeviceCompatCache;
+  /**
+   * B2（辅助 APK，2026-11-13）：读取端口（main.js 用 helperClient + runAdb 适配器组装）。
+   * 不传 ⇒ 本实例 helper 逻辑全旁路（红线：A13 零回归）；消费判定唯一出处
+   * = deviceCompat.historyReadViaHelper（能力快照来自 capabilityProbe/共享缓存）。
+   */
+  helperQueries?: HelperQueries;
+}
+
+/**
+ * B2：辅助 APK 查询端口形状（生产实现 = src/helper/helperClient.ts 的导出，
+ * main.js 薄包装绑定 runAdb；单测注入假件，零真实设备）。
+ */
+export interface HelperQueries {
+  querySms?: (
+    serial: string,
+    sinceId: number | null,
+    opts?: import('./helper/helperClient').HelperQueryOpts,
+  ) => Promise<import('./helper/helperClient').HelperQueryResult<import('./helper/helperClient').HelperSmsLogData>>;
+  queryCalls?: (
+    serial: string,
+    sinceId: number | null,
+    opts?: import('./helper/helperClient').HelperQueryOpts,
+  ) => Promise<import('./helper/helperClient').HelperQueryResult<import('./helper/helperClient').HelperCallLogData>>;
+  /** DESC 单查询取 max(_id)（status 全 -1 时的游标播种兜底） */
+  querySmsMax?: (serial: string) => Promise<number | null>;
+  queryCallsMax?: (serial: string) => Promise<number | null>;
 }
 
 export type TransportState = 'available' | 'unavailable';
+
+/**
+ * L-B（实时通话兜底）：在途通话台账形状（DeviceMonitor.liveCall）。
+ * 墙钟毫秒记账；offhookAtMs 首次观测到 offhook（mCallState=2）时定格，null = 尚未接通。
+ * 方向口径（L-B 评审轮 P1-2 严格化 + 2026-11-13 未接口径 + 任务书 §4 任务 2 呼出修复）：
+ *  sawRinging = mCallState 1(RINGING)/5(INCOMING)；sawDialing = mCallState 3(DIALING)
+ *  或 mForegroundCallState=3；4/6/7/8（ALERTING/WAITING/DISCONNECTED/DISCONNECTING）
+ *  只建账不置证据旗标；
+ *  sawRinging 且 offhookAtMs===null ⇒ 未接（时长记 0:00:00，振铃不是通话）；
+ *  否则 sawRinging ⇒ 呼入；否则 sawDialing ⇒ 呼出；其余 ⇒ 未知（仍写行，不丢账；
+ *  A1 2026-11-13：收尾用 dumpsys telecom 只读补全一次方向，号码仍未知不伪造）。
+ */
+export interface LiveCallPending {
+  startMs: number;
+  incomingNumber: string | null;
+  sawRinging: boolean;
+  sawDialing: boolean;
+  offhookAtMs: number | null;
+}
 
 /**
  * syncAllHistory 期间挂在本实例上的 SyncManager（src/syncManager.js）。
@@ -135,11 +193,58 @@ export class DeviceMonitor extends EventEmitter {
   _autoSyncAttempts: number;
   /** device_sync_state 水位端口（缺省 deviceRepository，单测可注入） */
   syncStateStore: import('./deviceIdentity/syncWatermark').SyncStateStore;
+  /** L-A：能力探测端口（null = 未接线，能力逻辑全旁路） */
+  capabilityProbe: ((serial: string) => Promise<import('./deviceCompat').DeviceCapabilities | null | undefined>) | null;
+  /** L-A：能力缓存注入点（null = 用共享单例） */
+  compatCache: import('./deviceCompatCache').DeviceCompatCache | null;
+  /** L-A：本进程是否已拿到过一次非 null 能力快照（探测闩） */
+  _capabilityResolved: boolean;
+  /** L-A 评审轮 P2：热路径保鲜续探的上次发起时刻（Date.now ms；0=未发起过） */
+  _lastCapabilityKickAtMs: number;
+  /** B2：辅助 APK 查询端口（null = 未接线，helper 逻辑全旁路，行为与接入前逐字节一致） */
+  helperQueries: HelperQueries | null;
+  /**
+   * B2：helper 话单增量游标（设备侧 call_log max(_id)，数字；null = 未播种）。
+   * 与 lastSmsId 同一 _id 空间（helper 代理读的就是系统 provider）；
+   * provider 路径不消费本值。播种规则见 _seedHelperCursor 实现侧 JSDoc。
+   */
+  lastCallLogId: number | null;
+  /**
+   * B2：本轮 helper 话单查询失败证据（fetchAndSaveCallLogViaHelper 记账，
+   * _finalizeLiveCall 收尾消费）。兜底链**第三**触发证据（calls 能力已被 overlay
+   * 标 supported，前两证不命中时 helper 失败必须仍能回退 live:/telecom）；
+   * 建账与收尾双重复位，绝不跨通话残留。
+   */
+  _lastCallHelperFailed: boolean;
   /** 首次同步进行中的 SyncManager；未开始/已结束为 null（守卫只读 running） */
   syncManager: SyncManagerHandle | null;
-  lastSmsId: string | null;
+  /**
+   * provider 路径 = 系统 content query 的 max _id（字符串）；
+   * B2 helper 路径 = 数字游标（同一 _id 空间，播种自 /status max 或 DESC query max−1）。
+   * 两路混用时 Number() 归一比较（脏值复位重播种）。
+   */
+  lastSmsId: string | number | null;
   lastMmsId: string | null;
   lastCallState: number;
+  /**
+   * L-B（实时短信兜底）：上一轮通知栏解析指纹（notificationFingerprint）。
+   * null = 首轮观察只播种不落库；'' = 无短信通知（也是合法指纹）。
+   * L-B 评审轮 P2-4：**整批 addSms 落库完成后才推进**；批内有抛错则不推进，
+   * 下一轮重试整批（addSms 按 android_id 幂等，已入库行不重复推送）。
+   */
+  lastNotifFingerprint: string | null;
+  /**
+   * L-B（实时通话兜底）：在途通话台账（null = 无在途）。checkCallState 每轮经
+   * _trackLiveCall 更新，IDLE 收尾经 _finalizeLiveCall 消费并清空。
+   */
+  liveCall: LiveCallPending | null;
+  /**
+   * L-B 呼出修复（任务书 §4 任务 2）：本通电话收尾轮的 call_log content query
+   * 是否被系统显式权限拒绝（classifyContentQueryFailure === 'permission-denied'，
+   * fetchAndSaveCallLog 记账）。兜底话单第二触发证据：能力=unsupported **或** 本旗标
+   * ⇒ 兜底；建账（_trackLiveCall）与收尾消费（_finalizeLiveCall）双重复位。
+   */
+  _lastCallLogPermissionDenied: boolean;
 
   // ---- 执行瞬间解析 ----
   /** 执行瞬间 active transport serial；canonical 全离线时为 null，legacy 回退 this.serial */
@@ -167,7 +272,117 @@ export class DeviceMonitor extends EventEmitter {
    *  返回本轮是否检测到活动（驱动自适应节奏）。 */
   checkCallState(serial?: string | null): Promise<boolean>;
   checkSmsState(serial?: string | null): Promise<boolean>;
+  /**
+   * L-B：通知栏短信兜底（unsupported 短路或 content query 失败归类命中时到达）。
+   * 指纹播种（首轮）→ 变化时逐条 addSms（android_id `notif:` 前缀）→ 有新行才经
+   * _afterNewSms 单源做 push/forward/courtLinks 并 emit 'smsArrived' 一次。
+   * 指纹在整批落库完成后才推进（addSms 抛错 ⇒ 不推进，下轮重试，P2-4）。
+   * 无通道直接 false 且不播种。
+   */
   checkSmsViaNotification(serial?: string | null): Promise<boolean>;
+  /**
+   * L-B 评审轮 P1-3：新短信三连副作用（push / 转发规则 / 法院文书链）唯一出处。
+   * provider 链（fetchAndSaveSmsLog）与通知链（checkSmsViaNotification）共用；
+   * 调用方保证 isNew 且每行恰好一次。「未知」号码不进 forward 匹配键（不伪装号码）。
+   */
+  _afterNewSms(
+    serial: string,
+    row: {
+      id: number;
+      number: string;
+      content: string;
+      displayTime?: string;
+      direction?: string;
+      /** B2：转发规则射程（缺省 true=与接入前逐字一致；helper 发送短信传 false） */
+      forward?: boolean;
+      /** B2：法院文书链射程（同上） */
+      court?: boolean;
+    },
+  ): void;
+  /** B2：通话记录推送载荷唯一出处（provider/live:/helper: 三链共用，fire-and-forget） */
+  _pushCallNotice(
+    serial: string | null,
+    row: { direction?: string; number?: string; duration?: string; displayTime?: string },
+  ): void;
+  /**
+   * B2：该类历史此刻是否经辅助 APK 读取（热路径同步窥视共享缓存；
+   * 谓词唯一出处 deviceCompat.historyReadViaHelper；无接线/无新鲜缓存 ⇒ false fail-open）。
+   */
+  _helperReads(type: 'sms' | 'calls' | 'mms'): boolean;
+  /**
+   * B2：短信实时增量经辅助 APK（首轮只播种不落行；查询失败游标不推且不转通知栏；
+   * 整批 addSms 成功才推游标；发送行仅推送不跑转发/文书链；有新行 emit smsArrived 一次）。
+   */
+  checkSmsViaHelper(serial?: string | null): Promise<boolean>;
+  /**
+   * B2：helper 游标播种（status max 优先零 adb；该侧缺 ⇒ 一次 DESC query 取 max 并
+   * 减一防吞「刚发生的那条」）。写入 lastSmsId/lastCallLogId；失败 ⇒ null 下轮重试。
+   */
+  _seedHelperCursor(serial: string | null, kind: 'sms' | 'calls'): Promise<number | null>;
+  /**
+   * B2：话单收尾增量经 helper（成功 0 行 ⇒ true 防 live:/helper: 双账，游标不动下轮补；
+   * 查询失败 ⇒ false 并置 _lastCallHelperFailed ⇒ 兜底链照常）。逐行 addCall 保 isNew
+   * 推送语义；android_id = 'helper:'+_id。
+   */
+  fetchAndSaveCallLogViaHelper(serial: string | null): Promise<boolean>;
+  /**
+   * B2：为 SyncManager 组装 helper 通道（按类启用，谓词唯一出处 historyReadViaHelper；
+   * 一键都不满足 ⇒ null ⇒ SyncManager 全走 provider 现行路径）。
+   */
+  _helperSyncOptions(
+    caps: import('./deviceCompat').DeviceCapabilities | null,
+  ): {
+    querySms?: HelperQueries['querySms'];
+    queryCalls?: HelperQueries['queryCalls'];
+  } | null;
+  /**
+   * B3（辅助 APK 兜底重复行清理，2026-11-13）：本进程内本设备各**触发面**是否已跑过清理。
+   * 闩挂在实例上 = 每进程每设备一次；两面对各记一闩（attach 面早于同进程的全量完成，
+   * 共用一闩会把「导入后清理」提前吃掉），口径与门禁见 src/deviceMonitor.js 实现侧 JSDoc。
+   */
+  _helperFallbackDedupeDone: { sync: boolean; attach: boolean };
+  /**
+   * B3：L-B 兜底链留下的 notif:/live: 重复行 + MIUI 假短信的一次性幂等清理接线口
+   *（本体 src/db/helperDedup.ts）。四道门：helperQueries 已接线、
+   * deviceCompat.historyReadViaHelper 命中（蕴含 providerOk；未授权/未装/A13 恒不触发）、
+   * 该触发面未跑过、serial 可用。失败只 log，绝不影响同步与水位。
+   * @returns 各 transport 累计计数；未触发 ⇒ null
+   */
+  _maybeDedupeHelperFallbacks(
+    trigger: 'sync' | 'attach',
+    caps: import('./deviceCompat').DeviceCapabilities | null,
+    serial?: string | null,
+  ): {
+    smsDeleted: number;
+    callsDeleted: number;
+    fakeDeleted: number;
+    referencesRepointed: number;
+    fakeSkipped: number;
+  } | null;
+  /** L-B：content query 失败输出是否值得转通知栏回退（谓词收编 deviceCompat 归类） */
+  _notificationFallbackTriggered(output: string): boolean;
+  /** L-B：按 parseLiveCallMeta 结果更新在途通话台账 liveCall（纯旁账，不发事件不写库） */
+  _trackLiveCall(meta: import('./liveCallMeta').LiveCallMeta): void;
+  /**
+   * L-B：IDLE 收尾消费台账。任何路径都清空 liveCall 并复位 _lastCallLogPermissionDenied
+   * （清账/复位为同步段）；仅当 fetched=false **且**（能力显式 unsupported('calls') **或**
+   * 本轮查询被权限拒绝）**且** serial 可用时写 `live:<startMs>` 兜底话单行。
+   * 方向/时长口径（含 2026-11-13「未接＝响过铃且从未 offhook，时长 0:00:00」与
+   * 任务书 §4 任务 2「方向未知仍写行」）见 LiveCallPending 注释与实现侧 JSDoc。
+   * A1（2026-11-13）：方向仍「未知」时收尾**一次** _telecomDirectionFor 只读补全
+   * （OUTGOING⇒呼出／INCOMING⇒呼入／INCOMING+MISSED⇒未接；不补号码、不改时长），
+   * 故返回 Promise；读取失败/无匹配保持「未知」，兜底行照常写。
+   */
+  _finalizeLiveCall(serial: string | null, fetched: boolean): Promise<void>;
+  /**
+   * A1：dumpsys telecom 只读方向补全（仅本地证据「未知」时被 _finalizeLiveCall 调用，
+   * 零轮询增频；supported 机不达）。失败/超时/无匹配 ⇒ null，永不 throw。
+   */
+  _telecomDirectionFor(
+    serial: string | null,
+    startMs: number,
+    endMs: number,
+  ): Promise<import('./liveCallTelecom').TelecomDirectionZh | null>;
   checkMmsState(serial?: string | null): Promise<boolean>;
   /**
    * T5c-0b 复审第 8 条：serial 由 checkCallState 透传（缺省才读 currentSerial）。
@@ -200,6 +415,33 @@ export class DeviceMonitor extends EventEmitter {
   _maybeAutoSyncLegacy(serial: string): Promise<void>;
   /** device_sync_state 端口访问入口（默认 deviceRepository，单测可注入假端口） */
   _syncStore(): import('./deviceIdentity/syncWatermark').SyncStateStore;
+  /** L-A：能力缓存实例（注入优先，缺省共享单例） */
+  _compat(): import('./deviceCompatCache').DeviceCompatCache;
+  /**
+   * L-A：确保能力快照（无探测端口 ⇒ null＝行为零变化；缓存命中零 adb；
+   * waitMs 有界等待超时 ⇒ null 按 unknown fail-open，探测照常回填）。
+   */
+  _ensureCapabilities(opts?: {
+    refresh?: boolean;
+    waitMs?: number;
+    serial?: string | null;
+  }): Promise<import('./deviceCompat').DeviceCapabilities | null>;
+  /** L-A：对外能力读取口（IPC device:capabilities 复用实例缓存时用） */
+  getCapabilities(opts?: { refresh?: boolean }): Promise<import('./deviceCompat').DeviceCapabilities | null>;
+  /** L-A：首个可用通道上触发一次探测（fire-and-forget，探测失败不置闩） */
+  _kickCapabilityProbe(serial?: string | null): void;
+  /**
+   * L-A 评审轮 P2：轮询热路径缓存保鲜续探（peek 落空时调用）。fire-and-forget +
+   * 60s 冷却 + 在途合流 + 无真实 serial 不发 adb；3s 轮询返回绝不等 adb。
+   * 效果：TTL 过期后抑制/直采闸不静默失效（拿到新快照即恢复判定）。
+   */
+  _maintainCapabilityProbe(): void;
+  /** L-A：能力 unsupported 的 data_type 名单（映射唯一出处 deviceCompat） */
+  _unsupportedHistoryTypes(caps: import('./deviceCompat').DeviceCapabilities): string[];
+  /** L-A：水位去毒接线（清除被污染成「已同步」的 unsupported 类水位） */
+  _repairUnsupportedWatermarks(caps: import('./deviceCompat').DeviceCapabilities | null): void;
+  /** L-A：轮询热路径同步窥视（只读缓存，永不 await 探测；无证据 ⇒ false=fail-open） */
+  _capabilityUnsupported(type: 'sms' | 'calls' | 'mms'): boolean;
   /**
    * 本轮 summary → 逐 data_type 写 canonical 水位（自动/手动共用唯一出口）；
    * queryFailed=true 的类不写。legacy 实例（无 canonicalId）不写位，返回空数组。
@@ -243,6 +485,10 @@ export interface StartPhysicalDeviceOptions {
   activeTransportSerial?: string | null;
   getActiveTransportSerial?: () => string | null;
   getEpoch?: () => number;
+  /** L-A：能力探测端口（重复 start 也会刷新；缺省保持既有） */
+  capabilityProbe?: (serial: string) => Promise<import('./deviceCompat').DeviceCapabilities | null | undefined>;
+  /** B2：辅助 APK 查询端口（重复 start 也会刷新；缺省保持既有） */
+  helperQueries?: HelperQueries;
 }
 
 export interface MonitoredPhysicalDevice {

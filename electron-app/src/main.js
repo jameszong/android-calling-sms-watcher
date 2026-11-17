@@ -6,6 +6,26 @@ import started from 'electron-squirrel-startup';
 // ⑤ parity：getAdbDevices 随旧 getDevices 通道摘除（device:list / device:refresh 走 registryHost 读口）。
 import { runAdbCommand, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
 import { DeviceMonitorManager } from './deviceMonitor.js';
+// L-A（老机型兼容，2026-11-12）：设备能力探测与共享缓存接线。判定/模型在 deviceCompat.ts、
+// IO 在 deviceCompatProbe.ts、缓存在 deviceCompatCache.ts，本文件只做注入与 IPC 注册（第 5 条纪律）。
+import { probeDeviceCapabilities, makeRunAdbProbeAdapter } from './deviceCompatProbe';
+// B2（老机型兼容，2026-11-13）：辅助 APK 读取端口（纯接线：绑定同一 runAdb 适配器，
+// 零逻辑；判定/分页/解析全在 src/helper/helperClient.ts 与 deviceCompat.ts）
+import {
+  queryHelperSms,
+  queryHelperCalls,
+  queryHelperSmsMaxId,
+  queryHelperCallsMaxId,
+} from './helper/helperClient';
+// B5（老机型兼容，2026-11-13）：辅助 APK 初始化能力（检测/安装/打开授权页）。
+// IO/判定全在 src/helper/helperInstaller.ts，本文件只做 host 接线 + IPC 薄转发。
+import {
+  initHelperInstaller,
+  helperApkInfo,
+  installHelper,
+  openHelperSettings,
+} from './helper/helperInstaller';
+import { getSharedCompatCache } from './deviceCompatCache';
 import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encryptPassword, decryptPassword } from './iosImporter.js';
 // T17③a：court_documents 行读族（getCourtDocuments/ByCaseNumber/search/BySubpoena/BySms/Count）
 // 已改由 src/db/documentService.queryDocuments/countDocuments 唯一出口薄转发，database.js 侧
@@ -13,7 +33,10 @@ import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encry
 import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, addSms, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, querySms, queryCalls, queryMms, queryMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
-// 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路），仅识别不自动监控（D6）。
+// 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路）。
+// E1（2026-11-16，默认开监控）：D6「仅识别不自动监控」已废止——registry 只出事件，
+// 是否自动 startMonitoring 由下方 autoMonitorPolicy 纯函数按「默认开 + 用户抑制」裁定，
+// registryHost 自身仍不做任何监控动作（职责单一保持）。
 import {
   initRegistryHost,
   bindRendererEmitter,
@@ -55,6 +78,10 @@ import { initHearingReminder, startHearingReminder, stopHearingReminder } from '
 // 统一 appmedia://<kind>/<id>。实现在 mediaProtocol.ts，本文件只做两处接线（ready 前注册
 // 特权 scheme、ready 后挂 handler），零逻辑。
 import { registerAppMediaScheme, setupAppMediaProtocol } from './mediaProtocol';
+// E1（2026-11-16，默认开监控）：判定唯一出处在 deviceIdentity/autoMonitorPolicy.ts，
+// 本文件只做「事件/枚举 → decideAutoMonitor → startMonitoringInternal」薄转发；
+// 抑制集合的迁移规则（stop 加入 / manualStart|offline 移除）也收在该模块。
+import { decideAutoMonitor, nextSuppressed } from './deviceIdentity/autoMonitorPolicy';
 
 import {
   getCallAudio, bootCallAudio, shutdownCallAudio, primeOwnNumber,
@@ -69,6 +96,7 @@ import {
   callAudioRunStaticProbe, callAudioRunDryRunProbe, callAudioRunCallProbe,
   callAudioFinishCalibration, callAudioCancelCalibration,
   callAudioSaveTranscript, callAudioRetrySummary, callAudioRefineSummary,
+  callAudioMiuiScanNow, callAudioMiuiImportState, callAudioMiuiSetEnabled, callAudioMiuiScheduleScan,
 } from './callAudio/bootstrap';
 
 /** 注入给接线层的一行式适配器（纯转发，不含逻辑） */
@@ -339,7 +367,9 @@ function scheduleDeferredServices() {
   // persistOwnership 走 setSetting）。
   deferredServicesTimer = setTimeout(() => {
     try {
-      // T4（D6）：身份识别轮询（5s），只识别折叠、绝不自动 startMonitoring。
+      // T4（D6→E1 演进）：身份识别轮询（5s）只识别折叠；E1（2026-11-16）起
+      // 默认开监控改为「registry 出事件 → autoMonitorPolicy 判定 → startMonitoringInternal」，
+      // 旧「绝不自动 startMonitoring」口径作废（保留本注释作历史留痕）。
       // T2-adb-rescan：注入 ADB server 治理适配器——
       //  · persistOwnership：「server 由本应用拉起」归属落盘（T4 退出受控 kill-server 读）；
       //  · guards：rescan 禁止触发守卫——callAudio 录音活跃（scrcpy 走 adb 通道）
@@ -359,13 +389,70 @@ function scheduleDeferredServices() {
       });
       // T4 r2：设备离线 / 上线 / 故障切换后回收旧 serial 上的僵尸监控（不做热迁移）。
       // device-pending（未授权/冲突中）不触发：设备可能本来就在线，误停监控。
+      // E1：同一处理器内先 reconcile，再按 autoMonitorPolicy 自动 startMonitoring
+      // （默认开；device-pending 永不启动；用户 monitorStop 抑制生效；退出中不启动）。
       onRegistryEvent((event) => {
-        if (event && (event.type === 'device-offline' || event.type === 'device-online' || event.type === 'transport-changed')) {
+        if (!event) return;
+        if (event.type === 'device-offline' || event.type === 'device-online' || event.type === 'transport-changed') {
           void reconcileStaleMonitors(event.type);
+        }
+        // E1：默认开监控——device-offline 还要顺带迁移抑制集合（拔插＝默认开恢复）；
+        // 其余事件交 decideAutoMonitor 判定（含 pending/重复事件/抑制/退出守卫）。
+        if (event.type === 'device-offline') {
+          const id = event.canonicalId;
+          if (id) autoMonitorSuppressed = nextSuppressed(autoMonitorSuppressed, 'device-offline', id);
+          return;
+        }
+        const decision = decideAutoMonitor({
+          kind: event.type,
+          canonicalId: event.canonicalId,
+          isMonitored: Boolean(event.canonicalId && monitorManager.getPhysicalMonitor(event.canonicalId)),
+          suppressed: autoMonitorSuppressed,
+          quitting: autoMonitorQuitting,
+        });
+        if (decision.action === 'start' && event.canonicalId) {
+          console.log(`[Monitor] 自动开启监控: ${event.canonicalId}（触发: ${decision.reason === 'boot' ? 'boot' : 'event'}）`);
+          try {
+            startMonitoringInternal(event.canonicalId);
+          } catch (e) {
+            console.error(`[Monitor] 自动开启监控失败: ${event.canonicalId}`, e && e.message);
+          }
+        } else if (decision.action === 'none' && decision.reason === 'suppressed') {
+          console.log(`[Monitor] 自动开启监控跳过: ${event.canonicalId}（原因: suppressed，用户已手动停止）`);
         }
       });
     } catch (e) {
       console.error('[Main] 设备识别服务初始化失败:', e && e.message);
+    }
+
+    // E1 启动枚举兜底：首帧 device-online 可能早于监听器注册，registryHost 就绪后
+    // 对已在线 canonical 各判一次「默认开」。逐台 try/catch，单台失败只记日志。
+    try {
+      const views = getPhysicalDevices();
+      if (views.ok) {
+        for (const dev of views.devices) {
+          if (!dev || !dev.online || !dev.canonicalId) continue;
+          const decision = decideAutoMonitor({
+            kind: 'boot',
+            canonicalId: dev.canonicalId,
+            isMonitored: Boolean(monitorManager.getPhysicalMonitor(dev.canonicalId)),
+            suppressed: autoMonitorSuppressed,
+            quitting: autoMonitorQuitting,
+          });
+          if (decision.action === 'start') {
+            console.log(`[Monitor] 自动开启监控: ${dev.canonicalId}（触发: boot）`);
+            try {
+              startMonitoringInternal(dev.canonicalId);
+            } catch (e) {
+              console.error(`[Monitor] 自动开启监控失败: ${dev.canonicalId}`, e && e.message);
+            }
+          } else if (decision.action === 'none' && decision.reason === 'suppressed') {
+            console.log(`[Monitor] 自动开启监控跳过: ${dev.canonicalId}（原因: suppressed，用户已手动停止）`);
+          }
+        }
+      }
+    } catch (e) {
+      console.error('[Main] 启动枚举兜底失败:', e && e.message);
     }
     // ⑤a（J 裁决）：开庭提醒 08:30 轮询——触发期才读 settings/开庭表；
     // 开关默认 'false'，未配置即纯空转。before-quit 对称停止（见下方 stopHearingReminder）。
@@ -520,6 +607,12 @@ const quitAdbCleanup = createQuitAdbCleanup({
 });
 
 let quitCleanupDone = false;
+// E1：默认开监控的两份本进程态——
+//  · autoMonitorSuppressed：用户经 device:monitorStop 显式停止的 canonicalId 集；
+//    manualStart / device-offline 会移除（规则唯一出处 autoMonitorPolicy.nextSuppressed）。
+//  · autoMonitorQuitting：before-quit 置 true 后不再自动 startMonitoring。
+let autoMonitorSuppressed = new Set();
+let autoMonitorQuitting = false;
 app.on('before-quit', async (e) => {
   // Electron 不会 await 异步的 before-quit handler：不 preventDefault 就是在和
   // 进程终止赛跑。Windows 下 scrcpy 子进程不随父进程退出，会留下最长 4 小时
@@ -527,6 +620,8 @@ app.on('before-quit', async (e) => {
   if (quitCleanupDone) return;
   e.preventDefault();
   quitCleanupDone = true;
+  // E1：退出闩——此后 registry 事件/兜底一律不再自动 startMonitoring（防与 adb 收尾赛跑）。
+  autoMonitorQuitting = true;
   // 任务 F：取消尚未执行的延迟批——否则退出期间可能突然 spawn `adb start-server`、
   // 装托盘、起 60s 定时器，与下方的 adb 收尾/shutdown 赛跑。
   // 同时放行等待中的 device:* 调用方（否则它们的 Promise 永久挂起、渲染层 loading 不落）。
@@ -732,6 +827,34 @@ ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName)
 });
 
 // IPC Handlers for device monitoring
+// L-A（老机型兼容）：能力探测的进程内唯一适配器与偏函数（deviceMonitor 注入、
+// device:capabilities IPC、启动代开监控三处共用；包装本体在 deviceCompatProbe，
+// 这里只绑定 adb.js 的真实执行器——接线零逻辑）。
+const deviceCompatProbeRunAdb = makeRunAdbProbeAdapter(runAdbCommand);
+const probeDeviceCompat = (serial) => probeDeviceCapabilities(serial, deviceCompatProbeRunAdb);
+// B2：辅助 APK 读取端口（与能力探测共用同一 adb 适配器；helperClient 只发
+// pm path/content query 两类只读命令，分页与解析在其内部完成）。
+const helperQueries = {
+  querySms: (serial, sinceId, opts) => queryHelperSms(serial, sinceId, deviceCompatProbeRunAdb, opts),
+  queryCalls: (serial, sinceId, opts) => queryHelperCalls(serial, sinceId, deviceCompatProbeRunAdb, opts),
+  querySmsMax: (serial) => queryHelperSmsMaxId(serial, deviceCompatProbeRunAdb),
+  queryCallsMax: (serial) => queryHelperCallsMaxId(serial, deviceCompatProbeRunAdb),
+};
+// B5：helperInstaller 接线（纯转发零逻辑）：选路复用 registryHost 的
+// isKnownCanonicalId/resolveActiveTransport（与 device:capabilities 同一出处），
+// adb 执行器与 B2 探测共用适配器；随包 APK 两布局根在调用瞬间现取
+// （resourcesPath=打包态 extraResource 落地根，appPath=dev 态仓根）。
+initHelperInstaller({
+  isKnownCanonicalId,
+  resolveActiveTransport,
+  runAdb: deviceCompatProbeRunAdb,
+  resourcesPath: () => (typeof process.resourcesPath === 'string' ? process.resourcesPath : null),
+  appPath: () => { try { return app.getAppPath(); } catch { return null; } },
+});
+// L-A 评审轮 P2：device:capabilities 直连兜底路径的有界等待上限（ms，与缓存层
+// waitMs 语义一致：超时返回、在途不打断、完成后照常回填）。
+const CAPABILITY_IPC_WAIT_MS = 8000;
+
 // T5-sync-relax：开监控的**唯一内部流程**——startMonitoring IPC 与 startSync
 // 的「无监控自动代开」分支共用本体（禁止两处各复制一份逻辑）。
 function startMonitoringInternal(target) {
@@ -752,6 +875,12 @@ function startMonitoringInternal(target) {
         activeTransportSerial: initialSerial,
         // 每条 adb 命令执行瞬间实时解析当前 active transport（故障切换不重建实例）
         getActiveTransportSerial: () => resolveActiveTransport(target),
+        // L-A：能力探测端口（deviceMonitor 在首个可用通道上异步探一次；
+        // 结果进共享缓存，与 device:capabilities IPC / callAudio 直采闸三方合流）
+        capabilityProbe: probeDeviceCompat,
+        // B2：辅助 APK 读取端口（仅当能力快照判定系统通道不可读且 helper providerOk
+        // 时被消费；capabilityProbe 已在探测里带出 helper 证据，此处只提供查询通道）
+        helperQueries,
         getEpoch: () => {
           try {
             return deviceRepository.getDevice(target)?.identity_epoch ?? 0;
@@ -770,6 +899,8 @@ function startMonitoringInternal(target) {
       try {
         getCallAudio(callAudioHost).trackDevice(initialSerial);
         primeOwnNumber(initialSerial, callAudioHost);
+        // M1 设备接入回填：排期一趟 MIUI 录音扫描（不 await、不抛，同录音热路径纪律）
+        callAudioMiuiScheduleScan(initialSerial);
       } catch (e) {
         console.error('[CallAudio] trackDevice failed:', e && e.message);
       }
@@ -783,6 +914,8 @@ function startMonitoringInternal(target) {
   try {
     getCallAudio(callAudioHost).trackDevice(target);
     primeOwnNumber(target, callAudioHost);
+    // M1 设备接入回填（legacy 分支同口径）
+    callAudioMiuiScheduleScan(target);
   } catch (e) {
     console.error('[CallAudio] trackDevice failed:', e && e.message);
   }
@@ -850,14 +983,79 @@ async function deviceMonitorStopChannel(target) {
 
 // 任务 F：这四个通道按 canonical id 分流（isKnownCanonicalId 在 registry 未就绪时恒 false），
 // 过早调用会把 canonical id 误当 legacy 裸 serial 起错监控实例 ⇒ 先等延迟批落定。
+// E1：start/stop 注册点顺带迁移抑制集合（只对 canonical target 生效；legacy 裸 serial
+// 调试表不参与抑制）。manualStart 清除抑制（用户手动开＝默认开恢复）；manualStop 加入
+// （守住用户关闭，之后 transport-changed 不得偷偷重开）。
 ipcMain.handle('device:monitorStart', async (_e, input) => {
   await whenDeferredServicesReady();
-  return deviceMonitorStartChannel(input && input.target);
+  const target = input && input.target;
+  if (isKnownCanonicalId(target)) {
+    autoMonitorSuppressed = nextSuppressed(autoMonitorSuppressed, 'manualStart', target);
+  }
+  return deviceMonitorStartChannel(target);
 });
 ipcMain.handle('device:monitorStop', async (_e, input) => {
   await whenDeferredServicesReady();
-  return deviceMonitorStopChannel(input && input.target);
+  const target = input && input.target;
+  if (isKnownCanonicalId(target)) {
+    autoMonitorSuppressed = nextSuppressed(autoMonitorSuppressed, 'manualStop', target);
+  }
+  return deviceMonitorStopChannel(target);
 });
+
+// L-A（老机型兼容）：设备能力读取通道 {target, refresh?} → {ok, capabilities} | {ok:false, error}。
+// 分流纪律（同 device:sync* 族）：canonical 优先经 transport 表反查监控实例 ⇒ 有实例
+// 就用它持有的共享缓存/探测（三消费点合流，绝不开第二路探测）；无实例但设备在线 ⇒
+// 直连共享缓存（键仍先解析 canonical，与监控侧同键）；离线 ⇒ 如实报错，永不 throw。
+async function deviceCapabilitiesChannel(target, refresh) {
+  const raw = typeof target === 'string' ? target.trim() : '';
+  if (!raw) return { ok: false, error: 'target 不能为空' };
+  const canonicalId = isKnownCanonicalId(raw) ? raw
+    : (deviceRepository.getCanonicalByTransport(raw)?.canonicalId ?? null);
+  const monitor = canonicalId
+    ? monitorManager.getPhysicalMonitor(canonicalId)
+    : monitorManager.getMonitor(raw);
+  if (monitor && typeof monitor.getCapabilities === 'function') {
+    const caps = await monitor.getCapabilities({ refresh: refresh === true });
+    if (caps) return { ok: true, capabilities: caps };
+    // 实例在但探不到（保活态无 serial 等）⇒ 继续走下面的直连兜底
+  }
+  const activeSerial = canonicalId
+    ? resolveActiveTransport(canonicalId)
+    : (syncTargetHasTransport(raw) ? raw : null);
+  if (!activeSerial) return { ok: false, error: '设备离线或暂无可用通道' };
+  // L-A 评审轮 P2（顺手项）：直连兜底给 IPC 一个有界等待（8s）。全链最坏 68s 的
+  // 探测本身继续在后台完成并回填缓存（超时后重试即命中）；整体超时/错误态 UI 归 L-C。
+  const caps = await getSharedCompatCache().get({
+    target: canonicalId,
+    serial: activeSerial,
+    refresh: refresh === true,
+    probe: probeDeviceCompat,
+    waitMs: CAPABILITY_IPC_WAIT_MS,
+  });
+  if (!caps) {
+    return { ok: false, error: `能力探测未在 ${CAPABILITY_IPC_WAIT_MS / 1000}s 内完成或设备未响应（探测仍在后台继续，回填后重试即命中）` };
+  }
+  return { ok: true, capabilities: caps };
+}
+
+ipcMain.handle('device:capabilities', async (_e, input) => {
+  await whenDeferredServicesReady();
+  try {
+    return await deviceCapabilitiesChannel(input && input.target, input && input.refresh);
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+// ─── B5：辅助 APK 初始化 IPC（检测/安装/打开授权页）──────────────────────
+// 判定/命令/错误归类全在 src/helper/helperInstaller.ts；注册点只 await 就绪 +
+// 一行 try/catch 薄转发（异常转 {ok:false,error}，不向渲染层抛 IPC rejection）。
+// 红线：入参只有 {target}（canonicalId|裸 serial），路径类参数**不存在**——
+// 可安装 APK 唯一来源是 helperInstaller 内的随包候选枚举。
+ipcMain.handle('helper:apkInfo', async () => { await whenDeferredServicesReady(); try { return await helperApkInfo(); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('helper:install', async (_e, input) => { await whenDeferredServicesReady(); try { return await installHelper(input && input.target); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('helper:openSettings', async (_e, input) => { await whenDeferredServicesReady(); try { return await openHelperSettings(input && input.target); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 
 // T4 r2（M1 止血）→ T5b2 收窄：只回收 **legacy 裸 serial** 僵尸监控
 // （原始调试表格启动的实例仍吃死一个 serial）。canonical 物理设备实例无通道时
@@ -912,7 +1110,7 @@ ipcMain.handle('callAudio:getAsrText', async (_e, id) => callAudioGetAsrText(Num
 ipcMain.handle('callAudio:confirm', async (_e, id, input) => callAudioConfirm(Number(id), input || {}));
 ipcMain.handle('callAudio:assignCase', async (_e, id, caseId) =>
   callAudioAssignCase(Number(id), caseId === null || caseId === undefined ? null : Number(caseId)));
-ipcMain.handle('callAudio:transcribe', async (_e, id, opts) => { try { return { ok: callAudioTranscribe(Number(id), opts || {}) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
+ipcMain.handle('callAudio:transcribe', async (_e, id, opts) => { try { return callAudioTranscribe(Number(id), opts || {}); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 ipcMain.handle('callAudio:delete', async (_e, id) => { try { return { ok: true, ...callAudioDelete(Number(id)) }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } });
 // R1/R4：重跑话单匹配与手动补号（真机行错位与“对方=未知”的人工回收口）
 ipcMain.handle('callAudio:relink', (_e, id) => callAudioRelink(Number(id)));
@@ -932,6 +1130,19 @@ ipcMain.handle('callAudio:saveTranscript', (_e, id, format) => {
 });
 ipcMain.handle('callAudio:retrySummary', (_e, id) => {
   try { return callAudioRetrySummary(Number(id)); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+// M1（2026-11-12）MIUI 系统录音导入：手动扫描 / 状态回显。实现唯一出处
+// src/callAudio/miuiImportService.ts（信封在 bootstrap 组装）；此处只注册通道，零逻辑。
+ipcMain.handle('callAudio:miuiScanNow', async (_e, input) => {
+  try { return await callAudioMiuiScanNow(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+ipcMain.handle('callAudio:miuiImportState', async (_e, input) => {
+  try { return callAudioMiuiImportState(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+// L-C（2026-11-13）：MIUI 导入总开关写接口（裸键 miuiImportEnabled，写+回读在
+// callRecordingService.writeMiuiImportEnabled，参数归一/信封在 bootstrap）。零逻辑。
+ipcMain.handle('callAudio:miuiSetEnabled', async (_e, input) => {
+  try { return callAudioMiuiSetEnabled(input); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
 // D9-1：纪要手动编辑（不经 LLM，纯持久化写）。服务实现唯一出处
 // src/db/callRecordingService.ts 的 updateSummaryText（自带 {ok,error} 信封，同
@@ -1134,6 +1345,12 @@ monitorManager.on('callStateChanged', (state, serial, callData) => {
     void getCallAudio(callAudioHost).onCallState(serial, state, callData);
   } catch (e) {
     console.error('[CallAudio] onCallState failed:', e && e.message);
+  }
+  // M1（2026-11-12）：state===0（挂回空闲）＝通话结束 ⇒ 排期一趟 MIUI 自动录音导入扫描
+  // （延迟 2s 等系统落盘；只约不跑，in-flight 去重在服务内，热路径零阻塞——老机型上
+  // scrcpy 采集不可用，这路系统录音是该机型唯一的通话音频来源）。
+  if (state === 0 && serial) {
+    callAudioMiuiScheduleScan(serial);
   }
 
   // 2) 渲染层 + 通知 + 标记已读（行为与旧独立监听器逐字一致）。

@@ -172,8 +172,12 @@ describe('D8-1 · 能力零丢失（工作区逐项承接旧弹窗）', () => {
 
   it('归案 CasePickerField + 打开文件/目录（证据固定区）随迁', () => {
     expect(WS).toContain('<CasePickerField v-model="caseId" :current-row="pickerCurrentRow" />');
-    expect(WS).toContain("store.openFile(row.id, 'file')");
-    expect(WS).toContain("store.openFile(row.id, 'folder')");
+    // L-C 评审 P1-1：两钮收口 openEvidence(mode)，openFile 信封 await 且 !ok 必弹错（不得丢弃）
+    expect(WS).toContain("openEvidence('file')");
+    expect(WS).toContain("openEvidence('folder')");
+    expect(WS).toContain('await store.openFile(r.id, mode)');
+    expect(WS).toContain(`if (!res.ok) ElMessage.error(res.error || '打开失败');`);
+    expect(WS).not.toMatch(/void store\.openFile\(/);
   });
 });
 

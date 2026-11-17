@@ -84,7 +84,7 @@
           @click="gotoHit(1)"
         >↓</button>
       </span>
-      <span class="ttl-fgroup" role="group" aria-label="筛选">
+      <span v-if="!isMiuiRow" class="ttl-fgroup" role="group" aria-label="筛选">
         <button
           v-for="f in filterButtons"
           :key="f.mode"
@@ -96,7 +96,17 @@
           @click="applyFilterMode(f.mode)"
         >{{ f.label }}</button>
       </span>
-      <button type="button" class="ttl-btn" :class="{ on: dualMode }" @click="toggleDualMode">{{ dualMode ? '返回笔录' : '对轨模式' }}</button>
+      <!-- B5 无对轨红线：MIUI 导入件恒单声道（听筒+麦克风混音），两声道轨不存在——
+           对轨钮对其禁用并以 tooltip 呈现唯一出处说明（miuiNoDualTrackNote），
+           绝不放开一个「点了只会看到空轨」的入口（假元件）；toggleDualMode 同挂谓词防程序性重入。 -->
+      <button
+        type="button"
+        class="ttl-btn"
+        :class="{ on: dualMode }"
+        :disabled="isMiuiRow"
+        :title="isMiuiRow ? miuiNoDualTrackNote() : ''"
+        @click="toggleDualMode"
+      >{{ dualMode ? '返回笔录' : '对轨模式' }}</button>
       <button type="button" class="ttl-btn" :class="{ on: auditOpen }" title="证据一致性检查（裁决版 #audit 生产移植，8 项）" @click="auditOpen = !auditOpen">数据校验</button>
       <button
         type="button"
@@ -477,6 +487,16 @@ import {
 // appmedia 契约：媒体 URL 唯一出处（只传整数 id，禁手拼 file://）
 import { recordingMediaUrl } from '../rendererUtil/mediaUrl';
 import { formatDateTime } from '../rendererUtil/format';
+// L-C：MIUI 导入件的时间轴如实呈现（无波形/无分句/失败证据），判据文案单源；
+// M2（2026-11-13）转写接通后空态句只让位于「尚无正文」，有整片正文走单声道提示句
+// B5：无对轨说明（对轨钮禁用态 tooltip 唯一出处；判据 isMiuiImportedRow 单源）
+import {
+  isMiuiImportedRow,
+  miuiNoDualTrackNote,
+  miuiTimelineEmptyText,
+  miuiTimelineMonoText,
+  miuiFailedNoPlayText,
+} from '../rendererUtil/deviceCompatDisplay';
 import { useCallRecordingsStore } from '../stores/callRecordings';
 import type { CallRecordingRow } from '../db/types';
 
@@ -576,6 +596,14 @@ const totalLabel = computed(() => {
 const emptyHint = computed(() => {
   const r = props.row;
   if (!r) return '没有可复核的录音行。';
+  // L-C/M2（2026-11-13）：MIUI 导入件恒无话轮（mono 结构是容器事实，不是缺能力）——
+  // 有整片正文时走单声道提示句并指到正文真实出口（空态句不得盖住已产出的转写正文），
+  // 尚无正文（未转写/排队/门禁 skipped/坏件失败）才落空态句；两句都不承诺「分句会出现」。
+  // L-C 评审 P2-6：「文件格式未识别已保留证据」两句重复中的一份留在播放条
+  // （miuiFailedNoPlayText），此处不再前置证据句。
+  if (isMiuiImportedRow(r)) {
+    return (r.asr_text ?? '').trim() ? miuiTimelineMonoText() : miuiTimelineEmptyText();
+  }
   if (r.asr_status !== 'done') return '本条还没有分句转写，时间轴暂无内容（转写完成后自动出现）。';
   const d = monoDegradeInfo(r.asr_dialogue_json);
   if (d) return dialogueFallbackText(d.reason || null, { tried: d.tried, budget: d.budget });
@@ -623,9 +651,29 @@ onScopeDispose(() => {
 });
 
 const canPlay = computed(() => !!audioSrc.value && !audioFailed.value);
+
+/** L-C：该行 integrity.probeFailed（读面单源 store.parseIntegrity，不自行 JSON.parse） */
+const rowProbeFailed = computed(() => {
+  const r = props.row;
+  return r ? store.parseIntegrity(r.integrity_json)?.probeFailed === true : false;
+});
+
+/**
+ * B5：该行是否 MIUI 系统录音导入件（判据单源 isMiuiImportedRow，组件零本地字符串比较）。
+ * 单声道混音没有可分轨的两个声道 ⇒ 对轨钮禁用、筛选/声道选择整族不渲染
+ * （空对轨轨与假声道选择都是假元件；说话人徽标本已由 hasTurns 门挡住）。
+ */
+const isMiuiRow = computed(() => isMiuiImportedRow(props.row));
+
 const noPlayText = computed(() => {
   if (audioFailed.value) return '播放失败（文件不可读或已移动）';
-  if (props.row) return `尚未封存或不可播放（当前状态：${props.row.status}），封存完成后此处才会出现播放器。`;
+  if (props.row) {
+    // 失败导入件：文件按证据保留但格式未识别，「封存完成后会出现播放器」对它是谎
+    //（后端不会再封存它）；诚实句与出口指引单源 display。
+    const ev = miuiFailedNoPlayText(props.row, rowProbeFailed.value);
+    if (ev) return ev;
+    return `尚未封存或不可播放（当前状态：${props.row.status}），封存完成后此处才会出现播放器。`;
+  }
   return '没有可复核的录音行。';
 });
 
@@ -982,6 +1030,7 @@ function onChipClick(c: OverlapChip): void {
   seekTo(c.fromSec);
 }
 function toggleDualMode(): void {
+  if (isMiuiRow.value) return; // B5：单声道导入件无轨可对（disabled 已挡点击，此处防程序性重入，applyFilterMode 同族纪律）
   dualMode.value = !dualMode.value;
   void nextTick(() => drawMini()); // 视口带来源元素切换（笔录 ⇄ 对轨）
 }

@@ -46,6 +46,23 @@
       </template>
     </el-alert>
 
+    <!-- L-C 页头 alert：仅当**已监控**设备存在实测 unsupported 时出现
+         （Android 13 支持机零告警噪音红线）。判定与措辞唯一出处
+         rendererUtil/deviceCompatDisplay；不承诺工具侧可开通可修。
+         B2（辅助 APK）：短信/话单被系统拒且辅助通道处于待授权/未安装时，
+         display 在同一条 alert 里追加逐设备指引行；已授权/够不着（未检测）不出行。 -->
+    <el-alert
+      v-if="compatNoticeLines.length > 0"
+      type="warning"
+      show-icon
+      :closable="false"
+      style="margin-bottom: 8px;"
+    >
+      <template #title>已监控设备存在「系统限制不可读取」项</template>
+      <div v-for="(line, li) in compatNoticeLines" :key="li">{{ line }}</div>
+      <div class="compat-alert-note">{{ unsupportedAlertText() }}</div>
+    </el-alert>
+
     <el-empty v-if="!store.loading && store.devices.length === 0 && store.pending.length === 0"
       description="未发现设备：请用 USB 连接手机并在手机上允许调试，或使用“添加设备”通过无线调试接入" />
 
@@ -108,6 +125,36 @@
             <span v-if="t.serial === row.activeTransportSerial">（当前）</span>
           </el-tag>
           <span v-if="!row.online" class="muted">全部离线</span>
+        </template>
+      </el-table-column>
+
+      <!-- L-C 能力列：三态标签（判定/文案零本地复制，全部出自 deviceCompatDisplay；
+           通话录音走 callAudioCapabilityView 合并 MIUI 导入视图）。
+           caps 缺失=「未检测」灰显降级，绝不凭空判可用/不可用。 -->
+      <el-table-column label="能力" min-width="240">
+        <template #default="{ row }">
+          <el-tooltip
+            v-for="tag in capsTagsFor(row)"
+            :key="tag.key"
+            :content="tag.tooltip"
+            placement="top"
+          >
+            <el-tag size="small" :type="tag.type" class="cap-tag">{{ tag.text }}</el-tag>
+          </el-tooltip>
+          <span v-if="capsTagsFor(row).length === 0" class="muted">未检测</span>
+          <div v-if="capsErrorText(row)" class="cap-err">{{ capsErrorText(row) }}</div>
+          <div class="cap-reprobe">
+            <el-tooltip v-if="!row.online" content="设备离线：通道恢复后可重新检测" placement="top">
+              <span><el-button link size="small" disabled>重新检测</el-button></span>
+            </el-tooltip>
+            <el-button
+              v-else
+              link
+              size="small"
+              :loading="!!store.capabilitiesLoading[capsKey(row)]"
+              @click="reprobeRow(row)"
+            >重新检测</el-button>
+          </div>
         </template>
       </el-table-column>
 
@@ -188,10 +235,16 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount } from 'vue';
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
 // 生命周期：首拉 + onDeviceEvent 订阅已提升到 store（引用计数，App.vue 仪表盘与本组件共享一份订阅）
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useDevicesStore } from '../stores/devices';
+import {
+  capabilityTags,
+  unsupportedNoticeLines,
+  unsupportedAlertText,
+  type CapabilityTagView,
+} from '../rendererUtil/deviceCompatDisplay';
 import {
   ROUTE_PREFERENCE_OPTIONS,
   adbDiagnosticTitle,
@@ -303,6 +356,45 @@ function isSyncing(row: PhysicalDeviceView): boolean {
   return store.syncingDevices.has(row.canonicalId);
 }
 
+/* ===== L-C 能力列：键与投影（判定零本地复制，全部转发 deviceCompatDisplay） ===== */
+
+/** 能力缓存键（与 store 装载口径一致：canonicalId 优先，退化裸 active serial） */
+function capsKey(row: PhysicalDeviceView): string {
+  return row.canonicalId || row.activeTransportSerial || '';
+}
+
+/** 行能力标签（caps 缺失 ⇒ 空数组 ⇒ 模板灰显「未检测」，不凭空判可用） */
+function capsTagsFor(row: PhysicalDeviceView): CapabilityTagView[] {
+  return capabilityTags(store.capabilities.get(capsKey(row))) ?? [];
+}
+
+/** 行最近一次检测错误（成功回填即清；旧缓存标签保留，失败不谎报为空） */
+function capsErrorText(row: PhysicalDeviceView): string {
+  const e = store.capabilitiesError[capsKey(row)];
+  return e ? `检测失败：${e}` : '';
+}
+
+/** 页头 alert：仅已监控设备产行（unknown/supported 不产行＝零噪音红线） */
+const compatNoticeLines = computed(() =>
+  unsupportedNoticeLines(
+    store.devices
+      .filter((d) => isMonitored(d))
+      .map((d) => ({
+        label: d.displayName || shortCanonicalLabel(d.canonicalId),
+        caps: store.capabilities.get(capsKey(d)) ?? null,
+      })),
+  ),
+);
+
+/** 「重新检测」：refresh=true 强制重探；失败就地 warning（成功反馈=标签刷新本身） */
+async function reprobeRow(row: PhysicalDeviceView): Promise<void> {
+  const target = capsKey(row);
+  if (!target) return;
+  await store.loadCapabilities(target, true);
+  const err = store.capabilitiesError[target];
+  if (err) ElMessage.warning(`能力重新检测失败：${err}`);
+}
+
 async function toggleMonitor(row: PhysicalDeviceView, enabled: string | number | boolean): Promise<void> {
   if (enabled) {
     const r = await store.startMonitoring(row.canonicalId);
@@ -384,6 +476,24 @@ onBeforeUnmount(() => {
 }
 .channel-tag {
   margin-right: 6px;
+}
+/* L-C 能力列 */
+.cap-tag {
+  margin: 0 6px 2px 0;
+}
+.cap-err {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--el-color-warning);
+  word-break: break-all;
+}
+.cap-reprobe {
+  margin-top: 2px;
+}
+.compat-alert-note {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 .transport-detail {
   padding: 6px 12px;

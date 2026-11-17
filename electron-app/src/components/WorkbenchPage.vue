@@ -21,6 +21,7 @@ import { useCallRecordingsStore } from '../stores/callRecordings';
 import type { PhysicalDeviceView } from '../deviceIdentity/transportRegistry';
 import WorkbenchTodoDialog from './WorkbenchTodoDialog.vue';
 import WorkbenchAcceptDialog from './WorkbenchAcceptDialog.vue';
+import MirrorModeControl from './MirrorModeControl.vue';
 import {
   ACT,
   arrivalLinkLabel,
@@ -517,7 +518,12 @@ function onArrival(item: NewArrivalItem): void {
           <template #header>
             <div class="wb-card-head">
               <span>采集状态</span>
-              <el-button size="small" link type="primary" @click="emit('navigate', { tab: 'devices' })">设备管理 →</el-button>
+              <div class="wb-card-head-acts">
+                <!-- E2：投影入口（唯一组件 MirrorModeControl；设备页入口已撤，
+                     录音页保留工作流内入口） -->
+                <MirrorModeControl compact />
+                <el-button size="small" link type="primary" @click="emit('navigate', { tab: 'devices' })">设备管理 →</el-button>
+              </div>
             </div>
           </template>
           <div v-if="deviceStore.loading && deviceStore.devices.length === 0" style="color:#909399;padding:14px 0;text-align:center;">正在识别设备…</div>
@@ -591,6 +597,7 @@ function onArrival(item: NewArrivalItem): void {
 .wb-col-side { flex: 1; min-width: 300px; }
 @media (max-width: 1100px) { .wb-cols { flex-direction: column; } .wb-col-side { width: 100%; min-width: 0; } }
 .wb-card-head { display: flex; justify-content: space-between; align-items: center; }
+.wb-card-head-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .wb-card-sub { font-size: 12px; color: #909399; }
 .wb-err { color: #f56c6c; font-size: 13px; padding: 8px 0; }
 .wb-todo, .wb-sug { display: flex; justify-content: space-between; gap: 10px; padding: 9px 2px; border-bottom: 1px dashed #f0f0f0; }

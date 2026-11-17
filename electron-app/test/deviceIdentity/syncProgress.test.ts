@@ -112,6 +112,19 @@ describe('buildCompletedEntry（res.summary 直接落终态，交接文档:184�
   it('可选 serial 记录到条目', () => {
     expect(buildCompletedEntry({ calls: { inserted: 1, skipped: 0 } }, 'S1').serial).toBe('S1');
   });
+
+  it('E3A：skippedByCapability 随 completed 透传；被剔除类仍 0/0（skip ≠ queryFailed）', () => {
+    const e = buildCompletedEntry({
+      calls: { inserted: 12, skipped: 3 },
+      sms: { inserted: 40, skipped: 0 },
+      skippedByCapability: ['mms'],
+    });
+    expect(e.completed?.skippedByCapability).toEqual(['mms']);
+    // mms 没有 phase 键 ⇒ 0/0，与 queryFailed 同列但语义不同（前端靠
+    // skippedByCapability 分开展现「跳过」中性 tag，不进失败告警）
+    expect(e.mms).toEqual({ current: 0, total: 0 });
+    expect(e.calls).toEqual({ current: 15, total: 15 });
+  });
 });
 
 describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', () => {
@@ -176,6 +189,25 @@ describe('devices store：syncHistory / cancelSync / syncingDevices（T1）', ()
     } as SyncProgressEntry;
     await store.syncHistory('candev_1');
     expect(store.syncProgress['candev_1']!.phase).toBe('completed');
+  });
+
+  it('E4B：事件缺失时 res.summary 兜底落终态——skippedByCapability 同字段透传', async () => {
+    const store = useDevicesStore();
+    mockElectronAPI({
+      deviceSyncStart: async (_p: { target: string }) => ({
+        ok: true,
+        summary: {
+          calls: { inserted: 3, skipped: 0 },
+          sms: { inserted: 5, skipped: 1 },
+          skippedByCapability: ['mms'],
+        },
+      }),
+    });
+    const r = await store.syncHistory('c1');
+    expect(r.ok).toBe(true);
+    const e = store.syncProgress['c1']!;
+    expect(e.phase).toBe('completed');
+    expect(e.completed?.skippedByCapability).toEqual(['mms']);
   });
 
   it('IPC 失败（无通道/未监控）：ok:false + error，不写进度条目', async () => {
@@ -376,6 +408,44 @@ describe('devices store：handleSyncEvent（T11a 单写入点 + 时序不变量�
       cancelled: undefined,
     });
     expect(e.calls).toEqual({ current: 5, total: 5 }); // 进度水位不被终态事件抹掉
+  });
+
+  it('E4B：completed 事件完整透传 summary——skippedByCapability 不再被手工挑键丢掉', () => {
+    const store = useDevicesStore();
+    store.handleSyncEvent('progress', { serial: 'S1', canonicalId: 'c1', phase: 'sms', current: 2, total: 2 });
+    store.handleSyncEvent('completed', {
+      serial: 'S1', canonicalId: 'c1',
+      calls: { inserted: 4, skipped: 1 },
+      sms: { inserted: 2, skipped: 0, pdfCount: 1 },
+      skippedByCapability: ['mms'],
+    });
+    const e = store.syncProgress['c1']!;
+    expect(e.phase).toBe('completed');
+    // 事件路径（T11a 唯一写入点）必须保留 E3A 的能力跳过字段——E3B 灰「已跳过」行的唯一数据源
+    expect(e.completed?.skippedByCapability).toEqual(['mms']);
+    // mms 槽仍 0/0（被剔除类从未发起查询，skip ≠ queryFailed）
+    expect(e.mms).toEqual({ current: 0, total: 0 });
+  });
+
+  it('E4B：completed 事件无 additive 字段 ⇒ 旧形状等价（calls/sms/mms/cancelled/error 不丢）', () => {
+    const store = useDevicesStore();
+    store.handleSyncEvent('completed', {
+      serial: 'S1', canonicalId: 'c1',
+      calls: { inserted: 4, skipped: 1 },
+      sms: { inserted: 2, skipped: 0, pdfCount: 1 },
+      mms: { inserted: 0, skipped: 0 },
+      cancelled: true,
+      error: 'sms phase aborted',
+    });
+    const e = store.syncProgress['c1']!;
+    // 完整 summary 落库（serial/canonicalId 传输壳剔除）；含 error/cancelled 等全字段
+    expect(e.completed).toEqual({
+      calls: { inserted: 4, skipped: 1 },
+      sms: { inserted: 2, skipped: 0, pdfCount: 1 },
+      mms: { inserted: 0, skipped: 0 },
+      cancelled: true,
+      error: 'sms phase aborted',
+    });
   });
 
   it('终态链 progress→cancelled：completed 事件带 cancelled:true ⇒ 终态且汇总标记取消', () => {

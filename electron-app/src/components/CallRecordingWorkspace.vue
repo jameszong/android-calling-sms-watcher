@@ -116,16 +116,20 @@
         <div v-if="!row && !store.detailLoading" class="crw-empty">
           <el-empty description="没有可复核的记录" />
         </div>
-        <!-- 时间轴主视图：笔录/对轨两态 + 证据条 + 工具栏（搜索/筛选/校验/迷你图/打印）+
-             逐句校对 + 占位行 + 缺口面 + 播放条（audio 属主，本组件不得有第二个 audio）。 -->
-        <CallTranscriptTimeline
-          v-else-if="row"
-          class="crw-timeline"
-          :row="row"
-          :playable="store.currentPlayable"
-          :case-number="timelineCaseNumber"
-          @corrections-payload="correctionsPayload = $event"
-        />
+        <template v-else-if="row">
+          <!-- B5 无对轨说明（对轨区文案单源 miuiNoDualTrackNote；转写区仍由时间轴
+               单声道提示句负责，两句各管各面、不叠放）。非导入件恒不显示本行。 -->
+          <div v-if="isMiuiRow" class="crw-nodual">{{ miuiNoDualTrackNote() }}</div>
+          <!-- 时间轴主视图：笔录/对轨两态 + 证据条 + 工具栏（搜索/筛选/校验/迷你图/打印）+
+               逐句校对 + 占位行 + 缺口面 + 播放条（audio 属主，本组件不得有第二个 audio）。 -->
+          <CallTranscriptTimeline
+            class="crw-timeline"
+            :row="row"
+            :playable="store.currentPlayable"
+            :case-number="timelineCaseNumber"
+            @corrections-payload="correctionsPayload = $event"
+          />
+        </template>
       </div>
 
       <!-- ============ 侧栏（可折叠；判据/文案零新造，全部转发单一出处模块） ============ -->
@@ -222,8 +226,16 @@
             {{ row.sample_rate || '?' }}Hz · {{ row.channels || '?' }}声道 · {{ row.audio_source || '?' }}
           </el-descriptions-item>
           <el-descriptions-item label="录到了谁">
-            <el-tag size="small" :type="store.coverageLabel(row).type">{{ store.coverageLabel(row).text }}</el-tag>
-            <div class="crw-cov-note">{{ store.coverageNote(row) }}</div>
+            <!-- L-C：MIUI 导入件不套 coverage 声道口径（声道分离实测管线只属于 scrcpy 直采件；
+                 导入件恒单声道，套任何 coverage 标签都是谎）。判据/文案单源 deviceCompatDisplay。 -->
+            <template v-if="miuiSrcView">
+              <el-tag size="small" :type="miuiSrcView.type">{{ miuiSrcView.text }}</el-tag>
+              <div class="crw-cov-note">{{ miuiWorkspaceNote(row, rowProbeFailed) }}</div>
+            </template>
+            <template v-else>
+              <el-tag size="small" :type="store.coverageLabel(row).type">{{ store.coverageLabel(row).text }}</el-tag>
+              <div class="crw-cov-note">{{ store.coverageNote(row) }}</div>
+            </template>
           </el-descriptions-item>
         </el-descriptions>
 
@@ -239,8 +251,8 @@
           <div v-if="f.path" class="crw-sub crw-path" :title="f.path">{{ f.path }}</div>
         </div>
         <div class="crw-actions-block">
-          <el-button size="small" @click="store.openFile(row.id, 'file')">打开文件</el-button>
-          <el-button size="small" @click="store.openFile(row.id, 'folder')">打开所在目录</el-button>
+          <el-button size="small" @click="openEvidence('file')">打开文件</el-button>
+          <el-button size="small" @click="openEvidence('folder')">打开所在目录</el-button>
         </div>
         <div v-if="rawExpiresText" class="crw-sub">{{ rawExpiresText }}</div>
 
@@ -307,7 +319,7 @@
             size="small"
             :loading="busy"
             :disabled="!canTranscribe || isEditing"
-            :title="editingTranscribeTitle"
+            :title="transcribeTitle"
             @click="doTranscribe"
           >
             {{ row.asr_status === 'done' ? '重新转写' : row.asr_status === 'failed' ? '重试' : '转写' }}
@@ -402,6 +414,15 @@ import { commDirectionLabel } from './caseDisplay';
 import { ASR_SKIPPED_HINT, formatDateTime } from '../rendererUtil/format';
 // 2026-11-06 跨页刷新唯一编排口：保存/丢弃成功后重取已打开的案件工作区（时间轴+通信）
 import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspace';
+// L-C：老机型兼容呈现面（MIUI 导入件判据与文案唯一出处；本组件零本地措辞零本地判定。
+// M2 转写解禁后消费面＝来源徽标/来源标签/单声道注/无对轨说明（B5 横幅），「禁用原因」文案族已随 display 退役）
+import {
+  isMiuiImportedRow,
+  miuiNoDualTrackNote,
+  miuiRowSourceView,
+  miuiRecordingSourceLabel,
+  miuiWorkspaceNote,
+} from '../rendererUtil/deviceCompatDisplay';
 import type { CallRecordingRow } from '../db/types';
 
 const store = useCallRecordingsStore();
@@ -594,7 +615,11 @@ const hashFields = computed(() => {
     { label: '原始件 SHA-256（scrcpy 直写件，到期清理后哈希仍留档）', sha: r.raw_sha256, size: r.raw_size, path: r.raw_path },
     // 取证留痕位置不得写死声道/覆盖范围承诺（评审 P1-3）：一律取实测字段。
     {
-      label: `主档 SHA-256（${r.sample_rate ?? '?'}Hz ${r.channels === 2 ? '立体声' : '单声道'}·${store.coverageLabel(r).text}，长期保留）`,
+      // L-C：导入件用来源标签顶替 coverage 措辞（声道实测口径只属于直采件），
+      // 措辞唯一出处仍是 deviceCompatDisplay。
+      // L-C 评审 P2-6：导入件分支不再前置 `${channels}Hz 单声道·`——「（单声道）」已在
+      // 来源标签里，两处并排＝同一事实写两遍（曾产「声道词前后各一遍」的双写病串，见守卫钉）。
+      label: `主档 SHA-256（${r.sample_rate ?? '?'}Hz ${isMiuiImportedRow(r) ? miuiRecordingSourceLabel() : `${r.channels === 2 ? '立体声' : '单声道'}·${store.coverageLabel(r).text}`}，长期保留）`,
       sha: r.master_sha256,
       size: r.master_size,
       path: r.master_path,
@@ -639,8 +664,36 @@ const asrPlaceholder = computed(() =>
 );
 const canTranscribe = computed(() => {
   const r = row.value;
-  return !!r && r.status !== 'capturing' && r.status !== 'captured' && r.asr_status !== 'running' && r.asr_status !== 'queued';
+  // M2（2026-11-13）：MIUI 导入件已接通 MP3 帧切片转写（asrQueue 按 audio_source 分派），
+  // L-C 时代的「导入件必被后端拒⇒前端不发必败请求」禁用闸随之后端撤销而退役；
+  // 保留的闸只有既有三条：采集未封存不转、queued/running 在途不重复提交。
+  return (
+    !!r &&
+    r.status !== 'capturing' &&
+    r.status !== 'captured' &&
+    r.asr_status !== 'running' &&
+    r.asr_status !== 'queued'
+  );
 });
+
+/* ===== L-C MIUI 导入件呈现（判据/文案全在 deviceCompatDisplay，此处只组装） ===== */
+
+/** 该行 integrity.probeFailed（读面单源 store.parseIntegrity；导入件 failed ⇔ probeFailed 同一条账） */
+const rowProbeFailed = computed(() => {
+  const r = row.value;
+  return r ? store.parseIntegrity(r.integrity_json)?.probeFailed === true : false;
+});
+
+/** 导入件来源徽标（非导入件 ⇒ null ⇒ 模板落回 coverage 分支） */
+const miuiSrcView = computed(() => (row.value ? miuiRowSourceView(row.value, rowProbeFailed.value) : null));
+
+/**
+ * B5：该行是否 MIUI 导入件（判据单源 isMiuiImportedRow，组件零本地字符串比较）。
+ * 真 ⇒ 时间轴上方挂「无对轨」说明横幅（文案单源 miuiNoDualTrackNote）；
+ * 对轨钮/声道筛选的假控件拦截在时间轴内部同判据完成，本组件不复写第二份。
+ */
+const isMiuiRow = computed(() => isMiuiImportedRow(row.value));
+
 const discardHint = computed(() => {
   const days = store.state?.settings?.rawKeepDays ?? 7;
   return `「标记丢弃」只是软删：仅从待处理列表移出，文件仍保留 ${days} 天后才清理，可随时改回保存`;
@@ -826,6 +879,16 @@ const editingDecideTitle = computed(() =>
 const editingTranscribeTitle = computed(() =>
   isEditing.value ? '纪要正在编辑中：重新转写会重新生成纪要，可能覆盖你正在编辑的内容' : null);
 
+/**
+ * 转写钮 title：只剩「纪要编辑中」一种理由（重新转写会重新生成纪要，可能覆盖在编内容）。
+ * M2（2026-11-13）：MIUI 导入件禁用原因退役——导入件转写照常成败，按钮对它不再禁用；
+ * 存量 skipped 行（迁移在 boot 已完成，理论瞬时态）的行内细句由后端 asr_error 原文呈现。
+ */
+const transcribeTitle = computed(() => {
+  if (isEditing.value) return editingTranscribeTitle.value;
+  return null;
+});
+
 /** 进入编辑：草稿＝当前正文快照（本地从不改行数据，取消即回落这个库值） */
 function startEdit(): void {
   editText.value = row.value?.summary_text || '';
@@ -958,6 +1021,18 @@ function back(): void {
   store.closeReviewWorkspace();
 }
 
+/**
+ * 证据区「打开文件/所在目录」（L-C 评审 P1-1）：openFile 的 {ok,error} 信封不得丢弃——
+ * 后端对 failed 行拒 file 放 folder（master_path 证据出口），拒绝原因必须到用户眼前，
+ * 与列表页「更多」下拉同口径兜错。
+ */
+async function openEvidence(mode: 'file' | 'folder'): Promise<void> {
+  const r = row.value;
+  if (!r) return;
+  const res = await store.openFile(r.id, mode);
+  if (!res.ok) ElMessage.error(res.error || '打开失败');
+}
+
 /* ---------- 小工具（日期格式化走共享 util；secText/fmtBytes 随旧弹窗原样迁移，
    提升进 rendererUtil/format 归后续卫生卡——见报告挂账） ---------- */
 function fmtTime(ms: number): string {
@@ -1052,6 +1127,18 @@ async function copy(s: string | null): Promise<void> {
 .crw-timeline {
   flex: 1;
   min-height: 0;
+}
+/* B5 无对轨说明横幅（对轨区唯一说明面；导入件恒单声道，非导入件不渲染本行） */
+.crw-nodual {
+  flex: none;
+  margin: 0 0 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 4px;
 }
 .crw-empty {
   flex: 1;
@@ -1344,6 +1431,8 @@ async function copy(s: string | null): Promise<void> {
   body.print-timeline .crw-alert,
   body.print-timeline .crw-side,
   body.print-timeline .crw-empty,
+  /* B5 无对轨横幅＝屏显说明面，不上纸（与完整性原始账同族点名双保险） */
+  body.print-timeline .crw-nodual,
   /* 完整性原始账（F-6）打印点名双保险：现居侧栏整列之下本已不上纸，
      显式点名防未来块移出侧栏时悄悄上纸（出件走结构化诊断面即可） */
   body.print-timeline .crw-integrity-raw,

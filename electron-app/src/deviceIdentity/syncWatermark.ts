@@ -50,6 +50,13 @@ export interface SyncPhaseResult {
    */
   queryFailed?: boolean;
   /**
+   * L-A（老机型兼容）：本阶段**实际查询报错**时 stderr/错误文本的首行摘录（≤200 字符）。
+   * 只在命中错误归类（权限拒绝 / provider 报错）时出现；成功、普通空响应、adb 杂音
+   * 都**不带这个键**——成功对象零新键是既有 toEqual 断言的兼容前提。
+   * 存在该键必然 queryFailed=true，且该类不写水位（诚实呈现给 UI）。
+   */
+  queryError?: string;
+  /**
    * T7a-sync-cursor：本阶段**设备原始 date 字段**（epoch ms）的最大值；
    * 0 行 / 全部缺 date / queryFailed 等失败分支 ⇒ null（本轮给不出新水位，
    * 写位时不得用 null 覆盖存量，合并口径见 deviceRepository.upsertSyncState）。
@@ -85,6 +92,12 @@ export interface SyncStateStore {
   ): unknown;
   /** endpoint 列可选：桥接旁路探测用（deviceRepository.listTransports 的 SELECT * 本就返回） */
   listTransports(canonicalId: string): Array<{ transport_serial: string; endpoint?: string | null }>;
+  /**
+   * L-A「去毒」：删除 (canonicalId, dataType) 的水位行（幂等）。
+   * 端口可选——旧假端口/只读端口没有它时 invalidateUnsupportedCompletion 跳过不动作。
+   * 生产实现＝deviceRepository.resetSyncState。
+   */
+  resetSyncState?(canonicalId: string, dataType: string): unknown;
 }
 
 /** settings KV 端口（生产实现＝database.js 的 getSetting） */
@@ -247,4 +260,47 @@ export function recordSyncCompletion(
     written.push(type as SyncDataType);
   }
   return written;
+}
+
+/**
+ * L-A「水位去毒」（唯一出处）：能力判定为**不支持**的类，若 device_sync_state 里
+ * 留着 completed_at（旧代码把「content query 吞异常 exit 0 的 0 行」当同步完成的
+ * 历史污染），删除该行，让后续轮次不再被误导成「已同步」。
+ *
+ * 纪律：
+ *  - 只清 unsupported 名单内、且 completed_at 非空的类；supported/unknown 永不触碰
+ *    （unknown 的类保持现状＝红线 fail-open，也绝不误删真完成的水位）；
+ *  - 幂等：行不存在 / completed_at 为空 ⇒ 不动作不计入返回值；重复调用零副作用；
+ *  - 端口无 resetSyncState（旧假端口）⇒ 跳过返回空数组，不抛（读端口不应因写能力缺位而炸）；
+ *  - canonical 专属：水位表本就按 (canonical_id, data_type) 记账，legacy 实例不调用本函数。
+ *
+ * @param types 能力判为 unsupported 的 data_type（调用方负责从 DeviceCapabilities 映射；
+ *              映射唯一出处＝deviceCompat.CAPABILITY_KEY_FOR_SYNC_TYPE 的反向使用点，
+ *              deviceMonitor._unsupportedHistoryTypes）
+ * @returns 实际清除的类型
+ */
+export function invalidateUnsupportedCompletion(
+  store: SyncStateStore,
+  canonicalId: string,
+  types: readonly string[],
+): SyncDataType[] {
+  const reset: SyncDataType[] = [];
+  if (!canonicalId || typeof store.resetSyncState !== 'function') return reset;
+  for (const type of types) {
+    if (!(SYNC_DATA_TYPES as readonly string[]).includes(type)) continue;
+    let row: SyncStateRowLike | null = null;
+    try {
+      row = store.getSyncState(canonicalId, type);
+    } catch {
+      continue; // 读失败：保守不清（下次再试）
+    }
+    if (!row || typeof row.completed_at !== 'string' || row.completed_at === '') continue;
+    try {
+      store.resetSyncState(canonicalId, type);
+      reset.push(type as SyncDataType);
+    } catch {
+      // 删除失败不抛：水位留着下轮再清，绝不因此中断能力流程
+    }
+  }
+  return reset;
 }

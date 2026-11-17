@@ -34,6 +34,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   deviceMonitoredPhysical: () => ipcRenderer.invoke('device:monitoredPhysical'),
   deviceSyncStart: (input) => ipcRenderer.invoke('device:syncStart', input),
   deviceSyncCancel: (input) => ipcRenderer.invoke('device:syncCancel', input),
+  // L-A（老机型兼容）：设备能力读取 {target, refresh?}（载荷/返回形状见 types.d.ts）
+  deviceCapabilities: (input) => ipcRenderer.invoke('device:capabilities', input),
+  // B5（老机型兼容）：辅助 APK 初始化三件（形状/语义见 types.d.ts 同名成员）。
+  // 入参只有 {target}：安装源恒为随包 APK，渲染层无法传路径（契约无此参数位）。
+  helperApkInfo: () => ipcRenderer.invoke('helper:apkInfo'),
+  helperInstall: (input) => ipcRenderer.invoke('helper:install', input),
+  helperOpenSettings: (input) => ipcRenderer.invoke('helper:openSettings', input),
 
   // registry 全事件一条通道（载荷自带 type 自分发）；返回反订阅函数
   onDeviceEvent: (callback) => {
@@ -349,6 +356,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateSummaryText: (id, text) => ipcRenderer.invoke('summary:update', id, text),
   // D9-2：按指令调整纪要（一次 LLM 校订；后端 await 完整请求后才回 {ok,error}）
   refineSummary: (id, instruction) => ipcRenderer.invoke('summary:refine', id, instruction),
+  // M1（2026-11-12）MIUI 系统录音导入：手动扫描 / 每设备状态回显。入参 {serial}；信封契约见 types.d.ts
+  callAudioMiuiScanNow: (input) => ipcRenderer.invoke('callAudio:miuiScanNow', input),
+  callAudioMiuiImportState: (input) => ipcRenderer.invoke('callAudio:miuiImportState', input),
+  // L-C（2026-11-13）MIUI 导入总开关写入。入参 {enabled:boolean}；{ok,enabled?,error?} 信封
+  callAudioMiuiSetEnabled: (input) => ipcRenderer.invoke('callAudio:miuiSetEnabled', input),
   // D15-2：关联引擎（法院电话 → 案件）。批量匹配/查建议/人工确认三通道。
   // 批量匹配耗尽一次 LLM 预算：opts.force=true 才重算已关联行（缺省幂等跳过）。
   callAudioMatchCourtPhones: (opts) => ipcRenderer.invoke('callAudio:matchCourtPhones', opts),

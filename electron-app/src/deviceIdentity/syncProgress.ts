@@ -18,11 +18,20 @@ export interface SyncPhaseProgress {
 
 /** syncAll() 返回的 summary 类型视图（只含实际跑过的阶段，按缺失水位裁剪） */
 export interface SyncCompletedSummary {
-  calls?: { inserted?: number; skipped?: number; queryFailed?: boolean };
-  sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean };
-  mms?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+  // L-A（老机型兼容）：queryError 仅在查询报错命中错误归类（权限拒绝 / provider
+  // 报错）时出现，随 queryFailed=true 一并存在；成功对象零新键（前端 toEqual 兼容前提）。
+  calls?: { inserted?: number; skipped?: number; queryFailed?: boolean; queryError?: string };
+  sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean; queryError?: string };
+  mms?: { inserted?: number; skipped?: number; queryFailed?: boolean; queryError?: string };
   cancelled?: boolean;
   error?: string;
+  /**
+   * E3A（2026-11-16）：本轮被能力判定**显式 unsupported** 而剔除的类型
+   *（manual syncAllHistory canonical 分支注入；数组内元素恒为三类之一）。
+   * capability-skip ≠ queryFailed：被剔除类**从未发起查询**，不是失败——
+   * 不进失败告警、不写水位（phase 键天然缺席），前端按中性「跳过」呈现。
+   */
+  skippedByCapability?: Array<'calls' | 'sms' | 'mms'>;
 }
 
 /** syncProgress[target] 条目（store 持有，事件逐次更新） */

@@ -89,6 +89,12 @@ export function ensureCallRecordingSchema(db: DB): void {
       `[callAudio] 存量回填（2026-11-06 语义裁决）：恢复 finalized ${backfill.statusRestored} 行，补 keep 决策 ${backfill.keepBackfilled} 行`,
     );
   }
+  // M2（2026-11-13）：MIUI 导入占位行（M1 的 skipped+固定文案）翻回 'none' 进自动转写窗。
+  // 谓词执行后不再命中 ⇒ 幂等，boot 重跑 no-op；零命中不打日志（上方回填同纪律）。
+  const miuiMigrated = migrateMiuiSkippedPlaceholders(db);
+  if (miuiMigrated > 0) {
+    console.log(`[callAudio] M2 存量迁移：MIUI 导入占位行翻回待转写 ${miuiMigrated} 行`);
+  }
 }
 
 /**
@@ -334,6 +340,231 @@ export function getCallRecording(id: number, dbPath?: string): CallRecordingRow 
   );
 }
 
+/* ==================== MIUI 系统录音导入（2026-11-12 老机型兼容 M1） ==================== */
+
+/**
+ * M1 时代（2026-11-12）导入行落库的固定 asr_error 文案。
+ * ⚠ **M2（2026-11-13）起新行不再写它**（新行 `asr_status='none'`、`asr_error=NULL`，
+ * 直接进自动转写取数窗；前端转写已解禁）。本常量**只剩一个用途**：
+ *  1. 存量迁移的识别键——`migrateMiuiSkippedPlaceholders` 只把 asr_error **逐字等于**
+ *     本串的旧占位行翻回 'none'（用户手动 skipped 的行 error 文案是门禁/无语音原因，
+ *     不会误伤）。
+ * （M1 时代的前端展示层 `deviceCompatDisplay.miuiTranscribeDisabledReason()` 逐字节
+ *  等价钉已随 M2 转写解禁退役——见 deviceCompatDisplay.ts M2 退役说明与
+ *  test/rendererUtil.deviceCompatDisplay.test.ts「不再镜像」翻案钉；文案值仍勿改，
+ *  改一个字节存量迁移即空转。）
+ */
+export const MIUI_IMPORTED_ASR_NOTE = 'MIUI 系统录音（单声道 MP3）：自动转写待后续支持';
+
+export interface InsertImportedInput {
+  device_serial: string;
+  device_name?: string | null;
+  number?: string | null;
+  direction?: string | null;
+  call_start_ms: number;
+  call_end_ms?: number | null;
+  captured_sec?: number | null;
+  master_path: string;
+  master_size?: number | null;
+  /** 已导入文件的 SHA-256（幂等键：同哈希行已存在则不再插入） */
+  master_sha256: string;
+  sample_rate?: number | null;
+  channels?: number | null;
+  /**
+   * probeMp3 实测「末尾帧不完整」⇒ truncated 列写 1（评审 P2：INSERT 不再硬编码 0）。
+   * 缺省/false ⇒ 0；probe 失败（无实测）⇒ 编排层传 false，不猜。
+   */
+  truncated?: boolean | null;
+  integrity?: CallRecordingIntegrity | null;
+  call_id?: number | null;
+}
+
+/**
+ * 「同 sha 已导入」查询的**唯一 SQL 出处**：insertImportedRecording 的幂等闸与编排层的
+ * 只读预检（findImportedIdBySha，用于把「跳过」如实计数并回收刚拉起的重复副本）共用这一条。
+ */
+const SHA_DUP_SQL = `SELECT id FROM call_recordings WHERE master_sha256 = ? AND master_sha256 <> '' ORDER BY id ASC LIMIT 1`;
+
+function findIdBySha(db: DB, sha: string): number | null {
+  const hit = db.prepare(SHA_DUP_SQL).get(sha) as { id: number } | undefined;
+  return hit ? hit.id : null;
+}
+
+/**
+ * sha 幂等闸只读预检：命中返回既有行 id，未命中 null。
+ * ⚠ 编排层**不得**拿它替代 insert 内部幂等（两步之间有并发窗口），它只负责「跳过如实计数」。
+ */
+export function findImportedIdBySha(sha: string, dbPath?: string): number | null {
+  if (!sha) return null;
+  return withDb((db) => findIdBySha(db, sha), dbPath);
+}
+
+/**
+ * 落一行 **MIUI 系统自动录音导入件**（`audio_source='miui-builtin'`）。
+ *
+ * 与 scrcpy 采集链的边界（红线）：导入行走**独立 INSERT**，不走 insertCapturing/finalizeRecording，
+ * 不给 raw_path、不伪装成 scrcpy 录音；行形状固定：
+ *  - 探测成功 ⇒ `status='ready'` + `master_path` 非空 ⇒ isPlayable 放行（MP3 Chromium 原生可播）；
+ *  - `integrity.probeFailed===true` ⇒ `status='failed'`（评审 P1-3「假可播」修复）：
+ *    probeMp3 数不出一个完整帧的文件不是 MP3（或已损坏），给 ready 会让列表出播放器、
+ *    点击报「文件不可读或已移动」。判 failed 后 isPlayable/appmedia 门禁天然拒绝；
+ *    但**行与 master_path/sha/尺寸保留**——设备端三元组仍进第一道闸（坏件不逐轮重拉
+ *    重哈希）、sha 幂等闸仍生效、本地副本留作证据与 M2 手工排查线索。不选
+ *    「不入库+删副本」：那会让每轮扫描对同一坏件重复 pull+读+哈希，且用户永远看不到
+ *    「导入过但失败」的事实。
+ *  - `keep_decision=NULL` ⇒ 进「待确认」回收流，由用户复核；
+ *  - **M2（2026-11-13）起 `asr_status='none'` + `asr_error=NULL`** ⇒ 与 scrcpy 封存件
+ *    同一自动转写取数窗（`pendingAsrIds`），由 asrQueue 的 MP3 帧切片路径转写。
+ *    M1 时代的 `'skipped'` + MIUI_IMPORTED_ASR_NOTE 占位只存在于存量行，
+ *    由 `migrateMiuiSkippedPlaceholders` 在启动时统一翻回本形状（幂等）。
+ *
+ * 幂等：同 master_sha256 已存在 ⇒ 直接返回已有 id（不抛、不重复插、不碰已有行）。
+ * 传 call_id 时同 finalizeRecording 口径回填 calls.recording_file（已有值绝不覆盖）。
+ */
+export function insertImportedRecording(input: InsertImportedInput, dbPath?: string): number {
+  return withDb((db) => {
+    const hitId = findIdBySha(db, input.master_sha256);
+    if (hitId !== null) return hitId;
+    // 评审 P1-3：假可播门——判据单一出处＝编排层写进 integrity 的 probeFailed 旗标
+    // （证据自描述，不另开第二个入参通道）。
+    const probeFailed = input.integrity?.probeFailed === true;
+    const info = db
+      .prepare(
+        `INSERT INTO call_recordings (
+           device_serial, device_name, number, direction,
+           call_start_ms, call_end_ms, captured_sec,
+           master_path, master_size, master_sha256,
+           sample_rate, channels, audio_source, status, truncated,
+           integrity_json, asr_status, asr_error, keep_decision, call_id,
+           created_at, updated_at
+         ) VALUES (?,?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?, 'none', NULL, NULL, ?, ?, ?)`,
+      )
+      .run(
+        input.device_serial,
+        input.device_name ?? null,
+        input.number ?? null,
+        input.direction ?? null,
+        input.call_start_ms,
+        input.call_end_ms ?? null,
+        input.captured_sec ?? null,
+        input.master_path,
+        input.master_size ?? null,
+        input.master_sha256,
+        input.sample_rate ?? null,
+        input.channels ?? null,
+        'miui-builtin',
+        probeFailed ? 'failed' : 'ready',
+        // 评审 P2（第 3 条后半）：probeMp3 实测截断标志透传（编排层给 bool），不再硬编码 0
+        input.truncated ? 1 : 0,
+        input.integrity ? JSON.stringify(input.integrity) : null,
+        input.call_id ?? null,
+        NOW(),
+        NOW(),
+      );
+    const id = Number(info.lastInsertRowid);
+    if (input.call_id && input.master_path) {
+      // 与 finalizeRecording 同一条式：行可能已有别的录音证据，绝不覆盖
+      db
+        .prepare(
+          `UPDATE calls SET recording_file = ?
+            WHERE id = ? AND (recording_file IS NULL OR recording_file = '')`,
+        )
+        .run(input.master_path, input.call_id);
+    }
+    return id;
+  }, dbPath);
+}
+
+/**
+ * 存量迁移（M2，2026-11-13）：把 M1 时代落库的 MIUI 导入占位行翻回可自动转写形状。
+ *
+ * 射程（逐键精确，**只改这一批**）：
+ *   `audio_source='miui-builtin' AND asr_status='skipped' AND asr_error=MIUI_IMPORTED_ASR_NOTE`
+ *  - 用户/门禁造成的 skipped（asr_error＝门禁原因/无语音文案）**绝不命中**；
+ *  - M1 的 probeFailed 坏件行（INSERT 恒写 'skipped'+固定文案、status='failed'）会被
+ *    一并翻成 'none'，但 pendingAsrIds 只取 status ∈ (finalized,ready) ⇒ 不入自动窗，
+ *    手动入口对其如实判 '音频不可解析或长度为 0'——无假可产。
+ * 翻后形状与 insertImportedRecording 现行一致：`asr_status='none'`、`asr_error=NULL`。
+ * 不动 updated_at（维护性迁移非用户动作，F-2c 先例同口径）；谓词执行后不再命中 ⇒
+ * **天然幂等**，boot 重跑为 no-op（ensureCallRecordingSchema 每次 initDb 都执行）。
+ */
+export function migrateMiuiSkippedPlaceholders(db: DB): number {
+  const info = db
+    .prepare(
+      `UPDATE call_recordings
+          SET asr_status = 'none', asr_error = NULL
+        WHERE audio_source = 'miui-builtin'
+          AND asr_status = 'skipped'
+          AND asr_error = ?`,
+    )
+    .run(MIUI_IMPORTED_ASR_NOTE);
+  return info.changes;
+}
+
+/**
+ * 「这台设备以前导入过哪些设备端文件」的廉价判定集（扫描跳过已导入的**第一道闸**，
+ * 拉取之前先过，省掉每轮全量 pull 的哈希计算）。第二道闸＝insertImportedRecording
+ * 的 sha 幂等（文件被改名/复制时兜底）。键 = integrity_json.remotePath|remoteSize|remoteMtime。
+ */
+export function listImportedRemoteKeys(deviceSerial: string, dbPath?: string): Set<string> {
+  return withDb((db) => {
+    const rows = db
+      .prepare(
+        `SELECT integrity_json FROM call_recordings
+          WHERE device_serial = ? AND audio_source = 'miui-builtin'`,
+      )
+      .all(deviceSerial) as Array<{ integrity_json: string | null }>;
+    const out = new Set<string>();
+    for (const r of rows) {
+      try {
+        const ig = JSON.parse(r.integrity_json ?? '{}') as Record<string, unknown>;
+        if (typeof ig.remotePath === 'string' && ig.remotePath) {
+          out.add(`${ig.remotePath}|${String(ig.remoteSize ?? '')}|${String(ig.remoteMtimeMs ?? '')}`);
+        }
+      } catch {
+        /* 脏 json 不炸扫描；sha 闸仍然兜底 */
+      }
+    }
+    return out;
+  }, dbPath);
+}
+
+/**
+ * MIUI 导入总开关（**顶层裸键** `miuiImportEnabled`，M1；不是 callAudio.* 前缀键，
+ * 所以不进 readCallAudioSettings 白名单——M3 设置页接线时再决定是否收编）。
+ * 口径与 callAudio.* 布尔键**刻意相反**：缺省=开（老机型自动录音是默认收益路径），
+ * 仅显式 `'false'`/`'0'` 视为关；读不到行/值空 ⇒ true。
+ */
+export const MIUI_IMPORT_ENABLED_KEY = 'miuiImportEnabled';
+
+export function readMiuiImportEnabled(dbPath?: string): boolean {
+  return withDb((db) => {
+    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(MIUI_IMPORT_ENABLED_KEY) as
+      | { value: string | null }
+      | undefined;
+    if (!row) return true;
+    const v = (row.value ?? '').trim().toLowerCase();
+    if (v === '') return true;
+    return !(v === 'false' || v === '0');
+  }, dbPath);
+}
+
+/**
+ * MIUI 导入总开关写入（L-C 设置页开关的写接口，2026-11-13）。
+ * 与 readMiuiImportEnabled 同一裸键单一出处（MIUI_IMPORT_ENABLED_KEY，非 callAudio.*
+ * 前缀 ⇒ 不经 writeCallAudioSettings 白名单）；布尔落 '1'/'0'——读侧口径「仅
+ * '0'/'false' 为关、缺省开」，'0' 是唯一的关形态。返回值 = 写后**回读**生效值
+ * （让调用方拿到的永远是读面真相，而不是写入意图）。
+ */
+export function writeMiuiImportEnabled(enabled: boolean, dbPath?: string): boolean {
+  withDb((db) => {
+    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)')
+      .run(MIUI_IMPORT_ENABLED_KEY, enabled ? '1' : '0');
+  }, dbPath);
+  return readMiuiImportEnabled(dbPath);
+}
+
+
 /** 录音大文本三列（`callAudio:getAsrText` 的出口形状；列表投影外按需读） */
 export interface CallRecordingAsrTextRow {
   asr_text: string | null;
@@ -526,7 +757,9 @@ export function listCallRecordings(
  *     重新可播可转写）——**恢复可播/可转写的前提是确有主档**：failed/aborted 行被 keep=0 覆盖成
  *     'discarded' 后本就没有 master_path，无差别恢复会伪造封存成功并让行进入 ASR 取数窗，故这类行
  *     保持 discarded。未被丢弃的其余（'failed'/'aborted'/'capturing'）一律不动 status。恢复目标只可能是
- *     'finalized'——'ready' 全仓无写点，统一归一安全（见 SQL 注释）。
+ *     'finalized'——'ready' 自 M1 起由 insertImportedRecording 写入（探测成功的 MIUI 导入件），
+ *     但本分支只处理 discarded 的恢复：ready→finalized 可播语义等价（可读面
+ *     IN ('finalized','ready') 两者同集），统一归一仍安全（见 SQL 注释）。
  */
 export function confirmCallRecording(
   id: number,
@@ -586,8 +819,9 @@ export function confirmCallRecording(
          --    capture 层伪造封存成功，且该行随即进入 pendingAsrIds 取数窗（无音频可送）。恢复可播/可转写
          --    的前提是确有主档 ⇒ WHEN 要求 master_path 非空；无主档的丢弃行保持 discarded（留在回收箱，
          --    keep_decision 照常写 1：决策与 status 两本账正交，F-1 注释原意不变）。
-         --  'ready' 全仓无写点（可读面一律 IN ('finalized','ready')，为历史遗留兜底）⇒
-         --    统一恢复为 'finalized' 安全，不存在被抹平的 'ready' 行。
+         --  'ready' 的写点自 M1 起＝insertImportedRecording（探测成功的 MIUI 导入件）；
+         --    本 CASE 只处理 discarded 的恢复，ready 行不经此分支（当前不是 'discarded'），
+         --    被丢弃的导入件撤销丢弃时 ready→finalized 可播语义等价 ⇒ 统一恢复 'finalized' 安全。
          status = CASE
            WHEN ? = 0 THEN 'discarded'
            WHEN status = 'discarded' AND master_path IS NOT NULL AND master_path <> '' THEN 'finalized'
@@ -765,6 +999,14 @@ export function updateAsr(id: number, patch: AsrPatch, dbPath?: string): void {
  * 旧恢复分支伪造的 status 也曾是来源之一，现已被恢复守卫堵住）。此类行入队后 asrQueue 对
  * 空主档判 "主档路径为空" failed 且不带退避 ⇒ 下一轮又被本查询捞回，空转烧 asr_attempts；
  * 取数侧守卫与写侧守卫互为纵深。
+ */
+/**
+ * 自动转写取数窗。**M2（2026-11-13）撤销 M1 例外**：`audio_source='miui-builtin'` 的
+ * 导入行**照常取**——asrQueue 已按 audio_source 分派 MP3 帧边界切片路径（不再拿
+ * WAV 管线吃 MP3）。ready + 有主档 + 未丢弃 + asr_status ∈ (none/queued/failed/skipped)
+ * 的 MIUI 行自动入队（skipped 保留在窗口内是既有语义：门禁未过/无语音行的补跑）。
+ * scrcpy 采集链取数条件逐字节不变（红线：不改既有链路语义）。
+ * 无音频绝不入队（F-2a）：master_path 非空硬前提对两条链同样成立。
  */
 export function pendingAsrIds(limit = 20, dbPath?: string): number[] {
   return withDb((db) => {

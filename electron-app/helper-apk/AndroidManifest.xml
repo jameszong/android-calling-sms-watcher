@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- APM 辅助读取器：极小只读 ContentProvider，仅供 adb shell content query 使用。
+     红线：无 INTERNET 权限、无 Activity、provider 只读。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.zongxin.androidphonemonitor.helper">
+
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+
+    <application android:label="@string/app_name">
+        <provider
+            android:name="com.zongxin.androidphonemonitor.helper.ExportProvider"
+            android:authorities="com.zongxin.androidphonemonitor.helper.exports"
+            android:exported="true" />
+    </application>
+</manifest>

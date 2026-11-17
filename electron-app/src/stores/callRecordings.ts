@@ -28,6 +28,11 @@ import {
   type CaptureLiveDisplay,
 } from '../callAudio/spliceDisplay';
 import type { MirrorState } from '../callAudio/mirrorService';
+// L-C：MIUI 导入回显/扫描摘要的形状（type-only，编译期擦除，不把主进程代码带进渲染层）
+import type { MiuiImportStateView, MiuiScanSummary } from '../callAudio/miuiImportService';
+// L-C：开关读回失败提示的用户文案唯一出处（store 只转发，不写文案。
+// M2 转写解禁后「导入件 skipped 特例标签」文案族已随 display 退役，ASR 列按真实状态呈现）
+import { miuiEnabledDefaultNote } from '../rendererUtil/deviceCompatDisplay';
 
 /** 后端未就绪时的空态（与 mirrorService 的 MIRROR_OFF 同形状；type-only 导入不进运行时） */
 const MIRROR_OFF_STATE: MirrorState = {
@@ -123,6 +128,8 @@ export type CallRecordingEvent =
       splice?: boolean; segmentCount?: number; gapSec?: number }
   | { type: 'capture-failed'; id: number | null; serial: string; error: string }
   | { type: 'unavailable'; serial: string; error: string }
+  /** L-B/L-A：能力门禁拦下直采（每 serial 每服务生命周期一次；reason 为后端原文，前端零改写） */
+  | { type: 'unsupported'; serial: string; reason: string }
   /** D7-6：采集变盲首观测（服务侧只标记，等重连再决定重启/封存） */
   | { type: 'capture-blind'; id: number; serial: string; reason: 'device-lost' | 'collector-dead' }
   /** D7-6：一次自动重启的结局（segment=新一段段号；attemptsLeft=本通话剩余额度） */
@@ -168,6 +175,28 @@ export interface CallRecordingLinkRow {
   call_id: number | null;
   status: CallRecordingRow['status'];
   keep_decision: number | null;
+}
+
+/**
+ * L-C：某设备 MIUI 导入视图（store 持事实；lastScanAt/importedCount/lastError 的
+ * 后端持久账在 state，本轮手动扫描账在 lastSummary/scanError，两套并存各说各话，
+ * 组件合并呈现时不做二次判定）。
+ */
+export interface MiuiImportEntryView {
+  /** 至少完成过一次 importState 回读 */
+  loaded: boolean;
+  /** 回读在途 */
+  loading: boolean;
+  /** 手动扫描在途（按设备防双击；后端另有同 serial 合流） */
+  scanning: boolean;
+  /** 后端持久状态视图（null=未读到） */
+  state: MiuiImportStateView | null;
+  /** importState 通道错误原文（成功回读后清除） */
+  error: string | null;
+  /** 本轮手动扫描完整摘要（ok:false 也可能带，如实回显） */
+  lastSummary: MiuiScanSummary | null;
+  /** 本轮手动扫描通道错误（后端已把 disabled/unreachable/dirMissing 归并成人话） */
+  scanError: string | null;
 }
 
 const PAGE_SIZE = 50;
@@ -354,10 +383,12 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
   }
 
   /**
-   * 转写状态的人话。`skipped` 有两种完全不同的原因（用户 09-15 Q6 之后），
-   * 混成一个标签会让人以为「功能坏了」或「我忘了开」：
+   * 转写状态的人话。`skipped` 的原因有两类（用户 09-15 Q6）：
    *  - 门禁未过（没开/没配 key/没勾合规）→ 未开启
    *  - 本条没采到有效语音（静音/未接通）→ 无语音，不该送云端
+   * M2（2026-11-13）：MIUI 导入件与直采件同一条转写链（MP3 帧切片），
+   * L-C 评审 P2-7 的「来源特例标签（不支持）」随占位形状退役——所有行一律按真实
+   * asr_status 呈现，skipped 不再按 audio_source 分叉。
    */
   function asrStateText(row: CallRecordingListRow): string {
     if (row.asr_status !== 'skipped') {
@@ -1071,6 +1102,12 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     return ids && ids.length ? ids : [...selectedIds.value];
   }
 
+  /**
+   * 批量转写。M2（2026-11-13）：L-C 评审 P2-7 的「发出前滤掉 MIUI 导入件」退役——
+   * 后端 callAudioTranscribe 已对所有行一律入队、asrQueue 按 audio_source 分派 MP3 帧
+   * 切片路径，导入件与直采件同一条成败记账（过滤反而会把可转的行悄悄藏掉）。
+   * 列表查不到的 id 保守放行（交后端裁决，口径与旧一致）。
+   */
   async function batchTranscribe(ids?: number[]) {
     return runBatch(targets(ids), (id) => transcribeQuiet(id));
   }
@@ -1087,6 +1124,135 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
 
   async function batchKeep(keep: boolean) {
     return runBatch(targets(), (id) => api().callAudioConfirm(id, { keep }).then((r: any) => ({ ok: r?.ok === true, error: r?.error })));
+  }
+
+  // ===================== L-C 老机型兼容：能力门禁台账 + MIUI 导入 =====================
+
+  /**
+   * notice 前缀的设备名（L-C 评审 P2-7）：裸 serial 对用户不可读；显示名唯一出处
+   * = devices store labelFor（T11-B2 反查链），未命中按 display.ts 语义原样返回，
+   * 不编造名字。台账/查询键仍用裸 serial（value 不变，只换措辞面）。
+   */
+  function noticeDeviceName(serial: string): string {
+    return useDevicesStore().labelFor(serial);
+  }
+
+  /**
+   * 能力门禁拦截台账：serial → 后端 reason 原文（'unsupported' 事件，后端每 serial
+   * 每服务生命周期仅发一次）。页面常驻 alert 的唯一数据源（设备名由 devices
+   * labelFor 解析）；notice 一闪即散，「这台设备录不了直采」是本服务生命周期内
+   * 持续为真的事实，不得随 notice 消失。前端不改写 reason（判定零双出处）。
+   */
+  const unsupportedSerials = ref<Map<string, string>>(new Map());
+
+  /** 一台设备「MIUI 导入」视图：持久状态回显 + 本轮手动扫描结果（判定/措辞归组件+display） */
+  const miuiImportBySerial = ref<Map<string, MiuiImportEntryView>>(new Map());
+  /** MIUI 导入总开关生效值（全局裸键；null=未读回）。enabledHint 非空 ⇒ 按默认「开」显示 */
+  const miuiImportEnabled = ref<boolean | null>(null);
+  const miuiEnabledHint = ref<string | null>(null);
+  const miuiEnabledSaving = ref(false);
+
+  /** 取/建某设备的 MIUI 视图条目（Map 深回反应：字段就地改写即可触发渲染） */
+  function miuiEntry(target: string): MiuiImportEntryView {
+    const existing = miuiImportBySerial.value.get(target);
+    if (existing) return existing;
+    const fresh: MiuiImportEntryView = {
+      loaded: false,
+      loading: false,
+      scanning: false,
+      state: null,
+      error: null,
+      lastSummary: null,
+      scanError: null,
+    };
+    const next = new Map(miuiImportBySerial.value);
+    next.set(target, fresh);
+    miuiImportBySerial.value = next;
+    // 深 ref 会把存入的 plain 对象包成代理；返回代理本身供就地改写
+    return miuiImportBySerial.value.get(target) ?? fresh;
+  }
+
+  /** 读回某设备导入持久状态（并顺带回显全局开关生效值；读回失败按后端默认「开」+ 提示） */
+  async function loadMiuiImportState(serial: string): Promise<void> {
+    if (!serial) return;
+    const entry = miuiEntry(serial);
+    entry.loading = true;
+    try {
+      const r = await window.electronAPI.callAudioMiuiImportState({ serial });
+      if (r.ok) {
+        entry.state = r.state ?? null;
+        entry.error = null;
+        if (typeof r.enabled === 'boolean') {
+          miuiImportEnabled.value = r.enabled;
+          miuiEnabledHint.value = null;
+        } else {
+          // 信封缺 enabled 键（异常路径）：与读失败同策——后端 isEnabled 缺省为开，
+          // 不静默停掉一个本来开着的能力，也不谎称已验证。
+          if (miuiImportEnabled.value === null) {
+            miuiImportEnabled.value = true;
+            miuiEnabledHint.value = miuiEnabledDefaultNote();
+          }
+        }
+      } else {
+        entry.error = r.error ?? 'MIUI 导入状态读取失败';
+        if (miuiImportEnabled.value === null) {
+          miuiImportEnabled.value = true;
+          miuiEnabledHint.value = miuiEnabledDefaultNote();
+        }
+      }
+    } catch (err) {
+      entry.error = String((err as Error)?.message ?? err);
+      if (miuiImportEnabled.value === null) {
+        miuiImportEnabled.value = true;
+        miuiEnabledHint.value = miuiEnabledDefaultNote();
+      }
+    } finally {
+      entry.loading = false;
+      entry.loaded = true;
+    }
+  }
+
+  /** 手动「立即扫描」某设备（ok:false 的 disabled/unreachable/dirMissing 后端已归并成结构化文案，原样呈现） */
+  async function scanMiuiNow(serial: string): Promise<{ ok: boolean; error?: string }> {
+    if (!serial) return { ok: false, error: '未选择设备' };
+    const entry = miuiEntry(serial);
+    if (entry.scanning) return { ok: false, error: '该设备已有扫描在途' };
+    entry.scanning = true;
+    entry.scanError = null;
+    let r: { ok: boolean; summary?: MiuiScanSummary; error?: string };
+    try {
+      r = await window.electronAPI.callAudioMiuiScanNow({ serial });
+    } catch (err) {
+      r = { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+    entry.scanning = false;
+    // 信封口径：ok:false 也可能带 summary（如 disabled 时零触设备仍回结构）——照带回显
+    entry.lastSummary = r.summary ?? null;
+    entry.scanError = r.ok ? null : r.error ?? '扫描失败';
+    // 扫描后持久状态（lastScanAt/importedCount）与列表都要反映新导入行
+    void loadMiuiImportState(serial);
+    refresh();
+    if (!r.ok) notice.value = { level: 'warn', text: `${noticeDeviceName(serial)}：${entry.scanError}` };
+    return { ok: r.ok, error: r.error };
+  }
+
+  /** 写全局导入开关：成功态以写后回读的生效值为准（信封 enabled=读面真相），失败保持原值让 UI 自动回弹 */
+  async function setMiuiImportEnabled(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
+    if (miuiEnabledSaving.value) return { ok: false, error: '开关正在保存中' };
+    miuiEnabledSaving.value = true;
+    try {
+      const r = await window.electronAPI.callAudioMiuiSetEnabled({ enabled });
+      if (r.ok) {
+        miuiImportEnabled.value = typeof r.enabled === 'boolean' ? r.enabled : enabled;
+        miuiEnabledHint.value = null;
+        return { ok: true };
+      }
+      return { ok: false, error: r.error ?? '开关保存失败' };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    } finally {
+      miuiEnabledSaving.value = false;
+    }
   }
 
   // ===================== 事件 =====================
@@ -1127,6 +1293,16 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
         if (liveRestart.value?.id === (ev as { id?: number }).id) liveRestart.value = null;
         refresh();
         break;
+      case 'unsupported': {
+        // L-A 能力门禁拦下直采：台账（页面常驻 alert 数据源）+ 一条 notice。
+        // reason 为后端原文（含「已切换 MIUI 系统录音导入」的合并态），前端零改写；
+        // Map 换引用触发深响应（monitoredPhysical 先例）。
+        const next = new Map(unsupportedSerials.value);
+        next.set(ev.serial, ev.reason);
+        unsupportedSerials.value = next;
+        notice.value = { level: 'warn', text: `${noticeDeviceName(ev.serial)}：${ev.reason}` };
+        break;
+      }
       case 'summary-event': {
         // D-SUM 事件链渲染层消费（四相位 running/done/failed/skipped）。
         // 复核工作区开着且 id 命中 → 重取该行（分级刷新，仿 asr-progress：
@@ -1213,6 +1389,10 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     pauseArm, resumeArm, runStaticProbe, runDryRunProbe, runCallProbe,
     finishCalibration, cancelCalibration,
     batchTranscribe, batchAssign, batchKeep,
+    // L-C：能力门禁台账与 MIUI 导入（三个 IPC 的唯一渲染层出口；组件不得绕过本 store 直调）
+    unsupportedSerials,
+    miuiImportBySerial, miuiImportEnabled, miuiEnabledHint, miuiEnabledSaving,
+    loadMiuiImportState, scanMiuiNow, setMiuiImportEnabled,
     attach, detach, clearNotice,
   };
 });

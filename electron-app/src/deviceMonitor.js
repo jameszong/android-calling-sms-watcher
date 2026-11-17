@@ -18,10 +18,37 @@ import {
   recordSyncCompletion,
   syncSummaryCompleted,
   legacySyncKey,
+  invalidateUnsupportedCompletion,
   SYNC_DATA_TYPES,
 } from './deviceIdentity/syncWatermark';
 // T5-sync-relax：彩信转发文案唯一出处（实时与历史同步增量共用，防两处各写一遍分叉）
 import { buildMmsForwardMessage } from './syncIncrement';
+// L-A（老机型兼容）：能力判定映射唯一出处 + 进程级共享缓存 + 有界等待缺省值
+// L-B：content query 失败归类也收编到 deviceCompat 唯一出处（classifyContentQueryFailure），
+// 不在 deviceMonitor 里另抄一份错误特征正则（「一件事只允许一个出处」）。
+// B2（辅助 APK，2026-11-13）：historyReadViaHelper 是「该类此刻是否走 helper 通道」的
+// 唯一谓词（判据在 deviceCompat.applyHelperOverlay，本文件绝不重抄 providerOk/state 组合）。
+import { CAPABILITY_KEY_FOR_SYNC_TYPE, classifyContentQueryFailure, historyReadViaHelper } from './deviceCompat';
+import { getSharedCompatCache } from './deviceCompatCache';
+// L-B（实时兜底）：通知栏短信解析 / 实况通话元数据（零 IO 纯函数，落库与接线在本文件）
+import {
+  parseSmsNotifications,
+  notificationFingerprint,
+  pickLatest,
+  smsNumberFromNotification,
+  smsBodyFromNotification,
+  notifAndroidId,
+} from './liveSmsNotification';
+import { parseLiveCallMeta, formatLiveCallDurationHms } from './liveCallMeta';
+// A1（2026-11-13 任务）：telecom 方向补全（零 IO 纯函数；只读 dumpsys 接线在本文件）
+import {
+  parseTelecomCalls,
+  pickTelecomCallForWindow,
+  telecomDirectionOf,
+} from './liveCallTelecom';
+// B3（辅助 APK 兜底重复行清理，2026-11-13）：清理本体（纯 SQL、幂等、零 adb）在
+// src/db/helperDedup.ts；本文件只做**接线与门禁**（判定仍走 deviceCompat 唯一谓词）。
+import { dedupeHelperFallbacks } from './db/helperDedup';
 
 /**
  * 生产环境的 device_sync_state 端口（短连接，与 deviceRepository 其余函数一致）。
@@ -31,9 +58,34 @@ const DEFAULT_SYNC_STATE_STORE = {
   getSyncState: (canonicalId, dataType) => deviceRepository.getSyncState(canonicalId, dataType),
   upsertSyncState: (canonicalId, dataType, input) => deviceRepository.upsertSyncState(canonicalId, dataType, input),
   listTransports: (canonicalId) => deviceRepository.listTransports(canonicalId),
+  resetSyncState: (canonicalId, dataType) => deviceRepository.resetSyncState(canonicalId, dataType),
 };
 
 const execAsync = promisify(exec);
+
+/**
+ * L-A：自动/手动同步起跑前对能力快照的**有界等待**上限（ms）。
+ * 探不到就按 unknown 走现行路径（fail-open），绝不因为探测把首次同步拖慢；
+ * 探测本身继续完成并回填共享缓存（水位去毒挂在全量 Promise 上，不随等待超时丢失）。
+ *
+ * E4A（2026-11-16）：2000 → 15000。Jerry 真机实测（任务书 §8.1）：A9 能力探测
+ * 单轮 5608–6368ms（冷启动逐条合计 9438ms、单条 adb 最慢 1574ms），而启动时
+ * `_kickCapabilityProbe()` 与 `_maybeAutoSync()` 紧邻、合流同一在途探测 ⇒ 旧 2s
+ * 上限**必**超时拿 null：mms 不被裁剪、`_helperSyncOptions(null)` 也不接辅助 APK，
+ * 三个 provider 裸查询全被 SecurityException 拒 ⇒ 同步对话框红色彩信行且 mms 无
+ * 水位每次启动重试。15s = 冷启动实测上限 9.4s + 慢机余量；仍是有界等待（探测吊死
+ * 不会把同步永久挂住），超时后 fail-open 旧行为原样保留，兜底转换见
+ * _postSyncConvertUnsupportedMms。
+ */
+const CAPABILITY_SYNC_WAIT_MS = 15000;
+
+/**
+ * L-A 评审轮 P2：轮询热路径窥视缓存落空（TTL 10 分钟过期且无在途）时的**低频续探**
+ * 冷却（ms）。此前探测只在首个可用通道触发一次（_capabilityResolved 闩），静置超过
+ * TTL 后 peek 恒 null ⇒ A9 必败 content query 回归、arm 直采闸静默失效。修复=poll 侧
+ * 落空即踢后台重探（fire-and-forget），冷却防「探测持续失败时每 3s 一轮 adb 风暴」。
+ */
+const CAPABILITY_REKICK_COOLDOWN_MS = 60_000;
 
 /**
  * Device Monitor - Monitors a single Android device for calls and SMS
@@ -82,7 +134,32 @@ class DeviceMonitor extends EventEmitter {
     this.lastCallState = -1;
     this.lastSmsId = null;
     this.lastMmsId = null;
-    this.lastNotifText = null;
+    /**
+     * L-B（实时短信兜底）：上一轮通知栏解析结果的变更指纹（notificationFingerprint）。
+     * null = 首轮观察（只播种不落库——启动瞬间 dump 里的存量历史通知不许被写成
+     * time=now 的新短信，沿用 Android 7 旧通知栏回退的首观测播种语义）；去重双闸的
+     * 第一闸，第二闸是 addSms 的 android_id（`notif:` 前缀）去重。
+     * **整批落库完成后才推进**（L-B 评审轮 P2-4：addSms 抛错时不推进，下轮重试）。
+     */
+    this.lastNotifFingerprint = null;
+    /**
+     * L-B（实时通话兜底）：本实例在途通话台账（null = 无在途）。
+     * 由 checkCallState 每轮按 parseLiveCallMeta 更新，IDLE 收尾（fetchAndSaveCallLog
+     * 失败且（能力 callLogHistory=unsupported **或** 本轮查询被权限拒绝））时消费
+     * 生成兜底话单行并清空。
+     * 字段：startMs（首次观测到 state>0 的墙钟）、incomingNumber（非空才覆盖）、
+     * sawRinging/sawDialing（方向证据累积）、offhookAtMs（首次 state===2 的墙钟）。
+     */
+    this.liveCall = null;
+    /**
+     * L-B 呼出修复（任务书 §4 任务 2，2026-11-13）：本通电话收尾轮的
+     * call_log content query 是否被系统**显式权限拒绝**（classifyContentQueryFailure
+     * === 'permission-denied'）。这是兜底话单的第二触发证据：能力快照可能还是
+     * unknown/过期，但本轮查询亲口被拒 ⇒ 真话单这轮必没落库，补兜底行不会重复。
+     * 纪律：每通电话**建账时**（_trackLiveCall）与**收尾消费时**（_finalizeLiveCall）
+     * 双重复位，绝不跨通话残留。
+     */
+    this._lastCallLogPermissionDenied = false;
     this.lastSmsData = null;
     this.lastCallData = null;
     /**
@@ -127,6 +204,28 @@ class DeviceMonitor extends EventEmitter {
     this._chainGen = 0;
     this.syncManager = null; // For historical sync
     /**
+     * E4C（2026-11-16，修正 E4A 闩语义）：手动同步意图旗标。进入 syncAllHistory 的
+     * canonical 准备区时置位（try/finally 覆盖全部出口——异常、空集早退与「自动
+     * 让路后本次已退」也必清，绝不留成下一次进入的脏旗标）。用途单一：**让**
+     * **已等过能力快照、还没构造 SyncManager 的自动同步**看见用户点了「同步历史」
+     * ⇒ 自动静默让路（见下方调用来源约定）。
+     *
+     * 为什么不是 E4A 那种「准备中闩」：启动自动同步会在能力等待窗口里停 6–9s，
+     * 占着闩的这段时间用户点「同步历史」会被「同步已在进行中」误挡——E4A 的
+     * _syncPreparing 已废除。新语义换成「手动进入即声明意图」：真正已在
+     * running 的第二路由 syncManager.running 检查兜住（双路收敛见 syncAllHistory），
+     * 自动让路窗口只剩「快照已到手还没 new」这一小段同步代码。
+     */
+    this._manualSyncRequested = false;
+    /**
+     * E4C：与 _manualSyncRequested 同纪律的**构造段微闩**。只在 await 快照之后的
+     * 同步构造段内置位（不跨 await），用途是防「同一同步段内第二路并发构造」——
+     * 理论上单线程 JS 里这一段不会有第二个调用插进来，但保留它作为构造段边界
+     * 的显式标注与最后一道闸（finally 必清）。绝不跨 await：跨 await 就退化成
+     * E4A 那种把手动挡在门外的长闩。
+     */
+    this._syncConstructing = false;
+    /**
      * T5c-1：device_sync_state 读端口（canonical 实例的水位唯一来源）。
      * 默认走 deviceRepository（真库），单测注入假端口。
      * @type {import('./deviceIdentity/syncWatermark').SyncStateStore}
@@ -163,6 +262,63 @@ class DeviceMonitor extends EventEmitter {
      * 失败就退膛 ⇒ 本进程永不再补”与另一极端“每 3s 无限重试”两个窗口。
      */
     this._autoSyncAttempts = 0;
+    /**
+     * L-A（老机型兼容）：设备能力探测端口（deviceCompatProbe.probeDeviceCapabilities
+     * 的偏函数包装）。不传 ⇒ 本实例所有能力逻辑旁路，行为与接入前逐字节一致
+     *（红线：A13 支持机与未接线场景零变化）。
+     */
+    this.capabilityProbe = (options && typeof options.capabilityProbe === 'function') ? options.capabilityProbe : null;
+    /** 能力缓存注入点（单测隔离用）；缺省共享进程级单例（同机三消费点合流一次探测） */
+    this.compatCache = (options && options.compatCache) || null;
+    /** 本进程内是否已拿到过一次非 null 能力快照（探测只在首个可用通道触发一次的闩） */
+    this._capabilityResolved = false;
+    /** L-A 评审轮 P2：轮询侧低频续探的冷却记账（ms 时间戳；只增不清，运行态） */
+    this._lastCapabilityKickAtMs = 0;
+    /**
+     * B2（辅助 APK，2026-11-13）：读取端口（main.js 用 helperClient + runAdb 适配器
+     * 组装，形如 { querySms, queryCalls, querySmsMax, queryCallsMax }，签名同
+     * src/helper/helperClient.ts 导出）。不传 ⇒ 本实例 helper 逻辑全旁路，
+     * 行为与接入前逐字节一致（红线：A13 零回归）。
+     * @type {{
+     *   querySms?: (serial: string, sinceId: number|null, opts?: import('./helper/helperClient').HelperQueryOpts)
+     *     => Promise<import('./helper/helperClient').HelperQueryResult<import('./helper/helperClient').HelperSmsLogData>>,
+     *   queryCalls?: (serial: string, sinceId: number|null, opts?: import('./helper/helperClient').HelperQueryOpts)
+     *     => Promise<import('./helper/helperClient').HelperQueryResult<import('./helper/helperClient').HelperCallLogData>>,
+     *   querySmsMax?: (serial: string) => Promise<number|null>,
+     *   queryCallsMax?: (serial: string) => Promise<number|null>,
+     * } | null}
+     */
+    this.helperQueries = (options && options.helperQueries && typeof options.helperQueries === 'object')
+      ? options.helperQueries
+      : null;
+    /**
+     * B2：helper 通话记录增量游标（设备侧 call_log 的 max(_id)，数字）。
+     * 与 lastSmsId 同一 _id 空间（helper 代理读的就是系统 provider），但话单
+     * provider 路径历史上无游标概念 ⇒ 单列一个，绝不从 lastCallData 猜位。
+     * null = 未播种（首次 helper 收尾播种：status max，缺则一次 DESC query）。
+     */
+    this.lastCallLogId = null;
+    /**
+     * B2：本轮 helper 话单查询是否失败（fetchAndSaveCallLogViaHelper 记账，
+     * _finalizeLiveCall 收尾消费）。helper 失败 ⇒ 允许回退 live:/telecom 兜底链
+     *（能力快照经 overlay 已把 calls 标 supported，_capabilityUnsupported 不再
+     * 命中，本旗标是兜底的第三触发证据）；建账（_trackLiveCall）与收尾双重复位，
+     * 绝不跨通话残留（与 _lastCallLogPermissionDenied 同纪律）。
+     */
+    this._lastCallHelperFailed = false;
+    /**
+     * B3（辅助 APK 兜底重复行清理，2026-11-13）：本进程内本设备各**触发面**是否已跑过。
+     * 清理是**一次性存量手术**（幂等，第二遍恒 0 删）。两面对各记一闩而不是共用一闩，
+     * 理由（顺序坑）：attach 面（能力快照首次确认）在同进程里**早于** helper 全量完成
+     * ——syncAllHistory 取快照时就已触发它。若共用一闩，attach 面会在 helper: 行还不存在
+     * 时空跑一次并把闩吃掉，真正需要的「导入后清理」反而永不发生。
+     *  - sync：helper 路由的全量同步完成后（权威行刚落地，主路径）；
+     *  - attach：首次确认该类确经辅助 APK 读取时（上一进程已导入、本进程不再全量的场景）。
+     * 闩挂在实例上 = 每进程每设备一次（同 canonicalId 永远只有一个实例，
+     * 见 DeviceMonitorManager.startPhysicalDevice）。
+     * @type {{sync: boolean, attach: boolean}}
+     */
+    this._helperFallbackDedupeDone = { sync: false, attach: false };
   }
 
   /**
@@ -274,6 +430,10 @@ class DeviceMonitor extends EventEmitter {
 
     // Initial poll
     this.poll().catch(e => console.error(`[${this.label}] initial poll failed:`, e && e.message));
+
+    // L-A：启动即有通道 ⇒ 首个可用传输上触发一次能力探测（fire-and-forget，
+    // 永不阻断 start；无探测端口时该调用直接返回，行为零变化）。
+    this._kickCapabilityProbe();
 
     // Trigger auto-sync for historical data on first connection (fire-and-forget)。
     // T5b2 r1 P2-1：canonical 实例启动瞬间无可用通道（currentSerial=null）时绝不
@@ -414,6 +574,9 @@ class DeviceMonitor extends EventEmitter {
         this.transportState = 'available';
         console.log(`[${this.label}] 通道恢复，自动恢复轮询`);
         this.emit('transport-restored', this.eventMeta(serial));
+        // L-A：保活态启动的实例在**首次恢复**时补触发能力探测（与首次自动同步同代；
+        // 已解析过则闩自行短路，零重复 adb）。
+        this._kickCapabilityProbe(serial);
         if (this._autoSyncArmed) {
           // T5c-0 P2-1：把本轮已解析的 serial 传进去（不让 _maybeAutoSync 二次
           // 解析——healthCheck await 期间 provider 可能翻 null），且**不在这里退膛**，
@@ -496,6 +659,9 @@ class DeviceMonitor extends EventEmitter {
     );
 
     if (success) {
+      // L-B：先按实况元数据记在途通话台账（只读旁账——不消费、不改下面既有
+      // parseCallState 的状态翻转/活动判定/发射节奏；红线：supported 机行为零变化）。
+      this._trackLiveCall(parseLiveCallMeta(output));
       const state = this.parseCallState(output);
       if (state !== -1 && state !== this.lastCallState) {
         // Only emit state change if this is not the initial idle state
@@ -505,7 +671,15 @@ class DeviceMonitor extends EventEmitter {
             this.lastCallState = state;
             // T5c-0b 复审第 8 条：本轮已解析的 serial 透传给 fetch（与 MMS 同形状），
             // 不再让 fetchAndSaveCallLog 二次取 currentSerial（两次取值可跨切换窗口）。
-            await this.fetchAndSaveCallLog(serial);
+            const fetched = await this.fetchAndSaveCallLog(serial);
+            // L-B：IDLE 收尾消费在途台账——fetch 成功 ⇒ 真话单已落，清账即走；
+            // fetch 失败**且**（能力判 callLogHistory=unsupported **或** 本轮查询被
+            // 权限拒绝）⇒ 才用台账写兜底行（supported+unknown 且无权限拒绝证据一律
+            // 不兜底，避免与真实话单重复，见方法注释）。
+            // 放在 emit 之前：lastCallData 已被兜底路径更新，既有 emit 照常带出，**无双 emit**。
+            // A1（2026-11-13）：改为 async 并 await——兜底行方向证据不足时收尾**一次**
+            // dumpsys telecom 只读补全；发射顺序不变（finalize 完成后才 emit 同一次）。
+            await this._finalizeLiveCall(serial, fetched);
             this.emit('callStateChanged', state, this.lastCallData);
           } else {
             this.lastCallState = state;
@@ -524,11 +698,211 @@ class DeviceMonitor extends EventEmitter {
   }
 
   /**
+   * L-B：每轮按 parseLiveCallMeta 更新在途通话台账 this.liveCall（纯旁账，不发事件不写库）。
+   * parseLiveCallMeta 现按 AOSP 0..8 全枚举解析（任务书 §4 任务 2 呼出修复）：
+   *  - state>0（含 3..8）：无 pending ⇒ 建账（startMs=观测时刻，并复位上一通的
+   *    _lastCallLogPermissionDenied；sawRinging=meta.ringing（state 1/5）；
+   *    sawDialing=meta.dialing（state 3 或 mForegroundCallState=3）；meta.offhook
+   *    （state 2）当场记 offhookAtMs）；有 pending ⇒ 累积
+   *    （号码非空才覆盖——idle 空值不许洗掉已拿到的号码；旗标只置真不置假；
+   *    offhookAtMs 首次为 2 时记，之后不动）。4/6/7/8 不置任何方向证据，
+   *    但保证「呼出一接通（甚至只观测到 ALERTING/WAITING）就能落 pending」。
+   *  - state===0：**不清账**。收尾统一走 IDLE 翻转分支的 _finalizeLiveCall
+   *    （那里才有「先试真话单、失败才兜底」的顺序），防双写。
+   *  - state===-1（脏 dump 无意见）：不动。
+   * @private
+   */
+  _trackLiveCall(meta) {
+    if (!meta || meta.state <= 0) return;
+    const nowMs = Date.now();
+    if (!this.liveCall) {
+      // 新一通电话开始：上一轮收尾的消费残留证据不得跨通话泄漏
+      this._lastCallLogPermissionDenied = false;
+      // B2：helper 失败证据同纪律复位（兜底触发三证据中的最后一个进账本）
+      this._lastCallHelperFailed = false;
+      this.liveCall = {
+        startMs: nowMs,
+        incomingNumber: meta.incomingNumber || null,
+        sawRinging: meta.ringing === true,
+        sawDialing: meta.dialing === true,
+        offhookAtMs: meta.offhook === true ? nowMs : null,
+      };
+      return;
+    }
+    const pending = this.liveCall;
+    if (meta.incomingNumber) pending.incomingNumber = meta.incomingNumber;
+    if (meta.ringing) pending.sawRinging = true;
+    if (meta.dialing) pending.sawDialing = true;
+    if (meta.offhook && pending.offhookAtMs === null) pending.offhookAtMs = nowMs;
+  }
+
+  /**
+   * L-B：IDLE 收尾消费在途台账。任何路径都**清空台账**（fetched=true 时真话单已
+   * 落库，兜底账作废；残留会把下一通电话的账混进上一通），并**复位本轮消费的
+   * _lastCallLogPermissionDenied**（与 _trackLiveCall 建账复位构成双闸门）。
+   * 兜底行写入门槛（全部满足才写）：
+   *  1. 有台账（没观测到 state>0 就没有这通电话的账，宁缺毋造；state 现按 0..8
+   *     全枚举解析，呼出链只观测到 3..8 也建账——任务书 §4 任务 2 呼出修复）；
+   *  2. fetchAndSaveCallLog 本轮返回 false（真话单没拿到——true 时绝不补第二行）；
+   *  3. 能力快照**显式**判 callLogHistory=unsupported（_capabilityUnsupported('calls')）
+   *     **或** 本轮查询被系统权限拒绝（_lastCallLogPermissionDenied 证据，
+   *     任务书 §4 任务 2：unknown 能力 + query 成功不兜底，unknown + 亲见 Permission
+   *     Denial 才兜底——真话单这轮必没落库，补行不会重复；provider-error/超时等
+   *     其它失败类不兜底，保留现有重试语义）**或** 本轮 helper 话单查询失败
+   *     （_lastCallHelperFailed，B2 2026-11-13：calls 已被 overlay 标 supported，
+   *     前两个证据都不命中，helper 失败必须能回退 live:/telecom 兜底链）；
+   *  4. 本轮 serial 可用（_hasSerial；绝不写 device_id NULL 的溯源行，T5b2 P2-4 同纪律）。
+   * 字段口径：missed = sawRinging && offhookAtMs===null（响铃但从未接通，用户报修
+   * 2026-11-13）；direction = missed ? '未接'（与 provider 行 type=3 的中文口径同源，
+   * deviceMonitor 话单 typeMap）: sawRinging ? '呼入' : (sawDialing ? '呼出' : '未知')
+   * ——任务书严格口径「先见 RINGING⇒呼入；先见 dialing⇒呼出；其余未知（仍写行，
+   * 方向未知不等于丢行）」，offhook 本身**不是**方向证据（L-B 评审轮 P1-2）；
+   * number = incomingNumber || '未知'；
+   * duration = (本地 missed **或** A1 telecom 补出「未接」) ? '0:00:00'
+   *   （未接通话未开始计费，振铃时长不是通话时长；2026-11-13 收口小修：补全口径与
+   *   本地未接同源）: (offhookAtMs ?? startMs)→现在的墙钟（h:mm:ss，与 provider 行同格式；
+   *   补全为 呼入/呼出 时仍保留墙钟，不受影响）；
+   * time = new Date(startMs).toISOString()；
+   * android_id = 'live:' + startMs（前缀可识别，红线；与 provider 纯数字 _id 永不撞）；
+   * isNew ⇒ pushNotification('📞 通话记录') 与 fetchAndSaveCallLog 同形状。
+   * A1 方向补全（2026-11-13 任务）：上面口径算出 direction 仍为「未知」（既无 ringing
+   * 也无 dialing 证据，只观测到 offhook/4..8）时，收尾**一次** `dumpsys telecom` 只读
+   * 补全（_telecomDirectionFor，零轮询增频；supported 机走真话单路径不达此处）：
+   * OUTGOING⇒呼出、INCOMING⇒呼入、INCOMING+MISSED⇒未接（优先级 未接>呼入/呼出）。
+   * 补全只动方向与「未接」时长：号码仍 '未知'（dump 里被掩码，红线不伪造）；
+   * 补出「未接」⇒ 时长归零 '0:00:00'（2026-11-13 收口小修：与本地未接口径同源，
+   * 旧「不强制归零勿顺手改」措辞作废）；补全为 呼入/呼出 ⇒ 时长仍按墙钟口径不动。
+   * 读取失败/超时/无匹配/方向 UNKNOWN ⇒ 保持「未知」，兜底行照常写，永不阻断。
+   * 已知边界（3s 轮询的固有盲区，如实记录勿「修回」）：接通且挂断都发生在相邻两轮
+   * 采样之间（极短通话）⇒ 只观测到 ringing、从未见到 state===2 ⇒ 误判「未接 0:00:00」；
+   * 反向不可能误判（offhook 一经观测即定格，不会把已接通判成未接）。
+   * @param {string|null} serial 本轮已解析的 active serial（与 fetch 同源）
+   * @param {boolean} fetched fetchAndSaveCallLog 的返回
+   * @returns {Promise<void>} 清账与证据复位为同步段；仅兜底写行与 telecom 补全是 await
+   * @private
+   */
+  async _finalizeLiveCall(serial, fetched) {
+    const pending = this.liveCall;
+    const permDenied = this._lastCallLogPermissionDenied;
+    // B2：helper 本轮失败证据（provider 机恒 false——只有 fetchAndSaveCallLogViaHelper
+    // 会置位，而它只在 helper 通道被启用判定时才运行；A13 行为零变化）
+    const helperFailed = this._lastCallHelperFailed;
+    // 收尾复位（无论走到哪个分支）：证据只属于本通话轮次
+    this._lastCallLogPermissionDenied = false;
+    this._lastCallHelperFailed = false;
+    if (!pending) return;
+    this.liveCall = null;
+    if (fetched) return;
+    if (!this._capabilityUnsupported('calls') && !permDenied && !helperFailed) return;
+    if (!this._hasSerial(serial)) return;
+    try {
+      const nowMs = Date.now();
+      // 未接判定只在「响过铃且从未接通」时成立（呼出未接通仍记呼出，见 JSDoc）
+      const missed = pending.sawRinging && pending.offhookAtMs === null;
+      let direction = missed
+        ? '未接'
+        : (pending.sawRinging
+            ? '呼入'
+            : (pending.sawDialing ? '呼出' : '未知'));
+      // A1（2026-11-13）：本地方向证据不足（仍「未知」）⇒ 收尾一次 dumpsys telecom
+      // 只读补全。既有证据充分（呼入/未接/呼出）绝不覆盖；补全失败保持「未知」。
+      // 收口小修（2026-11-13）：补出「未接」时时长与本地 missed 同口径归零（telecomMissed）。
+      let telecomMissed = false;
+      if (direction === '未知') {
+        const telecomDir = await this._telecomDirectionFor(serial, pending.startMs, nowMs);
+        if (telecomDir) {
+          direction = telecomDir;
+          telecomMissed = telecomDir === '未接';
+        }
+      }
+      const number = pending.incomingNumber || '未知';
+      const duration = missed || telecomMissed
+        ? '0:00:00'
+        : formatLiveCallDurationHms(pending.offhookAtMs ?? pending.startMs, nowMs);
+      const time = new Date(pending.startMs).toISOString();
+      const androidId = 'live:' + pending.startMs;
+      const result = addCall({
+        ...(this.canonicalWriteColumns() || {}),
+        time,
+        direction,
+        number,
+        duration,
+        device_id: serial,
+        recording_file: null,
+        android_id: androidId,
+      });
+      this.lastCallData = {
+        direction,
+        number,
+        duration,
+        time,
+        android_id: androidId,
+        isNew: result.isNew,
+      };
+      if (result.isNew) {
+        console.log(`[${this.serial}] Live call fallback saved (id=${result.id})`);
+        // B2：话单推送载荷唯一出处（与 provider/helper 链同源；原「fallback」catch
+        // 日志文案并入单源，纯日志面差异已在卡报告留档）
+        this._pushCallNotice(serial, {
+          direction,
+          number,
+          duration,
+          displayTime: new Date(pending.startMs).toLocaleString('zh-CN'),
+        });
+      } else {
+        console.log(`[${this.serial}] Live call fallback already exists, skipping push`);
+      }
+    } catch (error) {
+      console.error(`[${this.serial}] Error saving live call fallback:`, error);
+    }
+  }
+
+  /**
+   * A1（2026-11-13 任务）：兜底收尾**一次**的 `dumpsys telecom` 方向补全（零 IO 解析在
+   * liveCallTelecom.ts，这里只做只读接线）。仅在本地方向证据算出「未知」时被调用——
+   * 不新增轮询频率、supported 机不达（真话单路径提前返回）。
+   * 读取失败 / 超时 / 无匹配 / 方向 UNKNOWN ⇒ null（调用方保持「未知」）；
+   * 本方法**永不 throw**，绝不阻断兜底行写入。
+   * 红线：不解析号码（dump 中被掩码 `tel:***********`，不可得 ⇒ 绝不伪造）。
+   * @param {string|null} serial 本轮已解析的 active serial
+   * @param {number} startMs 台账振铃/首观测起点
+   * @param {number} endMs 收尾墙钟（选「最接近挂断时刻」的一条）
+   * @returns {Promise<'未接'|'呼入'|'呼出'|null>}
+   * @private
+   */
+  async _telecomDirectionFor(serial, startMs, endMs) {
+    try {
+      const { success, output } = await runAdbCommand(
+        ['shell', 'dumpsys', 'telecom'],
+        { serial }
+      );
+      if (!success || !output) return null;
+      const hit = pickTelecomCallForWindow(parseTelecomCalls(output), startMs, endMs);
+      return hit ? telecomDirectionOf(hit) : null;
+    } catch (error) {
+      console.error(`[${this.serial}] Telecom direction lookup failed:`, error && error.message);
+      return null;
+    }
+  }
+
+  /**
    * Check SMS state via content query
    * @param {string|null} [serial] 本轮已解析的 active serial
    * @returns {Promise<boolean>} 本轮是否检测到活动（新短信入库 / 通知栏变化）
    */
   async checkSmsState(serial = this.currentSerial) {
+    // B2（辅助 APK）：系统 sms 通道实测不可读且 helper providerOk ⇒ 实时增量走
+    // helper（含**发送的短信**，通知栏拿不到的方向）。helper providerOk 时**禁用通知栏
+    // 回退**（同一批短信两条链各写一份 = 重复呈现；红线：不重复）。谓词唯一出处
+    // = deviceCompat.historyReadViaHelper（热路径只吃同步缓存，零 await adb）。
+    if (this._helperReads('sms')) {
+      return await this.checkSmsViaHelper(serial);
+    }
+    // L-A：能力已判「短信历史不可读」⇒ 不再每轮发注定失败的 content query，
+    // 直接走通知栏回退（A9 实时短信的正路）；unknown/supported 零变化。
+    if (this._capabilityUnsupported('sms')) {
+      return await this.checkSmsViaNotification(serial);
+    }
     const cmd = this.buildContentQueryCommand('content://sms', '_id', "--sort 'date DESC'", serial);
 
     const { success, output } = await this.runShellCommand(cmd);
@@ -552,37 +926,543 @@ class DeviceMonitor extends EventEmitter {
           console.error(`[${this.serial}] Failed to fetch/save SMS (id=${latestId}), will retry next poll`);
         }
       }
-    } else if (!success || output.includes('Permission Denial')) {
-      // Fallback for Android 7: Poll dumpsys notification
+    } else if (!success || this._notificationFallbackTriggered(output)) {
+      // Fallback for Android 7 / L-B Android 9: poll dumpsys notification and persist
       return await this.checkSmsViaNotification(serial);
     }
     return false;
   }
 
   /**
-   * Check SMS via notification dumpsys (fallback for Android 7)
+   * L-B：content query 失败是否值得转通知栏回退。谓词收编 deviceCompat
+   * .classifyContentQueryFailure（唯一出处），命中权限拒绝 / provider 报错两类
+   *（旧实现只认 'Permission Denial'，真机 A9 的 'SecurityException' /
+   * 'Error while accessing provider' 曾落到「什么都不做」的黑洞；归类射程含
+   * 'requires android.permission.' 形态，较任务书三特征略宽，均为权限/provider 类）。
+   * 'unknown'（非空但无特征）与空输出 ⇒ false ⇒ Row:0 成功路径与旧行为逐字节不变。
+   * @private
+   */
+  _notificationFallbackTriggered(output) {
+    const kind = classifyContentQueryFailure(output);
+    return kind === 'permission-denied' || kind === 'provider-error';
+  }
+
+  /**
+   * Check SMS via notification dumpsys（Android 7 旧回退 + L-B Android 9 实时正路）。
+   *
+   * L-B 行为（任务书 2)）：
+   *  - dumpsys notification --noredact → liveSmsNotification.parseSmsNotifications；
+   *  - 与上一轮指纹（lastNotifFingerprint）相同 ⇒ 不做；**首轮只播种不落库**
+   *   （启动瞬间 dump 里的存量通知不许被写成 time=now 的新短信——沿用 Android 7
+   *    旧通知栏回退的首观测播种语义）；
+   *  - 变化 ⇒ 对每条通知 addSms 落库（android_id = notifAndroidId 'notif:' 前缀可识别；
+   *    addSms 按 android_id 自身去重 = 双闸的第二闸，同一条通知跨轮询不重复写）；
+   *    指纹在**整批落库完成后**才推进，批内有 addSms 抛错则不推进（L-B 评审轮 P2-4），
+   *    下一轮重试整批——addSms 幂等，已入库行 isNew=false 只查重不重推；
+   *  - isNew ⇒ 后续动作走 `_afterNewSms` 单源（L-B 评审轮 P1-3：与
+   *    fetchAndSaveSmsLog 共用，pushNotification / forwardSmsViaRules /
+   *    processCourtLinks 全部 fire-and-forget + catch；smsArrived **仅在有新行时
+   *    emit 一次**（取 pickLatest 命中的那条，多通知同轮变化也只 emit 一次）。
+   * 红线：本路径只在「能力 unsupported」或「content query 失败归类命中」时到达，
+   * supported 设备有 Row:0 时绝不进这里；无可用通道（保活态/裸调 null）直接 false，
+   * 绝不写 device_id NULL 行（T5b2 P2-4 同纪律），且**不播种**（下轮再来）。
    * @param {string|null} [serial] 本轮已解析的 active serial
-   * @returns {Promise<boolean>} 通知栏短信文本是否发生变化（= 活动）
+   * @returns {Promise<boolean>} 本轮是否写入新兜底短信（= 活动）
    */
   async checkSmsViaNotification(serial = this.currentSerial) {
+    if (!this._hasSerial(serial)) return false;
     const { success, output } = await runAdbCommand(
       ['shell', 'dumpsys', 'notification', '--noredact'],
       { serial }
     );
 
-    if (success) {
-      const notifTextBlock = this.extractSmsNotificationText(output);
-      
-      if (this.lastNotifText === null) {
-        this.lastNotifText = notifTextBlock;
-      } else if (notifTextBlock && notifTextBlock !== this.lastNotifText) {
-        console.log(`[${this.serial}] SMS notification changed`);
-        this.lastNotifText = notifTextBlock;
-        this.emit('smsArrived', { isNew: true });
-        return true;
+    if (!success) return false;
+    const items = parseSmsNotifications(output);
+    const fingerprint = notificationFingerprint(items);
+    if (this.lastNotifFingerprint === null) {
+      this.lastNotifFingerprint = fingerprint;
+      return false;
+    }
+    if (fingerprint === this.lastNotifFingerprint) return false;
+    console.log(`[${this.serial}] SMS notification changed (items=${items.length})`);
+
+    const newItems = [];
+    let saveFailed = false;
+    for (const item of items) {
+      const content = smsBodyFromNotification(item);
+      if (!content) continue; // 剥尽后无正文：不写「有号码没内容」的假短信
+      const number = smsNumberFromNotification(item) || '未知';
+      let result;
+      try {
+        result = addSms({
+          ...(this.canonicalWriteColumns() || {}),
+          time: new Date().toISOString(),
+          direction: '接收',
+          number,
+          content,
+          device_id: serial,
+          android_id: notifAndroidId(item),
+        });
+      } catch (error) {
+        // 单条写库异常不阻断其余通知；**本批有抛错 ⇒ 指纹不推进**（见循环后 P2-4 注释），
+        // 下一轮重试整批（addSms 按 android_id 幂等，已入库行只查重、不重复推送）。
+        saveFailed = true;
+        console.error(`[${this.serial}] SMS notification save failed:`, error);
+        continue;
+      }
+      this.lastSmsData = { number, content, isNew: result.isNew };
+      if (result.isNew) {
+        newItems.push({ item, number, content, id: result.id });
+      } else {
+        console.log(`[${this.serial}] SMS notification already exists, skipping push/forward`);
       }
     }
+
+    // L-B 评审轮 P2-4：指纹推进移到**整批落库完成之后**。旧实现在落库前推进，
+    // addSms 抛错的行会被「指纹相同 ⇒ 不做」永久挡住、永不重试（当时的注释
+    // 「下一轮仍会再试」与事实相反）。抛错时保持旧指纹 ⇒ 下轮重试整批，
+    // 成功行由 addSms 的 android_id 去重幂等吸收（isNew=false ⇒ 不重复 push）。
+    if (!saveFailed) this.lastNotifFingerprint = fingerprint;
+
+    if (newItems.length === 0) return false;
+
+    // emit 选最新一条（pickLatest；全部提不出 id 时退列表末位），与 lastSmsData 口径一致
+    const chosen = newItems.find((n) => n.item === pickLatest(newItems.map((n) => n.item)))
+      || newItems[newItems.length - 1];
+    this.lastSmsData = { number: chosen.number, content: chosen.content, isNew: true };
+
+    for (const row of newItems) {
+      // 三连副作用（push/转发规则/法院文书链）唯一出处 = _afterNewSms（L-B 评审轮
+      // P1-3）：与 fetchAndSaveSmsLog 共用，两链对同一输入产生同一组参数。
+      this._afterNewSms(serial, {
+        id: row.id,
+        number: row.number,
+        content: row.content,
+        displayTime: new Date().toLocaleString(),
+        direction: '接收',
+      });
+    }
+
+    this.emit('smsArrived', this.lastSmsData);
+    return true;
+  }
+
+  /**
+   * L-B 评审轮 P1-3：新短信入库后的三连动作（pushNotification / forwardSmsViaRules /
+   * processCourtLinks）**唯一出处**。provider 链（fetchAndSaveSmsLog）与通知栏链
+   *（checkSmsViaNotification）共用——此前两条链各抄一遍且已分叉三处（push 时间来源、
+   * forward 号码是否把「未知」伪装成号码、catch 文案），收编后不再可能再分叉。
+   * 调用纪律（两条链均已满足）：仅 `result.isNew` 时调用、每条新行恰好一次。
+   * 口径：
+   *  - push：设备/方向/号码/短信内容/时间；号码空或「未知」统一显示「未知」；
+   *    时间由调用方传（provider 链 = logData.formatted_display_time；通知链 =
+   *    new Date().toLocaleString() 的调用结果），未传时兜底 new Date().toLocaleString()
+   *    （与旧 provider 链 `formatted_display_time || …` 逐字等价）；
+   *  - forward：**未知不伪装号码** ⇒ `number && number !== '未知' ? number : ''`
+   *   （provider 链旧写法 `logData.number || ''` 的行为等价保留；T6 转发规则匹配键不动）；
+   *  - court：processCourtLinks(id, content, serial)，异常文案统一
+   *    'Court PDF processing error'；
+   *  - 全部 fire-and-forget + catch（T5c-0b P2-6 纪律：未 await 的 promise 必须兜
+   *    .catch；push 异常不阻断 forward/court）。
+   * @param {string} serial 本轮已解析的 active serial（与 addSms.device_id 同源）
+   * @param {{id: number, number: string, content: string, displayTime?: string,
+   *   direction?: string, forward?: boolean, court?: boolean}} row
+   *   forward/court（B2，2026-11-13）：三连动作的**射程参数**，缺省 true=true ⇒
+   *   provider/通知栏两链行为逐字节不变。helper 发送短信（type=2→方向'发送'）传
+   *   false：自己外发的回复里即便带法院链接，取件权威在对方收件箱，工具二次下载
+   *   只会造成重复拉取（任务书 B2 口径：发送可仅落库+推送）；push 恒跑。
+   * @private
+   */
+  _afterNewSms(serial, { id, number, content, displayTime, direction, forward = true, court = true } = {}) {
+    const forwardNumber = number && number !== '未知' ? number : '';
+    pushNotification('💬 短信消息', {
+      '设备': resolveDeviceLabel(serial) || serial,
+      '方向': direction || '未知',
+      '号码': forwardNumber || '未知',
+      '短信内容': content || '',
+      '时间': displayTime || new Date().toLocaleString(),
+    }).catch(e => console.error(`[${this.serial}] Push SMS notification error:`, e.message));
+
+    // Forward SMS via rules（入口同源 serial；T6 转发规则 canonical 化）
+    if (forward) {
+      forwardSmsViaRules(serial, forwardNumber, content || '')
+        .then(results => {
+          for (const r of results) {
+            if (!r.success) {
+              const errMsg = typeof r.data === 'object' ? JSON.stringify(r.data) : (r.message || String(r.data));
+              console.error(`[${this.serial}] Forward rule ${r.ruleId} failed:`, errMsg);
+              this.emit('error', new Error(`转发规则 #${r.ruleId} 失败: ${errMsg}`));
+            } else {
+              console.log(`[${this.serial}] Forward rule ${r.ruleId}: OK`);
+            }
+          }
+        })
+        .catch(e => console.error(`[${this.serial}] SMS forward error:`, e.message));
+    }
+
+    // Process court PDF links in SMS content (fire-and-forget, non-blocking)
+    if (court) {
+      this.processCourtLinks(id, content || '', serial)
+        .catch(e => console.error(`[${this.serial}] Court PDF processing error:`, e.message));
+    }
+  }
+
+  /* ==================== B2：辅助 APK 通道（2026-11-13） ==================== */
+
+  /**
+   * 「📞 通话记录」推送载荷**唯一出处**（B2 收编：provider 话单链、live: 兜底链、
+   * helper: 话单链原各抄一份同构字段，收编后不可能再分叉；口径逐字段等价：
+   * 方向/号码缺省「未知」、时长缺省 '0:00:00'、时间由调用方按各自来源传，
+   * 缺省兜底 new Date().toLocaleString()）。fire-and-forget + catch（P2-6 纪律）。
+   * @private
+   */
+  _pushCallNotice(serial, { direction, number, duration, displayTime } = {}) {
+    pushNotification('📞 通话记录', {
+      '设备': resolveDeviceLabel(serial) || serial,
+      '方向': direction || '未知',
+      '号码': number || '未知',
+      '时长': duration || '0:00:00',
+      '时间': displayTime || new Date().toLocaleString(),
+    }).catch(e => console.error(`[${this.serial}] Push call notification error:`, e.message));
+  }
+
+  /**
+   * B2：该类历史此刻是否经辅助 APK 读取（热路径同步窥视）。
+   *  - helperQueries 未接线 / 无新鲜缓存 ⇒ false（fail-open，现行路径逐字保留；
+   *    与 _capabilityUnsupported 同一 peek 纪律，3s 轮询里绝不 await adb）；
+   *  - 谓词唯一出处 = deviceCompat.historyReadViaHelper（判据蕴含：系统该类实测
+   *    unsupported + helper providerOk + 该侧 status 可读）。
+   */
+  _helperReads(type) {
+    if (!this.helperQueries) return false;
+    const caps = this._compat().peek(
+      this.canonicalId || null,
+      this._hasSerial(this.currentSerial) ? this.currentSerial : null,
+    );
+    return historyReadViaHelper(caps, type);
+  }
+
+  /**
+   * B2：helper 游标播种（sms ⇒ lastSmsId / calls ⇒ lastCallLogId）。
+   * 优先吃 caps.helper 的 /status max（零 adb；快照本来就在共享缓存里）；
+   * 该侧为 null（单侧 -1 / status 无行）⇒ 一次 `_id DESC` query 取 max，并把游标
+   * **减一**（Math.max(0, max-1)）：DESC 顶行往往就是「刚发生的那一条」（通话刚挂断/
+   * 短信刚落地），不减一会被游标吞掉永不入库；减一重读那行由 android_id `helper:`
+   * 幂等去重吸收（isNew=false ⇒ 不推送），零副作用。
+   * @returns {Promise<number|null>} 播种值；null ⇒ 未落账，下轮重试（绝不假装已初始化）
+   * @private
+   */
+  async _seedHelperCursor(serial, kind) {
+    if (!this._hasSerial(serial) || !this.helperQueries) return null;
+    let value = null;
+    const caps = this._compat().peek(this.canonicalId || null, serial);
+    const statusVal = caps && caps.helper ? (kind === 'sms' ? caps.helper.smsMaxId : caps.helper.callMaxId) : null;
+    if (Number.isSafeInteger(statusVal) && statusVal >= 0) {
+      value = statusVal;
+    } else {
+      try {
+        const fn = kind === 'sms' ? this.helperQueries.querySmsMax : this.helperQueries.queryCallsMax;
+        if (typeof fn === 'function') {
+          const max = await fn(serial);
+          if (Number.isSafeInteger(max) && max >= 0) value = Math.max(0, max - 1);
+        }
+      } catch (e) {
+        console.error(`[${this.label}] helper ${kind} 游标播种失败:`, e && e.message);
+      }
+    }
+    if (value === null) return null;
+    if (kind === 'sms') this.lastSmsId = value;
+    else this.lastCallLogId = value;
+    console.log(`[${this.label}] helper ${kind} 游标已播种为 ${value}`);
+    return value;
+  }
+
+  /**
+   * B2：短信实时增量经辅助 APK（A9 授权后的正路；历史 + 实时 + **发送的短信**全覆盖）。
+   * 纪律（与 provider/通知栏两链对齐，不新发明语义）：
+   *  - 首轮（游标 null）只播种不落行——历史全量归 syncManager，实时从 max 之后开始
+   *    （provider 路径「lastSmsId 首轮只初始化」的同款语义）；
+   *  - 查询失败 ⇒ 游标不推、**不转通知栏**（helper providerOk 时禁用 notif 回退，
+   *    同一批短信两条链各写一份=重复呈现；下轮成功自动补齐，设备侧数据不会消失）；
+   *  - 逐行 addSms（android_id='helper:'+_id，跨轮幂等）；接收行 ⇒ _afterNewSms 三连
+   *    全跑；发送行 ⇒ 仅推送（forward/court=false，射程参数见 _afterNewSms——单源
+   *    不另抄一份 push 代码）；
+   *  - 整批落库全部成功才推游标（L-B P2-4 同纪律：addSms 抛错 ⇒ 不推，下轮重试，
+   *    已入库行由去重吸收）；
+   *  - 本轮有新行才 emit 'smsArrived' 一次（取最新一条，载荷形状与两链一致）。
+   * @param {string|null} [serial] 本轮已解析的 active serial
+   * @returns {Promise<boolean>} 本轮是否写入新短信
+   */
+  async checkSmsViaHelper(serial = this.currentSerial) {
+    if (!this._hasSerial(serial)) return false;
+    const q = this.helperQueries && this.helperQueries.querySms;
+    if (typeof q !== 'function') return false;
+    if (this.lastSmsId === null) {
+      const seeded = await this._seedHelperCursor(serial, 'sms');
+      if (seeded === null) console.log(`[${this.label}] helper 短信游标播种未成功，下轮再试`);
+      return false; // 播种轮不落行不 emit（历史全量归 syncManager）
+    }
+    const since = Number(this.lastSmsId);
+    if (!Number.isSafeInteger(since) || since < 0) {
+      this.lastSmsId = null; // 脏游标 ⇒ 复位重播种，绝不带病推进
+      return false;
+    }
+    let r = null;
+    try {
+      r = await q(serial, since);
+    } catch (e) {
+      console.error(`[${this.label}] helper 短信增量查询抛错:`, e && e.message);
+    }
+    if (!r || r.error) {
+      console.error(`[${this.label}] helper 短信增量查询失败（${(r && r.error) || '无结果'}），游标保持在 ${this.lastSmsId}，下轮补齐`);
+      return false;
+    }
+    let hadNew = false;
+    let saveFailed = false;
+    let newestNew = null;
+    for (const row of r.rows || []) {
+      if (!row || !row._id) continue; // 无 _id 脏行：不写无溯源行（与 syncManager helper 分支同纪律）
+      try {
+        const result = addSms({
+          ...(this.canonicalWriteColumns() || {}),
+          time: row.formatted_time || new Date().toISOString(),
+          direction: row.direction || '未知',
+          number: row.number || '未知',
+          content: row.body || '',
+          device_id: serial,
+          android_id: 'helper:' + row._id,
+        });
+        this.lastSmsData = { number: row.number || '未知', content: row.body || '', isNew: result.isNew };
+        if (result.isNew) {
+          hadNew = true;
+          newestNew = row;
+          const isSent = row.direction === '发送';
+          this._afterNewSms(serial, {
+            id: result.id,
+            number: row.number,
+            content: row.body || '',
+            displayTime: row.formatted_display_time,
+            direction: row.direction,
+            // B2：发送短信不跑转发规则/法院文书链（理由见 _afterNewSms 射程参数），推送照跑
+            forward: !isSent,
+            court: !isSent,
+          });
+        } else {
+          console.log(`[${this.label}] helper SMS already exists (id=helper:${row._id}), skipping push/forward`);
+        }
+      } catch (error) {
+        saveFailed = true;
+        console.error(`[${this.label}] helper 短信落库失败 (id=${row._id}):`, error && error.message);
+      }
+    }
+    // 整批成功才推游标（L-B P2-4 同纪律；失败行下轮重读由 helper: 去重吸收）
+    if (!saveFailed && Number.isSafeInteger(r.maxId)) this.lastSmsId = r.maxId;
+    if (hadNew && newestNew) {
+      this.lastSmsData = { number: newestNew.number || '未知', content: newestNew.body || '', isNew: true };
+      this.emit('smsArrived', this.lastSmsData);
+      return true;
+    }
     return false;
+  }
+
+  /**
+   * B2：通话记录收尾增量经辅助 APK（方向/号码/时长全部为设备真实值，比 live: 兜底
+   * 台账的墙钟估算准确——任务书「helper 成功则不写 live: 兜底，helper 失败才回退
+   * live:/telecom 兜底链」）。
+   *  - 游标 null ⇒ 先播种；播种失败 ⇒ 置 _lastCallHelperFailed 返回 false（本轮兜底）；
+   *  - 查询 error ⇒ 置旗标返回 false（_finalizeLiveCall 第三触发证据成立 ⇒ live: 兜底）；
+   *  - **查询成功但 0 行**（话单尚未落设备侧，provider 毫秒级滞后）⇒ 返回 true 且
+   *    游标不动：不写 live:（避免与后到的 helper: 行组成双账——比晚一拍更差），
+   *    下一通收尾 `_id > cursor` 自然补上；
+   *  - 有行 ⇒ 逐行 addCall（android_id='helper:'+_id 跨轮幂等），lastCallData 取
+   *    本轮最新行（真实方向/号码/时长），仅对**新行**经 _pushCallNotice 推送；
+   *    整批成功才推游标。
+   * ⚠ 偏离说明（任务书写 addCallsBatch）：addCallsBatch 无 newRecords/isNew 返回，
+   * 撑不起「仅新行推送 + lastCallData.isNew」的与 provider 收尾路径对齐语义，
+   * 故单通收尾用逐行 addCall；历史全量仍走 addCallsBatch（syncManager 域，无此需求）。
+   * @param {string|null} serial 本轮已解析的 active serial
+   * @returns {Promise<boolean>} 布尔口径与 fetchAndSaveCallLog 一致（true=采过/false=没采到）
+   */
+  async fetchAndSaveCallLogViaHelper(serial) {
+    const q = this.helperQueries && this.helperQueries.queryCalls;
+    if (typeof q !== 'function') return false;
+    if (this.lastCallLogId === null) {
+      const seeded = await this._seedHelperCursor(serial, 'calls');
+      if (seeded === null) {
+        this._lastCallHelperFailed = true;
+        return false;
+      }
+    }
+    const since = Number(this.lastCallLogId);
+    if (!Number.isSafeInteger(since) || since < 0) {
+      this.lastCallLogId = null;
+      this._lastCallHelperFailed = true;
+      return false;
+    }
+    let r = null;
+    try {
+      r = await q(serial, since);
+    } catch (e) {
+      console.error(`[${this.label}] helper 话单查询抛错:`, e && e.message);
+    }
+    if (!r || r.error) {
+      this._lastCallHelperFailed = true;
+      console.error(`[${this.label}] helper 话单查询失败（${(r && r.error) || '无结果'}），游标保持在 ${this.lastCallLogId}，本轮转兜底链`);
+      return false;
+    }
+    const rows = (r.rows || []).filter((row) => row && row._id);
+    if (rows.length === 0) {
+      console.log(`[${this.label}] helper 话单暂无新行（_id > ${since} 为空），下一通收尾补齐`);
+      return true;
+    }
+    let hadNew = false;
+    let saveFailed = false;
+    let newest = null;
+    for (const row of rows) {
+      try {
+        const result = addCall({
+          ...(this.canonicalWriteColumns() || {}),
+          time: row.formatted_time || new Date().toISOString(),
+          direction: row.direction || '未知',
+          number: row.number || '未知',
+          duration: row.formatted_duration || '0:00:00',
+          device_id: serial,
+          recording_file: null,
+          android_id: 'helper:' + row._id,
+        });
+        this.lastCallData = {
+          direction: row.direction || '未知',
+          number: row.number || '未知',
+          duration: row.formatted_duration || '0:00:00',
+          // 通话录音挂账两字段（findCallIdNear）口径与 provider 链逐字一致
+          time: row.formatted_time || new Date().toISOString(),
+          android_id: 'helper:' + row._id,
+          isNew: result.isNew,
+        };
+        if (result.isNew) {
+          hadNew = true;
+          newest = row;
+        } else {
+          console.log(`[${this.label}] helper call-log already exists (id=helper:${row._id}), skipping push`);
+        }
+      } catch (error) {
+        saveFailed = true;
+        console.error(`[${this.label}] helper 话单落库失败 (id=${row._id}):`, error && error.message);
+      }
+    }
+    if (!saveFailed && Number.isSafeInteger(r.maxId)) this.lastCallLogId = r.maxId;
+    if (hadNew && newest) {
+      console.log(`[${this.label}] helper call-log saved (id=helper:${newest._id})`);
+      this._pushCallNotice(serial, {
+        direction: newest.direction,
+        number: newest.number,
+        duration: newest.formatted_duration,
+        displayTime: newest.formatted_display_time,
+      });
+    }
+    return true;
+  }
+
+  /**
+   * B3（辅助 APK 授权后的存量清理，2026-11-13）：把 L-B 兜底链留下的重复合成行清掉。
+   * 清理本体在 src/db/helperDedup.ts（纯 SQL、幂等、零 adb、不探测设备），本方法只做
+   * **门禁与接线**，四道门缺一不跑：
+   *  1. `helperQueries` 已接线 ⇒ 未接线（老部署/legacy 实例）压根不会有 `helper:` 行；
+   *  2. 授权门走**唯一谓词** deviceCompat.historyReadViaHelper（判据在 applyHelperOverlay，
+   *     蕴含 helper providerOk）——未装 / 装而未授权 / A13 系统通道本就可读的机器恒 false
+   *     ⇒ 绝不调用清理（红线：不误删；本文件不重抄 providerOk/state 组合条件）；
+   *  3. 该触发面在本进程内未跑过（闩在调用**前**置位：清理是一次性存量手术，
+   *     失败也不在本进程重试，等下次进程启动/下次 helper 全量再来）；
+   *  4. serial 可用（device_id 与写入侧同源；无通道连「本机」都定不下来 ⇒ 宁可不跑）。
+   * 失败只 log，绝不影响同步与水位（调用点都在同步完成之后，返回值不参与判定）。
+   *
+   * 两个触发面（各记一闩，常态下**同一进程同一设备恰好只跑一次**）：
+   *  - 'sync'  = syncAllHistory 里 helper 通道的历史跑完（权威行刚落地，主路径；
+   *              手动「同步历史」与自动补同步共用这一处接线）；
+   *  - 'attach'= 非同步路径的能力探测拿到快照（start 的 _kickCapabilityProbe / 轮询保鲜
+   *              续探 / IPC getCapabilities，都是 waitMs===0）——覆盖「上一进程已导入过
+   *              历史、本进程三类水位齐备不再全量」这个 sync 面永远不会发生的场景。
+   *    ⚠ 带 waitMs 的取快照（即 syncAllHistory 自己那一次）**不触发 attach**：那时
+   *    helper: 行还没导入，跑了是空跑，还会把 attach 闩提前吃掉。
+   *
+   * ⚠ 偏离说明（供裁决）：任务书写「调用 dedupeHelperFallbacks(serial)」，本接线对
+   * **本机全部已知 transport serial** 各跑一次（active serial + device_transports 登记）。
+   * 理由：notif:/live:/helper: 三链的 device_id 写的都是当时的 transport serial，
+   * USB↔WiFi 切换后旧 serial 名下留着的重复行按单 serial 口径永远清不掉；
+   * 「同一台设备」的口径本就由 canonicalId 收敛（listTransports 只取本机登记），
+   * 不是跨设备清理。legacy 实例（无 canonicalId）仍只跑裸 serial 一路。
+   *
+   * @param {'attach'|'sync'} trigger 触发面（决定用哪一闩）
+   * @param {import('./deviceCompat').DeviceCapabilities|null} caps 判定用能力快照
+   * @param {string|null} [serial] 本轮 active transport serial（缺省读 currentSerial）
+   * @returns {{smsDeleted:number,callsDeleted:number,fakeDeleted:number,
+   *   referencesRepointed:number,fakeSkipped:number}|null} 未触发 ⇒ null
+   * @private
+   */
+  _maybeDedupeHelperFallbacks(trigger, caps, serial = this.currentSerial) {
+    if (this._helperFallbackDedupeDone[trigger] === true) return null;
+    if (!this.helperQueries) return null;
+    if (!historyReadViaHelper(caps, 'sms') && !historyReadViaHelper(caps, 'calls')) return null;
+    if (!this._hasSerial(serial)) return null; // 无通道 ⇒ 连「本机」都定不下来，宁可不跑
+    this._helperFallbackDedupeDone[trigger] = true;
+
+    const targets = new Set([String(serial)]);
+    if (this.canonicalId) {
+      try {
+        for (const row of this._syncStore().listTransports(this.canonicalId) || []) {
+          const transport = row && row.transport_serial;
+          if (this._hasSerial(transport)) targets.add(String(transport));
+        }
+      } catch (e) {
+        // transport 登记读不到 ⇒ 只清 active serial 一路（少清≠乱清：绝不猜别的设备的行）
+        console.error(`[${this.label}] 读取本机 transport 列表失败，仅清理当前 serial:`, e && e.message);
+      }
+    }
+
+    const totals = { smsDeleted: 0, callsDeleted: 0, fakeDeleted: 0, referencesRepointed: 0, fakeSkipped: 0 };
+    for (const deviceSerial of targets) {
+      try {
+        const r = dedupeHelperFallbacks(deviceSerial);
+        if (!r) continue;
+        totals.smsDeleted += r.smsDeleted;
+        totals.callsDeleted += r.callsDeleted;
+        totals.fakeDeleted += r.fakeDeleted;
+        totals.referencesRepointed += r.referencesRepointed;
+        totals.fakeSkipped += r.fakeSkipped;
+      } catch (e) {
+        console.error(
+          `[${this.label}] 兜底重复行清理失败（${trigger}，device_id=${deviceSerial}；不影响同步，下次进程再试）:`,
+          e && e.message,
+        );
+      }
+    }
+    console.log(
+      `[${this.label}] 兜底重复行清理（${trigger}，${targets.size} 路 transport）：短信 ${totals.smsDeleted} 行、` +
+        `通话 ${totals.callsDeleted} 行、假短信 ${totals.fakeDeleted} 行、引用改挂 ${totals.referencesRepointed} 处` +
+        (totals.fakeSkipped > 0 ? `、假短信被文书/开庭引用未删 ${totals.fakeSkipped} 行` : ''),
+    );
+    return totals;
+  }
+
+  /**
+   * B2：为 SyncManager 组装 helper 通道（**按类**启用；谓词唯一出处 historyReadViaHelper）。
+   *  - 只有 helperQueries 已接线且快照该类判 supported+via='helper' 才放入对应查询键；
+   *  - 一键都没有 ⇒ null（SyncManager 全走 provider 路径，现行行为逐字不变）；
+   *  - mms 永远不带（B1 辅助 APK 无彩信通道，_queryExtra/日期游标语义不动）。
+   * @param {import('./deviceCompat').DeviceCapabilities|null} caps
+   * @returns {{querySms?: Function, queryCalls?: Function}|null}
+   * @private
+   */
+  _helperSyncOptions(caps) {
+    if (!this.helperQueries || !caps) return null;
+    const out = {};
+    if (historyReadViaHelper(caps, 'sms') && typeof this.helperQueries.querySms === 'function') {
+      out.querySms = this.helperQueries.querySms;
+    }
+    if (historyReadViaHelper(caps, 'calls') && typeof this.helperQueries.queryCalls === 'function') {
+      out.queryCalls = this.helperQueries.queryCalls;
+    }
+    return Object.keys(out).length > 0 ? out : null;
   }
 
   /**
@@ -591,6 +1471,9 @@ class DeviceMonitor extends EventEmitter {
    * @returns {Promise<boolean>} 本轮是否写入新彩信（= 活动）
    */
   async checkMmsState(serial = this.currentSerial) {
+    // L-A：能力已判「彩信历史不可读」⇒ 彩信无通知栏回退通道，直接判无活动，
+    // 不再每轮烧一条注定失败的 adb（unknown/supported 零变化）。
+    if (this._capabilityUnsupported('mms')) return false;
     const cmd = this.buildContentQueryCommand('content://mms', '_id', "--sort 'date DESC'", serial);
 
     const { success, output } = await this.runShellCommand(cmd);
@@ -991,6 +1874,10 @@ class DeviceMonitor extends EventEmitter {
    *    不再永久丢补）；
    *  - 本实例已有 SyncManager 在跑 ⇒ **静默保留上膛**（不退膛，也不走
    *    syncAllHistory 的「已在进行」报错分支）⇒ 手动全量结束后通道再恢复仍会补差；
+   *    E4C（2026-11-16）：第二种让路——自动路停在自己的能力等待窗口里时用户点了
+   *    「同步历史」，syncAllHistory 内部等完快照后读到 _manualSyncRequested ⇒ 静默
+   *    return null（不构第二路、不弹错），此处 summary 为 null ⇒ written 空 ⇒
+   *    按既有「未补齐」分支处理（armed/attempts 语义不变，绝不误退膛）；
    *  - 无效完成（早退/异常/仍有失败类）⇒ `_autoSyncAttempts < 3` 时重新上膛，
    *    等下一次 transport-restored 或进程重启，不无限重跑。
    *
@@ -1018,6 +1905,13 @@ class DeviceMonitor extends EventEmitter {
       return;
     }
 
+    // L-A：能力快照（有界等待 ≤CAPABILITY_SYNC_WAIT_MS；未接线时 caps=null，
+    // 后续一切按现行路径走——红线：不改 A13 支持机行为）。
+    let caps = null;
+    if (this.capabilityProbe) {
+      caps = await this._ensureCapabilities({ waitMs: CAPABILITY_SYNC_WAIT_MS, serial });
+    }
+
     let requested;
     try {
       requested = missingSyncTypes(this._syncStore(), { getSetting }, this.canonicalId);
@@ -1027,7 +1921,34 @@ class DeviceMonitor extends EventEmitter {
       console.error(`[${this.label}] 读取同步水位失败，本轮不发起全量（保持上膛态）:`, e && e.message);
       return;
     }
+
+    // L-A：显式 unsupported 的类不再发起必败全量（unknown/supported 一律保持现状=fail-open）。
+    let skippedByCapability = [];
+    if (caps) {
+      skippedByCapability = requested.filter(
+        (type) => caps[CAPABILITY_KEY_FOR_SYNC_TYPE[type]]?.state === 'unsupported',
+      );
+      if (skippedByCapability.length > 0) {
+        requested = requested.filter((type) => skippedByCapability.indexOf(type) === -1);
+        console.log(
+          `[${this.label}] 能力判定不支持，跳过缺水位类型 [${skippedByCapability.join(',')}]（不再自动重试；手动同步仍会如实呈现失败）`,
+        );
+      }
+    }
+
     if (requested.length === 0) {
+      if (skippedByCapability.length > 0) {
+        // L-A 评审轮 P2（Jerry 疑点 8 裁决）：空集**仅由能力裁剪造成** ⇒ 保持上膛
+        // （不 disarm）。旧写法退膛＝本会话永不再检查，能力以后翻案（如后装辅助 APK、
+        // 重探拿到 supported）也不会自动恢复历史同步；保持上膛则每次 transport-restored
+        // 都再走这条便宜路径（吃缓存快照，仍 unsupported 就仍跳过，零 adb 增量；
+        // 进程重启本就重新上膛）。裁剪之外的情形（三类均有水位）退膛纪律不变。
+        this._autoSyncArmed = true;
+        console.log(
+          `[${this.label}] 缺水位类型均不受本机支持，跳过自动同步（保持上膛：能力翻案后通道恢复即自动补同步；手动同步仍会如实呈现失败）`,
+        );
+        return;
+      }
       this._autoSyncArmed = false;
       this._autoSyncAttempts = 0;
       console.log(`[${this.label}] 三类均有同步水位（含旧 KV 桥接证据），跳过全量并退膛`);
@@ -1057,6 +1978,160 @@ class DeviceMonitor extends EventEmitter {
         `[${this.label}] 自动同步已尝试 ${this._autoSyncAttempts} 次仍未补齐，本进程不再重试（下次启动仍会补）`,
       );
     }
+  }
+
+  /* ==================== L-A：设备能力（老机型兼容） ==================== */
+
+  /** 能力缓存实例（注入优先，缺省进程级共享单例——三消费点同机合流一次探测） */
+  _compat() {
+    return this.compatCache || getSharedCompatCache();
+  }
+
+  /**
+   * 确保拿到本设备的能力快照。纪律：
+   *  - `capabilityProbe` 未注入 ⇒ 立即 null，一切调用方走现行路径（零行为变化）；
+   *  - 缓存命中零 adb；缺失时经共享缓存发起/合流一次探测（在途合并，多消费点共享）；
+   *  - waitMs>0 时有界等待，超时先返回 null（unknown，fail-open），**探测本身继续
+   *    完成并回填缓存**——水位去毒挂在全量 Promise 上，不因等待超时丢失；
+   *  - 探测需要真实 transport serial：保活态（currentSerial=null）只能吃既有缓存。
+   */
+  async _ensureCapabilities({ refresh = false, waitMs = 0, serial = this.currentSerial } = {}) {
+    if (!this.capabilityProbe) return null;
+    let full;
+    try {
+      full = this._compat().get({
+        target: this.canonicalId || null,
+        serial: this._hasSerial(serial) ? serial : null,
+        refresh,
+        probe: (s) => Promise.resolve(this.capabilityProbe(s)),
+      });
+    } catch (e) {
+      console.error(`[${this.label}] 能力缓存入口异常（按 unknown 继续）:`, e && e.message);
+      return null;
+    }
+    // 全量链：拿到快照后做一次性「水位去毒」+ 复位探测闩（副作用不随等待超时丢失）
+    const settled = Promise.resolve(full)
+      .then((caps) => {
+        if (caps) {
+          this._capabilityResolved = true;
+          this._repairUnsupportedWatermarks(caps);
+          // B3（2026-11-13）：首次确认「该类确经辅助 APK 读取」（谓词蕴含 providerOk）⇒
+          // 清一次 L-B 兜底链留下的重复行。上一进程已经导入过历史、本进程三类水位齐备
+          // 不再跑全量时，只有这里能把重复行清掉。闩与判定都在方法内，未授权/未装恒不触发。
+          // ⚠ 只在**非同步路径**的探测（waitMs===0：start 时的 _kickCapabilityProbe、
+          // 轮询保鲜续探、IPC getCapabilities）上触发：syncAllHistory 自己带 waitMs>0
+          // 取同一份快照，那时 helper: 行还没导入，跑一次是空跑，且会把 attach 闩吃掉；
+          // 让位给同步完成后的 sync 面 ⇒ 每进程每设备恰好一次清理。
+          if (!(waitMs > 0)) this._maybeDedupeHelperFallbacks('attach', caps, serial);
+        }
+        return caps;
+      })
+      .catch(() => null);
+    if (!(waitMs > 0)) return settled;
+    return new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        resolve(null); // 超时按 unknown 先走；在途探测照常完成
+      }, waitMs);
+      settled.then((caps) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(caps);
+      });
+    });
+  }
+
+  /** 对外读取口（IPC device:capabilities / 测试）；refresh=true 丢弃缓存重探 */
+  async getCapabilities({ refresh = false } = {}) {
+    return this._ensureCapabilities({ refresh });
+  }
+
+  /**
+   * 首个可用通道上触发一次探测（fire-and-forget）。闩只在**拿到快照**后置位：
+   * 探测失败保持未定，下次通道恢复还会再试（unknown 不得永久化）。
+   * 快照拿到**之后**的保鲜续探不走本闩——由 _maintainCapabilityProbe（评审轮 P2）承担。
+   */
+  _kickCapabilityProbe(serial = this.currentSerial) {
+    if (!this.capabilityProbe || this._capabilityResolved) return;
+    if (!this._hasSerial(serial)) return; // 无真实 serial 不发 adb（恢复分支会再调）
+    this._ensureCapabilities({ serial }).catch(() => {});
+  }
+
+  /**
+   * L-A 评审轮 P2：轮询热路径的缓存保鲜续探（_capabilityUnsupported peek 落空时调用）。
+   *  - fire-and-forget：_ensureCapabilities 不带 waitMs，3s 轮询的返回绝不等 adb；
+   *  - 冷却 CAPABILITY_REKICK_COOLDOWN_MS（60s）：探测持续失败（缓存恒空）时
+   *    不演变成每 3s 一轮的 adb 风暴；
+   *  - 在途合流双保险：hasInflight 先短路，缓存层 get 同键合流是第二道；
+   *  - 无真实 serial（保活态）不发 adb，与 _kickCapabilityProbe 同纪律。
+   * 效果：A9 静置 >10 分钟后抑制与直采闸不静默失效（拿到新快照即恢复）；
+   * A13 支持机只是每 TTL 多一轮后台只读探测，行为面零变化（不 await、不发 adb 进热路径）。
+   */
+  _maintainCapabilityProbe() {
+    if (!this.capabilityProbe) return;
+    const serial = this.currentSerial;
+    if (!this._hasSerial(serial)) return;
+    if (this._compat().hasInflight(this.canonicalId || null, serial)) return;
+    const nowMs = Date.now();
+    if (nowMs - this._lastCapabilityKickAtMs < CAPABILITY_REKICK_COOLDOWN_MS) return;
+    this._lastCapabilityKickAtMs = nowMs;
+    this._ensureCapabilities({ serial }).catch(() => {});
+  }
+
+  /** 能力 ⇄ 同步类型映射：unsupported 的 data_type 名单（映射唯一出处见 deviceCompat） */
+  _unsupportedHistoryTypes(caps) {
+    const out = [];
+    for (const type of SYNC_DATA_TYPES) {
+      const item = caps[CAPABILITY_KEY_FOR_SYNC_TYPE[type]];
+      if (item && item.state === 'unsupported') out.push(type);
+    }
+    return out;
+  }
+
+  /**
+   * 水位去毒：能力判定 unsupported 且水位留着（历史污染的「0 条已同步」）⇒ 删行。
+   * 判定与清除口径全在 syncWatermark.invalidateUnsupportedCompletion（唯一出处），
+   * 这里只接线；失败只记日志，绝不打断能力流程或同步。
+   */
+  _repairUnsupportedWatermarks(caps) {
+    if (!this.canonicalId || !caps) return;
+    const unsupported = this._unsupportedHistoryTypes(caps);
+    if (unsupported.length === 0) return;
+    try {
+      const reset = invalidateUnsupportedCompletion(this._syncStore(), this.canonicalId, unsupported);
+      if (reset.length > 0) {
+        console.log(
+          `[${this.label}] 已清除被历史失败污染的「已同步」水位 [${reset.join(',')}]（能力判定本机不支持该类）`,
+        );
+      }
+    } catch (e) {
+      console.error(`[${this.label}] 水位去毒失败（不影响本轮）:`, e && e.message);
+    }
+  }
+
+  /**
+   * 轮询热路径同步窥视：该类是否被**显式判 unsupported**（值得跳过注定失败的实时查询）。
+   *  - 无探测端口 / 无新鲜缓存 / unknown ⇒ false（fail-open，现行行为逐字保留）；
+   *  - 绝不在 3s 轮询里 await 探测——热路径只吃缓存；
+   *  - L-A 评审轮 P2：peek 落空（未探得或 TTL 过期）⇒ 顺带踢一次**后台**续探
+   *    （_maintainCapabilityProbe：60s 冷却 + 在途合流 + 不阻塞本函数返回），
+   *    否则闩 + 短 TTL 会让抑制在静置 10 分钟后静默失效。
+   */
+  _capabilityUnsupported(type) {
+    if (!this.capabilityProbe) return false;
+    const caps = this._compat().peek(
+      this.canonicalId || null,
+      this._hasSerial(this.currentSerial) ? this.currentSerial : null,
+    );
+    if (!caps) {
+      this._maintainCapabilityProbe();
+      return false;
+    }
+    const item = caps[CAPABILITY_KEY_FOR_SYNC_TYPE[type]];
+    return !!item && item.state === 'unsupported';
   }
 
   /**
@@ -1162,32 +2237,135 @@ class DeviceMonitor extends EventEmitter {
    *   null。调用处：_maybeAutoSync / main.js startSync 据此逐类写水位。
    */
   async syncAllHistory(serial = this.currentSerial, options = {}) {
+    // E4C 调用来源约定（钉死，不新增 IPC/参数）：
+    //   auto   = options.types 是数组——只有 _maybeAutoSync 会带着「缺水位类型清单」进来；
+    //   manual = options.types 不是数组——runManualSync 与「同步历史」按钮的唯一形态
+    //            （main.js manualSyncInternal → runManualSync → monitor.syncAllHistory()
+    //            不带 options）。这条约定是本方法里 auto/manual 分叉的唯一依据。
+    const isAuto = Array.isArray(options.types);
     if (!this._hasSerial(serial)) {
       console.log(`[${this.label}] 当前无可用通道，拒绝启动历史同步`);
       this.emit('syncError', '设备当前无可用通道，请在通道恢复后重试');
       return null;
     }
+    // E4C 双路收敛第一闸（入口、同步段）：真已在 running ⇒
+    //   manual ⇒ 既有「同步已在进行中」文案原样保留（前端弹框靠它收尾）；
+    //   auto   ⇒ 静默 return null——自动路不该给用户弹错（_maybeAutoSync 自己那道
+    //            running 检查已先挡过一轮，这里兜的是「检查完之后又有新一路起跑」的缝）。
+    // 注意：E4A 的 _syncPreparing 已废除——它在能力等待窗口里把手动挡在门外是错的。
     if (this.syncManager && this.syncManager.running) {
+      if (isAuto) {
+        console.log(`[${this.label}] 检测到在途同步（自动路让路，不构第二路）`);
+        return null;
+      }
       console.log(`[${this.label}] Sync already in progress`);
       this.emit('syncError', '同步已在进行中');
       return null;
     }
 
+    // B3：本轮是否真的把某类历史路由给了辅助 APK（兜底重复行清理接线的唯一判据）
+    let helperChannel = null;
+    let helperCaps = null;
+    // E3A（2026-11-16）：本轮被能力判定显式剔除的类型（canonical 专属；透传进 summary）
+    let skippedByCapability = [];
     if (this.canonicalId) {
-      // T7a-sync-cursor：逐类读 date 水位组装 cursors（undefined = 全量，旧行为不变）；
-      // _maybeAutoSync 走同一入口，补跑失败类时天然享受游标。
-      const wantedTypes = Array.isArray(options.types) ? options.types : [...SYNC_DATA_TYPES];
-      this.syncManager = new SyncManager({
-        // 阶段开始时现取 active serial（通道切换后不会打到死 serial）
-        getSerial: () => this.currentSerial,
-        canonicalId: this.canonicalId,
-        // epoch 取值走 canonicalWriteColumns（与实时写入同一口径/同一容错）
-        epoch: () => this.canonicalWriteColumns()?.identity_epoch ?? 0,
-        types: Array.isArray(options.types) ? options.types : null,
-        cursors: this._cursorsForSync(wantedTypes),
-      });
+      // E4C：手动进入即声明意图——等能力快照那段窗口里若有一路**自动**同步正停着，
+      // 它醒来看到本旗标就会静默让路（见下方快照返回后的检查）。try/finally 覆盖
+      // 全部出口：正常构造、空集早退、取快照/构造抛错、以及「自己是自动路、检测到
+      // 手动意图后让路 return」那条——旗标都属于「这一次进入」，绝不残留成脏旗标。
+      const declaredManualIntent = !isAuto;
+      if (declaredManualIntent) this._manualSyncRequested = true;
+      try {
+        // T7a-sync-cursor：逐类读 date 水位组装 cursors（undefined = 全量，旧行为不变）；
+        // _maybeAutoSync 走同一入口，补跑失败类时天然享受游标。
+        const wantedTypes = Array.isArray(options.types) ? options.types : [...SYNC_DATA_TYPES];
+        // E3A + B2：能力快照（有界等待 ≤CAPABILITY_SYNC_WAIT_MS；缓存命中零成本；
+        // 超时按 unknown fail-open=不裁剪 + 全走 provider 现行路径，与 L-A 自动同步
+        // 同纪律）。探测端口接线即取（helper 未接线也要拿快照做能力裁剪）；探测本身
+        // 照常回填缓存。手动「同步历史」在能力探测完成前点击也能拿到正确路由/裁剪。
+        // 变量名保留 B2 原样 capsForHelper（deviceCompatWiring「组装在位」守卫钉字面量；
+        // E3A 起它同时兼任能力裁剪快照——同一份 _ensureCapabilities 结果两吃，不重探）。
+        const capsForHelper = this.capabilityProbe
+          ? await this._ensureCapabilities({ waitMs: CAPABILITY_SYNC_WAIT_MS, serial })
+          : null;
+
+        // E4C 双路收敛第二闸（快照返回后、构造前，同一段同步代码内）：
+        //  ① 自动路先查手动意图——await 期间用户点了「同步历史」⇒ 静默 return null
+        //     让位（不 emit syncError、不 new 第二路；上膛语义由 _maybeAutoSync 的
+        //     armed 逻辑保留，通道下次恢复照样补同步）。手动意图旗标由 finally 清，
+        //     它属于手动那一路的「这一次进入」；
+        //  ② 再查 running——等快照期间另有一路（无论来源）真的跑起来了 ⇒
+        //     auto 静默让路 / manual 走既有报错文案。两闸都在同一个同步段里，
+        //     任何一路穿过它们到 new SyncManager 都是独占的（JS 单线程保证）。
+        if (isAuto && this._manualSyncRequested) {
+          console.log(`[${this.label}] 检测到手动同步意图，自动路静默让路（保持上膛，不构第二路）`);
+          return null;
+        }
+        if (this.syncManager && this.syncManager.running) {
+          if (isAuto) {
+            console.log(`[${this.label}] 检测到在途同步（自动路让路，不构第二路）`);
+            return null;
+          }
+          console.log(`[${this.label}] Sync already in progress`);
+          this.emit('syncError', '同步已在进行中');
+          return null;
+        }
+
+        // E3A：显式 unsupported 的 wanted 类剔除——不再发起注定失败的 content query
+        // （老机型 mms 权限被拒的红色「未读取（系统限制）」即源于此）。判定唯一出处
+        // = _unsupportedHistoryTypes（与自动同步裁剪/水位去毒同一谓词，不抄第二份）；
+        // unknown/supported 一律 fail-open 不裁。
+        const unsupported = capsForHelper ? this._unsupportedHistoryTypes(capsForHelper) : [];
+        skippedByCapability = wantedTypes.filter((type) => unsupported.includes(type));
+        const runnableTypes = skippedByCapability.length > 0
+          ? wantedTypes.filter((type) => skippedByCapability.indexOf(type) === -1)
+          : wantedTypes;
+        if (skippedByCapability.length > 0) {
+          console.log(
+            `[${this.label}] 能力判定不支持，${isAuto ? '自动' : '手动'}同步跳过 [${skippedByCapability.join(',')}]（不发起注定失败的查询；如实记入 summary.skippedByCapability）`,
+          );
+        }
+        if (runnableTypes.length === 0) {
+          // E3A：三类全被剔除 ⇒ 不构造 SyncManager、不跑任何阶段、不发任何 content
+          // query，直接以正常终态返回（事件链与返回值为同一对象）。skippedByCapability
+          // 非 phase 对象 ⇒ 写水位唯一出口 recordSyncCompletion 只认三类 phase 键，
+          // 天然不会把被剔除类写成 completed（零额外改动）。
+          const summary = { skippedByCapability: [...skippedByCapability] };
+          this.emit('syncCompleted', summary);
+          return summary;
+        }
+        const helper = this._helperSyncOptions(capsForHelper);
+        // B3：同一份判定抄给清理接线用（helperChannel 非 null ⇒ 本轮确经辅助 APK 拉历史；
+        // 变量名保持 B2 原样，deviceCompatWiring 的「组装在位」守卫钉的是这两行字面量）
+        helperCaps = capsForHelper;
+        helperChannel = helper;
+        // E4C 微闩：构造段边界标注（同步段、不跨 await、finally 必清；防任何未来
+        // 改动在这一段里意外引入 await 而造成双构造，闩会让第二路在下一闸被拦）。
+        this._syncConstructing = true;
+        try {
+          this.syncManager = new SyncManager({
+            // 阶段开始时现取 active serial（通道切换后不会打到死 serial）
+            getSerial: () => this.currentSerial,
+            canonicalId: this.canonicalId,
+            // epoch 取值走 canonicalWriteColumns（与实时写入同一口径/同一容错）
+            epoch: () => this.canonicalWriteColumns()?.identity_epoch ?? 0,
+            // E3A：有剔除 ⇒ 只传可跑类数组（SyncManager 只跑这些阶段）；无剔除 ⇒ 保持
+            // 现状口径（caller 未给 types ⇒ null 全跑；caller 给了 ⇒ 原数组直传）。
+            types: skippedByCapability.length > 0
+              ? runnableTypes
+              : (Array.isArray(options.types) ? options.types : null),
+            cursors: this._cursorsForSync(runnableTypes),
+            ...(helper ? { helper } : {}),
+          });
+        } finally {
+          this._syncConstructing = false;
+        }
+      } finally {
+        if (declaredManualIntent) this._manualSyncRequested = false;
+      }
     } else {
-      // legacy：裸 serial 冻结构造、无 canonical 水位 ⇒ 永远全量（旧行为不变）
+      // legacy：裸 serial 冻结构造、无 canonical 水位 ⇒ 永远全量（旧行为不变）。
+      // E3A 只覆盖 canonical（新 UI 按物理设备同步）；裸 serial 调试表保持现状。
       this.syncManager = new SyncManager(serial);
     }
 
@@ -1196,6 +2374,15 @@ class DeviceMonitor extends EventEmitter {
     });
 
     this.syncManager.on('completed', (summary) => {
+      // E3A：本轮有类型被能力判定剔除 ⇒ 同一 summary 对象补登 skippedByCapability
+      //（syncCompleted 事件与 syncAllHistory 返回值天然同字段；SyncManager 只登记
+      // 实际跑过的阶段，被剔除类在 summary 里永远没有 phase 键 ⇒ 写水位不会误写）。
+      if (skippedByCapability.length > 0 && summary && typeof summary === 'object') {
+        summary.skippedByCapability = [...skippedByCapability];
+      }
+      // E4A：未知窗口起跑（起跑时 caps=null）且快照现已就绪 ⇒ mms 的 queryFailed
+      // 如实改判「能力跳过」（事件转发前转换，渲染层/写水位吃到的都是同一份对象）。
+      this._postSyncConvertUnsupportedMms(summary, serial);
       console.log(`[${this.label}] Historical sync completed:`, summary);
       this.emit('syncCompleted', summary);
       this.syncManager = null;
@@ -1214,6 +2401,25 @@ class DeviceMonitor extends EventEmitter {
 
     try {
       const summary = await this.syncManager.syncAll();
+      // E3A：cancelled 早退路径 syncAll 不发 'completed'（事件面不变），但返回值
+      // 仍是调用方写水位/落终态的唯一依据 ⇒ skippedByCapability 在这里兜底补登；
+      // 正常路径与 completed 处理器补登同一对象，幂等无副作用。
+      if (skippedByCapability.length > 0 && summary && typeof summary === 'object' && !summary.skippedByCapability) {
+        summary.skippedByCapability = [...skippedByCapability];
+      }
+      // E4A：与 'completed' 处理器同一转换在返回路径再跑一次——覆盖 syncAll 不发
+      // 'completed' 的分支（取消/error；mock SyncManager 也不发事件）。方法内幂等
+      //（mms 已删/已并入 skipped 后第二趟恒不动作），两次调用语义不重叠。
+      this._postSyncConvertUnsupportedMms(summary, serial);
+      // B3（2026-11-13）：本轮历史确实经辅助 APK 入库 ⇒ 清掉此前 L-B 兜底链留下的
+      // notif:/live: 重复行与 MIUI 假短信（一次性、幂等、纯本地 SQL，内部吞错只 log，
+      // 绝不影响 summary 与水位写入）。自动补同步与手动「同步历史」都走本入口
+      // ⇒ 一处接线覆盖两条路径（禁止在调用方各抄一份）。
+      // 取消/部分失败也照跑：清理只认「与 helper 权威行配成对」的合成行，
+      // 已入库多少就清多少，剩下的等下一次触发（幂等，不会多删）。
+      if (helperChannel && summary) {
+        this._maybeDedupeHelperFallbacks('sync', helperCaps, serial);
+      }
       // 正常返回（含 summary.error / summary.cancelled 两种“不完整”形状）：
       // 透传给调用方判定，不在这里默默写成“已完成”。
       return summary || null;
@@ -1223,6 +2429,48 @@ class DeviceMonitor extends EventEmitter {
       this.syncManager = null;
       return null;
     }
+  }
+
+  /**
+   * E4A（2026-11-16）：完成态兜底转换——未知窗口起跑的同步，跑完后能力快照
+   * 已就绪且判 mmsHistory=unsupported ⇒ mms 那行 queryFailed 如实改判为
+   * 「能力跳过」而非「查询失败」：
+   *  - 同步起跑时 caps=null（探测比 CAPABILITY_SYNC_WAIT_MS 还慢/尚未回填）⇒
+   *    mms 未被裁剪，provider 裸查询被 SecurityException 拒 ⇒ summary.mms
+   *    .queryFailed=true 的红行；同步耗时给了探测完成窗口，此刻 peek 常已就绪；
+   *  - 转换=同一 summary 对象上 delete mms 键 + 把 'mms' 并入 skippedByCapability
+   *    （syncCompleted 事件转发前与 syncAll() 返回后各调一次 ⇒ 事件面与返回值
+   *    同一对象同字段；mms 无 phase 键 ⇒ recordSyncCompletion 天然不写水位，
+   *    也就终结「无水位 ⇒ 每次启动重跑 mms 全量 ⇒ 红行循环」的回路）；
+   *  - **仅 mms**：E4A 任务书明确不转换 sms/calls——那时失败是诚实结果（helper
+   *    通道可救的两类失败不该伪装成跳过）；caps 仍 null / mms 非 unsupported /
+   *    mms 无 queryFailed ⇒ 一律不动作；
+   *  - 幂等：mms 键已删或 'mms' 已在 skippedByCapability ⇒ 第二趟恒不动作；
+   *    E3A 起跑即剔除的路径（skippedByCapability 已有 mms、summary 无 mms 键）
+   *    经本方法是纯 no-op。
+   * @param {object|null|undefined} summary SyncManager.syncAll() 的 summary
+   * @param {string|null} serial 本轮同步入口的 transport serial（peek 键与探测同源）
+   * @private
+   */
+  _postSyncConvertUnsupportedMms(summary, serial = this.currentSerial) {
+    if (!this.canonicalId || !this.capabilityProbe) return;
+    if (!summary || typeof summary !== 'object') return;
+    const mms = summary.mms;
+    if (!mms || typeof mms !== 'object' || mms.queryFailed !== true) return;
+    const caps = this._compat().peek(
+      this.canonicalId,
+      this._hasSerial(serial) ? serial : null,
+    );
+    if (!caps || caps.mmsHistory?.state !== 'unsupported') return;
+    delete summary.mms;
+    const skipped = Array.isArray(summary.skippedByCapability)
+      ? summary.skippedByCapability
+      : (summary.skippedByCapability = []);
+    if (!skipped.includes('mms')) skipped.push('mms');
+    console.log(
+      `[${this.label}] 完成态兜底转换：能力快照已就绪（mmsHistory=unsupported），` +
+        `本轮 mms 查询失败如实改判为「能力跳过」（skippedByCapability 并入 mms，不写水位）`,
+    );
   }
 
   /**
@@ -1282,35 +2530,14 @@ class DeviceMonitor extends EventEmitter {
   }
 
   /**
-   * Extract SMS notification text from dumpsys notification output
-   */
-  extractSmsNotificationText(notifOutput) {
-    let inMms = false;
-    let textBlock = '';
-    
-    for (const line of notifOutput.split('\n')) {
-      if (line.includes('StatusBarNotification(pkg=com.android.mms') || 
-          line.includes('StatusBarNotification(pkg=com.android.messaging')) {
-        inMms = true;
-      } else if (line.includes('StatusBarNotification(')) {
-        inMms = false;
-      }
-      
-      if (inMms && (line.includes('android.text=') || line.includes('tickerText='))) {
-        textBlock += line.trim();
-      }
-    }
-    
-    return textBlock;
-  }
-
-  /**
    * Fetch and save call log from device
    *
    * T5c-0b 复审第 8 条：serial 改为**可由调用方透传**（checkCallState 传本轮
    * 已解析值），默认参数保留旧行为；返回值与 sms/mms 统一成布尔口径：
    * **false = 本轮根本没采到**（无通道 / 查询失败 / 解析失败），调用方据此
    * 可以保留重试；true = 采过（已写库或已存在），话单无需游标所以目前仅测试断言。
+   * L-B 呼出修复副作用：查询失败且归类为 permission-denied 时置
+   * `_lastCallLogPermissionDenied = true`（由 _finalizeLiveCall 收尾消费并复位）。
    * @param {string|null} [serial] 本轮已解析的 active serial
    * @returns {Promise<boolean>}
    */
@@ -1319,13 +2546,31 @@ class DeviceMonitor extends EventEmitter {
     // addCall 写入同源；无通道直接 return false，绝不写 device_id NULL 的溯源行
     //（与 downloadMmsAttachment 的守卫口径一致）。
     if (!this._hasSerial(serial)) return false;
+    // B2（辅助 APK）：calls 判定经 helper 读取 ⇒ 收尾增量走 fetchAndSaveCallLogViaHelper
+    // （真实方向/号码/时长；成功不写 live: 兜底，失败由旗标回退兜底链）。
+    if (this._helperReads('calls')) {
+      return await this.fetchAndSaveCallLogViaHelper(serial);
+    }
+    // L-A：能力已判「通话记录不可读」⇒ 跳过挂断后的必败 content query（dumpsys
+    // telephony.registry 的状态检测不受影响，callStateChanged 事件照常发射；
+    // 只是老机型本就取不到话单明细，不再每通电话白烧一次 adb 30s 超时预算）。
+    if (this._capabilityUnsupported('calls')) return false;
     const cmd = this.buildContentQueryCommand(
       'content://call_log/calls', '_id:date:type:number:duration', "--sort 'date DESC'", serial,
     );
 
     const { success, output } = await this.runShellCommand(cmd);
 
-    if (!success || !output || !output.includes('Row: 0')) return false; // 查询失败 / 无行
+    if (!success || !output || !output.includes('Row: 0')) {
+      // L-B 呼出修复（任务书 §4 任务 2）：被系统**显式权限拒绝**是一等证据，记账
+      // 供 _finalizeLiveCall 消费（能力缓存 unknown/过期时兜底链照样闭合）。
+      // 归类谓词与通知栏回退同一出处（deviceCompat.classifyContentQueryFailure）；
+      // provider-error/超时/无行等其它失败类不记（防与「稍后可重试拿到的真话单」重复）。
+      if (classifyContentQueryFailure(output) === 'permission-denied') {
+        this._lastCallLogPermissionDenied = true;
+      }
+      return false;
+    }
     try {
       const logData = this.parseCallLog(output);
       if (!logData) return false; // 解析失败
@@ -1354,15 +2599,16 @@ class DeviceMonitor extends EventEmitter {
       if (result.isNew) {
         console.log(`[${this.serial}] Call log saved (id=${result.id})`);
 
-        // Push notification for call（T5c-0b P2-7：设备标识与 addCall.device_id 同源；
-        // T11-D：展示文本走别名，resolveDeviceLabel 返回 null 时退回 serial）
-        pushNotification('📞 通话记录', {
-          '设备': resolveDeviceLabel(serial) || serial,
-          '方向': logData.direction || '未知',
-          '号码': logData.number || '未知',
-          '时长': logData.formatted_duration || '0:00:00',
-          '时间': logData.formatted_display_time || new Date().toLocaleString(),
-        }).catch(e => console.error(`[${this.serial}] Push call notification error:`, e.message));
+        // Push notification for call（B2 起载荷唯一出处 = _pushCallNotice；口径逐字
+        // 等价：设备标识与 addCall.device_id 同源（T5c-0b P2-7）、展示文本走别名
+        // （T11-D，resolveDeviceLabel 返回 null 退回 serial）、时间传
+        // formatted_display_time（缺省由单源兜底 new Date().toLocaleString()））
+        this._pushCallNotice(serial, {
+          direction: logData.direction,
+          number: logData.number,
+          duration: logData.formatted_duration,
+          displayTime: logData.formatted_display_time,
+        });
       } else {
         console.log(`[${this.serial}] Call log already exists, skipping push`);
       }
@@ -1418,35 +2664,18 @@ class DeviceMonitor extends EventEmitter {
           if (result.isNew) {
             console.log(`[${this.serial}] SMS log saved (id=${result.id})`);
 
-            // Push notification for SMS
-            // T5c-0b P2-7：设备标识与 addSms.device_id / forwardSmsViaRules 同源
-            // T11-D：仅展示文本走别名；转发规则匹配键仍是 serial（forwardSmsViaRules 入参不动）
-            pushNotification('💬 短信消息', {
-              '设备': resolveDeviceLabel(serial) || serial,
-              '方向': logData.direction || '未知',
-              '号码': logData.number || '未知',
-              '短信内容': logData.body || '',
-              '时间': logData.formatted_display_time || new Date().toLocaleString(),
-            }).catch(e => console.error(`[${this.serial}] Push SMS notification error:`, e.message));
-
-            // Forward SMS via rules（入口同源 serial；T6 转发规则 canonical 化）
-            forwardSmsViaRules(serial, logData.number || '', logData.body || '')
-              .then(results => {
-                for (const r of results) {
-                  if (!r.success) {
-                    const errMsg = typeof r.data === 'object' ? JSON.stringify(r.data) : (r.message || String(r.data));
-                    console.error(`[${this.serial}] Forward rule ${r.ruleId} failed:`, errMsg);
-                    this.emit('error', new Error(`转发规则 #${r.ruleId} 失败: ${errMsg}`));
-                  } else {
-                    console.log(`[${this.serial}] Forward rule ${r.ruleId}: OK`);
-                  }
-                }
-              })
-              .catch(e => console.error(`[${this.serial}] SMS forward error:`, e.message));
-
-            // Process court PDF links in SMS content (fire-and-forget, non-blocking)
-            this.processCourtLinks(result.id, logData.body || '', serial)
-              .catch(e => console.error(`[${this.serial}] Court PDF processing error:`, e.message));
+            // Push + Forward + Court 三连动作唯一出处 = _afterNewSms（L-B 评审轮 P1-3）。
+            // 参数口径（与收编前逐项等价）：设备标识与 addSms.device_id 同源（T5c-0b
+            // P2-7）；展示走别名（T11-D）；时间传 formatted_display_time，缺省由 helper
+            // 兜底 new Date().toLocaleString()；方向沿用 logData.direction（helper 内
+            // `|| '未知'`）；号码/正文传原值，helper 统一「未知」呈现与 forward 归一。
+            this._afterNewSms(serial, {
+              id: result.id,
+              number: logData.number,
+              content: logData.body || '',
+              displayTime: logData.formatted_display_time,
+              direction: logData.direction,
+            });
           } else {
             console.log(`[${this.serial}] SMS already exists, skipping push/forward`);
           }
@@ -1633,6 +2862,15 @@ class DeviceMonitorManager extends EventEmitter {
       if (options.activeTransportSerial !== undefined) {
         existing.serial = options.activeTransportSerial ?? existing.serial;
       }
+      // L-A：重复 start 也刷新探测端口（main.js 每次 monitorStart 都带同一包装，
+      // 幂等；未带 ⇒ 保持既有端口，不退化）。
+      if (typeof options.capabilityProbe === 'function') {
+        existing.capabilityProbe = options.capabilityProbe;
+      }
+      // B2：helper 读取端口同样重复刷新（main.js 每次带同一组装，幂等）
+      if (options.helperQueries && typeof options.helperQueries === 'object') {
+        existing.helperQueries = options.helperQueries;
+      }
       console.log(`[${canonicalId}] Physical monitor already running, providers refreshed`);
       return existing;
     }
@@ -1642,6 +2880,8 @@ class DeviceMonitorManager extends EventEmitter {
       initialTransportSerial: options.activeTransportSerial ?? null,
       getActiveTransportSerial: options.getActiveTransportSerial,
       getEpoch: options.getEpoch,
+      capabilityProbe: options.capabilityProbe,
+      helperQueries: options.helperQueries,
     });
     this.wireMonitorEvents(monitor, canonicalId);
     this.physicalMonitors.set(canonicalId, monitor);

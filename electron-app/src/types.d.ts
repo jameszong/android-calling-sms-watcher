@@ -33,6 +33,29 @@ import type {
   DryRunProbeResult as _DryRunProbeResult,
   CallProbeResult as _CallProbeResult,
 } from './callAudio/deviceProbe';
+// M1（2026-11-12）MIUI 系统录音导入信封形状：唯一事实源＝src/callAudio/miuiImportService.ts，
+// 这里只做别名转发（不手抄，防漂移；同 deviceProbe 先例）。
+import type {
+  MiuiScanSummary as _MiuiScanSummary,
+  MiuiImportStateView as _MiuiImportStateView,
+} from './callAudio/miuiImportService';
+// L-A（老机型兼容，2026-11-12）设备能力快照：唯一事实源＝src/deviceCompat.ts，
+// 这里只做 type-only 转发（不手抄字段，防漂移；同 _MiuiScanSummary 先例）。
+// 评审轮 P2：只转发渲染层消费的顶层形状（CapabilityItem/CapabilityState 曾 import
+// 后未使用，删除——成员类型经 DeviceCapabilities 结构化推导即得）。
+import type { DeviceCapabilities as _DeviceCapabilities } from './deviceCompat';
+// B5（老机型兼容，2026-11-13）辅助 APK 初始化三件的信封形状：唯一事实源＝
+// src/helper/helperInstaller.ts，这里只做 type-only 转发（不手抄，防漂移；
+// 同 _DeviceCapabilities 先例）。
+import type {
+  HelperApkInfo as _HelperApkInfo,
+  HelperInstallResult as _HelperInstallResult,
+  HelperOpenSettingsResult as _HelperOpenSettingsResult,
+} from './helper/helperInstaller';
+// L-C 评审 P1-2（2026-11-13）：sync-completed 各相位形状单一出处＝src/deviceIdentity/syncProgress.ts
+// 的 SyncCompletedSummary（含 queryFailed/queryError）。曾手抄窄形状丢两键 ⇒ 事件流/对话框
+// 把「未读取」说成绿色 0；改为 type-only 转发，形状权威恒在 syncProgress 层（不手抄，防漂移）。
+import type { SyncCompletedSummary as _SyncCompletedSummary } from './deviceIdentity/syncProgress';
 // ④a 通信组形状（第五红线同口径）：唯一事实源＝src/db/types.ts，
 // 这里只做别名转发进全局，渲染层不得 import ../db/*。
 import type {
@@ -178,8 +201,8 @@ interface ElectronAPI {
    */
   /** T15a：返回反订阅函数 */
   onSyncProgress: (callback: (data: { serial: string; canonicalId?: string | null; phase: string; current: number; total: number; pdfCount?: number }) => void) => () => void;
-  /** T15a：返回反订阅函数 */
-  onSyncCompleted: (callback: (data: { serial: string; canonicalId?: string | null; calls: { inserted: number; skipped: number }; sms: { inserted: number; skipped: number; pdfCount: number }; mms: { inserted: number; skipped: number }; cancelled?: boolean }) => void) => () => void;
+  /** T15a：返回反订阅函数；L-C 评审 P1-2：completed 各相位=_SyncCompletedSummary 转发形状（queryFailed/queryError 不得在消费端重建时丢弃） */
+  onSyncCompleted: (callback: (data: _SyncCompletedSummary & { serial: string; canonicalId?: string | null }) => void) => () => void;
   /** T15a：返回反订阅函数 */
   onSyncError: (callback: (data: { serial: string; canonicalId?: string | null; error: string }) => void) => () => void;
   // ③b parity 摘除（2026-09-18）：getCourtDocuments / getCourtDocumentsCount 成员声明已删
@@ -605,6 +628,12 @@ interface ElectronAPI {
   callAudioGetAsrText: (id: number) => Promise<{ ok: boolean; error?: string; row: CallRecordingAsrTextRow | null }>;
   callAudioConfirm: (id: number, input: { keep: boolean; caseId?: number | null; asrText?: string | null; note?: string | null; correctionsJson?: string | null }) => Promise<{ ok: boolean; error: string | null }>;
   callAudioAssignCase: (id: number, caseId: number | null) => Promise<{ ok: boolean; error: string | null }>;
+  /**
+   * 触发/重试一次转写。后端门禁不满足回 gating 原因，不发网络请求。
+   * M2（2026-11-13）：`audio_source='miui-builtin'` 导入行**不再被拒**——MP3 按帧边界
+   * 切片直送用户配置的 ASR（单声道，无分轨对话）；M1 时代的
+   * `{ok:false, error:MIUI_IMPORTED_ASR_NOTE}` 拒绝信封已退役，成败由 asr_status/asr_error 如实记账。
+   */
   callAudioTranscribe: (id: number, opts?: { now?: boolean }) => Promise<{ ok: boolean; error?: string }>;
   callAudioDelete: (id: number) => Promise<{ ok: boolean; error?: string; rawPath?: string | null; masterPath?: string | null }>;
   /** R1：重跑话单匹配（先清关联再按时间最近，保留已手动补过的号码） */
@@ -647,6 +676,28 @@ interface ElectronAPI {
    * 结果正文不回信封，回显走行字段（store 写后回读）。
    */
   refineSummary: (id: number, instruction: string) => Promise<{ ok: boolean; error?: string; skipped?: boolean; note?: string }>;
+  /**
+   * M1（2026-11-12）：立即手动扫描并导入 MIUI 系统通话录音（通道 `callAudio:miuiScanNow`）。
+   * 入参 `{ serial }`。信封口径（实现唯一出处 bootstrap.callAudioMiuiScanNow）：
+   *  - `ok:true`＝本轮完整走完（**单文件级失败在 summary.errors 里如实带出，不当失败**）；
+   *  - 开关关闭 / 设备不可达 / 无 MIUI 录音目录 ⇒ `ok:false` + 结构化 error（机型/配置现状，
+   *    不是程序错误；summary 仍带回）；同 serial 并发调用在合流为同一趟扫描。
+   */
+  callAudioMiuiScanNow: (input: { serial: string }) => Promise<{ ok: boolean; summary?: _MiuiScanSummary; error?: string }>;
+  /**
+   * M1：某设备导入状态回显（通道 `callAudio:miuiImportState`）。
+   * state＝纯内存读；enabled＝MIUI 导入总开关当前生效值（L-C 前置小补丁 2026-11-13：
+   * 与写面 `callAudioMiuiSetEnabled` 同一读出处 readMiuiImportEnabled，供设置页开关初始回显）。
+   * 信封唯一出处 bootstrap.callAudioMiuiImportState；开关读取异常 ⇒ {ok:false, error} 不抛。
+   */
+  callAudioMiuiImportState: (input: { serial: string }) => Promise<{ ok: boolean; enabled?: boolean; state?: _MiuiImportStateView; error?: string }>;
+  /**
+   * L-C（2026-11-13）：MIUI 导入总开关写入（通道 `callAudio:miuiSetEnabled`）。
+   * 入参 `{ enabled }`（**只收 boolean**，非 boolean ⇒ ok:false 不猜）。
+   * 成功回显 `enabled` = 写后回读的生效值（裸键 miuiImportEnabled，读面真相）；
+   * 落库异常 ⇒ `{ ok:false, error }`，不抛（信封唯一出处 bootstrap.callAudioMiuiSetEnabled）。
+   */
+  callAudioMiuiSetEnabled: (input: { enabled: boolean }) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>;
   /**
    * D15-2：存量/手动触发的批量关联（第一层号码匹配 + 第二层 LLM 判断）。
    * 幂等：已关联行（court_phone_id 非空且有 reason）默认跳过，`{force:true}` 才重算。
@@ -760,14 +811,42 @@ interface ElectronAPI {
     error?: string;
     message?: string;
     summary?: {
-      calls?: { inserted?: number; skipped?: number; queryFailed?: boolean };
-      sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean };
-      mms?: { inserted?: number; skipped?: number; queryFailed?: boolean };
+      calls?: { inserted?: number; skipped?: number; queryFailed?: boolean; queryError?: string };
+      sms?: { inserted?: number; skipped?: number; pdfCount?: number; queryFailed?: boolean; queryError?: string };
+      mms?: { inserted?: number; skipped?: number; queryFailed?: boolean; queryError?: string };
       cancelled?: boolean;
       error?: string;
     };
   }>;
   deviceSyncCancel: (input: { target: string }) => Promise<{ ok: boolean; error?: string }>;
+
+  /**
+   * L-A（老机型兼容，2026-11-12）：读一台设备的能力快照（短信/话单/彩信历史、
+   * 音频直采、MIUI 导入五项）。input.target = canonicalId | 裸 serial；
+   * refresh=true 丢弃缓存重探。形状唯一事实源＝src/deviceCompat.ts（type-only 转发）。
+   * 离线/探测失败 ⇒ {ok:false,error}，永不 reject。渲染层消费者在 L-C 卡接入（本卡零前端）。
+   * B2（2026-11-13）：capabilities 追加 **helper** 字段（辅助 APK 通道条目：
+   * state/installed/providerOk/counts/maxIds/reason，type-only 自动随 DeviceCapabilities
+   * 流到这里，渲染层按需消费归 Mary 另卡）；smsHistory/callLogHistory 经 helper 授权时
+   * 会带 `via:'helper'` 标记（判据唯一出处 deviceCompat.historyReadViaHelper）。
+   */
+  deviceCapabilities: (input: { target: string; refresh?: boolean }) => Promise<
+    { ok: true; capabilities: _DeviceCapabilities } | { ok: false; error: string }
+  >;
+
+  // —— B5 辅助 APK 初始化域（2026-11-13）：检测 / 安装 / 打开授权页 ——
+  /** 随包 APK 元数据（path/size/sha256，sha=hex 小写，与 helper-apk 构建期打印可交叉核对）；
+   *  随包文件缺失/不可读 ⇒ {ok:false,error}，永不 reject */
+  helperApkInfo: () => Promise<_HelperApkInfo>;
+  /** 安装随包辅助 APK（adb install -r）。input.target = canonicalId | 裸 serial；
+   *  **契约无路径参数**——可安装源唯一 = 主进程内候选枚举（渲染层传什么都无处安放）。
+   *  ⚠ 未来若扩入参（如 --no-incremental 类开关），照 D7-4A format 白名单先例在
+   *  main.js 注册点归一（本域唯一运行时字面量出处），不得把裸值透进 helperInstaller。
+   *  成功判据 = adb 输出含 Success；失败 error 带 adb 原文摘要（首行 ≤200 字符） */
+  helperInstall: (input: { target: string }) => Promise<_HelperInstallResult>;
+  /** 打开手机端辅助 APK 的「应用信息」页（MIUI 一次性授权入口）。只开页面，
+   *  授权仍由用户亲手点（不做 appops/写设置代开＝不越权） */
+  helperOpenSettings: (input: { target: string }) => Promise<_HelperOpenSettingsResult>;
 
   // —— 设置域（P 裁决：键白名单 12 键 + 值必须 string，整批拒绝不部分写）——
   /** 返回键 = 实际写入键序；非白名单键/非 string 值 ⇒ {ok:false,error}（零写入） */
@@ -947,6 +1026,12 @@ type CallRecordingEvent =
   | { type: 'capture-blind'; id: number; serial: string; reason: 'device-lost' | 'collector-dead' }
   /** D7-6：一次自动重启的结局（segment=新一段段号；attemptsLeft=本通话剩余额度） */
   | { type: 'capture-restart'; id: number; serial: string; segment: number; ok: boolean; attemptsLeft: number }
+  /**
+   * L-A（老机型兼容）：能力判定「本机不支持通话音频直采」⇒ 本通开采前就地放弃
+   * （不插行/不起 scrcpy/不烧 9s 等待）。每 serial 每服务生命周期一次；
+   * reason 在 MIUI 导入可用时必为「工具直采不可用，已切换 MIUI 系统录音导入（M1）」。
+   */
+  | { type: 'unsupported'; serial: string; reason: string }
   /** 投影模式状态变更（开/收/失败）：前端只要重新拉一次 getState 就能拿到完整状态 */
   | { type: 'mirror'; status: 'off' | 'starting' | 'running' | 'error'; serial: string | null; error: string | null }
   // summary phase 全集与主侧 summaryQueue.SummaryEvent.phase 对齐（D-SUM 裁决 4：
