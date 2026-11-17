@@ -717,3 +717,54 @@ describe('packageGuards · 许可证探测（2026-10-26 合规修复：pdf-lib �
     expect(src).not.toContain("'node_modules', mod, 'LICENSE'");
   });
 });
+
+/* ==================== THIRD-PARTY-NOTICES 随包组件登记完备性（v1.1.0 验收） ====================
+ * 绿色版验收发现 licenses 数组漏登了随 Vite bundle / 主进程 bundle 分发的 8 个组件
+ * （vue/element-plus/pinia/@vueuse/core/@breezystack/lamejs/plist/electron-squirrel-startup/dayjs）。
+ * 这组钉防两种回退：
+ *   a) 源码钉：forge.config.js 的 licenses 数组段里 8 个模块名一个都不能少（漏登即红）；
+ *   b) 真实 fs 钉：每个模块在 node_modules 里都能被 resolveLicenseFile 命中（装了才有得复制，
+ *      装了却探不到 = 探测规则漂移或包内文件改名，也会红）。
+ * title 的许可证字段是否写对靠 James 验收复核（测试不读 package.json 断言文案——那是
+ * 文案钉不是守卫）；这里只钉「在清单里 + 文件探得到」这条防漏底线。
+ */
+
+const NOTICES_REQUIRED_MODULES = [
+  'pdfjs-dist',
+  '@napi-rs/canvas',
+  'pdf-lib',
+  'docx',
+  'better-sqlite3-multiple-ciphers',
+  'node-addon-api',
+  'vue',
+  'element-plus',
+  'pinia',
+  '@vueuse/core',
+  '@breezystack/lamejs',
+  'plist',
+  'electron-squirrel-startup',
+  'dayjs',
+];
+
+describe('packageGuards · THIRD-PARTY-NOTICES 随包组件登记（v1.1.0 验收补登 8 项）', () => {
+  it('forge.config.js 的 licenses 数组段登记全部 ' + NOTICES_REQUIRED_MODULES.length + ' 个模块（漏登即红）', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    // 只截取 licenses 数组字面量段断言：模块名出现在别处（如 external / 注释）不算登记。
+    const m = /const licenses = \[([\s\S]*?)\];/.exec(src);
+    expect(m, 'forge.config.js 未找到 const licenses = [...] 段').not.toBeNull();
+    const body = (m as RegExpExecArray)[1];
+    for (const mod of NOTICES_REQUIRED_MODULES) {
+      // 每个模块必须作为数组行的第一个元素（['mod', ...]）登记；第二个元素是展示标题。
+      expect(body, `licenses 数组缺 ${mod}`).toContain(`['${mod}',`);
+    }
+  });
+
+  it.each(NOTICES_REQUIRED_MODULES.map((mod) => [mod]))(
+    '真实 node_modules 钉：%s 能被 resolveLicenseFile 命中（装了必探得到）',
+    (mod) => {
+      const dir = join(repoRoot, 'node_modules', ...mod.split('/'));
+      const r = resolveLicenseFile(dir, existsSync);
+      expect(r.file, `${mod} 未找到许可证文件；试过：${r.tried.join(' | ')}`).toBeTruthy();
+    },
+  );
+});
