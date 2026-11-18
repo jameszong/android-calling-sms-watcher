@@ -461,6 +461,73 @@ export function selectOutputDirName(
   return shaped ?? null;
 }
 
+/* ==================== H2：helper 源码与 APK 本体随包守卫（2026-11-19） ====================
+ * 任务书 docs/开发任务书-辅助APK主动探测与随包源码-2026-11-19.md §3：
+ *   绿色版必须同时带 resources/helper/android-phone-monitor-helper.apk（本体，安装面）
+ *   与 helper-apk/ 全量源码（Java/manifest/README/build.ps1/keystore，重建面）。
+ * 防的假绿形态：extraResource 声明了 './helper-apk' 但目录里关键源码缺失（克隆不全/误删），
+ * packager 整目录复制不会查内容 ⇒ 出件缺重建面；以及 helper-apk/build/ 中间产物（.gitignore
+ * 已忽略、extraResource 会整目录带入）混进发布包 ⇒ fail-closed，build/ 存在即停打包。
+ */
+
+/** helper-apk/ 下必须存在的源码关键文件（相对 helper-apk/，'/' 分隔），守卫检查项的唯一出处 */
+export const HELPER_SOURCE_REQUIRED_FILES: readonly string[] = [
+  'src/com/zongxin/androidphonemonitor/helper/ExportProvider.java',
+  'AndroidManifest.xml',
+  'README.md',
+  'build.ps1',
+  'debug.keystore',
+];
+
+/**
+ * fail-closed 检查 helper 随包资产（零 IO：清单与大小由调用方注入）。
+ * - helperSourceFiles：helper-apk/ 下真实存在的文件相对路径清单（'/' 分隔，build/ 项一并传入）；
+ * - apkBytes：resources/helper/android-phone-monitor-helper.apk 的大小（不存在传 null）。
+ * 返回缺失项（空数组＝通过）。build/ 混入单独由 findHelperBuildArtifacts 判，互不顶替。
+ */
+export function findMissingHelperAssets(
+  helperSourceFiles: string[],
+  apkBytes: number | null,
+): string[] {
+  const missing: string[] = [];
+  const present = new Set(helperSourceFiles.map((f) => f.replace(/\\/g, '/')));
+  for (const rel of HELPER_SOURCE_REQUIRED_FILES) {
+    if (!present.has(rel)) missing.push('helper-apk/' + rel);
+  }
+  if (apkBytes === null || apkBytes <= 0) {
+    missing.push('resources/helper/android-phone-monitor-helper.apk');
+  }
+  return missing;
+}
+
+/** helper-apk/build/ 中间产物（.gitignore 已忽略；extraResource 整目录复制会带入发布包） */
+export function findHelperBuildArtifacts(helperSourceFiles: string[]): string[] {
+  return helperSourceFiles
+    .map((f) => f.replace(/\\/g, '/'))
+    .filter((f) => f === 'build' || f.startsWith('build/'));
+}
+
+export function buildHelperAssetsErrorMessage(missing: string[]): string {
+  return [
+    '[prePackage] 打包被拒绝：辅助 APK 随包资产缺失（共 ' + missing.length + ' 项）：',
+    ...missing.map((m) => '  - ' + m),
+    '绿色版要求 helper-apk/ 源码（重建面）与 resources/helper/android-phone-monitor-helper.apk（本体）' +
+      '同时随包；构建/授权说明见 helper-apk/README.md（任务书 ' +
+      'docs/开发任务书-辅助APK主动探测与随包源码-2026-11-19.md §3）。',
+    '请补齐以上文件后重新打包（npm run make）。',
+  ].join('\n');
+}
+
+export function buildHelperBuildArtifactsErrorMessage(hits: string[]): string {
+  return [
+    '[prePackage] 打包被拒绝：helper-apk/build/ 存在构建中间产物（共 ' + hits.length + ' 项），' +
+      'extraResource 会整目录复制、中间产物将混入发布包：',
+    ...hits.map((h) => '  - helper-apk/' + h),
+    'build/ 属 .gitignore 中间产物（aapt2/javac/d8/zipalign 过程文件与未签名 APK），不属于随包源码面。',
+    '请先删除 helper-apk/build/（或重跑 helper-apk/build.ps1 后清理）再重新打包（npm run make）。',
+  ].join('\n');
+}
+
 /* ==================== 许可证全文探测（2026-10-26 合规修复） ====================
  * postPackage 生成 THIRD-PARTY-NOTICES 时，旧写法只 `existsSync(<mod>/LICENSE)`。
  * 随包分发的 5 个组件里 4 个用精确名 `LICENSE`，**pdf-lib 用的是 `LICENSE.md`** ⇒

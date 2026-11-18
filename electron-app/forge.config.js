@@ -138,7 +138,9 @@ module.exports = {
     icon: './app-icon',
     // B5（2026-11-13）：resources/helper（只读辅助 APK，helper-apk/build.ps1 产物）
     // 随包到 <安装根>/resources/helper/，src/helper/helperInstaller.ts 打包态候选即此。
-    extraResource: ['./app-icon.ico', './resources/scrcpy', './resources/platform-tools', './resources/helper'],
+    // H2（2026-11-19）：'./helper-apk' 全量源码（Java/manifest/README/build.ps1/keystore）
+    // 一并随包到 resources/helper-apk/（重建面；build/ 中间产物由 prePackage fail-closed 拦截）。
+    extraResource: ['./app-icon.ico', './resources/scrcpy', './resources/platform-tools', './resources/helper', './helper-apk'],
   },
   rebuildConfig: {
     force: true,
@@ -177,6 +179,28 @@ module.exports = {
       const scrcpyFiles = fs.existsSync(scrcpyDir) ? listFilesRecursive(scrcpyDir, scrcpyDir) : [];
       packageGuards.assertNoForbiddenScrcpyFiles(scrcpyFiles);
       console.log('[prePackage] resources/scrcpy adb 文件守卫通过（扫描 ' + scrcpyFiles.length + ' 个文件）');
+
+      // 守卫 d（H2，2026-11-19）：helper 随包资产完备 + build/ 中间产物拦截（fail-closed）。
+      // ① helper-apk/build/ 存在即停打包：extraResource 整目录复制会把 aapt2/d8 中间产物
+      //    与未签名 APK 带进发布包（.gitignore 只挡 git、不挡 packager）。
+      // ② 源码关键文件 + APK 本体缺一即停：extraResource 声明不等于内容在仓，
+      //    packager 不会替你查 ExportProvider.java 是否被误删。
+      const helperDir = path.join(__dirname, 'helper-apk');
+      const helperFiles = fs.existsSync(helperDir) ? listFilesRecursive(helperDir, helperDir) : [];
+      const helperBuildHits = packageGuards.findHelperBuildArtifacts(helperFiles);
+      if (helperBuildHits.length > 0) {
+        throw new Error(packageGuards.buildHelperBuildArtifactsErrorMessage(helperBuildHits));
+      }
+      const helperApkPath = path.join(__dirname, 'resources', 'helper', 'android-phone-monitor-helper.apk');
+      const helperApkBytes = fs.existsSync(helperApkPath) ? fs.statSync(helperApkPath).size : null;
+      const missingHelperAssets = packageGuards.findMissingHelperAssets(helperFiles, helperApkBytes);
+      if (missingHelperAssets.length > 0) {
+        throw new Error(packageGuards.buildHelperAssetsErrorMessage(missingHelperAssets));
+      }
+      console.log(
+        '[prePackage] helper 随包资产守卫通过（helper-apk 源码 ' + helperFiles.length +
+          ' 个文件，APK 本体 ' + helperApkBytes + ' 字节）'
+      );
 
       // 守卫 b（EBUSY 真锁源）：out/ 或 resources/scrcpy/ 下有正在运行的映像进程即中断打包。
       // 仅 win32 有意义；查询失败按 warn 跳过（见 queryWin32Processes）。规则在 build/packageGuards.ts（可单测）。
