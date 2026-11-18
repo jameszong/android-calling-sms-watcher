@@ -226,8 +226,9 @@
             {{ row.asr_brief.slice(0, 60) }}{{ row.asr_brief.length > 60 ? '…' : '' }}
           </div>
           <div v-else-if="row.asr_status === 'failed'" class="cr-sub cr-err">{{ row.asr_error || '转写失败' }}</div>
-          <!-- skipped 有两种原因（未开启 / 没采到语音），后端把原因写在 asr_error 里，这里原样说 -->
-          <div v-else-if="row.asr_status === 'skipped'" class="cr-sub cr-dim">{{ row.asr_error || ASR_SKIPPED_HINT }}</div>
+          <!-- skipped 有两种原因（未开启 / 没采到语音），后端把原因写在 asr_error 里；
+               门禁机器串经 asrErrorDisplay 友好化后显示（M2 文案批） -->
+          <div v-else-if="row.asr_status === 'skipped'" class="cr-sub cr-dim">{{ asrErrorDisplay(row.asr_error) || ASR_SKIPPED_HINT }}</div>
         </template>
       </el-table-column>
 
@@ -401,7 +402,7 @@ import {
   matchReasonText,
 } from './courtMatchDisplay';
 // T15c：#15 点名手抄口径收编进 rendererUtil/format（本组件只转发）
-import { formatDateTime, formatElapsedMmSs, formatDateDay, formatMb, ASR_SKIPPED_HINT } from '../rendererUtil/format';
+import { formatDateTime, formatElapsedMmSs, formatDateDay, formatMb, ASR_SKIPPED_HINT, asrErrorDisplay } from '../rendererUtil/format';
 // 2026-11-06 跨页刷新唯一编排口：录音决策/归案写库后重取已打开的案件工作区（时间轴+通信）
 import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspace';
 // D7-6：分段拼接/缺口/在采实时态的**判据与文案唯一出处**（零依赖纯函数，表驱动单测钉；

@@ -6,6 +6,9 @@
  *  ② CRUD envelope 错误分支透出（不抛）、成功后 reload；
  *  ③ update 是**整行替换**（F-6）：回传全字段、editingId 缺失即拒（绝不误伤他行）；
  *  ④ device_serial 空串原样传（行为零变；null=全部设备是显示侧口径，store 不造词）。
+ *  ⑤ M1（2026-11-18）：draft 是 reactive——`draft.wecom_users` 是 Proxy 数组，
+ *     直接过桥给 ipcRenderer.invoke 会抛 DataCloneError（真机「An object could not
+ *     be cloned」报修）。钉死 draftToInput 产出**可结构化克隆**的普通数组。
  * mock window.electronAPI（environment=node），零真实 IPC。
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -179,5 +182,47 @@ describe('forwardRules store（⑤b）', () => {
     expect(await store.remove(7)).toEqual({ ok: true });
     expect(seenId).toBe(7);
     expect(listCalls).toBe(1);
+  });
+
+  /* ---------------- ⑤ M1：reactive Proxy 数组不得直接过桥（DataCloneError 回归钉） ---------------- */
+
+  it('M1：add 载荷可 structuredClone（draft.wecom_users 必须是普通数组，非 reactive Proxy）', async () => {
+    let sent: Record<string, unknown> | null = null;
+    mockElectronAPI({
+      // 主进程 ipcRenderer.invoke 的真实行为：入参经结构化克隆；reactive Proxy 必抛。
+      ruleAdd: async (r: Record<string, unknown>) => {
+        structuredClone(r); // 修复前：DataCloneError: could not be cloned
+        sent = r;
+        return { ok: true, id: 1 };
+      },
+      ruleList: async () => ({ rows: [], total: 0 }),
+    });
+    const store = useForwardRulesStore();
+    // 真实路径：openEdit 回填后 draft.wecom_users 是 reactive Proxy 数组
+    store.openEdit(rowView({ wecom_users: ['u1', 'u2'] }) as never);
+    store.editingId = null; // 回到新增态（与设置页「新增」按钮同形）
+    const r = await store.add();
+    expect(r.ok).toBe(true);
+    // 载荷 wecom_users 是普通数组（Proxy 判定：toRaw 不等于原对象）且内容不变
+    expect(sent!.wecom_users).toEqual(['u1', 'u2']);
+    expect(() => structuredClone(sent)).not.toThrow();
+  });
+
+  it('M1：update 载荷 {id,...payload} 同形可 structuredClone', async () => {
+    let sent: Record<string, unknown> | null = null;
+    mockElectronAPI({
+      ruleUpdate: async (r: Record<string, unknown>) => {
+        structuredClone(r);
+        sent = r;
+        return { ok: true, changed: true };
+      },
+      ruleList: async () => ({ rows: [], total: 0 }),
+    });
+    const store = useForwardRulesStore();
+    store.openEdit(rowView({ id: 5, wecom_users: ['a', 'b'] }) as never);
+    const r = await store.update();
+    expect(r.ok).toBe(true);
+    expect(sent).toMatchObject({ id: 5, wecom_users: ['a', 'b'] });
+    expect(() => structuredClone(sent)).not.toThrow();
   });
 });

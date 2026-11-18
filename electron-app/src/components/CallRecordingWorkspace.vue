@@ -347,7 +347,7 @@
             {{ row.asr_error }}
           </span>
           <span v-if="row.asr_status === 'skipped'">
-            {{ row.asr_error || ASR_SKIPPED_HINT }}
+            {{ asrErrorDisplay(row.asr_error) || ASR_SKIPPED_HINT }}
           </span>
         </div>
 
@@ -411,7 +411,7 @@ import { caseNumberCellLabel, type CaseOptionRow } from './caseOptionDisplay';
 // 方向词表单一出处：caseDisplay.commDirectionLabel（本组件只转发，不保留本地映射表）
 import { commDirectionLabel } from './caseDisplay';
 // 展示文案走纯函数出口：skipped 兜底文案唯一出处 rendererUtil/format；日期格式化同（不手抄）
-import { ASR_SKIPPED_HINT, formatDateTime } from '../rendererUtil/format';
+import { ASR_SKIPPED_HINT, asrErrorDisplay, formatDateTime } from '../rendererUtil/format';
 // 2026-11-06 跨页刷新唯一编排口：保存/丢弃成功后重取已打开的案件工作区（时间轴+通信）
 import { refreshOpenCaseWorkspace } from '../rendererUtil/refreshOpenCaseWorkspace';
 // L-C：老机型兼容呈现面（MIUI 导入件判据与文案唯一出处；本组件零本地措辞零本地判定。

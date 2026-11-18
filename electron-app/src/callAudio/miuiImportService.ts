@@ -30,6 +30,12 @@ import type { InsertImportedInput } from '../db/callRecordingService';
 
 /** 通话结束后延迟扫描的缺省等待：MIUI 落盘有几秒延迟，立刻 ls 会扑空 */
 export const MIUI_SCAN_DELAY_MS = 2000;
+/**
+ * 挂机后有界重试计划（N2，2026-11-18）：单次 2s 扫描覆盖不了 MIUI 落盘抖动——
+ * 第一通录音实测要等到第二通挂机才入库（落盘晚于 2s 窗口即错过，旧代码无第二次机会）。
+ * 五档约 5 分钟内共扫 5 次；**不是常驻轮询**（避免 adb 风暴），重试上限固定。
+ */
+export const MIUI_SCAN_RETRY_DELAYS_MS = [2000, 15000, 45000, 120000, 300000] as const;
 /** 单轮摘要里 errors 的呈现上限（目录异常 huge 时防内存/IPC 载荷失控；计数不截断） */
 export const MIUI_SCAN_ERROR_CAP = 20;
 
@@ -75,6 +81,13 @@ export interface MiuiImportDeps {
   /** 第二道闸只读预检：sha 已有行 ⇒ 返回既有 id（不为负，如实标 skipped） */
   findExistingIdBySha(sha: string): number | null;
   insert(input: InsertImportedInput): number;
+  /**
+   * N1（2026-11-18）：一件录音**真正插入**且 probe 非 null（可播、可转写）后回调。
+   * 生产装配 = `queue?.enqueue(id)`：MIUI 导入行由此接入 ASR 自动转写链（此前
+   * 导入成功后无人叫醒队列，新机首启后导入件只能等重启/手动转写）。
+   * 可选：未注入 = 只导入不唤醒（向后兼容）。抛错由编排层吞掉记 log，不影响导入。
+   */
+  onImported?(id: number): void;
   findCallId(args: {
     device_id: string;
     number: string | null;
@@ -86,8 +99,12 @@ export interface MiuiImportDeps {
   now(): number;
   nowIso(): string;
   log(msg: string): void;
-  /** unref 定时器（生产注入见 bootstrap）：延迟扫描不得吊住退出 */
-  setTimer(ms: number, run: () => void): void;
+  /**
+   * unref 定时器（生产注入见 bootstrap）：延迟扫描不得吊住退出。
+   * N2 起允许返回取消函数（生产 = `() => clearTimeout(t)`）——scheduleScanPlan 靠它
+   * 在同 serial 重排时取消旧 plan 未触发的档；不返回 = 该档不可取消（向后兼容旧假件）。
+   */
+  setTimer(ms: number, run: () => void): void | (() => void);
 }
 
 const EMPTY_STATE: MiuiImportStateView = { lastScanAt: null, importedCount: 0, lastError: null };
@@ -95,6 +112,8 @@ const EMPTY_STATE: MiuiImportStateView = { lastScanAt: null, importedCount: 0, l
 export class MiuiImportService {
   private readonly inFlight = new Map<string, Promise<MiuiScanSummary>>();
   private readonly states = new Map<string, MiuiImportStateView>();
+  /** N2：每 serial 在途重试计划的取消函数集（setTimer 不返回 cancel 的档记 null 占位） */
+  private readonly scanPlans = new Map<string, Array<(() => void) | null>>();
 
   constructor(private readonly deps: MiuiImportDeps) {}
 
@@ -121,6 +140,49 @@ export class MiuiImportService {
     } catch (e) {
       this.deps.log(`延迟扫描排期失败：${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+
+  /**
+   * N2（2026-11-18）：挂机后有界重试——按 `MIUI_SCAN_RETRY_DELAYS_MS` 五档排期 scan。
+   * 语义与 scheduleScan 同族（只约不跑、不抛、热路径纪律），差异只在排多档：
+   *  - 同 serial 新 plan 先取消旧 plan 未触发的档（重挂/重连不叠扫）；
+   *  - 各档独立触发，**不依赖前一档结果**（空目录也要继续等后面几档——落盘晚于 2s
+   *    正是本计划要兜底的事故形态）；
+   *  - 触发点复用 scheduleScan 的同一条「scan + .catch 兜底」路径，异常纪律不变。
+   */
+  scheduleScanPlan(serial: string): void {
+    if (!serial) return;
+    // 取消旧 plan：拿得到 cancel 的档撤掉；拿不到 cancel 的旧假件档自然到时触发
+    // （幂等闸与 in-flight 合流兜住重复扫描，代价只是几次空 ls）
+    const old = this.scanPlans.get(serial);
+    if (old) {
+      for (const cancel of old) {
+        try {
+          cancel?.();
+        } catch {
+          /* 吞错：取消失败不许影响新 plan 排期 */
+        }
+      }
+    }
+    const cancels: Array<(() => void) | null> = [];
+    for (const ms of MIUI_SCAN_RETRY_DELAYS_MS) {
+      try {
+        const cancel = this.deps.setTimer(ms, () => {
+          this.scan(serial).catch((e) => {
+            try {
+              this.deps.log(`重试扫描兜底异常（${serial}）：${e instanceof Error ? e.message : String(e)}`);
+            } catch {
+              /* 吞错：兜底路径本身不得再抛 */
+            }
+          });
+        });
+        cancels.push(typeof cancel === 'function' ? cancel : null);
+      } catch (e) {
+        cancels.push(null);
+        this.deps.log(`重试扫描排期失败（${ms}ms 档）：${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    this.scanPlans.set(serial, cancels);
   }
 
   /** 同 serial 合流：在途扫描未结束时，第二调用方拿同一结果，绝不并发起两趟 pull */
@@ -276,9 +338,20 @@ export class MiuiImportService {
             integrity,
             call_id: callId,
           };
-          d.insert(input);
+          const insertedId = d.insert(input);
           known.add(tripleKey);
           summary.imported++;
+          // N1：真正插入且 probe 非 null（可播、送得动转写）才叫醒 ASR 链。
+          // sha 命中/跳过路径根本到不了这里；probeFailed 坏件虽入库但不可播，
+          // 唤醒来也只会落一条 failed 记录——不如不唤（判据单一出处＝probe 存在性）。
+          if (probe && d.onImported) {
+            try {
+              d.onImported(insertedId);
+            } catch (e) {
+              // 吞错：唤醒失败（队列炸了）不许把已成型的导入结果炸回去
+              this.deps.log(`导入后唤醒失败（不影响导入）：${e instanceof Error ? e.message : String(e)}`);
+            }
+          }
         } catch (e) {
           // 本轮已拉下副本后抛错 ⇒ 回收（见上方 localPulled 注）；回收失败不掩盖原始错误
           if (localPulled && localPath) d.rmQuiet(localPath);

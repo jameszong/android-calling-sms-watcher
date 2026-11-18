@@ -467,6 +467,80 @@ describe('AsrQueue', () => {
     await q.pump();
     expect(q.pending).toEqual([]);
   });
+
+  /* ---------- N1（2026-11-18）：wake() 唤醒空闲队列 ---------- */
+
+  it('wake()：空闲后排程一次泵，从 pendingIds 补到 id 并处理（设置变更免重启补转）', async () => {
+    const seen: number[] = [];
+    const timerRuns: Array<() => void> = [];
+    const deps = {
+      ...makePorts().ports,
+      pendingIds: (() => {
+        let given = false;
+        return () => (given ? [] : ((given = true), [55]));
+      })(),
+      loadJob: (id: number) => {
+        seen.push(id);
+        return row({ id });
+      },
+      requeueStale: () => 0,
+      hasDeferred: () => false,
+      setTimer: (_ms: number, run: () => void) => {
+        timerRuns.push(run);
+        return () => undefined;
+      },
+    };
+    const q = new AsrQueue(deps);
+    // 未 start 过的空闲队列：wake 仍应排程（与 enqueue 同通道，幂等）
+    q.wake();
+    expect(timerRuns.length).toBeGreaterThan(0);
+    // 定时器回调触发 ⇒ 泵跑起来吃到 pendingIds 的 55
+    timerRuns[timerRuns.length - 1]();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    expect(seen).toContain(55);
+  });
+
+  it('wake() 幂等：排程在途时再 wake 不叠加（scheduled 闩）', () => {
+    const timerRuns: Array<() => void> = [];
+    const deps = {
+      ...makePorts().ports,
+      pendingIds: () => [],
+      loadJob: (id: number) => row({ id }),
+      requeueStale: () => 0,
+      hasDeferred: () => false,
+      setTimer: (_ms: number, run: () => void) => {
+        timerRuns.push(run);
+        return () => undefined;
+      },
+    };
+    const q = new AsrQueue(deps);
+    q.wake();
+    q.wake();
+    q.wake();
+    expect(timerRuns).toHaveLength(1); // scheduled 闩挡掉重复排程
+  });
+
+  it('stop() 后 wake 不启动（shutdown 语义不变）', () => {
+    const timerRuns: Array<() => void> = [];
+    const deps = {
+      ...makePorts().ports,
+      pendingIds: () => [77],
+      loadJob: (id: number) => row({ id }),
+      requeueStale: () => 0,
+      hasDeferred: () => false,
+      setTimer: (_ms: number, run: () => void) => {
+        timerRuns.push(run);
+        return () => undefined;
+      },
+    };
+    const q = new AsrQueue(deps);
+    q.start();
+    timerRuns.length = 0; // 清掉 start 自己排的那次
+    q.stop();
+    q.wake();
+    expect(timerRuns).toHaveLength(0);
+  });
 });
 
 /* ==================== 对话式转写（分轨分句：谁在何时说了什么） ==================== */

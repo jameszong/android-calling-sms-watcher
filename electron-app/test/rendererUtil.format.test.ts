@@ -12,6 +12,7 @@ import {
   formatElapsedMmSs,
   formatMb,
   ASR_SKIPPED_HINT,
+  asrErrorDisplay,
 } from '../src/rendererUtil/format';
 
 const local = (y: number, mo: number, d: number, h = 0, mi = 0, s = 0) =>
@@ -125,5 +126,38 @@ describe('rendererUtil/format · formatMb（原 Page 有守卫 vs Settings 无�
 describe('rendererUtil/format · ASR_SKIPPED_HINT', () => {
   it('文案钉（Page/Workspace 共用兜底，改字即红）', () => {
     expect(ASR_SKIPPED_HINT).toBe('转写未开启或未配 key，请到「设置 → 通话录音」处理');
+  });
+});
+
+/* ==================== M2（2026-11-18）：asr_error 门禁句友好化 ==================== */
+
+describe('rendererUtil/format · asrErrorDisplay（门禁未通过 → 中文指引，单源）', () => {
+  it('三种门禁原因各映射到用户可读指引，且都指「设置 → 通话录音」', () => {
+    expect(asrErrorDisplay('门禁未通过：asrDisabled')).toContain('未开启');
+    expect(asrErrorDisplay('门禁未通过：noConsent')).toContain('合规');
+    expect(asrErrorDisplay('门禁未通过：noApiKey')).toContain('Key');
+    for (const r of ['asrDisabled', 'noConsent', 'noApiKey']) {
+      expect(asrErrorDisplay(`门禁未通过：${r}`)).toContain('设置 → 通话录音');
+    }
+  });
+  it('门禁前缀但未知原因 ⇒ 保留前缀 + 原文透传（不认得的错误不吞）', () => {
+    expect(asrErrorDisplay('门禁未通过：newReason')).toBe('门禁未通过：newReason');
+    expect(asrErrorDisplay('门禁未通过：')).toBe('门禁未通过：');
+  });
+  it('非门禁错误原文透传（静音跳过/上游报错不映射）', () => {
+    expect(asrErrorDisplay('未采到有效语音，未送转写')).toBe('未采到有效语音，未送转写');
+    expect(asrErrorDisplay('HTTP 401')).toBe('HTTP 401');
+  });
+  it('空值/null/undefined ⇒ null（调用方落 ASR_SKIPPED_HINT 兜底，不冒充有原因）', () => {
+    for (const v of [null, undefined, '', '   ']) {
+      expect(asrErrorDisplay(v)).toBeNull();
+    }
+  });
+  it('禁词钉：门禁句不得出现「无法转写」「不支持转写」归因', () => {
+    for (const r of ['asrDisabled', 'noConsent', 'noApiKey']) {
+      const t = asrErrorDisplay(`门禁未通过：${r}`)!;
+      expect(t).not.toContain('无法转写');
+      expect(t).not.toContain('不支持转写');
+    }
   });
 });
