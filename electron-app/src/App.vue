@@ -97,6 +97,7 @@
       @cancel="cancelSyncDevice(currentSyncTarget)"
       @close="closeSyncDialog"
     />
+    <HelperApkPrompt />
   </el-container>
 </template>
 
@@ -112,6 +113,7 @@ import CourtCalendarPage from './components/CourtCalendarPage.vue'
 import CourtLibrary from './components/CourtLibrary.vue'
 import DevicePage from './components/DevicePage.vue'
 import DocumentsPage from './components/DocumentsPage.vue'
+import HelperApkPrompt from './components/HelperApkPrompt.vue'
 import MmsPage from './components/MmsPage.vue'
 import SettingsPage from './components/SettingsPage.vue'
 import SmsPage from './components/SmsPage.vue'
