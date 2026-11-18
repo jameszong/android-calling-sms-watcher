@@ -93,3 +93,30 @@ export function formatMb(bytes: number | null | undefined): string {
 
 /** ASR skipped 兜底提示唯一文案（CallRecordingsPage 与 ReviewDialog 逐字同，#15 点名对）。 */
 export const ASR_SKIPPED_HINT = '转写未开启或未配 key，请到「设置 → 通话录音」处理';
+
+/**
+ * M2（2026-11-18，任务书 §5）：asr_error 的用户可见投影（单源）。
+ *
+ * 后端 skipped 行的 asr_error 是机器串：门禁未过写「门禁未通过：asrDisabled/noConsent/
+ * noApiKey」（src/callAudio/asrQueue.ts），原样透传会让用户看到英文枚举。本函数把
+ * 三种门禁原因映射成中文指引并指真实出口（设置 → 通话录音）；**未知原因原文透传**
+ * （不吞、不编），空值返回 null（调用方落 ASR_SKIPPED_HINT 兜底）。
+ *
+ * 非门禁错误（静音跳过/上游报错）原样返回——那些本就是面向用户的中文/事实串。
+ * 红线：门禁句只说「为什么没跑+去哪开」，不得把原因渲染成「无法/不支持转写」。
+ */
+const ASR_GATING_REASON_TEXT: Record<string, string> = {
+  asrDisabled: '自动转写未开启',
+  noConsent: '未勾选云端转写合规确认',
+  noApiKey: '未配置转写服务 API Key',
+};
+
+export function asrErrorDisplay(error: string | null | undefined): string | null {
+  const t = (error ?? '').trim();
+  if (!t) return null;
+  const m = t.match(/^门禁未通过：(.+)$/);
+  if (m && Object.prototype.hasOwnProperty.call(ASR_GATING_REASON_TEXT, m[1])) {
+    return `${ASR_GATING_REASON_TEXT[m[1]]}，请到「设置 → 通话录音」处理`;
+  }
+  return t;
+}

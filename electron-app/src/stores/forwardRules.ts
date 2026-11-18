@@ -115,7 +115,12 @@ export const useForwardRulesStore = defineStore('forwardRules', () => {
     });
   }
 
-  /** 草稿 → 通道入参（device_serial 空串原样传=行为零变；users 直传数组态） */
+  /**
+   * 草稿 → 通道入参（device_serial 空串原样传=行为零变；users 直传数组态）。
+   * M1（2026-11-18）：`draft` 是 reactive——`draft.wecom_users` 是 Proxy 数组，
+   * 原样过桥给 ipcRenderer.invoke 会在结构化克隆时抛 DataCloneError
+   * （真机报修「An object could not be cloned.」）。过桥前必须落成普通数组。
+   */
   function draftToInput(): ForwardRuleInput {
     return {
       device_serial: draft.device_serial,
@@ -124,7 +129,7 @@ export const useForwardRulesStore = defineStore('forwardRules', () => {
       wecom_secret: draft.wecom_secret,
       wecom_name: draft.wecom_name,
       wecom_corpid: draft.wecom_corpid,
-      wecom_users: draft.wecom_users,
+      wecom_users: [...draft.wecom_users],
     };
   }
 

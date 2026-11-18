@@ -778,7 +778,11 @@ export function miuiRecordingSingleChannelNote(): string {
  * 空态不得盖住正文。
  */
 export function miuiTimelineEmptyText(): string {
-  return '系统录音：单声道，无法区分说话人/无波形，且暂无分句转写。';
+  return (
+    '系统录音：单声道，无法区分说话人/无波形，且暂无分句转写。' +
+    '单声道不影响转写：未开启云端转写或未配置 API Key 时不会自动转写，' +
+    '到「设置 → 通话录音」开启并配置后会自动转写。'
+  );
 }
 
 /**

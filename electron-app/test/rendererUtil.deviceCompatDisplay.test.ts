@@ -397,11 +397,21 @@ describe('deviceCompatDisplay · MIUI 导入件呈现', () => {
   });
 
   it('时间轴（M2 翻案后）：空态句只在尚无整片正文时呈现（P2-6 去重不回归，证据句唯一住播放条）；有正文走单声道提示句', () => {
-    // 空态句字节不变（P2-6 的射程只是「何时才用它」变了，措辞无「待支持」语义残留）
-    expect(miuiTimelineEmptyText()).toBe('系统录音：单声道，无法区分说话人/无波形，且暂无分句转写。');
+    // M2-文案批（2026-11-18）：空态句保留「单声道/无波形/暂无分句转写」事实，并新增
+    // 「单声道不影响转写」澄清 + 门禁下一步（设置 → 通话录音 开启并配 Key 后会自动转写）。
+    const t = miuiTimelineEmptyText();
+    expect(t).toContain('单声道');
+    expect(t).toContain('无波形');
+    expect(t).toContain('暂无分句转写');
+    // 新机门槛澄清：单声道不是转写不了的原因（用户把「单声道 + 未转写」误读成因果）
+    expect(t).toContain('单声道不影响转写');
+    expect(t).toContain('设置 → 通话录音');
     // 两句重复的回归门：正文不得再夹带「文件格式未识别/不提供播放器」（同一事实两处各说一遍＝必漂移）
     expect(miuiTimelineEmptyText()).not.toContain('文件格式未识别');
     expect(miuiTimelineEmptyText()).not.toContain('不提供播放器');
+    // 禁词钉：不得把「单声道」渲染成转写能力的否定（谎报原因红线）
+    expect(miuiTimelineEmptyText()).not.toContain('无法转写');
+    expect(miuiTimelineEmptyText()).not.toContain('不支持转写');
     // M2：done 出正文后的提示句——明写单声道事实（红线：绝不伪造说话人区分）、指真实出口
     expect(miuiTimelineMonoText()).toContain('单声道转写（无法区分说话人）');
     expect(miuiTimelineMonoText()).toContain('校对 / 编辑整片文本');
@@ -410,6 +420,22 @@ describe('deviceCompatDisplay · MIUI 导入件呈现', () => {
     expect(miuiFailedNoPlayText(miui(), false)).toBeNull();
     expect(miuiFailedNoPlayText(miui('failed'), false)).toContain('不提供播放器');
     expect(miuiFailedNoPlayText(miui('failed'), false)).toContain('文件格式未识别');
+  });
+
+  it('M2 文案批：单声道族全句禁词钉——任何 MIUI 单声道句不得把单声道说成转写不了的原因', () => {
+    for (const s of [
+      miuiTimelineEmptyText(),
+      miuiTimelineMonoText(),
+      miuiNoDualTrackNote(),
+      miuiRecordingSingleChannelNote(),
+      miuiWorkspaceNote(miui(), false),
+      miuiWorkspaceNote(miui('failed'), false),
+      miuiFailedNoPlayText(miui('failed'), false) ?? '',
+    ]) {
+      expect(s).not.toContain('无法转写');
+      expect(s).not.toContain('不支持转写');
+      expect(s).not.toContain('不可转写');
+    }
   });
 
   it('M2 语义翻案防复活：「不可转写」文案族的**导出**全部消失（说明注释点名不构成违规，export 形态才红）', () => {
