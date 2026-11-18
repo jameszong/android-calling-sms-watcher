@@ -19,9 +19,14 @@ import {
   MiuiImportService,
   MIUI_SCAN_DELAY_MS,
   MIUI_SCAN_ERROR_CAP,
+  MIUI_SCAN_RETRY_DELAYS_MS,
   type MiuiImportDeps,
 } from '../../src/callAudio/miuiImportService.js';
+import { AsrQueue } from '../../src/callAudio/asrQueue.js';
 import type { InsertImportedInput } from '../../src/db/callRecordingService.js';
+import type { AsrJobRow } from '../../src/callAudio/asrQueue.js';
+import type { AsrParsed } from '../../src/callAudio/mimoAsr.js';
+import type { AsrPatch } from '../../src/db/callRecordingService.js';
 
 /** 10 帧 × 96B：0.24s @32k/48k mono——够 probe 出全部元数据又不造大 buffer */
 function fakeMp3(seed: string): Buffer {
@@ -53,7 +58,7 @@ interface Harness {
   inserted: InsertImportedInput[];
   pullCalls: Array<{ serial: string; remote: string; local: string }>;
   runAdbCalls: number;
-  timers: Array<{ ms: number; run: () => void }>;
+  timers: Array<{ ms: number; run: () => void; cancelled: boolean }>;
   statFail: Set<string>;
   lsOutcome: { ok: boolean; output: string } | null;
   shaSet: Set<string>;
@@ -123,7 +128,14 @@ function makeHarness(): Harness {
     now: () => 1763009999000,
     nowIso: () => '2026-11-12T08:00:00.000Z',
     log: () => {},
-    setTimer: (ms, run) => void timers.push({ ms, run }),
+    // N2：返回取消函数（与生产 clearTimeout 同形）；cancelled 旗标供重排断言
+    setTimer: (ms, run) => {
+      const slot = { ms, run, cancelled: false };
+      timers.push(slot);
+      return () => {
+        slot.cancelled = true;
+      };
+    },
   };
 
   const svc = new MiuiImportService(deps);
@@ -629,6 +641,252 @@ describe('M1 接线守卫（readSrc）', () => {
     expect(TYPES).toMatch(
       /callAudioMiuiImportState:\s*\(input:\s*\{\s*serial:\s*string\s*\}\)\s*=>\s*Promise<\{\s*ok:\s*boolean;\s*enabled\?:\s*boolean;\s*state\?:\s*_MiuiImportStateView;\s*error\?:\s*string\s*\}>/,
     );
+  });
+});
+
+/* ==================== N1（2026-11-18）：导入成功后 onImported 唤醒端口 ==================== */
+
+describe('N1 onImported：真正插入且 probe 非 null 才回调', () => {
+  it('新导入成功 ⇒ onImported(id) 恰好一次，id = insert 返回值', async () => {
+    const h = makeHarness();
+    const seen: number[] = [];
+    h.deps.onImported = (id) => seen.push(id);
+    h.deviceFiles.set(GOOD_REMOTE, fakeMp3('a'));
+    const s = await h.svc.scan('S');
+    expect(s.imported).toBe(1);
+    expect(h.inserted).toHaveLength(1);
+    expect(seen).toEqual([1001]); // harness insert 返回 1000+序号
+  });
+
+  it('sha 命中跳过 / 文件名跳过 / 第一道闸跳过 ⇒ onImported 零调用', async () => {
+    const h = makeHarness();
+    const seen: number[] = [];
+    h.deps.onImported = (id) => seen.push(id);
+    // ① sha 命中
+    const content = fakeMp3('a');
+    h.deviceFiles.set(GOOD_REMOTE, content);
+    h.shaSet.add(crypto.createHash('sha256').update(content).digest('hex'));
+    await h.svc.scan('S');
+    // ② 脏名
+    h.deviceFiles.set(`${MIUI_RECORD_DIR}/无法解析的名字.mp3`, fakeMp3('b'));
+    // ③ 第一道闸（remotePath|size|mtime 命中）
+    h.deviceFiles.set(`${MIUI_RECORD_DIR}/13900000000(王五)_20261112020202.mp3`, fakeMp3('c'));
+    const f3 = `${MIUI_RECORD_DIR}/13900000000(王五)_20261112020202.mp3`;
+    h.deps.listImportedKeys = () => new Set([`${f3}|${fakeMp3('c').length}|${(1763000000 + 7) * 1000}`]);
+    const s = await h.svc.scan('S');
+    expect(s.imported).toBe(0);
+    expect(h.inserted).toHaveLength(0);
+    expect(seen).toEqual([]);
+  });
+
+  it('probeFailed（probe 为 null 的坏件仍入库）⇒ onImported 不调用（不可播行不送转写）', async () => {
+    const h = makeHarness();
+    const seen: number[] = [];
+    h.deps.onImported = (id) => seen.push(id);
+    h.deviceFiles.set(GOOD_REMOTE, Buffer.from('definitely not an mp3 frame stream'));
+    const s = await h.svc.scan('S');
+    expect(s.imported).toBe(1);
+    expect(h.inserted).toHaveLength(1);
+    expect(h.inserted[0].integrity!.probeFailed).toBe(true);
+    expect(seen).toEqual([]);
+  });
+
+  it('onImported 抛错 ⇒ 吞掉记 log，导入计数与 summary 不受影响', async () => {
+    const h = makeHarness();
+    const logs: string[] = [];
+    h.deps.log = (m) => logs.push(m);
+    h.deps.onImported = () => {
+      throw new Error('队列炸了');
+    };
+    h.deviceFiles.set(GOOD_REMOTE, fakeMp3('a'));
+    const s = await h.svc.scan('S');
+    expect(s.imported).toBe(1);
+    expect(s.errorCount).toBe(0);
+    expect(logs.some((l) => l.includes('队列炸了'))).toBe(true);
+  });
+
+  it('onImported 未注入 ⇒ 导入照常（端口可选，向后兼容）', async () => {
+    const h = makeHarness();
+    h.deviceFiles.set(GOOD_REMOTE, fakeMp3('a'));
+    const s = await h.svc.scan('S');
+    expect(s.imported).toBe(1);
+  });
+});
+
+/* ==================== N2（2026-11-18）：挂机后有界重试 scheduleScanPlan ==================== */
+
+describe('N2 scheduleScanPlan：五档重试计划', () => {
+  it('常量即规格：[2000,15000,45000,120000,300000] 五档覆盖 5 分钟', () => {
+    expect(MIUI_SCAN_RETRY_DELAYS_MS).toEqual([2000, 15000, 45000, 120000, 300000]);
+  });
+
+  it('scheduleScanPlan 按序排期 5 次 setTimer，逐档延迟与常量一致', () => {
+    const h = makeHarness();
+    h.svc.scheduleScanPlan('S');
+    expect(h.timers).toHaveLength(5);
+    expect(h.timers.map((t) => t.ms)).toEqual([2000, 15000, 45000, 120000, 300000]);
+  });
+
+  it('每个计时器触发都真的发起一趟 scan（空目录也不阻止后续重试）', async () => {
+    const h = makeHarness();
+    // 目录为空：每趟扫描 scanned=0，但五趟都必须真跑（runAdbCalls 计数递增）
+    h.svc.scheduleScanPlan('S');
+    for (let i = 0; i < 5; i++) {
+      const before = h.runAdbCalls;
+      h.timers[i].run();
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      expect(h.runAdbCalls).toBeGreaterThan(before);
+    }
+  });
+
+  it('同 serial 新 plan 取消旧 plan 未触发的计时器（重挂/重连不叠扫）', async () => {
+    const h = makeHarness();
+    h.deviceFiles.set(GOOD_REMOTE, fakeMp3('a'));
+    h.svc.scheduleScanPlan('S');
+    // 只触发第一档，剩余 4 档挂起
+    h.timers[0].run();
+    await new Promise((r) => setImmediate(r));
+    h.svc.scheduleScanPlan('S');
+    // 旧 plan 的第 2..5 档已被取消
+    for (let i = 1; i < 5; i++) expect(h.timers[i].cancelled).toBe(true);
+    // 新 plan 又排了 5 档
+    expect(h.timers).toHaveLength(10);
+    expect(h.timers.slice(5).map((t) => t.ms)).toEqual([2000, 15000, 45000, 120000, 300000]);
+    // 新 plan 第一档触发仍真扫（第一趟已导入 ⇒ 第二趟 sha/三元组闸跳过，但 adb 必须真发）
+    const before = h.runAdbCalls;
+    h.timers[5].run();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    expect(h.runAdbCalls).toBeGreaterThan(before);
+  });
+
+  it('空 serial ⇒ 不排期；异 serial 的 plan 互不取消', () => {
+    const h = makeHarness();
+    h.svc.scheduleScanPlan('');
+    expect(h.timers).toHaveLength(0);
+    h.svc.scheduleScanPlan('A');
+    h.svc.scheduleScanPlan('B');
+    expect(h.timers).toHaveLength(10);
+    expect(h.timers.slice(0, 5).every((t) => !t.cancelled)).toBe(true);
+  });
+
+  it('既有 scheduleScan(serial, delay) 单次语义保留（旧调用点零回归）', () => {
+    const h = makeHarness();
+    h.svc.scheduleScan('S', 777);
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0].ms).toBe(777);
+    h.svc.scheduleScan('S');
+    expect(h.timers[1].ms).toBe(MIUI_SCAN_DELAY_MS);
+  });
+});
+
+/* ==================== N1+N2 接线守卫（bootstrap 源级钉） ==================== */
+
+describe('N1+N2 接线守卫（bootstrap/main 源级）', () => {
+  const ROOT = path.resolve(__dirname, '../../');
+  const readSrc = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  const BOOT = readSrc('src/callAudio/bootstrap.ts');
+
+  it('N1-①：miuiImport deps 的 insert 闭包保留返回值并 queue?.enqueue(id)，且注入 onImported', () => {
+    const fn = /export function getMiuiImport[\s\S]*?\n\s*return miuiImport;\n\}/.exec(BOOT)?.[0] ?? '';
+    expect(fn).not.toBe('');
+    // insert 返回值必须接住（旧的 `insert: (input) => insertImportedRecording(input)` 已能返回值，
+    // 这里钉的是「拿到 id 后叫醒队列」这条链）
+    expect(fn).toMatch(/onImported/);
+    expect(fn).toMatch(/queue\?\.enqueue\(/);
+  });
+
+  it('N1-②：callAudioWriteSettings 成功后 queue?.wake()（开启转写/配 key 后免重启补转）', () => {
+    const fn = /export function callAudioWriteSettings\([\s\S]*?\n\}\n/.exec(BOOT)?.[0] ?? '';
+    expect(fn).not.toBe('');
+    expect(fn).toContain('queue?.wake()');
+    // wake 必须在门禁成功分支之后（gate.ok=false 提前 return 的路径不许有 wake）
+    const gateFail = fn.indexOf('if (!gate.ok)');
+    const wakeAt = fn.indexOf('queue?.wake()');
+    expect(gateFail).toBeGreaterThanOrEqual(0);
+    expect(wakeAt).toBeGreaterThan(gateFail);
+  });
+
+  it('N1-③：AsrQueue 暴露公开 wake()，stop() 后 schedule 被 shutdown 闩挡住', () => {
+    const ASRQ = readSrc('src/callAudio/asrQueue.ts');
+    expect(ASRQ).toMatch(/wake\(\)\s*:\s*void|wake\(\)\s*\{/);
+    expect(ASRQ).toMatch(/if \(this\.shutdown \|\| this\.scheduled\) return;/);
+  });
+
+  it('N2-①：callAudioMiuiScheduleScan 改调 scheduleScanPlan（挂机后五档重试的接线点）', () => {
+    const fn = /export function callAudioMiuiScheduleScan[\s\S]*?\n\}\n/.exec(BOOT)?.[0] ?? '';
+    expect(fn).not.toBe('');
+    expect(fn).toContain('scheduleScanPlan');
+  });
+
+  it('N2-②：miuiImport deps.setTimer 返回 clearTimeout（plan 取消链的生产侧）', () => {
+    const fn = /export function getMiuiImport[\s\S]*?\n\s*return miuiImport;\n\}/.exec(BOOT)?.[0] ?? '';
+    const timerBlock = /setTimer:\s*\(ms,\s*run\)\s*=>\s*\{[\s\S]*?\}/.exec(fn)?.[0] ?? '';
+    expect(timerBlock).toContain('clearTimeout');
+    expect(timerBlock).toContain('unref');
+  });
+});
+
+/* ==================== N1 端到端（假件）：导入 → enqueue → transcribe 成功 → 纪要入队 ==================== */
+
+describe('N1 端到端：MIUI 导入 ⇒ onImported ⇒ AsrQueue 转写成功 ⇒ enqueueSummary 收到 id', () => {
+  it('全链假件跑通（纪要链的唯一自动入口被唤醒）', async () => {
+    const h = makeHarness();
+    const summaryIds: number[] = [];
+    const wavBuf = fakeMp3('e2e');
+
+    // AsrQueue 假 deps：门禁全开 mimo、假 request 一次成功、计时器直存手动触发
+    const timerRuns: Array<() => void> = [];
+    const updates: Array<{ id: number; patch: AsrPatch }> = [];
+    const q = new AsrQueue({
+      loadSettings: () => ({
+        asrEnabled: true,
+        asrProvider: 'mimo',
+        asrConsentAt: '2026-11-18 10:00:00',
+        asrApiKey: 'sk-fake-e2e-key-123456',
+      }),
+      readMasterWav: () => wavBuf,
+      request: async (): Promise<AsrParsed> => ({ ok: true, text: '端到端转写文本', seconds: 1, tokens: 5, retryable: false }),
+      updateAsr: (id, patch) => updates.push({ id, patch }),
+      now: () => Date.now(),
+      log: () => undefined,
+      onEvent: () => undefined,
+      enqueueSummary: (id) => summaryIds.push(id),
+      pendingIds: () => [],
+      loadJob: (id): AsrJobRow => ({
+        id,
+        master_path: 'C:/rec/miui-import/e2e.mp3',
+        asr_attempts: 0,
+        status: 'finalized',
+        channels: 1,
+        audio_source: 'miui-builtin',
+      }),
+      requeueStale: () => 0,
+      hasDeferred: () => false,
+      setTimer: (_ms, run) => {
+        timerRuns.push(run);
+        return () => undefined;
+      },
+    });
+
+    // 接线：onImported ⇒ queue.enqueue(id)（bootstrap 生产形态的同形重演）
+    h.deps.onImported = (id) => q.enqueue(id);
+    h.deviceFiles.set(GOOD_REMOTE, fakeMp3('e2e'));
+    const s = await h.svc.scan('S');
+    expect(s.imported).toBe(1);
+    const importedId = 1001;
+
+    // enqueue 排程的定时器触发 ⇒ 泵消化该 id ⇒ done ⇒ enqueueSummary
+    expect(timerRuns.length).toBeGreaterThan(0);
+    timerRuns[timerRuns.length - 1]();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    // 该 id 走过了转写（running → done 更新链），且纪要队列收到了同一个 id
+    expect(updates.some((u) => u.id === importedId && u.patch.asr_status === 'done')).toBe(true);
+    expect(summaryIds).toEqual([importedId]);
   });
 });
 

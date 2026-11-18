@@ -246,16 +246,21 @@ export function getMiuiImport(): MiuiImportService {
     listImportedKeys: (serial) => listImportedRemoteKeys(serial),
     findExistingIdBySha: (sha) => findImportedIdBySha(sha),
     insert: (input) => insertImportedRecording(input),
+    // N1（2026-11-18）：导入成功叫醒 ASR 链——MIUI 行与 scrcpy 封存件同权入队
+    // （此前导入件只能等重启/手动转写；queue 未 boot 时 enqueue 只是排队，不丢）。
+    onImported: (id) => queue?.enqueue(id),
     findCallId: (args) => findCallIdNear(args),
     sha256: (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('hex'),
     deviceName: (serial) => getDeviceDisplayName(serial),
     now: () => Date.now(),
     nowIso: () => new Date().toISOString(),
     log: (msg) => console.log(`[MiuiImport] ${msg}`),
-    // unref：延迟扫描不得吊住进程退出（asrQueue/summaryQueue 同纪律）
+    // unref：延迟扫描不得吊住进程退出（asrQueue/summaryQueue 同纪律）。
+    // N2 起返回取消函数：scheduleScanPlan 在同 serial 重排时靠它撤掉旧 plan 未触发的档。
     setTimer: (ms, run) => {
       const t = setTimeout(run, ms);
       t.unref?.();
+      return () => clearTimeout(t);
     },
   });
   return miuiImport;
@@ -1163,6 +1168,11 @@ export function callAudioWriteSettings(
   const after = loadSettingsResolved();
   if (patch.enabled !== undefined) void getCallAudio().setEnabled(after.enabled);
   if (after.summaryEnabled) summaryQueue?.wake();
+  // N1（2026-11-18）：ASR 设置变更同样唤醒转写队列——开启转写/配好 key 后，
+  // 此前被门禁标 skipped/pending 的行无需重启即可被重取（pendingAsrIds 已含 skipped；
+  // 幂等：scheduled 闩挡重复排程，代价至多一次 pendingIds 空读）。门禁未过的行不会
+  // 因此转写：泵顶 resolveGating 仍逐行判定。
+  queue?.wake();
   return { ok: true, error: null, view: toSettingsView(after) };
 }
 
@@ -1319,12 +1329,15 @@ export function callAudioMiuiSetEnabled(input: unknown): { ok: boolean; enabled?
 }
 
 /**
- * 热路径入口（通话结束 / 设备接入）：延迟排期一趟扫描。
- * 同步返回、永不抛——采集事件循环上「约了没约上」都不该影响通话状态转发。
+ * 热路径入口（通话结束 / 设备接入）：排期一趟有界重试扫描计划（N2，2026-11-18）。
+ * 旧实现只约单次 2s 扫描——MIUI 落盘晚于该窗口即错过，第一通录音实测要等第二通
+ * 挂机才入库；现在改约五档重试（2s/15s/45s/2min/5min，详见 MIUI_SCAN_RETRY_DELAYS_MS），
+ * 同 serial 新计划自动撤旧档。同步返回、永不抛——采集事件循环上「约了没约上」
+ * 都不该影响通话状态转发。
  */
 export function callAudioMiuiScheduleScan(serial: string): void {
   try {
-    getMiuiImport().scheduleScan(serial);
+    getMiuiImport().scheduleScanPlan(serial);
   } catch (e) {
     console.log(`[MiuiImport] 排期扫描失败：${e instanceof Error ? e.message : String(e)}`);
   }

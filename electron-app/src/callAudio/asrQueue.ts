@@ -1237,6 +1237,18 @@ export class AsrQueue {
     this.schedule(0);
   }
 
+  /**
+   * 外部事件唤醒（N1，2026-11-18）：排程一轮泵，从 `pendingIds` 补批待转写行。
+   *
+   * 动机：泵只在 start()/enqueue()/泵尾自排程三个点被触发；「设置里刚开启转写/刚配好
+   * key」这种不改变队列内容的变更此前无人叫醒它，pending 行只能等下一次封存/重启。
+   * 与 SummaryQueue.wake 同形态（D-UI T-1 先例）：复用 schedule 单飞通道——
+   * scheduled 闩挡重复排程、shutdown 闩挡停机后唤醒，空转代价 = 一次 pendingIds 空读。
+   */
+  wake(): void {
+    this.schedule(0);
+  }
+
   get busy(): boolean {
     return this.running;
   }
