@@ -262,6 +262,9 @@
         <el-button type="primary" @click="submitRule">{{ ruleStore.editingId != null ? '保存' : '确定' }}</el-button>
       </template>
     </el-dialog>
+
+    <!-- 版本底行（常显；文案单源 formatAppVersionLine，零字面量） -->
+    <div class="app-version-footer">{{ appVersionLine }}</div>
   </div>
 </template>
 
@@ -275,6 +278,7 @@ import { useForwardRulesStore, listToUsersText, usersTextToList } from '../store
 import { useDocumentsStore } from '../stores/documents';
 import { useSmsStore } from '../stores/sms';
 import { pushNowOutcome } from '../rendererUtil/hearingPushDisplay';
+import { formatAppVersionLine } from '../rendererUtil/appInfoDisplay';
 
 // 左导航：键为原始值字符串（watch 源纪律——本页不设 watcher，仅 activeRepo 切换 v-show）
 type RepoKey = 'notify' | 'rules' | 'ai' | 'callAudio' | 'court';
@@ -460,8 +464,12 @@ async function onRepairMissing(): Promise<void> {
   courtRepairing.value = false;
 }
 
+// 内部版本行：envelope → formatAppVersionLine（未读=「读取中…」；组件零字面量）
+const appVersionLine = computed(() => formatAppVersionLine(settingsStore.appInfo));
+
 onMounted(() => {
   devicesStore.init(); // 引用计数：规则设备下拉依赖 registry 列表（与 DevicePage 共存一份订阅）
+  void settingsStore.loadAppInfo(); // 内部版本底行（envelope 落 appInfo，失败不抛）
   void settingsStore.init().then((r) => {
     if (!r.ok) ElMessage.warning(`读取设置失败，表单为默认值：${r.error || ''}`);
   });
@@ -569,5 +577,13 @@ onBeforeUnmount(() => {
   color: #67c23a;
   font-size: 11px;
   white-space: nowrap;
+}
+
+/* ===== 内部版本底行（小号灰字，常显） ===== */
+.app-version-footer {
+  margin-top: 16px;
+  font-size: 12px;
+  color: #909399;
+  text-align: right;
 }
 </style>

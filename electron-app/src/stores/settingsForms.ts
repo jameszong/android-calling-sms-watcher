@@ -37,6 +37,7 @@
  */
 import { defineStore } from 'pinia';
 import { reactive, ref } from 'vue';
+import type { AppInfoEnvelope } from '../appInfo';
 
 /** 旧 DeepSeek 默认值与新火山默认值（迁移规则与主进程 loadVisionApiConfig 逐字一致） */
 const OLD_DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -349,10 +350,54 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
     }
   }
 
+  // ---- 内部版本（app:info，2026-11-19 设置页底行；envelope 唯一出口） ----
+  /** null=未读；读过后恒为 envelope（成功或失败如实落，不抛） */
+  const appInfo = ref<AppInfoEnvelope | null>(null);
+  let appInfoInflight: Promise<ActionResult> | null = null;
+  /**
+   * 读一次内部版本（幂等：已读/在途共用同一发）。失败写入 {ok:false,error}
+   * 信封不抛——设置页底行由 formatAppVersionLine 如实显示「读取失败」，不
+   * 影响其它仓。
+   */
+  function loadAppInfo(): Promise<ActionResult> {
+    if (appInfo.value) {
+      return Promise.resolve(
+        appInfo.value.ok ? { ok: true } : { ok: false, error: appInfo.value.error },
+      );
+    }
+    if (appInfoInflight) return appInfoInflight;
+    appInfoInflight = (async (): Promise<ActionResult> => {
+      try {
+        const bridge = window.electronAPI as unknown as { appInfo?: () => Promise<AppInfoEnvelope> };
+        if (typeof bridge?.appInfo !== 'function') {
+          appInfo.value = { ok: false, error: '版本接口未就绪' };
+          return { ok: false, error: '版本接口未就绪' };
+        }
+        const env = await bridge.appInfo();
+        if (env && env.ok === true && env.info) {
+          appInfo.value = { ok: true, info: env.info };
+          return { ok: true };
+        }
+        const err = (env && env.ok === false && env.error) || '读取版本失败';
+        appInfo.value = { ok: false, error: err };
+        return { ok: false, error: err };
+      } catch (err) {
+        const msg = String((err as Error)?.message ?? err);
+        appInfo.value = { ok: false, error: msg };
+        return { ok: false, error: msg };
+      }
+    })().finally(() => {
+      appInfoInflight = null;
+    });
+    return appInfoInflight;
+  }
+
   return {
     pushForm,
     courtForm,
     aiConfigForm,
+    appInfo,
+    loadAppInfo,
     init,
     ensureInit,
     savePushForm,
