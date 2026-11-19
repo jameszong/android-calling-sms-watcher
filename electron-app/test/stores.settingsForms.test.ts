@@ -380,4 +380,61 @@ describe('settingsForms store（⑤b）', () => {
     expect(r2.ok).toBe(true);
     expect(store.courtForm.court_download_dir).toBe('D:\\picked');
   });
+
+  /* ---------------- 内部版本（app:info，2026-11-19 任务书 §1） ---------------- */
+
+  it('loadAppInfo 成功：envelope 写入 appInfo（{ok:true,info}），不抛', async () => {
+    const info = {
+      version: '1.0.0', electron: '42.4.1', chrome: '142', node: '22',
+      platform: 'win32', arch: 'x64', isPackaged: true,
+    };
+    mockElectronAPI({ appInfo: async () => ({ ok: true, info }) });
+    const store = useSettingsFormsStore();
+    expect(store.appInfo).toBeNull(); // 未读 = null
+    const r = await store.loadAppInfo();
+    expect(r).toEqual({ ok: true });
+    expect(store.appInfo).toEqual({ ok: true, info });
+  });
+
+  it('loadAppInfo 失败信封：{ok:false,error} 写入 appInfo 且返回同形，不抛', async () => {
+    mockElectronAPI({ appInfo: async () => ({ ok: false, error: 'ipc dead' }) });
+    const store = useSettingsFormsStore();
+    const r = await store.loadAppInfo();
+    expect(r).toEqual({ ok: false, error: 'ipc dead' });
+    expect(store.appInfo).toEqual({ ok: false, error: 'ipc dead' });
+  });
+
+  it('loadAppInfo rejection：归并 {ok:false,error}（不抛出），envelope 落库', async () => {
+    mockElectronAPI({ appInfo: async () => { throw new Error('main dead'); } });
+    const store = useSettingsFormsStore();
+    const r = await store.loadAppInfo();
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('main dead');
+    expect(store.appInfo && store.appInfo.ok).toBe(false);
+  });
+
+  it('loadAppInfo 幂等：并发双调只发一次 IPC、复用同一发', async () => {
+    let calls = 0;
+    mockElectronAPI({
+      appInfo: async () => {
+        calls += 1;
+        return { ok: true, info: { version: '9', electron: '1', chrome: '', node: '', platform: 'p', arch: 'a', isPackaged: false } };
+      },
+    });
+    const store = useSettingsFormsStore();
+    await Promise.all([store.loadAppInfo(), store.loadAppInfo()]);
+    expect(calls).toBe(1);
+    await store.loadAppInfo(); // 已读 = no-op
+    expect(calls).toBe(1);
+    expect(store.appInfo && store.appInfo.ok).toBe(true);
+  });
+
+  it('loadAppInfo 桥缺失（appInfo 未挂）：结构化失败信封，不抛 TypeError', async () => {
+    mockElectronAPI({}); // 无 appInfo 成员（旧 preload / 未接线态）
+    const store = useSettingsFormsStore();
+    const r = await store.loadAppInfo();
+    expect(r.ok).toBe(false);
+    expect(r.error).toBeTruthy();
+    expect(store.appInfo && store.appInfo.ok).toBe(false);
+  });
 });

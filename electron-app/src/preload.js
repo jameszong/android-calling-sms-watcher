@@ -78,6 +78,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   settingsSave: (input) => ipcRenderer.invoke('settings:save', input),
   // T10：masked 设置快照（白名单键保留原值；其余键 ••••+后4位）
   settingsGet: () => ipcRenderer.invoke('settings:get'),
+  // app:info（2026-11-19）：应用/运行时版本快照（设置页内部版本显示）。
+  // 信封 {ok:true,info}|{ok:false,error}（形状唯一出处 src/appInfo.ts）
+  appInfo: () => ipcRenderer.invoke('app:info'),
   // ⑤a 转发规则域（array⇄JSON 转换唯一出处 = src/ruleService.ts，store 边界只做逗号串⇄array）
   ruleList: () => ipcRenderer.invoke('rule:list'),
   ruleAdd: (rule) => ipcRenderer.invoke('rule:add', rule),

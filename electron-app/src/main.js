@@ -1516,6 +1516,30 @@ function settingsSaveResultToEnvelope(input) {
 
 ipcMain.handle('settings:save', async (_e, input) => settingsSaveResultToEnvelope(input));
 
+// app:info（2026-11-19，设置页内部版本显示）：应用/运行时版本快照。
+// 形状唯一出处 = src/appInfo.ts（AppInfoEnvelope）；本注册点零逻辑薄转发。
+// 不依赖设备/DB/延迟服务（无需 whenDeferredServicesReady）——version 取
+// app.getVersion()（打包态 = package.json 版本），其余字段取 process.*。
+// 任何异常收敛为 {ok:false,error}，永不向渲染层抛 IPC rejection。
+ipcMain.handle('app:info', async () => {
+  try {
+    return {
+      ok: true,
+      info: {
+        version: app.getVersion(),
+        electron: process.versions.electron || '',
+        chrome: process.versions.chrome || '',
+        node: process.versions.node || '',
+        platform: process.platform,
+        arch: process.arch,
+        isPackaged: app.isPackaged,
+      },
+    };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
 // ④ parity 收口（2026-09-19）：getCalls / getCallsCount 死通道随 handler 删除
 // （渲染层零消费取证见 ④ parity 回报；通话唯一读口 call:query）。
 

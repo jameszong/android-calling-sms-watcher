@@ -52,6 +52,9 @@ import type {
   HelperInstallResult as _HelperInstallResult,
   HelperOpenSettingsResult as _HelperOpenSettingsResult,
 } from './helper/helperInstaller';
+// app:info（2026-11-19，设置页内部版本显示）：信封形状唯一事实源＝src/appInfo.ts，
+// 这里只做 type-only 转发（不手抄字段，防漂移；同 _HelperApkInfo 先例）。
+import type { AppInfoEnvelope as _AppInfoEnvelope } from './appInfo';
 // L-C 评审 P1-2（2026-11-13）：sync-completed 各相位形状单一出处＝src/deviceIdentity/syncProgress.ts
 // 的 SyncCompletedSummary（含 queryFailed/queryError）。曾手抄窄形状丢两键 ⇒ 事件流/对话框
 // 把「未读取」说成绿色 0；改为 type-only 转发，形状权威恒在 syncProgress 层（不手抄，防漂移）。
@@ -171,6 +174,13 @@ interface ElectronAPI {
    * src/settingsService.ts）保留原值。失败时 ok=false + error，settings 为 {}。
    */
   settingsGet: () => Promise<{ ok: boolean; settings: Record<string, string>; error?: string }>;
+  /**
+   * app:info（2026-11-19，设置页内部版本显示）：应用/运行时版本快照。
+   * {ok:true, info:{version,electron,chrome,node,platform,arch,isPackaged}} | {ok:false,error}；
+   * 形状唯一事实源＝src/appInfo.ts（type-only 转发）。version=app.getVersion()
+   * （打包态 = package.json 版本）；handler 任何异常收敛为 {ok:false,error}，永不 reject。
+   */
+  appInfo: () => Promise<_AppInfoEnvelope>;
   /**
    * ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
    * （iOS udid 无 canonical 族，stores/iosImport.ts 经 IosBridge 活消费）→ 保留 @deprecated。
