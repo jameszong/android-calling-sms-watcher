@@ -187,7 +187,9 @@ describe('processDxqmLink：两步取件接线（假 https，零真实网络）'
     expect(files).toHaveLength(1);
     expect(files[0].name).toBe(`${CASE_NUMBER}-签字确认.pdf`);
     expect(files[0].originalUrl).toBe(DXQM_URL);
-    expect(files[0].filePath).toBe(path.join(tmpDir, CASE_NUMBER, `${CASE_NUMBER}-签字确认_77.pdf`));
+    // 2026-11-20 同名覆盖修复：smsId 后缀已移除（命名归 assignCourtFileNames +
+    // 落盘 ensureUniqueFilePath 防覆盖），落盘名不再带 _77。
+    expect(files[0].filePath).toBe(path.join(tmpDir, CASE_NUMBER, `${CASE_NUMBER}-签字确认.pdf`));
     expect(files[0].fileSize).toBe(PDF_BYTES.length);
     expect(fs.readFileSync(files[0].filePath).toString()).toBe(PDF_BYTES.toString());
 
@@ -270,7 +272,7 @@ describe('processDxqmLink：两步取件接线（假 https，零真实网络）'
 
     const files = await mod.processDxqmLink(DXQM_URL, tmpDir, CASE_NUMBER, 77, HEX);
     expect(files).toEqual([]);
-    expect(fs.existsSync(path.join(tmpDir, CASE_NUMBER, `${CASE_NUMBER}-签字确认_77.pdf`))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, CASE_NUMBER, `${CASE_NUMBER}-签字确认.pdf`))).toBe(false);
   });
 
   it('P2-5：截断小文件（<5 字节，凑不出魔数）→ 同样拒绝且不留残件', async () => {
@@ -279,7 +281,7 @@ describe('processDxqmLink：两步取件接线（假 https，零真实网络）'
 
     const files = await mod.processDxqmLink(DXQM_URL, tmpDir, null, 88, HEX);
     expect(files).toEqual([]);
-    expect(fs.existsSync(path.join(tmpDir, '签字确认文书_88.pdf'))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, '签字确认文书.pdf'))).toBe(false);
   });
 });
 

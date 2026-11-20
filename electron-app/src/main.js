@@ -1720,12 +1720,14 @@ ipcMain.handle('repairMissingCourtDocuments', async (event) => {
     }
 
     try {
-      const files = await checkAndProcessCourtLinks(m.sms_content || '', downloadDir, caseNumber, m.sms_id);
+      // 2026-11-20 同名覆盖修复：sms_id 不再用于文件名后缀（同名消歧归
+      // assignCourtFileNames/落盘防覆盖），这里不再传 m.sms_id。
+      const files = await checkAndProcessCourtLinks(m.sms_content || '', downloadDir, caseNumber);
       // Also try each individual stored URL if the SMS extraction yielded nothing
       // (e.g. SMS content no longer available, only original_url is set).
       if (files.length === 0) {
         for (const url of urls) {
-          const single = await downloader.processCourtLink(url, downloadDir, caseNumber, m.sms_id);
+          const single = await downloader.processCourtLink(url, downloadDir, caseNumber);
           files.push(...single);
         }
       }
@@ -2150,7 +2152,10 @@ ipcMain.handle('batchDownloadCourtPdfs', async (_event, textContent) => {
 
       try {
         console.log(`[BatchDownload] Processing: ${url}`);
-        const files = await processCourtLink(url, downloadDir, caseNumber, msgIdx);
+        // 2026-11-20 同名覆盖修复：msgIdx 曾被当 smsId 传 → 整批 _0 后缀
+        // + writeFileSync 覆盖丢页。文件名消歧现在归 assignCourtFileNames
+        // （同名 _1/_2）与 downloadPdf 落盘防覆盖，这里不再传序号。
+        const files = await processCourtLink(url, downloadDir, caseNumber);
         allFiles.push(...files);
       } catch (e) {
         errors.push({ url, error: e.message });

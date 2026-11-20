@@ -79,6 +79,18 @@ describe('rules.matchBuiltin — 法院常见文书归类', () => {
     expect(matchBuiltin('扫描件001.pdf', '证据/一审/扫描件001.pdf')!.itemCode).toBe('p04');
   });
 
+  it('2026-11-20 事故钉：目录兜底命中标记 fromPath（目录关键词不得当标题）', () => {
+    const m = matchBuiltin('还款计划.pdf', '（2026）桂0124执异30号/07-执行文书/还款计划.pdf');
+    expect(m).not.toBeNull();
+    expect(m!.itemCode).toBe('p07');
+    expect(m!.fromPath).toBe(true);
+    expect(m!.title).toBe('执行'); // title 记命中关键词（目录词），docTitle 由 classifyDocument 另算
+  });
+
+  it('文件名命中不标 fromPath', () => {
+    expect(matchBuiltin('执行通知书.pdf', '执行/执行通知书.pdf')!.fromPath).toBe(false);
+  });
+
   it('无关文件返回 null', () => {
     expect(matchBuiltin('旅游照片.jpg')).toBeNull();
     expect(matchBuiltin('')).toBeNull();
@@ -205,6 +217,22 @@ describe('classifyDocument — 综合优先级', () => {
 
   it('内置未命中且无学习规则 → null（交人工/AI）', () => {
     expect(classifyDocument({ filename: '随手记.txt' }, rules)).toBeNull();
+  });
+
+  it('2026-11-20 事故钉：path-only 命中 → docTitle=文件名去扩展名（不得把目录「执行」当标题）', () => {
+    const rel = '（2026）桂0124执异30号/07-执行文书';
+    const r1 = classifyDocument({ filename: '还款计划.pdf', relativePath: `${rel}/还款计划.pdf` }, rules)!;
+    expect(r1.itemCode).toBe('p07');
+    expect(r1.docTitle).toBe('还款计划');
+    const r2 = classifyDocument({ filename: '微信支付截图.pdf', relativePath: `${rel}/微信支付截图.pdf` }, rules)!;
+    expect(r2.docTitle).toBe('微信支付截图');
+  });
+
+  it('具体词标题：执行异议申请书 → p07/execution 且 docTitle=具体词', () => {
+    const r = classifyDocument({ filename: '执行异议申请书.pdf' }, rules)!;
+    expect(r.itemCode).toBe('p07');
+    expect(r.docType).toBe('execution');
+    expect(r.docTitle).toBe('执行异议申请书');
   });
 
   it('学习规则取最长命中关键词（风险告知书 压过 告知书）', () => {
