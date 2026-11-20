@@ -104,30 +104,66 @@ export interface ProcRunner {
 }
 
 /**
- * 默认执行器：不落 shell，避免参数注入。
+ * defaultRunner 的有界超时（ms）。
+ *
+ * 2026-11-20 悬挂事故（Jerry 取证）：设备侧 scid 扫描的 `adb shell` 脚本悬挂，
+ * 子进程永不退出 ⇒ runner 的 Promise 永不 settle ⇒ spawnSession/startCapture 永不返回，
+ * callAudioService 的 arming 闩永不释放 ⇒ 后续每通电话都不再录。任何 spawn 类 runner
+ * 都必须有终局：超时即 kill 子进程并 resolve code=-1（由调用方走既有失败分支）。
+ */
+export const RUNNER_DEFAULT_TIMEOUT_MS = 8000;
+
+/**
+ * 构造一个有界超时的执行器（不落 shell，避免参数注入）。
+ * 超时：kill 子进程 + resolve {code:-1, stderr 追加 `[runner-timeout]`}——**永不悬挂**。
  * 注意 spawn **不接受** `encoding` 选项（那是 execFile 的参数），否则 TS 重载不匹配、
  * child 会被推断成 never；这里显式标注 ChildProcess 并自己把 Buffer 转成字符串。
  */
-const defaultRunner: ProcRunner = (cmd, args) =>
-  new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let child: ChildProcess;
-    try {
-      child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (e) {
-      resolve({ code: -1, stdout: '', stderr: e instanceof Error ? e.message : String(e) });
-      return;
-    }
-    child.stdout?.on('data', (d: Buffer | string) => {
-      stdout += String(d);
+export function createProcRunner(opts?: { timeoutMs?: number }): ProcRunner {
+  const timeoutMs = Math.max(1, Math.floor(opts?.timeoutMs ?? RUNNER_DEFAULT_TIMEOUT_MS));
+  return (cmd, args) =>
+    new Promise((resolve) => {
+      let stdout = '';
+      let stderr = '';
+      let child: ChildProcess;
+      try {
+        child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (e) {
+        resolve({ code: -1, stdout: '', stderr: e instanceof Error ? e.message : String(e) });
+        return;
+      }
+      let settled = false;
+      const finish = (r: { code: number; stdout: string; stderr: string }): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(r);
+      };
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          /* 已退出 */
+        }
+        finish({
+          code: -1,
+          stdout,
+          stderr: `${stderr}${stderr ? '\n' : ''}[runner-timeout ${timeoutMs}ms]`,
+        });
+      }, timeoutMs);
+      child.stdout?.on('data', (d: Buffer | string) => {
+        stdout += String(d);
+      });
+      child.stderr?.on('data', (d: Buffer | string) => {
+        stderr += String(d);
+      });
+      child.on('error', (e: Error) => finish({ code: -1, stdout, stderr: e.message }));
+      child.on('close', (code: number | null) => finish({ code: code ?? -1, stdout, stderr }));
     });
-    child.stderr?.on('data', (d: Buffer | string) => {
-      stderr += String(d);
-    });
-    child.on('error', (e: Error) => resolve({ code: -1, stdout, stderr: e.message }));
-    child.on('close', (code: number | null) => resolve({ code: code ?? -1, stdout, stderr }));
-  });
+}
+
+/** 默认执行器（8s 上限）：扫描/探测类短命令的兜底生命线 */
+const defaultRunner: ProcRunner = createProcRunner();
 
 /**
  * scrcpy 版本探测（P3 静态探针）：`scrcpy --version` 首行形如 `scrcpy 4.1 …`。
@@ -160,6 +196,72 @@ export interface DeviceScrcpyProc {
   cmdline: string;
 }
 
+/* ============================ 输出尾部与行切分（纯函数，零 IO） ============================ */
+
+/**
+ * 有界尾部缓冲：诊断要的是「进程死前最后说了什么」，不是全文。
+ * 只保留最近 `maxChars` 字符（默认 64KB）；scrcpy 采集期 stdout 通常安静，
+ * 真正有价值的是早退前那几行 ERROR。
+ */
+export function newOutputTail(opts?: { maxChars?: number }): { push(s: string): void; text(): string } {
+  const maxChars = Math.max(1, Math.floor(opts?.maxChars ?? 64 * 1024));
+  let buf = '';
+  return {
+    push(s: string) {
+      buf += String(s);
+      if (buf.length > maxChars) buf = buf.slice(-maxChars);
+    },
+    text() {
+      return buf;
+    },
+  };
+}
+
+/**
+ * 行切分器：child stdout/stderr 的 data 事件按 chunk 到达、不保证行对齐，
+ * 拼出完整行吐出、末尾半行留在内部余量里；flush 取走残余。CRLF 归一 LF。
+ * 逐行旁录会话日志（runner-line）必须用整行，半行直写会把事件流切碎。
+ */
+export function splitCompleteLines(): { push(chunk: string): string[]; flush(): string } {
+  let rest = '';
+  return {
+    push(chunk: string) {
+      const text = (rest + String(chunk)).replace(/\r\n/g, '\n');
+      const idx = text.lastIndexOf('\n');
+      if (idx < 0) {
+        rest = text;
+        return [];
+      }
+      rest = text.slice(idx + 1);
+      return text.slice(0, idx).split('\n').filter((l) => l.length > 0);
+    },
+    flush() {
+      const r = rest;
+      rest = '';
+      return r;
+    },
+  };
+}
+
+/**
+ * 早退诊断文案（纯函数）：「无 outPath / 0 字节」失败时的错误说明。
+ * 进程已死 ⇒ 报退出码 + 输出尾部；进程还活着 ⇒ 如实说「仍在运行」，绝不编造退出码。
+ */
+export function earlyExitDiag(
+  exit: ChildExitRecord | null,
+  tail: { stdoutTail: string; stderrTail: string },
+): string {
+  const tailText = (tail.stderrTail.trim() || tail.stdoutTail.trim()).slice(-300);
+  const parts: string[] = [];
+  if (exit) {
+    parts.push(`客户端退出码 ${exit.code ?? 'null'}${exit.signal ? `，信号 ${exit.signal}` : ''}`);
+  } else {
+    parts.push('客户端仍在运行');
+  }
+  if (tailText) parts.push(`输出尾部：${tailText}`);
+  return `（${parts.join('；')}）`;
+}
+
 /**
  * 扫描设备上的 scrcpy server 进程。
  *
@@ -178,17 +280,43 @@ export interface DeviceScrcpyProc {
  *     （真机那个 true 的真因就是它，不是真的并发冲突），scid 还可能 latch 到临时 shell PID。
  *     现在用 `[ "$p" = "$$" ]` 把自己剔掉。
  */
+/**
+ * 设备侧扫描的**外层**有界等待（ms）。
+ * 与 runner 自身超时是两层防线：runner 超时兜住「adb 子进程挂住」，
+ * 本层兜住「注入的 runner 实现本身永不 settle」（悬挂事故的复现形态）。
+ * 取值略大于 RUNNER_DEFAULT_TIMEOUT_MS——让 defaultRunner 的内层超时先开口
+ * （stderr 里带 `[runner-timeout]` 标记，诊断面更清楚是哪层停的）。
+ */
+export const SCAN_RUNNER_TIMEOUT_MS = 10_000;
+
 export async function listScrcpyProcsOnDevice(
   serial: string,
   runner: ProcRunner = defaultRunner,
   /** 扫描本身坏了（adb 失败/语法不被接受）时说一声：它与“设备上确实没有 scrcpy”
    *  返回同一个 []，不区分就会让 conflictSuspect 恒 false、scid 永远学不到（评审 P2-10） */
   onDiag?: (msg: string) => void,
+  /** 有界等待上限；单测注入悬挂 runner 时传小值。0/负数 = 不限（不推荐） */
+  timeoutMs: number = SCAN_RUNNER_TIMEOUT_MS,
 ): Promise<DeviceScrcpyProc[]> {
   const script =
     'for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = "$$" ] && continue; ' +
     'c=$(< "$d/cmdline"); case "$c" in *scrcpy*) printf "%s|" "$p"; tr "\\0" " " < "$d/cmdline"; printf "\\n";; esac; done 2>/dev/null';
-  const { code, stdout, stderr } = await runner(getAdbPathSync(), ['-s', serial, 'shell', script]);
+  const scanP = runner(getAdbPathSync(), ['-s', serial, 'shell', script]);
+  // 悬挂防线：runner 不响应也要在 timeoutMs 内收结论（2026-11-20 事故的根修）——
+  // 底层子进程的生命周期归 runner 自己管（defaultRunner 会 kill），这里只放弃等待。
+  const bounded =
+    timeoutMs > 0
+      ? await Promise.race([
+          scanP,
+          new Promise<null>((r) => setTimeout(() => r(null), timeoutMs)),
+        ])
+      : await scanP;
+  if (bounded === null) {
+    onDiag?.(`设备侧 scrcpy 扫描超时（${timeoutMs}ms 内 runner 未返回）——` +
+      '本轮按“无外部会话”处理，冲突探测与 scid 学习会失准；采集起录不会被它吊死');
+    return [];
+  }
+  const { code, stdout, stderr } = bounded;
   if (code !== 0) {
     onDiag?.(`设备侧 scrcpy 扫描失败（adb code=${code}）：${(stderr || '').slice(0, 160) || '无 stderr'}——` +
       '本轮按“无外部会话”处理，冲突探测与 scid 学习会失准');
@@ -413,18 +541,44 @@ async function spawnSession(input: SpawnSessionInput): Promise<CaptureSession> {
   const adbBin = getAdbPathSync();
   const child = spawn(exe, args, {
     windowsHide: true,
-    // stdout 无消费者：设为 ignore，避免管道缓冲写满阻塞子进程；stderr 仍 pipe 供诊断日志收集
-    stdio: ['pipe', 'ignore', 'pipe'],
+    // stdout 改 pipe（原为 ignore）：早退事故（客户端 1.5–2.6s 自退、主机无 WAV）时
+    // stdout/stderr 尾部是唯一的死因证据。两路都有消费者（有界缓冲），管道不会写满阻塞子进程。
+    stdio: ['pipe', 'pipe', 'pipe'],
     env: adbBin === 'adb' ? process.env : { ...process.env, ADB: adbBin },
-  });
-  child.stderr?.on('data', (d: Buffer | string) => {
-    const line = String(d).replace(/\s+$/, '');
-    if (line) prefixed(line.slice(0, 400));
   });
   const pid = child.pid;
   if (!pid) {
     throw new ScrcpyUnavailableError('scrcpy 启动失败：拿不到子进程 PID');
   }
+  // 两路输出：① 有界尾部缓冲（close 时随退出码写诊断账 + tailOfChild 供调用方取）；
+  // ② 逐行旁录 log 回调（⇒ 会话日志 runner-line）。行必须整行拼（chunk 不对齐）。
+  const stdoutTail = newOutputTail();
+  const stderrTail = newOutputTail();
+  const stdoutLines = splitCompleteLines();
+  const stderrLines = splitCompleteLines();
+  registerChildTail(pid, { stdoutTail, stderrTail });
+  child.stdout?.on('data', (d: Buffer | string) => {
+    const s = String(d);
+    stdoutTail.push(s);
+    for (const line of stdoutLines.push(s)) prefixed(line.slice(0, 400));
+  });
+  child.stderr?.on('data', (d: Buffer | string) => {
+    const s = String(d);
+    stderrTail.push(s);
+    for (const line of stderrLines.push(s)) prefixed(line.slice(0, 400));
+  });
+  child.once('close', (code: number | null, signal: string | null) => {
+    // 余量半行也算输出：进程死前没写完的那半行往往正是报错本体
+    const lastOut = stdoutLines.flush();
+    const lastErr = stderrLines.flush();
+    if (lastOut) prefixed(lastOut.slice(0, 400));
+    if (lastErr) prefixed(lastErr.slice(0, 400));
+    const tailText = (stderrTail.text().trim() || stdoutTail.text().trim()).slice(-300);
+    prefixed(
+      `子进程已退出：code=${code ?? 'null'}${signal ? ` signal=${signal}` : ''}` +
+        (tailText ? `；输出尾部：${tailText}` : ''),
+    );
+  });
   // 登记到本模块唯一持有者，stopCapture 才能精确杀“自己生的”那一个
   registerChild(pid, child);
   ownInstances.set(pid, { pcPid: pid, serial, kind, deviceScid: null, devicePids: [] });
@@ -703,6 +857,27 @@ export interface ChildExitRecord {
 const exitRecords = new Map<number, ChildExitRecord>();
 const EXIT_RECORDS_MAX = 64;
 
+/**
+ * 每 PID 的输出尾部缓冲（stdout/stderr 各自的 64KB 有界尾）。
+ * spawnSession 登记；close/exit 不主动清——早退诊断要在进程死后读尾部，
+ * 64 条插入序上限防无界增长（镜像路等没人读的会话也不会泄漏）。
+ */
+const childTails = new Map<number, { stdoutTail: { push(s: string): void; text(): string }; stderrTail: { push(s: string): void; text(): string } }>();
+
+function registerChildTail(pid: number, t: { stdoutTail: { push(s: string): void; text(): string }; stderrTail: { push(s: string): void; text(): string } }): void {
+  if (childTails.size >= EXIT_RECORDS_MAX) {
+    const oldest = childTails.keys().next().value;
+    if (oldest !== undefined) childTails.delete(oldest);
+  }
+  childTails.set(pid, t);
+}
+
+/** 读某 PID 的 stdout/stderr 尾部（未登记/已淘汰返回空串）。仅供诊断，不参与回收决策。 */
+export function tailOfChild(pid: number): { stdoutTail: string; stderrTail: string } {
+  const t = childTails.get(pid);
+  return { stdoutTail: t?.stdoutTail.text() ?? '', stderrTail: t?.stderrTail.text() ?? '' };
+}
+
 function recordChildExit(pid: number, code: number | null, signal: string | null): void {
   if (exitRecords.size >= EXIT_RECORDS_MAX) {
     const oldest = exitRecords.keys().next().value;
@@ -748,6 +923,7 @@ export function killAllLiveChildren(): number {
     liveChildren.delete(pid);
     ownInstances.delete(pid);
     exitRecords.delete(pid);
+    childTails.delete(pid);
   }
   return n;
 }

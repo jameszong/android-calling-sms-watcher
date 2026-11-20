@@ -92,6 +92,9 @@ import { MiuiImportService, type MiuiImportStateView, type MiuiScanSummary } fro
 // 故此处不再 import deviceCompatProbe（arm 热路径绝不亲自发 adb）。
 import { getSharedCompatCache } from '../deviceCompatCache';
 import type { DeviceCapabilities } from '../deviceCompat';
+// 音频源单源裁决（2026-11-20）：纯函数判定在 audioSourcePolicy，本层只做
+// 「serial → peek 能力缓存」的取证适配，判定逻辑零下沉（CLAUDE.md 一件事一个出处）。
+import { shouldUseFileSource } from './audioSourcePolicy';
 
 /** main.js 注入的一行式适配器（纯转发，不含逻辑） */
 export interface HostAdapters {
@@ -218,6 +221,42 @@ export function getMirror(host: HostAdapters = {}): MirrorManager {
  * 判定/编排骨架在 miuiImportService.ts（零 IO），本层只接线（CLAUDE.md 第 5 条：
  * main.js 不堆业务，本文件不做逻辑）。
  */
+/**
+ * 单源裁决取证口：serial → canonicalId → 共享能力缓存 **peek**（只读既有快照，
+ * 零等待零 adb——回落判定不是消费点，绝不新发探测；无快照/过期 ⇒ null 按 unknown）。
+ * 与 deviceCapabilities 端口同键同缓存 ⇒ 闸刚读到的快照这里 peek 得到。
+ */
+function peekDeviceCaps(serial: string): DeviceCapabilities | null {
+  try {
+    const hit = getCanonicalByTransport(serial);
+    return getSharedCompatCache().peek(hit?.canonicalId ?? null, serial);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * requestFileFallback 生产实现（CallAudioService deps）：
+ *  - 'failed'（本次直采失败）⇒ 先 peek 确认 MIUI 文件源 supported 才 force 排期——
+ *    三星等无文件源设备不排（五档计时器连排空扫都不该有）；
+ *  - 'unsupported'（能力闸已拦）⇒ 排常力档：每档触发时还会按当时快照再问一次
+ *    shouldUseFileSource（unsupported ⇒ true；万一重探翻案成 supported 自动不扫）。
+ * 旁路纪律与回调侧同：任何一步抛错只记日志，绝不炸回采集状态机。
+ */
+function requestFileFallback(serial: string, reason: 'unsupported' | 'failed'): void {
+  try {
+    if (reason === 'failed') {
+      const caps = peekDeviceCaps(serial);
+      if (caps?.miuiRecordingImport?.state !== 'supported') return;
+      getMiuiImport().scheduleScanPlan(serial, { force: true });
+      return;
+    }
+    getMiuiImport().scheduleScanPlan(serial);
+  } catch (e) {
+    console.log(`[MiuiImport] 文件源回落排期失败（${serial}/${reason}）：${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 export function getMiuiImport(): MiuiImportService {
   if (miuiImport) return miuiImport;
   miuiImport = new MiuiImportService({
@@ -262,6 +301,9 @@ export function getMiuiImport(): MiuiImportService {
       t.unref?.();
       return () => clearTimeout(t);
     },
+    // 单源裁决适配器：判定逻辑在 audioSourcePolicy（唯一出处），本闭包只取证
+    // （peek 共享缓存）。每档触发时现问——快照在档间可能翻案，排期时的结论不预支。
+    shouldUseFileSource: (serial, force) => shouldUseFileSource(peekDeviceCaps(serial), { force }),
   });
   return miuiImport;
 }
@@ -411,6 +453,9 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
         return null;
       }
     },
+    // 单源裁决旁路：能力闸拦截 / far 路失败时由服务回调（实现见同文件函数；
+    // 判定与 peek 取证都收敛在那一个出处，deps 面零内联逻辑）
+    requestFileFallback: (serial, reason) => requestFileFallback(serial, reason),
     async readCallState(serial: string): Promise<CallState> {
       return parseCallStateMax(await dumpTelephony(serial));
     },

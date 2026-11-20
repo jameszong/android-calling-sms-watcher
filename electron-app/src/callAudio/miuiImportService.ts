@@ -105,6 +105,14 @@ export interface MiuiImportDeps {
    * 在同 serial 重排时取消旧 plan 未触发的档；不返回 = 该档不可取消（向后兼容旧假件）。
    */
   setTimer(ms: number, run: () => void): void | (() => void);
+  /**
+   * 音频源单源裁决（2026-11-20）：**每档触发前**问一次「这台设备此刻该不该扫文件源」。
+   * 生产 = bootstrap 适配器（peek 能力缓存 → audioSourcePolicy.shouldUseFileSource）。
+   * 未注入 = 逐档放行（向后兼容，与接策略前逐果等价）；判定自身抛错 ⇒ 该档跳过不扫
+   * （宁可漏扫一趟也不许把异常炸回定时器回调栈——与 scan 的 .catch 兜底同一纪律）。
+   * 只拦自动计划；手动 callAudioMiuiScanNow 走 scan() 不经本判定（用户显式入口）。
+   */
+  shouldUseFileSource?(serial: string, force: boolean): boolean;
 }
 
 const EMPTY_STATE: MiuiImportStateView = { lastScanAt: null, importedCount: 0, lastError: null };
@@ -149,9 +157,12 @@ export class MiuiImportService {
    *  - 各档独立触发，**不依赖前一档结果**（空目录也要继续等后面几档——落盘晚于 2s
    *    正是本计划要兜底的事故形态）；
    *  - 触发点复用 scheduleScan 的同一条「scan + .catch 兜底」路径，异常纪律不变。
+   * 单源裁决（2026-11-20）：opts.force=true 表示「本次直采刚失败」的回落排期——
+   * 逐档触发前把它透传给 deps.shouldUseFileSource 判定（无该端口 ⇒ 逐档放行）。
    */
-  scheduleScanPlan(serial: string): void {
+  scheduleScanPlan(serial: string, opts?: { force?: boolean }): void {
     if (!serial) return;
+    const force = opts?.force === true;
     // 取消旧 plan：拿得到 cancel 的档撤掉；拿不到 cancel 的旧假件档自然到时触发
     // （幂等闸与 in-flight 合流兜住重复扫描，代价只是几次空 ls）
     const old = this.scanPlans.get(serial);
@@ -168,6 +179,22 @@ export class MiuiImportService {
     for (const ms of MIUI_SCAN_RETRY_DELAYS_MS) {
       try {
         const cancel = this.deps.setTimer(ms, () => {
+          // 单源裁决：每档触发时按**那一刻**的能力快照再问一次（5 分钟内设备
+          // 可能换绑/重探，排期时的结论不能一路用到底）。未注入=放行（兼容）。
+          if (this.deps.shouldUseFileSource) {
+            let allow = false;
+            try {
+              allow = this.deps.shouldUseFileSource(serial, force) === true;
+            } catch (e) {
+              allow = false;
+              try {
+                this.deps.log(`音频源判定异常，跳过本档（${serial}，${ms}ms）：${e instanceof Error ? e.message : String(e)}`);
+              } catch {
+                /* 吞错：log 再抛也不许炸出栈 */
+              }
+            }
+            if (!allow) return;
+          }
           this.scan(serial).catch((e) => {
             try {
               this.deps.log(`重试扫描兜底异常（${serial}）：${e instanceof Error ? e.message : String(e)}`);
