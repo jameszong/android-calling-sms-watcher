@@ -56,11 +56,22 @@ export function classifyDocument(input: ClassifyInput, rules: ArchiveRuleRow[]):
       itemCode: builtin.itemCode,
       itemName: getChecklistItemName(builtin.itemCode),
       docType: builtin.docType,
-      docTitle: builtin.title,
+      // 目录兜底命中（fromPath）：命中词是目录名（如「07-执行文书」的「执行」），
+      // 不得当 doc_title——标题用文件名去扩展名（2026-11-20「全部显示执行」事故）。
+      docTitle: builtin.fromPath ? stripExtension(filename) : builtin.title,
       source: 'builtin',
     };
   }
   return null;
+}
+
+/** 去尾部扩展名（.pdf/.docx 等形态，与 rules.stripExtension 同口径） */
+function stripExtension(filename: string): string {
+  const dot = filename.lastIndexOf('.');
+  if (dot > 0 && filename.length - dot <= 6 && /^\.[a-z0-9]+$/i.test(filename.slice(dot))) {
+    return filename.slice(0, dot);
+  }
+  return filename;
 }
 
 /** 学习规则命中：同 scope（'*' 或当前案件类型）下按命中关键词最长、命中次数高者优先 */

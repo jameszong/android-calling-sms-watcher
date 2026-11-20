@@ -34,6 +34,20 @@ export function processDxqmLink(
   id?: string,
 ): Promise<Array<{ name: string; filePath: string; fileSize: number; originalUrl: string }>>;
 
+/** sdbh/qdbh/sdsin 列表 API 返回项（2026-11-20 起保留 c_wsbh 唯一编号） */
+export function fetchDocumentList(params: {
+  sdbh: string;
+  qdbh: string;
+  sdsin: string;
+}): Promise<Array<{ name: string; url: string; wsbh?: string }>>;
+
+/** 单文件下载（落盘经 ensureUniqueFilePath 防覆盖，返回实际路径；失败 null） */
+export function downloadPdf(
+  pdfUrl: string,
+  filename: string,
+  downloadDir: string,
+): Promise<string | null>;
+
 /** 单条法院链接全链路（dxqm 命中走专用实现，否则走 sdbh/qdbh/sdsin 列表链路） */
 export function processCourtLink(
   url: string,

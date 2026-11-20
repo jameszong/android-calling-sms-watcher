@@ -145,6 +145,7 @@ const DOC_TYPE_BY_KEYWORD: Record<string, DocType> = {
   保全裁定书: 'ruling',
   执行通知书: 'execution',
   执行申请书: 'execution',
+  执行异议申请书: 'execution',
   强制执行申请书: 'execution',
   // 证据与送达
   证据清单: 'evidence',
@@ -299,6 +300,7 @@ const KEYWORD_RULES: KeywordRule[] = [
       '终结本次执行',
       '终本',
       '执行决定书',
+      '执行异议申请书',
       '限制消费令',
       '失信被执行',
       '执行告知书',
@@ -439,7 +441,14 @@ export function isProgrammaticNoticeDoc(name: string): boolean {
 export interface BuiltinMatch {
   itemCode: string;
   docType: DocType;
+  /** 命中关键词本身（文件名词或目录兜底词；docTitle 取舍见 documentClassifier） */
   title: string;
+  /**
+   * true = 命中来自目录关键词兜底（文件名本身无命中）。
+   * 2026-11-20 事故钉：目录兜底只决定归档项/种类，命中词（如目录「07-执行
+   * 文书」的「执行」）不得当 doc_title——path-only 时标题用文件名去扩展名。
+   */
+  fromPath: boolean;
 }
 
 /**
@@ -471,6 +480,7 @@ function matchRules(text: string, rules: KeywordRule[]): BuiltinMatch | null {
     itemCode: bestRule.itemCode,
     docType: docTypeForKeyword(bestKeyword, bestRule.docType),
     title: bestKeyword,
+    fromPath: false,
   };
 }
 
@@ -488,7 +498,7 @@ export function matchBuiltin(filename: string, relativePath?: string): BuiltinMa
 
   if (relativePath) {
     const byPath = matchRules(relativePath, FOLDER_KEYWORD_RULES);
-    if (byPath) return byPath;
+    if (byPath) return { ...byPath, fromPath: true };
   }
   return null;
 }

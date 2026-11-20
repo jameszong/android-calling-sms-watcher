@@ -15,6 +15,8 @@
  */
 import {
   takeChildExit,
+  tailOfChild,
+  earlyExitDiag,
   isChildAlive as runnerIsChildAlive,
   type CaptureSession,
   type ProcRunner,
@@ -483,6 +485,15 @@ export interface CallAudioDeps {
    * 有界等待（≤2s）在端口实现内部完成，服务不再叠超时。
    */
   deviceCapabilities?(serial: string): Promise<import('../deviceCompat').DeviceCapabilities | null>;
+  /**
+   * 音频源单源裁决（2026-11-20）——「该换系统录音文件源了」的旁路回调：
+   *  - 'unsupported'：能力闸判定直采不可用（本通根本没起 scrcpy）；
+   *  - 'failed'     ：直采 far 路 retries 用尽仍未起来（本通直采事实失败）。
+   * 由接线层决定要不要排期 MIUI 文件扫描（它先 peek 能力缓存再调 scheduleScanPlan）。
+   * **直采成功 / 设备无文件源时绝不回调**——一台设备同一刻只用一种音频源。
+   * 未注入 = 行为与接回调前逐果等价；回调抛错由服务吞掉记日志，不影响失败行落库。
+   */
+  requestFileFallback?(serial: string, reason: 'unsupported' | 'failed'): void;
   /** 设备是否处于 dialing/未接通拨号态（去电预启动用；未提供则不启用） */
   readDialingState?(serial: string): Promise<boolean>;
   /** 同一份 telephony dump 里数出的各态数量（用于双卡第二路来电/呼叫等待） */
@@ -641,6 +652,13 @@ export class CallAudioService {
    * 直采恢复照常、此集不再参与判定（闸只在 unsupported 时拦，拦过就无需重复告知）。
    */
   private _unsupportedNoticeSent = new Set<string>();
+  /**
+   * 能力闸最近一次拿到的快照（每 serial 一份，per-serial 互不串——两台手机并存纪律）。
+   * 只写于 _callAudioCapabilityBlocked 成功取到 caps 的分支；端口异常/返回 null 不覆盖
+   * 旧快照（「这轮没探到」不得抹掉上一轮的已知结论）。读口 = lastCapabilities(serial)，
+   * 当前消费者 = 测试与排查；接线层的回落判定 peek 的是共享能力缓存本身。
+   */
+  private capsCache = new Map<string, import('../deviceCompat').DeviceCapabilities>();
   /** 已停止：shutdown 后不得再复活轮询、不得再起新采集 */
   private disposed = false;
   /** 每设备最后一次成功封存的 id，用于话单迟到时补关联 */
@@ -839,6 +857,7 @@ export class CallAudioService {
     // ⑩-0A（R5）：只清**运行态**；持久化按 canonicalId 的每设备键不清——
     // 重连（可能换了 adb serial）时 trackDevice → seedDeviceEnabled 按 R1 恢复，不回落默认。
     this.deviceEnabled.delete(serial);
+    this.capsCache.delete(serial); // 运行态快照随 serial 走（与 deviceEnabled 同生命周期）
     if (this.active.has(serial)) await this.finalize(serial, 'device-gone');
     if (!this.anyDeviceEnabled()) this.stopPolling();
   }
@@ -894,6 +913,21 @@ export class CallAudioService {
       asrProcessingId: this.deps.asr.processingId,
       gating: resolveGating(cfg),
     };
+  }
+
+  /** 能力闸最近一次取到的快照（无 ⇒ null）；测试/排查读口，接线判定走共享缓存 */
+  lastCapabilities(serial: string): import('../deviceCompat').DeviceCapabilities | null {
+    return this.capsCache.get(serial) ?? null;
+  }
+
+  /** 文件源回落旁路：deps 未注入/回调抛错都只记日志，绝不打断失败行落库与事件 */
+  private notifyFileFallback(serial: string, reason: 'unsupported' | 'failed'): void {
+    if (!this.deps.requestFileFallback) return;
+    try {
+      this.deps.requestFileFallback(serial, reason);
+    } catch (e) {
+      this.deps.log(`文件源回落回调异常（${serial}/${reason}）：${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /** 只有已封存且未丢弃的记录才返回路径（未 finalize 一律 null） */
@@ -1358,9 +1392,18 @@ export class CallAudioService {
           ? await this.deps.waitProducing(s, outPath, opts.waitMs)
           : true;
         if (produced) return { session: s, retries: attempt, firstPacketAtMs: this.deps.now() };
-        lastErr = `${source} 路启动后 ${opts.waitMs}ms 内未产出音频（静默失败）`;
+        // 早退诊断（2026-11-20 事故：客户端 1.5–2.6s 自退主机无 WAV）：错误文案必须带
+        // 「退出码 + 输出尾部」，不再只有「静默失败」。进程还活着 = 如实说，不编退出码。
+        const diag = earlyExitDiag(takeChildExit(s.pid), tailOfChild(s.pid));
+        lastErr = `${source} 路启动后 ${opts.waitMs}ms 内未产出音频（静默失败）${diag}`;
         // 只回收自己刚起的这一路，重试前先把它停干净，否则两根采集线程并存
         await this.stopOne(s, serial, relay);
+        // 失败路径不留半截产物：空文件是纯噪音（非空件留作证据，见 D7-6 seal 同纪律）
+        try {
+          if (!this.deps.fs.size(outPath)) this.deps.fs.rm(outPath);
+        } catch {
+          /* 清理失败不挡错误上报 */
+        }
       } catch (e) {
         lastErr = e instanceof Error ? e.message : String(e);
       }
@@ -1397,6 +1440,9 @@ export class CallAudioService {
     } catch {
       caps = null; // 端口异常视同无证据：fail-open 放行
     }
+    // 拿到快照即缓存（拦截与放行两侧同一份证据）；端口异常/返回 null 的分支到不了
+    // 这里，不覆盖既有快照
+    if (caps) this.capsCache.set(serial, caps);
     if (!caps || caps.callAudio.state !== 'unsupported') return false;
     const viaMiui = caps.miuiRecordingImport.state === 'supported';
     const reason = viaMiui
@@ -1407,6 +1453,9 @@ export class CallAudioService {
       this._unsupportedNoticeSent.add(serial);
       this.deps.emit({ type: 'unsupported', serial, reason });
     }
+    // 单源裁决：本通直采被能力闸拦 ⇒ 文件源是唯一候选音源（MIUI 支持与否由
+    // 接线层 peek 缓存再定，服务不越权判定）。旁路回调，抛错不进状态机。
+    this.notifyFileFallback(serial, 'unsupported');
     return true;
   }
 
@@ -1527,6 +1576,9 @@ export class CallAudioService {
       });
       this.deps.emit({ type: 'capture-failed', id, serial, error: msg });
       this.deps.log(`起录失败 ${serial}：${msg}`);
+      // 单源裁决：本通直采事实失败（能力快照可能仍说 supported——「能录」与「这次
+      // 录到了」是两回事）⇒ 通知接线层按 force 口径排文件扫描；抛错不进状态机。
+      this.notifyFileFallback(serial, 'failed');
       return;
     }
     evLegStart('far', far.session, far.retries);

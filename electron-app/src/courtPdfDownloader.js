@@ -15,6 +15,9 @@ import { toEpochMs } from './db/caseService';
 import { matchBuiltin } from './classifier/rules.ts';
 import { getArchiveItemFolder } from './classifier/checklist.ts';
 import { sanitizePathSegment } from './pathUtil';
+// 2026-11-20 同名覆盖修复：同批文书名消歧（_1/_2）与写盘防覆盖（_2/_3）单一出处；
+// 命名面替代旧的「smsId/msgIdx 后缀 + writeFileSync 覆盖」事故组合（任务书 §1.1）。
+import { assignCourtFileNames, ensureUniqueFilePath } from './courtFileName.ts';
 
 // API Endpoint for fetching document list
 const API_ENDPOINT_URL = 'https://zxfw.court.gov.cn/yzw/yzw-zxfw-sdfw/api/v1/sdfw/getWsListBySdbhNew';
@@ -265,8 +268,11 @@ async function fetchDocumentList(params) {
       for (const doc of apiData.data) {
         const name = doc.c_wsmc;
         const url = doc.wjlj;
+        // c_wsbh = 法院侧每条文书唯一编号（同名两页也各一个），旧实现丢弃导致
+        // 同名覆盖后无法审计区分；保留供消歧/审计（命名仍走 assignCourtFileNames）。
+        const wsbh = doc.c_wsbh;
         if (name && url) {
-          documents.push({ name, url });
+          documents.push({ name, url, wsbh });
           console.log(`[CourtPDF] Document: ${name} -> ${url}`);
         } else {
           console.warn(`[CourtPDF] Skipping document entry missing name/url:`, JSON.stringify(doc).slice(0, 200));
@@ -287,11 +293,10 @@ async function fetchDocumentList(params) {
  * @param {string} pdfUrl - URL of the PDF to download
  * @param {string} filename - Desired filename (will be sanitized)
  * @param {string} downloadDir - Directory to save the file
- * @param {string|null} [suffix=null] - Optional suffix inserted before .pdf extension
- *   to prevent filename collisions when multiple SMS share the same case number
- * @returns {Promise<string|null>} Full file path on success, null on failure
+ * @returns {Promise<string|null>} Full file path on success（ensureUniqueFilePath
+ *   消歧后的实际路径，同名既有文件时带 _2/_3…），null on failure
  */
-async function downloadPdf(pdfUrl, filename, downloadDir, suffix = null) {
+async function downloadPdf(pdfUrl, filename, downloadDir) {
   // Ensure directory exists
   fs.mkdirSync(downloadDir, { recursive: true });
 
@@ -300,15 +305,9 @@ async function downloadPdf(pdfUrl, filename, downloadDir, suffix = null) {
     filename += '.pdf';
   }
 
-  // Insert suffix before .pdf extension to disambiguate duplicates
-  // e.g. "传票.pdf" + suffix "123" → "传票_123.pdf"
-  if (suffix) {
-    filename = filename.replace(/\.pdf$/i, `_${suffix}.pdf`);
-  }
-
-  // Sanitize filename
+  // Sanitize filename（2026-11-20 起同批消歧归 assignCourtFileNames/_2 落盘防覆盖；
+  // 旧 smsId 后缀参数已移除——批量误把 msgIdx 当 smsId 传 → 整批 _0 覆盖丢页）
   filename = filename.replace(/[<>:"/\\|?*]/g, '_');
-  const filepath = path.join(downloadDir, filename);
 
   return new Promise((resolve) => {
     try {
@@ -342,14 +341,15 @@ async function downloadPdf(pdfUrl, filename, downloadDir, suffix = null) {
         res.on('end', () => {
           try {
             const data = Buffer.concat(chunks);
-            fs.writeFileSync(filepath, data);
-            const fileSize = fs.statSync(filepath).size;
-            console.log(`[CourtPDF] Downloaded: ${filename} (${fileSize} bytes)`);
-            resolve(filepath);
+            // 绝不覆盖：目标已存在落到 _2/_3…（同名覆盖丢页事故的根修；
+            // 重定向递归分支同名同待遇——递归调用重新走一遍本函数）。
+            const finalPath = ensureUniqueFilePath(downloadDir, filename, fs.existsSync);
+            fs.writeFileSync(finalPath, data);
+            const fileSize = fs.statSync(finalPath).size;
+            console.log(`[CourtPDF] Downloaded: ${path.basename(finalPath)} (${fileSize} bytes)`);
+            resolve(finalPath);
           } catch (e) {
             console.error(`[CourtPDF] Error writing file ${filename}:`, e.message);
-            // Clean up partial file
-            try { fs.unlinkSync(filepath); } catch (_) { /* ignore */ }
             resolve(null);
           }
         });
@@ -404,13 +404,14 @@ function splitIntoSmsMessages(text) {
  * @param {string} downloadDir - Base directory to save downloaded files
  * @param {string|null} [caseNumber=null] - Optional case number for subfolder; files saved to
  *   downloadDir/[案号消毒]/[归档项]/（与 legalDocUpload.js 同口径；无案号时落 downloadDir/未识别案号/[归档项]/）
- * @param {number|null} [smsId=null] - Optional unique ID used as filename suffix to prevent collisions
- *   when multiple SMS share the same case number (e.g. two 12368 messages arriving in quick succession)
+ * @param {number|null} [smsId=null] - 保留入参（调用方签名兼容），2026-11-20 起
+ *   不再用于文件名后缀：同名消歧归 assignCourtFileNames（_1/_2）+ 落盘 _2 防覆盖。
  * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
  */
 async function processCourtLink(url, downloadDir, caseNumber = null, smsId = null) {
   // dxqm（短信签名/签字确认）是单文件两步取件的另一条链路，与 sdbh/qdbh/sdsin
   // 列表链路无关：命中即整条走专用实现，列表逻辑零改动。
+  void smsId; // 签名兼容占位（不再参与文件名后缀，2026-11-20）
   const dxqm = extractDxqmParams(url);
   if (dxqm) {
     return processDxqmLink(url, downloadDir, caseNumber, smsId, dxqm.id);
@@ -428,12 +429,14 @@ async function processCourtLink(url, downloadDir, caseNumber = null, smsId = nul
     return [];
   }
 
-  // Use smsId as filename suffix to prevent collisions when multiple SMS
-  // share the same case number (Bug fix: duplicate case number → file overwrite)
-  const fileSuffix = smsId != null ? String(smsId) : null;
+  // 同名覆盖修复（任务书 §1.1）：同批文件名由 assignCourtFileNames 统一消歧
+  // （同名 → _1/_2，唯一名不动），替代旧的 smsId 后缀（批量曾把 msgIdx 当
+  // smsId 传 → 整批 _0 直接覆盖丢页）；落盘再经 downloadPdf 的
+  // ensureUniqueFilePath 双保险，绝不覆盖磁盘既有文件。
+  const assignedNames = assignCourtFileNames(documents);
 
   const downloadedFiles = [];
-  for (const doc of documents) {
+  for (const [docIndex, doc] of documents.entries()) {
     // D11-5: 按归档分类建子目录。先做轻量分类（内置规则，无 DB），确定归档项。
     const builtinMatch = matchBuiltin(doc.name);
     const archiveItem = builtinMatch?.itemCode ?? 'p10'; // 未命中归入"其他材料"
@@ -444,14 +447,17 @@ async function processCourtLink(url, downloadDir, caseNumber = null, smsId = nul
       ? path.join(downloadDir, sanitizePathSegment(caseNumber), getArchiveItemFolder(archiveItem))
       : path.join(downloadDir, '未识别案号', getArchiveItemFolder(archiveItem));
 
-    console.log(`[CourtPDF] Downloading to: ${baseDir}${caseNumber ? ' (case: ' + caseNumber + ')' : ''}${fileSuffix ? ' (suffix: ' + fileSuffix + ')' : ''} (archive: ${archiveItem})`);
+    const assignedName = assignedNames[docIndex];
+    console.log(`[CourtPDF] Downloading to: ${baseDir}${caseNumber ? ' (case: ' + caseNumber + ')' : ''} (archive: ${archiveItem}, name: ${assignedName})`);
 
-    const filepath = await downloadPdf(doc.url, doc.name, baseDir, fileSuffix);
+    const filepath = await downloadPdf(doc.url, assignedName, baseDir);
     if (filepath) {
       try {
         const fileSize = fs.statSync(filepath).size;
         downloadedFiles.push({
-          name: doc.name,
+          // name = 最终落盘文件名（含 _1/_2 消歧后缀），让 DB document_name/标题
+          // 能区分同名两页；不再记 API 原名（同名时两页同名无法分辨）。
+          name: path.basename(filepath),
           filePath: filepath,
           fileSize,
           originalUrl: url,
@@ -476,11 +482,12 @@ async function processCourtLink(url, downloadDir, caseNumber = null, smsId = nul
  * @param {string} url - Original dxqm court URL (记录为 originalUrl，供失败占位/去重比对)
  * @param {string} downloadDir - Base directory to save the file
  * @param {string|null} [caseNumber=null] - Optional case number for subfolder
- * @param {number|null} [smsId=null] - Optional filename suffix (duplicate-case guard)
+ * @param {number|null} [smsId=null] - 保留入参（调用方签名兼容），不再用于文件名后缀
  * @param {string} id - dsrid extracted by extractDxqmParams
  * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
  */
 async function processDxqmLink(url, downloadDir, caseNumber = null, smsId = null, id) {
+  void smsId; // 签名兼容占位（不再参与文件名后缀，2026-11-20）
   if (!id) {
     console.error(`[CourtPDF] processDxqmLink called without dsrid: ${url}`);
     return [];
@@ -510,12 +517,11 @@ async function processDxqmLink(url, downloadDir, caseNumber = null, smsId = null
   }
 
   const targetDir = caseNumber ? path.join(downloadDir, caseNumber) : downloadDir;
-  const fileSuffix = smsId != null ? String(smsId) : null;
   const baseName = caseNumber ? `${caseNumber}-签字确认` : '签字确认文书';
   const pdfUrl = `${DXQM_PDF_URL}?id=${encodeURIComponent(data.createId)}&random=${Math.random()}`;
   console.log(`[CourtPDF] dxqm PDF: ${baseName} -> ${targetDir}${caseNumber ? ' (case: ' + caseNumber + ')' : ''}`);
 
-  const filepath = await downloadPdf(pdfUrl, baseName, targetDir, fileSuffix);
+  const filepath = await downloadPdf(pdfUrl, baseName, targetDir);
   if (!filepath) return [];
 
   // P2-5（修复轮 2）：%PDF 魔数校验——downloadDxqmPdf 若对失效 createId 返
@@ -565,8 +571,7 @@ async function processDxqmLink(url, downloadDir, caseNumber = null, smsId = null
  * @param {string} downloadDir - Directory to save downloaded files
  * @param {string|null} [caseNumber=null] - Optional case number; if provided, files saved to
  *   downloadDir/[案号消毒]/[归档项]/（无案号时落 downloadDir/未识别案号/[归档项]/）
- * @param {number|null} [smsId=null] - Optional unique ID used as filename suffix to prevent collisions
- *   when multiple SMS share the same case number
+ * @param {number|null} [smsId=null] - 透传保留（签名兼容），不再参与文件名后缀
  * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
  */
 async function checkAndProcessCourtLinks(smsContent, downloadDir, caseNumber = null, smsId = null) {
