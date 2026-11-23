@@ -21,6 +21,9 @@
     <!-- T4 物理设备折叠视图（主视图）；断开操作在面板行内（⑤b N/屏8） -->
     <DeviceListPanel @sync="(t: string) => emit('sync', t)" @cancel-sync="(t: string) => emit('cancel-sync', t)" />
 
+    <!-- P1-U1：EC20 4G 模块卡（与手机同一区块；打开面板深链上抛 App 切页） -->
+    <Ec20DeviceCard @open-panel="emit('open-ec20-panel')" />
+
     <!-- B2/L-C：辅助 APK 信息卡——老机型历史读取通道的状态与授权指引（判据/文案单源 display） -->
     <HelperApkCard />
 
@@ -189,6 +192,7 @@
 import { reactive, ref, onMounted } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import DeviceListPanel from './DeviceListPanel.vue';
+import Ec20DeviceCard from './Ec20DeviceCard.vue';
 import HelperApkCard from './HelperApkCard.vue';
 import { useDevicesStore, eventTagType } from '../stores/devices';
 import type { IosDeviceRow } from '../stores/iosImport';
@@ -197,10 +201,12 @@ import { useWorkbenchStore } from '../stores/workbench';
 import { adbDiagnosticTitle } from '../deviceIdentity/display';
 import { formatLocaleDateTime } from '../rendererUtil/format';
 
-// 同步对话框编排留 App.vue（L 裁决）：本组件只透传面板 emit
+// 同步对话框编排留 App.vue（L 裁决）：本组件只透传面板 emit；
+// open-ec20-panel 同路上抛（App 切页属主，本页不直接改 activeTab）。
 const emit = defineEmits<{
   (e: 'sync', target: string): void;
   (e: 'cancel-sync', target: string): void;
+  (e: 'open-ec20-panel'): void;
 }>();
 
 const store = useDevicesStore();

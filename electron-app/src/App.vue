@@ -50,7 +50,11 @@
         <WorkbenchPage :visible="activeTab === 'dashboard'" :now-epoch-ms="clock.nowEpochMs" :clock-source="clock.ntpSource" @navigate="onWbNavigate" />
       </div>
       <div v-if="mountedTabs.has('devices')" v-show="activeTab === 'devices'">
-        <DevicePage @sync="startSyncDevice" @cancel-sync="cancelSyncDevice" />
+        <DevicePage @sync="startSyncDevice" @cancel-sync="cancelSyncDevice" @open-ec20-panel="activeTab = 'ec20-panel'" />
+      </div>
+      <!-- P1-U1：EC20 全页面板（非模态）；无菜单入口，经设备管理卡「打开面板」进入 -->
+      <div v-if="mountedTabs.has('ec20-panel')" v-show="activeTab === 'ec20-panel'">
+        <Ec20PanelPage @navigate-sms="onEc20NavigateSms" />
       </div>
       <!-- 通信三页：eventHooks＝App 的到达事件 UI 副作用注入（展示账本） -->
       <div v-if="mountedTabs.has('calls')" v-show="activeTab === 'calls'">
@@ -113,6 +117,7 @@ import CourtCalendarPage from './components/CourtCalendarPage.vue'
 import CourtLibrary from './components/CourtLibrary.vue'
 import DevicePage from './components/DevicePage.vue'
 import DocumentsPage from './components/DocumentsPage.vue'
+import Ec20PanelPage from './components/Ec20PanelPage.vue'
 import HelperApkPrompt from './components/HelperApkPrompt.vue'
 import MmsPage from './components/MmsPage.vue'
 import SettingsPage from './components/SettingsPage.vue'
@@ -198,6 +203,12 @@ const onMenuSelect = (index: string) => {
 // 保证同一号码二次「去处理」仍能触发（watch 源是原始串，值不变不复发）。壳只持导航态，
 // 弹窗实例与取数全在 SmsPage/NumberBindDialog（④b 消费者守卫：NumberBindDialog 恰三屏）。
 const smsClaim = ref<NumberClaimTarget | null>(null)
+
+// P1-U1：EC20 面板「短信记录」→ 短信记录页。只切 tab（无号码预筛能力，
+// P1-2 评审后不带号码参数，不谎称按号预填）。
+const onEc20NavigateSms = () => {
+  activeTab.value = 'sms'
+}
 
 // 工作台点击导航（目的地口径唯一出处=workbenchDisplay.todoNavTarget，App 只切 tab/复用装载器）
 const onWbNavigate = (nav: WorkbenchNav) => {

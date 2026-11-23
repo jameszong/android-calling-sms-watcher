@@ -21,6 +21,7 @@ import type {
 import type { RoutePreference } from '../deviceIdentity/deviceRepository';
 import type { AdbDiagnostic } from '../deviceIdentity/registryHost';
 import { buildDeviceLabelMap, labelForDevice } from '../deviceIdentity/display';
+import { useEc20Store } from './ec20';
 import {
   buildCompletedEntry,
   initialSyncEntry,
@@ -380,8 +381,22 @@ export const useDevicesStore = defineStore('devices', () => {
   // （单一出处），这里只按 devices 派生 computed 转发，刷新列表自动重算。
   const deviceLabelMap = computed(() => buildDeviceLabelMap(devices.value));
 
-  /** 任意已知键（canonicalId / transport serial / 别名）→ 展示名；未知键原样返回 */
+  /**
+   * 任意已知键（canonicalId / transport serial / 别名 / `ec20:` device_id）→ 展示名；
+   * 未知键原样返回。
+   *
+   * P1-U1（EC20）：`ec20:` 前缀键先查 ec20 store 的标签表（唯一数据源 =
+   * ec20:list 的 display_name / 尾号投影，**不写 device_names**，完整 IMEI 绝不出；
+   * miss 按键尾 4 位回退「EC20 尾号<tail>」，绝不原样穿透生产形状 `ec20:<15位IMEI>`）；
+   * 其余键走原 ADB/canonical 标签表，行为零变化。ec20 store 未 start / 无设备时
+   * label 表为空，`ec20:` 键回落尾号兜底/「EC20」——不编造、不穿透 IMEI。
+   */
   function labelFor(serialOrCanonicalId: string): string {
+    const key = (serialOrCanonicalId ?? '').trim();
+    if (key.startsWith('ec20:')) {
+      const ec20 = useEc20Store();
+      return ec20.labelFor(key);
+    }
     return labelForDevice(deviceLabelMap.value, serialOrCanonicalId);
   }
 

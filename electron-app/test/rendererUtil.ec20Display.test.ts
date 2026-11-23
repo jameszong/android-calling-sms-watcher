@@ -1,0 +1,381 @@
+/**
+ * P1-U1（2026-11-23）先红测试：rendererUtil/ec20Display —— EC20 面板/卡片
+ * 全部文案与视图投影的**唯一出处**（单一出处纪律：组件/store 零本地文案）。
+ *
+ * 钉死：
+ *  ① 状态/注册态/信号 三闭集→中文标签（未知/未读 = null → 如实「未知」，
+ *     绝不把 99 说成 0 格、把未读 CEREG 说成未注册）；
+ *  ② 能力标签：含「屏幕投影：不支持」与「通话能力未接入」（S3 前如实标注，
+ *     不得伪造拨号/接听按钮）；
+ *  ③ 短信校验：destination/text 最小校验（+ 白名单、紧急号、空正文）——
+ *     渲染层只做提示级预检，权威校验仍在主进程 smsOutbound（双口径同规则）；
+ *  ④ 设备标签：`ec20:` device_id → ec20_devices.display_name / `EC20 尾号xxxx`，
+ *     **完整 IMEI 绝不出现**（15 位数字串不得原样穿透到任何标签）；
+ *  ⑤ 在线判定：open-panel 可点性/禁用原因投影（ready 才可点，其余如实说明）。
+ *
+ * 零 IO / 零依赖：环境 node，表驱动。
+ */
+import { describe, it, expect } from 'vitest';
+import {
+  ec20StateLabel,
+  ec20StateTagType,
+  ec20RegistrationLabel,
+  ec20SignalText,
+  ec20CapabilityTags,
+  ec20CallCapabilityNote,
+  ec20SmsHistoryLabel,
+  ec20SmsValidationMessage,
+  ec20DeviceLabel,
+  ec20ActiveDeviceLabel,
+  ec20LabelForDeviceId,
+  buildEc20LabelMap,
+  ec20OpenPanelGate,
+  ec20SmsSendResultText,
+  type Ec20CapabilityTag,
+} from '../src/rendererUtil/ec20Display';
+import type { Ec20Status, Ec20DeviceView } from '../src/rendererUtil/ec20Display';
+
+/* ============================== 测试夹具 ============================== */
+
+function statusFixture(over: Partial<Ec20Status> = {}): Ec20Status {
+  return {
+    state: 'ready',
+    displayName: 'EC20 尾号1234',
+    imeiMasked: '***********1234',
+    phone: '13800001234',
+    operator: '中国电信',
+    signal: 20,
+    signalDbm: -73,
+    registration: 'registered',
+    registrationStat: 1,
+    atPort: 'COM5',
+    firmware: 'EC20CEFAGR06A11M4G',
+    sim: 'READY',
+    lastError: null,
+    lastErrorCode: null,
+    lastSeenMs: 1700000000000,
+    ...over,
+  };
+}
+
+function deviceViewFixture(over: Partial<Ec20DeviceView> = {}): Ec20DeviceView {
+  return {
+    imeiMasked: '***********1234',
+    displayName: 'EC20 尾号1234',
+    phoneNumber: '13800001234',
+    firmware: 'EC20CEFAGR06A11M4G',
+    lastAtPort: 'COM5',
+    lastSeenMs: 1700000000000,
+    enabled: true,
+    ...over,
+  };
+}
+
+/* ============================== ① 状态标签 ============================== */
+
+describe('ec20StateLabel / ec20StateTagType（①）', () => {
+  const cases: Array<[Ec20Status['state'], string, string]> = [
+    ['absent', '未检测到模块', 'info'],
+    ['discovering', '正在查找模块', 'warning'],
+    ['connecting', '正在连接', 'warning'],
+    ['ready', '已就绪', 'success'],
+    ['needs-reinit', '需要重新初始化', 'warning'],
+    ['error', '错误', 'danger'],
+    ['stopped', '已停止', 'info'],
+  ];
+  for (const [state, label, tag] of cases) {
+    it(`${state} → 「${label}」/ ${tag}`, () => {
+      expect(ec20StateLabel(state)).toBe(label);
+      expect(ec20StateTagType(state)).toBe(tag);
+    });
+  }
+});
+
+describe('ec20RegistrationLabel（①）', () => {
+  const cases: Array<[Ec20Status['registration'], string]> = [
+    ['registered', '已注册'],
+    ['roaming', '漫游注册'],
+    ['searching', '搜网中'],
+    ['denied', '注册被拒'],
+    ['not-registered', '未注册'],
+    ['unknown', '注册状态未知'],
+    [null, '未读取'],
+  ];
+  for (const [reg, want] of cases) {
+    it(`${String(reg)} → 「${want}」`, () => {
+      expect(ec20RegistrationLabel(reg)).toBe(want);
+    });
+  }
+});
+
+describe('ec20SignalText（①：99/未读绝不谎称 0 格）', () => {
+  it('signal=20 → 「20 (-73 dBm)」', () => {
+    expect(ec20SignalText(20, -73)).toBe('20 (-73 dBm)');
+  });
+  it('signal 有效但 dbm 缺失 → 只给格数', () => {
+    expect(ec20SignalText(15, null)).toBe('15');
+  });
+  it('signal=null → 「未知」（未读 ≠ 0 格）', () => {
+    expect(ec20SignalText(null, null)).toBe('未知');
+  });
+  it('越界值不猜 → 「未知」', () => {
+    expect(ec20SignalText(99, null)).toBe('未知');
+    expect(ec20SignalText(-1, -111)).toBe('未知');
+  });
+});
+
+/* ============================== ② 能力标签 ============================== */
+
+describe('ec20CapabilityTags / ec20CallCapabilityNote（②）', () => {
+  it('能力表含「屏幕投影：不支持」且明确不谎称镜像', () => {
+    const tags = ec20CapabilityTags();
+    const proj = tags.find((t: Ec20CapabilityTag) => t.key === 'projection');
+    expect(proj).toBeDefined();
+    expect(proj!.supported).toBe(false);
+    expect(proj!.text).toContain('不支持');
+    // 不得出现任何「可投影」字样
+    for (const t of tags) {
+      expect(t.text).not.toMatch(/可投影|支持投影/);
+    }
+  });
+
+  it('能力表含短信已接入 + 通话未接入两态', () => {
+    const tags = ec20CapabilityTags();
+    const sms = tags.find((t: Ec20CapabilityTag) => t.key === 'sms');
+    const call = tags.find((t: Ec20CapabilityTag) => t.key === 'call');
+    expect(sms?.supported).toBe(true);
+    expect(call?.supported).toBe(false);
+  });
+
+  it('通话标签可见文案标出「未接入」（P2：不得只藏 tooltip）', () => {
+    const call = ec20CapabilityTags().find((t: Ec20CapabilityTag) => t.key === 'call');
+    expect(call).toBeDefined();
+    expect(call!.text).toContain('未接入');
+  });
+
+  it('通话占位文案固定（不得伪造按钮）', () => {
+    expect(ec20CallCapabilityNote()).toBe('通话能力未接入');
+  });
+
+  it('最近短信入口文案＝「短信记录」，不夹带号码（P1-2：跳转无号码预筛能力，不谎述）', () => {
+    expect(ec20SmsHistoryLabel()).toBe('短信记录');
+    expect(ec20SmsHistoryLabel()).not.toMatch(/\d/);
+  });
+});
+
+/* ============================== ③ 短信校验 ============================== */
+
+describe('ec20SmsValidationMessage（③：预检提示，权威在主进程）', () => {
+  const cases: Array<[{ destination: string; text: string }, string | null]> = [
+    [{ destination: '', text: 'hi' }, '收件号码不能为空'],
+    [{ destination: '13900001111', text: '' }, '短信内容不能为空'],
+    [{ destination: '13900001111', text: '你好' }, null],
+    [{ destination: '+8613900001111', text: 'x' }, null],
+    // 注入面：分号/换行/空格/引号/字母一律拒绝（与主进程白名单同口径）
+    [{ destination: '13900001111;AT+CFUN=1', text: 'x' }, expect.stringMatching(/只允许|不得包含/)],
+    [{ destination: '1390 001111', text: 'x' }, expect.stringMatching(/空白|空格|不得包含/)],
+    [{ destination: '13900001111\n', text: 'x' }, expect.stringMatching(/空白|换行|不得包含/)],
+    [{ destination: 'abc', text: 'x' }, expect.stringMatching(/只允许|不得包含/)],
+    [{ destination: '13900001111"', text: 'x' }, expect.stringMatching(/只允许|不得包含/)],
+    // 紧急号码：110/119/120/911 硬禁用（提示走手机）
+    [{ destination: '110', text: 'x' }, expect.stringMatching(/紧急/)],
+    [{ destination: '119', text: 'x' }, expect.stringMatching(/紧急/)],
+    [{ destination: '911', text: 'x' }, expect.stringMatching(/紧急/)],
+    [{ destination: '+86110', text: 'x' }, expect.stringMatching(/紧急/)],
+    // 含紧急片段的正常手机号不误杀
+    [{ destination: '13911000000', text: 'x' }, null],
+    // P2：00 国际前缀后过短 → 与主进程 EC20_SMS_MIN_INTERNATIONAL_DIGITS=5 同口径拒绝
+    [{ destination: '001', text: 'x' }, expect.stringMatching(/00.*前缀|国际前缀|长度|过短|至少/)],
+    [{ destination: '009', text: 'x' }, expect.stringMatching(/00.*前缀|国际前缀|长度|过短|至少/)],
+    [{ destination: '00123', text: 'x' }, expect.stringMatching(/00.*前缀|国际前缀|长度|过短|至少/)],
+    // 00 + 合理长度国际号不误杀
+    [{ destination: '008613800001234', text: 'x' }, null],
+    // 全零仍拒绝（00 前缀剥后残留也全零）
+    [{ destination: '0000', text: 'x' }, expect.stringMatching(/无效|全零|紧急/)],
+  ];
+  for (const [input, want] of cases) {
+    it(`dest=${JSON.stringify(input.destination)} text=${JSON.stringify(input.text)} → ${JSON.stringify(want)}`, () => {
+      const got = ec20SmsValidationMessage(input);
+      if (typeof want === 'string') expect(got).toBe(want);
+      else if (want === null) expect(got).toBeNull();
+      else expect(got).toEqual(want);
+    });
+  }
+});
+
+/* ============================== ④ 设备标签 ============================== */
+
+describe('ec20DeviceLabel / ec20LabelForDeviceId / buildEc20LabelMap（④：完整 IMEI 绝不出现）', () => {
+  it('ec20DeviceLabel：display_name 优先', () => {
+    expect(ec20DeviceLabel(deviceViewFixture({ displayName: '办公室模块' }))).toBe('办公室模块');
+  });
+  it('ec20DeviceLabel：display_name 空 → 兜底名（脱敏，不含完整 IMEI）', () => {
+    const label = ec20DeviceLabel(deviceViewFixture({ displayName: '' }));
+    expect(label).toMatch(/^EC20/);
+    expect(label).toContain('1234');
+    expect(label).not.toMatch(/\d{15}/);
+  });
+  it('ec20LabelForDeviceId：ec20: 前缀键 → 映射名；未知 ec20 键回退尾号兜底，非 ec20 键原样返回', () => {
+    const map = buildEc20LabelMap([deviceViewFixture()]);
+    expect(ec20LabelForDeviceId(map, 'ec20:1234')).toBe('EC20 尾号1234');
+    expect(ec20LabelForDeviceId(map, 'emulator-5554')).toBe('emulator-5554');
+    // 未命中 ec20: 键不再原样穿透——回退「EC20 尾号<tail>」（P0）
+    expect(ec20LabelForDeviceId(map, 'ec20:9999')).toBe('EC20 尾号9999');
+  });
+  it('buildEc20LabelMap：display_name 与 masked 尾号双键均可命中', () => {
+    const map = buildEc20LabelMap([deviceViewFixture({ imeiMasked: '***********5678', displayName: '前台模块' })]);
+    expect(ec20LabelForDeviceId(map, 'ec20:5678')).toBe('前台模块');
+  });
+  it('任何标签输出不含 15 位完整 IMEI', () => {
+    const v = deviceViewFixture({ imeiMasked: '***********1234' });
+    for (const s of [ec20DeviceLabel(v), ec20LabelForDeviceId(buildEc20LabelMap([v]), 'ec20:1234')]) {
+      expect(s).not.toMatch(/\d{15}/);
+    }
+  });
+
+  /* ---- P0：生产形状键 `ec20:<15位IMEI>` 绝不回退原串 ---- */
+
+  it('ec20:<15位IMEI> 键按尾 4 位解析到登记设备', () => {
+    const map = buildEc20LabelMap([deviceViewFixture({ imeiMasked: '***********1234', displayName: '办公室模块' })]);
+    // DB device_id = ec20:<完整IMEI>；尾 4 位 1234 命中 masked map
+    expect(ec20LabelForDeviceId(map, 'ec20:8613800001234')).toBe('办公室模块');
+    expect(ec20LabelForDeviceId(map, 'ec20:8613800001234')).not.toBe('ec20:8613800001234');
+  });
+
+  it('ec20:<15位IMEI> miss → 回退 EC20 尾号<tail>，绝不原样返回完整 IMEI', () => {
+    const map = buildEc20LabelMap([deviceViewFixture({ imeiMasked: '***********1234' })]);
+    const got = ec20LabelForDeviceId(map, 'ec20:8613800009999');
+    expect(got).toBe('EC20 尾号9999');
+    expect(got).not.toMatch(/\d{15}/);
+    expect(got).not.toBe('ec20:8613800009999');
+  });
+
+  it('ec20:<无法取尾号> miss → 回退 EC20，绝不原样返回', () => {
+    const map = buildEc20LabelMap([deviceViewFixture()]);
+    expect(ec20LabelForDeviceId(map, 'ec20:abc')).toBe('EC20');
+    expect(ec20LabelForDeviceId(map, 'ec20:')).toBe('EC20');
+  });
+
+  it('尾号冲突（两设备同尾4）→ 歧义如实标注，不张冠李戴', () => {
+    const map = buildEc20LabelMap([
+      deviceViewFixture({ imeiMasked: '***********1234', displayName: '模块甲' }),
+      deviceViewFixture({ imeiMasked: '***********1234', displayName: '模块乙' }),
+    ]);
+    const got = ec20LabelForDeviceId(map, 'ec20:8613800001234');
+    // 歧义：不得返回任一具体命名
+    expect(got).not.toBe('模块甲');
+    expect(got).not.toBe('模块乙');
+    expect(got).toContain('1234');
+    expect(got).not.toMatch(/\d{15}/);
+    // 尾4键同路径同样歧义
+    expect(ec20LabelForDeviceId(map, 'ec20:1234')).toBe(got);
+  });
+});
+
+/* ============================== P1-1：活动设备标签 ============================== */
+
+describe('ec20ActiveDeviceLabel（P1-1：不拿 devices[0] 与 status 张冠李戴）', () => {
+  it('status.displayName 优先（权威已解析名）', () => {
+    const s = statusFixture({ displayName: '活动模块', imeiMasked: '***********1234' });
+    const devices = [deviceViewFixture({ imeiMasked: '***********9999', displayName: '旧模块' })];
+    expect(ec20ActiveDeviceLabel(s, devices)).toBe('活动模块');
+  });
+
+  it('status.displayName 空 → 按 status.imeiMasked 尾号匹配 devices', () => {
+    const s = statusFixture({ displayName: null, imeiMasked: '***********5678' });
+    const devices = [
+      deviceViewFixture({ imeiMasked: '***********1234', displayName: '模块甲' }),
+      deviceViewFixture({ imeiMasked: '***********5678', displayName: '模块乙' }),
+    ];
+    expect(ec20ActiveDeviceLabel(s, devices)).toBe('模块乙');
+  });
+
+  it('status.imeiMasked 匹配不到任何设备 → 用尾号兜底不拿 devices[0]', () => {
+    const s = statusFixture({ displayName: null, imeiMasked: '***********7777' });
+    const devices = [deviceViewFixture({ imeiMasked: '***********1234', displayName: '模块甲' })];
+    const got = ec20ActiveDeviceLabel(s, devices);
+    expect(got).not.toBe('模块甲');
+    expect(got).toContain('7777');
+  });
+
+  it('尾号歧义（两设备同尾）→ 歧义如实标注', () => {
+    const s = statusFixture({ displayName: null, imeiMasked: '***********1234' });
+    const devices = [
+      deviceViewFixture({ imeiMasked: '***********1234', displayName: '模块甲' }),
+      deviceViewFixture({ imeiMasked: '***********1234', displayName: '模块乙' }),
+    ];
+    const got = ec20ActiveDeviceLabel(s, devices);
+    expect(got).not.toBe('模块甲');
+    expect(got).not.toBe('模块乙');
+    expect(got).toContain('1234');
+  });
+
+  it('status.imeiMasked 也空 → 唯一设备可用其命名，多设备如实回落 EC20', () => {
+    const s = statusFixture({ displayName: null, imeiMasked: null });
+    expect(ec20ActiveDeviceLabel(s, [deviceViewFixture({ displayName: '唯一模块' })])).toBe('唯一模块');
+    expect(
+      ec20ActiveDeviceLabel(s, [
+        deviceViewFixture({ displayName: '模块甲' }),
+        deviceViewFixture({ imeiMasked: '***********5678', displayName: '模块乙' }),
+      ]),
+    ).toBe('EC20');
+    expect(ec20ActiveDeviceLabel(s, [])).toBe('EC20');
+  });
+});
+
+/* ============================== ⑤ open-panel 可点性 ============================== */
+
+describe('ec20OpenPanelGate（⑤：禁用如实给原因，不伪造可点性）', () => {
+  it('ready → 可开', () => {
+    const g = ec20OpenPanelGate(statusFixture());
+    expect(g.enabled).toBe(true);
+    expect(g.reason).toBe('');
+  });
+  const disabled: Array<[Ec20Status['state'], RegExp]> = [
+    ['absent', /未检测到|模块/],
+    ['discovering', /查找|检测/],
+    ['connecting', /连接/],
+    ['needs-reinit', /重新初始化/],
+    ['error', /错误|失败/],
+    ['stopped', /停止|停用/],
+  ];
+  for (const [state, re] of disabled) {
+    it(`${state} → 禁用且原因非空`, () => {
+      const g = ec20OpenPanelGate(statusFixture({ state }));
+      expect(g.enabled).toBe(false);
+      expect(g.reason).toMatch(re);
+    });
+  }
+  it('error 态附带 lastError 原文', () => {
+    const g = ec20OpenPanelGate(statusFixture({ state: 'error', lastError: '打开串口失败' }));
+    expect(g.reason).toContain('打开串口失败');
+  });
+
+  it('status=null（快照未达）如实标「检测中/未检测」，不伪装成 absent', () => {
+    const g = ec20OpenPanelGate(null);
+    expect(g.enabled).toBe(false);
+    expect(g.reason).toMatch(/检测|加载/);
+    expect(g.reason).not.toBe('未检测到模块');
+  });
+});
+
+/* ============================== ⑥ 发送结果文案（诚实：不伪造已送达） ============================== */
+
+describe('ec20SmsSendResultText（⑥）', () => {
+  it('submitted → 「已提交」，绝不写「已送达」', () => {
+    const t = ec20SmsSendResultText({ ok: true, outboxId: 'x', status: 'submitted' });
+    expect(t).toContain('已提交');
+    expect(t).not.toContain('已送达');
+  });
+  it('delivered → 「已送达」', () => {
+    expect(ec20SmsSendResultText({ ok: true, outboxId: 'x', status: 'delivered' })).toContain('已送达');
+  });
+  it('failed → 原样转述 error', () => {
+    expect(
+      ec20SmsSendResultText({ ok: false, outboxId: 'x', status: 'failed', error: '网络拥塞（CMS:42）' }),
+    ).toContain('网络拥塞');
+  });
+  it('failed 无 error → 兜底文案', () => {
+    expect(ec20SmsSendResultText({ ok: false, outboxId: 'x', status: 'failed' })).toContain('失败');
+  });
+});
