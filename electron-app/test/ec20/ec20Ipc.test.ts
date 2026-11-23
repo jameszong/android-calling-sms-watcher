@@ -72,6 +72,19 @@ describe('EC20 IPC 接线守卫（ec20:status / ec20:reconnect / ec20:list）', 
   });
 });
 
+/* ============================== P1-S2a P1-4：EC20 转发默认关闭红线 ============================== */
+
+describe('EC20 转发默认关闭（lcm.npaicu.cn 代理待用户裁决）', () => {
+  it('main.js 只在 ec20_forward_enabled 显式为 true 时启用 EC20 转发', () => {
+    const main = readSrc('src/main.js');
+    // 缺省 false；不得出现无条件 forwardEnabled: true
+    expect(main).toMatch(
+      /forwardEnabled\s*:\s*getSetting\(\s*'ec20_forward_enabled'\s*,\s*'false'\s*\)\s*===\s*'true'/,
+    );
+    expect(main).not.toMatch(/forwardEnabled\s*:\s*true\b/);
+  });
+});
+
 /* ============================== P1-S1 polish：服务缺席仍可列设备 ============================== */
 
 const OFFLINE_IMEI = '861234567890123';

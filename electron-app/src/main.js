@@ -37,6 +37,7 @@ import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMes
 // 硬边界：不 import adb/deviceMonitor/syncManager/callAudioService/scrcpyRunner；
 // 无独立进程、无守护进程、不写 devices/device_names。
 import { createEc20Service, ec20DeviceListEnvelope } from './ec20/service';
+import { createSmsInboundController } from './ec20/smsInbound';
 import { ec20StoppedStatus } from './ec20/status';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路）。
@@ -1570,7 +1571,32 @@ let ec20Service = null;
 function startEc20Service() {
   if (ec20Service) return;
   try {
-    ec20Service = createEc20Service();
+    ec20Service = createEc20Service({
+      // P1-S2a：入站短信控制器。三连后处理动作与 ADB 手机链同源（smsPipeline 单源）；
+      // 法院链接按需 import（模块顶层不拉网络/设备依赖）；日志前缀用 display_name，
+      // 完整 IMEI 绝不进日志。
+      createInboundSms: (ctx) => createSmsInboundController({
+        imei: ctx.imei,
+        displayName: ctx.displayName,
+        command: ctx.command,
+        isAlive: ctx.isAlive,
+        insertSms: addSms,
+        pushNotification,
+        forwardSmsViaRules,
+        // P1-4 红线：EC20 转发链路仍会经 lcm.npaicu.cn 第三方代理（架构宪法第 1 条
+        // 禁止项），**用户裁决前默认关闭**。显式设置 ec20_forward_enabled=true 才启用；
+        // 只影响 EC20，手机转发规则与既有代理实现零改动。court/push 不受此开关影响。
+        forwardEnabled: getSetting('ec20_forward_enabled', 'false') === 'true',
+        processCourtLinks: async (smsId, smsContent, serial) => {
+          const { processSmsCourtLinks } = await import('./courtPdfDownloader.js');
+          return processSmsCourtLinks(smsId, smsContent, serial);
+        },
+        emitError: (e) => console.error('[EC20] 短信后处理失败:', (e && e.message) || e),
+        log: console,
+        logSerial: ctx.displayName,
+      }),
+      onInboundError: (e) => console.error('[EC20] 入站短信控制器异常:', (e && e.message) || e),
+    });
   } catch (e) {
     // 构造期异常（例如原生依赖缺失）：记日志即可，ec20:status 仍返回 stopped 快照
     console.error('[EC20] 服务构造失败:', (e && e.message) || e);

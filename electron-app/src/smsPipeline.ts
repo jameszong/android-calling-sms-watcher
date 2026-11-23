@@ -3,9 +3,10 @@
  *
  * 抽取自 `DeviceMonitor._afterNewSms`（L-B 评审轮 P1-3 的实时单源），供 ADB 手机链
  * （provider / 通知栏 / 辅助 APK）与后续 EC20 短信链共用同一组射程与文案：
- *  - push：**恒跑**；
+ *  - push：缺省跑（`push !== false`）；**历史补收/排空**（EC20 CMGL backlog、
+ *    断线重连后的离线消息）传 false——否则一次重连会把整箱旧短信逐条弹通知；
  *  - forward：仅 `forward !== false` 时跑（缺省 true）；发送方向（自己外发的回复）传
- *    false——取件权威在对方收件箱，二次转发/下载只会重复；
+ *    false——取件权威在对方收件箱，二次转发/下载只会重复；历史补收同传 false；
  *  - court：仅 `court !== false` 时跑（缺省 true），发送方向同上传 false；
  *  - 三者均 fire-and-forget：发起顺序 push → forward → court；任一失败只落日志，
  *    绝不向调用方抛出、也不得成为未处理拒绝（T5c-0b P2-6 纪律）。
@@ -34,7 +35,9 @@ export interface NewSmsRow {
   /** 展示时间；缺省沿用 new Date().toLocaleString()（旧 provider 链兜底口径） */
   displayTime?: string | null;
   direction?: string | null;
-  /** 转发规则射程；缺省 true（与抽取前逐字等价）。发送方向传 false */
+  /** 推送射程；缺省 true。历史补收（drain/backlog）传 false，避免逐条刷屏 */
+  push?: boolean;
+  /** 转发规则射程；缺省 true（与抽取前逐字等价）。发送方向/历史补收传 false */
   forward?: boolean;
   /** 法院文书链射程；缺省 true。发送方向传 false */
   court?: boolean;
@@ -96,6 +99,8 @@ function schedule(
  * 新短信入库后的三连后处理（push / forward / court），**唯一出处**。
  *
  * 调用纪律：仅 `result.isNew` 时调用、每条新行恰好一次。
+ *  - push 射程：`push !== false`（缺省跑）；历史补收显式 false —— 只压通知，
+ *    forward/court 的射程各自独立判定；
  *  - push 载荷：设备/方向/号码/短信内容/时间；号码空或「未知」统一显示「未知」；
  *    时间由调用方传，未传时兜底 new Date().toLocaleString()；
  *  - forward：`number && number !== '未知' ? number : ''`（不把「未知」伪装成号码）；
@@ -120,19 +125,22 @@ export function afterNewSms(serial: string, row: NewSmsRow, deps: SmsPipelineDep
   const forwardNumber = row.number && row.number !== '未知' ? row.number : '';
   // 射程口径与抽取前逐字等价：解构默认只对 undefined 生效，其余值走真值判定
   //（null/0/'' 均视为“不跑”，不得被 `?? true` 误升为缺省 true）。
+  const runPush = row.push === undefined ? true : row.push;
   const runForward = row.forward === undefined ? true : row.forward;
   const runCourt = row.court === undefined ? true : row.court;
 
-  schedule(
-    () => pushNotification('💬 短信消息', {
-      '设备': (resolveDeviceLabel ? resolveDeviceLabel(serial) : null) || serial,
-      '方向': row.direction || '未知',
-      '号码': forwardNumber || '未知',
-      '短信内容': row.content || '',
-      '时间': row.displayTime || new Date().toLocaleString(),
-    }),
-    (e) => log.error(`[${logSerial}] Push SMS notification error:`, messageOf(e)),
-  );
+  if (runPush) {
+    schedule(
+      () => pushNotification('💬 短信消息', {
+        '设备': (resolveDeviceLabel ? resolveDeviceLabel(serial) : null) || serial,
+        '方向': row.direction || '未知',
+        '号码': forwardNumber || '未知',
+        '短信内容': row.content || '',
+        '时间': row.displayTime || new Date().toLocaleString(),
+      }),
+      (e) => log.error(`[${logSerial}] Push SMS notification error:`, messageOf(e)),
+    );
+  }
 
   // Forward SMS via rules（入口同源 serial；T6 转发规则 canonical 化）
   if (runForward) {

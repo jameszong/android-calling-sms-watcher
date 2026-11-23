@@ -24,7 +24,12 @@ import type { AtTimer } from '../../src/ec20/atEngine.js';
 import type { SerialTransport } from '../../src/ec20/serialTransport';
 import type { SerialPortInfoLike } from '../../src/ec20/discovery';
 import { createEc20Service, createEc20StoreAdapter } from '../../src/ec20/service';
-import type { Ec20DeviceStorePort } from '../../src/ec20/service';
+import type {
+  Ec20DeviceStorePort,
+  Ec20InboundSmsContext,
+  Ec20InboundSmsController,
+} from '../../src/ec20/service';
+import type { UrcEvent } from '../../src/ec20/atEngine.js';
 import { CREATE_EC20_DEVICES_TABLE } from '../../src/ec20/schema';
 import {
   ec20DisplayName,
@@ -132,6 +137,33 @@ class FakeModemTransport implements SerialTransport {
 
   emitError(err: Error): void {
     this.errCb?.(err);
+  }
+
+  /** 注入 modem 主动上报的 URC 文本（+CMTI 等），走与真实串口相同的读回调。 */
+  emit(text: string): void {
+    this.dataCb?.(new TextEncoder().encode(text));
+  }
+}
+
+/* ============================== 假入站控制器 ============================== */
+
+class FakeInboundController implements Ec20InboundSmsController {
+  starts = 0;
+  disposed = 0;
+  events: UrcEvent[] = [];
+  constructor(
+    readonly ctx: Ec20InboundSmsContext,
+    private readonly startResult: () => Promise<void> = () => Promise.resolve(),
+  ) {}
+  start(): Promise<void> {
+    this.starts += 1;
+    return this.startResult();
+  }
+  handleUrc(e: UrcEvent): void {
+    this.events.push(e);
+  }
+  dispose(): void {
+    this.disposed += 1;
   }
 }
 
@@ -249,6 +281,10 @@ interface HarnessOverrides {
   hangOpenTimes?: number;
   absentPollMs?: number;
   ioTimeoutMs?: number;
+  /** P1-S2a：入站短信控制器工厂（缺省不装配；测试注入假件） */
+  createInboundSms?: (ctx: Ec20InboundSmsContext) => Ec20InboundSmsController | null;
+  /** P1-S2a：入站控制器构造/start 异常出口 */
+  onInboundError?: (e: Error) => void;
 }
 
 function createHarness(over: HarnessOverrides = {}) {
@@ -289,6 +325,8 @@ function createHarness(over: HarnessOverrides = {}) {
     maxReinitAttempts: over.maxReinitAttempts ?? 3,
     absentPollMs: over.absentPollMs ?? 5_000,
     ioTimeoutMs: over.ioTimeoutMs ?? 10_000,
+    createInboundSms: over.createInboundSms,
+    onInboundError: over.onInboundError,
     listPorts: async () => {
       if (listErrors > 0) {
         listErrors--;
@@ -688,6 +726,161 @@ describe('生命周期：stop 幂等、无独立进程', () => {
     const status = await h.service.start();
     expect(status.state).toBe('ready');
     expect(h.transports).toHaveLength(1);
+  });
+});
+
+/* ============================== P1-S2a：入站短信控制器生命周期 ============================== */
+
+describe('入站短信控制器：ready 装配 / URC 派发 / stop 卸下', () => {
+  it('ready 后按 D1 身份装配并 start（扫存量）；+CMTI 经 AtEngine.onUrc 派发；stop 卸下', async () => {
+    const created: FakeInboundController[] = [];
+    const h = createHarness({
+      createInboundSms: (ctx) => {
+        const c = new FakeInboundController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    const status = await h.service.start();
+    await flush();
+
+    expect(status.state).toBe('ready');
+    expect(created).toHaveLength(1);
+    const c = created[0];
+    expect(c.ctx.imei).toBe(IMEI);
+    expect(c.ctx.displayName).toBe('EC20 尾号0123');
+    expect(c.ctx.isAlive()).toBe(true);
+    expect(c.starts).toBe(1);
+
+    // URC 走串口读回调 → atLines 分类 → atEngine.onUrc → 服务转发给控制器
+    h.lastTransport().emit('+CMTI: "ME",4\r\n');
+    await flush();
+    expect(c.events).toHaveLength(1);
+    expect(c.events[0].urc).toBe('CMTI');
+    expect(c.events[0].text).toBe('+CMTI: "ME",4');
+
+    h.service.stop();
+    expect(c.disposed).toBe(1);
+    expect(c.ctx.isAlive()).toBe(false);
+    expect(() => h.service.stop()).not.toThrow();
+    expect(c.disposed).toBe(1);
+  });
+
+  it('停止后控制器命令不再下发串口（in-flight 窗口安全）', async () => {
+    const created: FakeInboundController[] = [];
+    const h = createHarness({
+      createInboundSms: (ctx) => {
+        const c = new FakeInboundController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+    const ctx = created[0].ctx;
+    h.service.stop();
+    const before = h.transports[0].commands.length;
+    const res = await ctx.command('AT+CMGR=1');
+    expect(res.status).toBe('rejected');
+    expect(h.transports[0].commands.length).toBe(before);
+  });
+
+  it('needs-reinit 重连：旧控制器 dispose，新连接装配新控制器', async () => {
+    const created: FakeInboundController[] = [];
+    const h = createHarness({
+      createInboundSms: (ctx) => {
+        const c = new FakeInboundController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+    expect(created).toHaveLength(1);
+
+    h.transports[0].emitError(new Error('usb unplugged'));
+    await flush();
+    expect(created[0].disposed).toBe(1);
+    h.timer.advance(1_000);
+    await flush();
+
+    expect(h.service.getStatus().state).toBe('ready');
+    expect(created).toHaveLength(2);
+    expect(created[1].starts).toBe(1);
+  });
+
+  it('旧连接（reinit 前）的迟到 URC 不派发给新控制器', async () => {
+    const created: FakeInboundController[] = [];
+    const h = createHarness({
+      createInboundSms: (ctx) => {
+        const c = new FakeInboundController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+    const oldTransport = h.transports[0];
+    oldTransport.emitError(new Error('usb unplugged'));
+    await flush();
+    h.timer.advance(1_000);
+    await flush();
+    expect(created).toHaveLength(2);
+
+    // 旧引擎回调即便还能收到迟到字节，也不得交给新控制器
+    oldTransport.emit('+CMTI: "ME",9\r\n');
+    await flush();
+    expect(created[0].events).toHaveLength(0);
+    expect(created[1].events).toHaveLength(0);
+
+    // 新连接自己的 URC 正常派发
+    h.lastTransport().emit('+CMTI: "ME",10\r\n');
+    await flush();
+    expect(created[1].events).toHaveLength(1);
+    expect(created[1].events[0].text).toBe('+CMTI: "ME",10');
+  });
+
+  it('工厂抛错 / start 失败不影响 ready，错误经 onInboundError 可见', async () => {
+    const errors: string[] = [];
+    const h = createHarness({
+      createInboundSms: () => {
+        throw new Error('wire boom');
+      },
+      onInboundError: (e) => errors.push(e.message),
+    });
+    const status = await h.service.start();
+    await flush();
+    expect(status.state).toBe('ready');
+    expect(errors).toContain('wire boom');
+    h.service.stop();
+  });
+
+  it('控制器 start reject 同样被隔离（ready 不被拖垮）', async () => {
+    const errors: string[] = [];
+    const h = createHarness({
+      createInboundSms: (ctx) =>
+        new FakeInboundController(ctx, () => Promise.reject(new Error('start boom'))),
+      onInboundError: (e) => errors.push(e.message),
+    });
+    const status = await h.service.start();
+    await flush();
+    expect(status.state).toBe('ready');
+    expect(errors).toContain('start boom');
+    h.service.stop();
+  });
+
+  it('初始化失败（QURCCFG 非 usbat）不装配控制器', async () => {
+    let calls = 0;
+    const h = createHarness({
+      qurccfg: '+QURCCFG: "urcport",usbmodem',
+      createInboundSms: (ctx) => {
+        calls++;
+        return new FakeInboundController(ctx);
+      },
+    });
+    const status = await h.service.start();
+    expect(status.state).toBe('error');
+    expect(calls).toBe(0);
   });
 });
 
@@ -1198,7 +1391,7 @@ describe('EC20 硬边界守卫（源码扫描）', () => {
   }
 
   /** AT 命令字面守卫只针对本卡新增的「会发命令」模块（P0 引擎合法解析 +CMGS:）。 */
-  const COMMAND_MODULES = new Set(['discovery.ts', 'serialTransport.ts', 'status.ts', 'service.ts']);
+  const COMMAND_MODULES = new Set(['discovery.ts', 'serialTransport.ts', 'status.ts', 'service.ts', 'smsInbound.ts']);
 
   function importsOf(text: string): string[] {
     const out: string[] = [];

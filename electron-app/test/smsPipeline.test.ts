@@ -148,6 +148,26 @@ describe('EC20 P1-D2 共享短信后处理管线：三连射程与调用顺序',
     await flush();
   });
 
+  it('push 缺省 true；push=false 只压推送（forward/court 照跑，顺序不变）', async () => {
+    const h = makeHarness();
+    afterNewSms(SERIAL, baseRow({ push: false }), h.deps);
+    expect(h.order).toEqual(['forward', 'court']);
+    expect(h.pushNotification).not.toHaveBeenCalled();
+    expect(h.forwardSmsViaRules).toHaveBeenCalledWith(SERIAL, '13900001111', '短信正文');
+    expect(h.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL);
+    await flush();
+  });
+
+  it('push 显式假值（null/0/空串）一律压制；仅 undefined 才视为缺省 true', async () => {
+    for (const push of [null, 0, ''] as unknown as boolean[]) {
+      const h = makeHarness();
+      afterNewSms(SERIAL, baseRow({ push }), h.deps);
+      expect(h.pushNotification).not.toHaveBeenCalled();
+      expect(h.order).toEqual(['forward', 'court']);
+      await flush();
+    }
+  });
+
   it('射程参数按旧实现真值判定：null/0/空串只压该跳，不得被当成缺省 true', async () => {
     const h = makeHarness();
     afterNewSms(SERIAL, baseRow({

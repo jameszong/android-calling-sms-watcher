@@ -129,6 +129,19 @@ function sctsToIso(scts: { time: number; getIsoString(): string } | undefined): 
 
 /* ============================ 多段重组 ============================ */
 
+/**
+ * 多段组的稳定键（`from|ref|total|SCTS`）；单段/已拼齐消息返回 null。
+ *
+ * 为什么导出：重组器内部按此键聚组，入站控制器还要用同一键登记「已吸收但未到齐」
+ * 的设备侧索引，并在组拼齐后一并删除（CMGD）。键格式若各写一份，两处必然漂移。
+ */
+export function multipartGroupKey(
+  m: Pick<DecodedSms, 'from' | 'sentAtIso' | 'concat'>,
+): string | null {
+  if (!m.concat) return null;
+  return `${m.from}|${m.concat.ref}|${m.concat.total}|${m.sentAtIso}`;
+}
+
 export interface MultipartAssembler {
   /** 推入一个分片；返回 null=未到齐/重复/无关，返回完整消息=已拼齐 */
   push(m: DecodedSms): DecodedSms | null;
@@ -184,7 +197,7 @@ export function createMultipartAssembler(): MultipartAssembler {
   /** 观测到的最大 SCTS（epoch ms）：没有注入墙钟时用它当「网络时钟」驱动过期清理 */
   let observedMs = 0;
 
-  const keyOf = (m: DecodedSms): string => `${m.from}|${m.concat!.ref}|${m.concat!.total}|${m.sentAtIso}`;
+  const keyOf = (m: DecodedSms): string => multipartGroupKey(m)!;
   const sctsMsOf = (iso: string): number | null => {
     const v = Date.parse(iso);
     return Number.isFinite(v) ? v : null;

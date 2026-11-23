@@ -31,7 +31,9 @@ import {
   type AtCommandResult,
   type AtEngine,
   type AtTimer,
+  type CommandOptions,
   type NeedsReinitInfo,
+  type UrcEvent,
 } from './atEngine.js';
 import { discoverEc20AtPort, Ec20DiscoveryError, type ListPortsFn, type Ec20PortMatch } from './discovery';
 import {
@@ -44,6 +46,7 @@ import {
   listEc20Devices,
   markEc20Seen,
   upsertEc20Device,
+  ec20DisplayName,
   type Ec20DeviceRow,
   type Ec20SeenPatch,
   type UpsertEc20DeviceInput,
@@ -103,6 +106,30 @@ export interface Ec20DeviceStorePort {
 
 export type Ec20OpenTransportFn = (path: string) => Promise<SerialTransport>;
 
+/** 入站短信控制器拿到的连接上下文（生产 = smsInbound 控制器；测试 = 假件）。 */
+export interface Ec20InboundSmsContext {
+  /** 完整 IMEI（控制器据此派生 device_id/android_id；不跨 IPC） */
+  imei: string;
+  /** D1 display_name（或尾号兜底）：推送展示/日志的唯一来源 */
+  displayName: string;
+  /** ready 守卫的 AT 命令口：stop/reinit 后立即 rejected，不再写串口 */
+  command: (cmd: string, opts?: CommandOptions) => Promise<AtCommandResult>;
+  /** 本连接尝试是否仍有效（stop/reinit 后 false） */
+  isAlive: () => boolean;
+}
+
+/**
+ * 入站短信控制器生命周期（P1-S2a）：
+ *  - ready 时 start()：配置 CMGF/CNMI 并补收 CMGL=4；
+ *  - URC 经 AtEngine.onUrc 派发到 handleUrc；
+ *  - stop/reinit/error 时 dispose()：此后不得再写库/删设备侧消息。
+ */
+export interface Ec20InboundSmsController {
+  start(): Promise<void>;
+  handleUrc(e: UrcEvent): void | Promise<void>;
+  dispose(): void;
+}
+
 export interface Ec20ServiceOptions {
   /** 串口枚举（缺省 = serialport.list 的惰性适配） */
   listPorts?: ListPortsFn;
@@ -122,6 +149,14 @@ export interface Ec20ServiceOptions {
   ioTimeoutMs?: number;
   /** 状态变化回调（IPC/日志）；回调异常绝不影响服务 */
   onStatus?: (status: Ec20Status) => void;
+  /**
+   * P1-S2a：入站短信控制器工厂。每次 ready 装配一次（新连接 = 新控制器）；
+   * 缺省不装配（S2a 之前的宿主/单测零行为变化）。工厂抛错或 start() 失败只记录
+   * onInboundError，绝不改变服务状态机（短信功能故障 ≠ 模块不可用）。
+   */
+  createInboundSms?: (ctx: Ec20InboundSmsContext) => Ec20InboundSmsController | null;
+  /** 入站控制器构造/start/handleUrc 异常出口（不得回调抛穿引擎） */
+  onInboundError?: (error: Error) => void;
 }
 
 export interface Ec20Service {
@@ -273,6 +308,8 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
 
   let transport: SerialTransport | null = null;
   let engine: AtEngine | null = null;
+  /** P1-S2a：当前连接的入站短信控制器（ready 装配；teardown 先 dispose 再清空） */
+  let inbound: Ec20InboundSmsController | null = null;
   let refreshTimerId: number | null = null;
   let reinitTimerId: number | null = null;
   let absentTimerId: number | null = null;
@@ -333,6 +370,60 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     atPort = null;
     lastSeenMs = null;
     device = null;
+  }
+
+  /* ---------- 入站短信控制器（P1-S2a） ---------- */
+
+  function reportInboundError(error: unknown): void {
+    try {
+      options.onInboundError?.(error instanceof Error ? error : new Error(String(error)));
+    } catch {
+      /* 错误出口异常绝不影响服务状态机 */
+    }
+  }
+
+  /** 解绑当前控制器：先置空再 dispose，回调里的 isAlive 立即为 false。 */
+  function detachInbound(): void {
+    const current = inbound;
+    inbound = null;
+    if (!current) return;
+    try {
+      current.dispose();
+    } catch (e) {
+      reportInboundError(e);
+    }
+  }
+
+  /**
+   * ready 后装配入站控制器。命令口加 ready 守卫：stop/reinit 后不再向旧引擎写，
+   * 在途命令返回 typed rejected 而不是把串口异常抛给业务链。
+   */
+  function attachInbound(eng: AtEngine, alive: () => boolean): void {
+    detachInbound();
+    if (!options.createInboundSms || !imei) return;
+    const imeiValue = imei;
+    const displayName = device?.display_name ?? ec20DisplayName(imeiValue);
+    const isAlive = (): boolean => active && !closed && alive() && state === 'ready';
+    const command = (cmd: string, opts?: CommandOptions): Promise<AtCommandResult> => {
+      if (!isAlive()) {
+        return Promise.resolve({ status: 'rejected', lines: [], errorCode: 'NOT-READY' });
+      }
+      return eng.command(cmd, opts);
+    };
+    try {
+      const controller = options.createInboundSms({
+        imei: imeiValue,
+        displayName,
+        command,
+        isAlive,
+      });
+      if (!controller) return;
+      inbound = controller;
+      // 配置 CMGF/CNMI + 补收存量；不阻塞 ready，也绝不让失败拖垮服务
+      void Promise.resolve(controller.start()).catch(reportInboundError);
+    } catch (e) {
+      reportInboundError(e);
+    }
   }
 
   /* ---------- 定时器/连接收尾 ---------- */
@@ -435,6 +526,9 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   }
 
   function teardownConnection(): void {
+    // 先卸入站控制器：其 isAlive 依赖 state/attemptSeq，dispose 后即使有在途命令
+    // 返回也不会再写库或删设备侧消息（P1-S2a）。
+    detachInbound();
     const current = transport;
     transport = null;
     engine = null;
@@ -605,6 +699,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     const seq = ++attemptSeq;
     recoveryScheduled = false;
     cancelAbsentPoll(); // 新尝试接管：旧的缺席轮询不能再叠加一次枚举
+    detachInbound(); // 新连接不复用旧控制器的组装器/队列（残片留在设备侧，下次补收重新组装）
     // P2-b：旧身份绝不带进新连接（模块互换时会把旧显示名/号码配到新 IMEI 上）
     resetIdentity();
     const alive = () => active && !closed && seq === attemptSeq;
@@ -675,6 +770,20 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       transport: opened,
       timer,
       onNeedsReinit: (info) => failConnection(seq, info.reason, describeNeedsReinit(info)),
+      // P1-S2a：+CMTI/+CDS 等 URC 派发给当前入站控制器。绝不让控制器异常穿进
+      // atLines 解析循环（那会打断 modem 数据泵、让命令队列悬挂）。
+      onUrc: (e) => {
+        // 本引擎仍属于当前连接尝试才派发：reinit/stop 后旧串口队列里可能还有迟到
+        // 字节，绝不能把它们交给新控制器（否则会按旧索引去新连接读/删消息）。
+        if (seq !== attemptSeq || !active || closed || state !== 'ready') return;
+        const controller = inbound;
+        if (!controller) return;
+        try {
+          void Promise.resolve(controller.handleUrc(e)).catch(reportInboundError);
+        } catch (err) {
+          reportInboundError(err);
+        }
+      },
     });
     engine = eng;
 
@@ -720,6 +829,8 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       lastError = `设备信息落库失败：${toMessage(e)}`;
     }
 
+    // P1-S2a：ready 才装配入站短信（身份已落库；displayName 取 D1 行/尾号兜底）。
+    attachInbound(eng, alive);
     emit();
     scheduleRefresh();
     return getStatus();
