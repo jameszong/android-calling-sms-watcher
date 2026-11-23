@@ -11,6 +11,7 @@ import {
   SmsPduDecodeError,
   createMultipartAssembler,
   buildSubmitPdu,
+  submitPduTpduLength,
 } from '../../src/ec20/smsPdu.js';
 
 // —— 夹具：均由 node-pdu 本仓版本生成（scratch 探针，生成脚本见 git 历史）——
@@ -292,5 +293,49 @@ describe('buildSubmitPdu 外发', () => {
   it('长短信外发返回多段 PDU 列表', () => {
     const r = buildSubmitPdu({ to: '10086', text: 'A'.repeat(200), outboxId: 'm-1' });
     expect(r.pdus!.length).toBeGreaterThan(1);
+  });
+});
+
+/* ============================== P1-S2b：外发编码与 CMGS 长度 ============================== */
+
+describe('buildSubmitPdu 编码口径（P1-S2b）', () => {
+  it('GSM7 文本编码 gsm7；含中文编码 ucs2（outbox.encoding 的单一出处）', () => {
+    expect(buildSubmitPdu({ to: '10086', text: 'ABC 123', outboxId: 'e1' }).encoding).toBe('gsm7');
+    expect(buildSubmitPdu({ to: '10086', text: '你好，开庭时间', outboxId: 'e2' }).encoding).toBe('ucs2');
+  });
+
+  it('多段仍返回单一编码口径与完整 PDU 列表', () => {
+    const gsm = buildSubmitPdu({ to: '10086', text: 'A'.repeat(200), outboxId: 'e3' });
+    expect(gsm.encoding).toBe('gsm7');
+    expect(gsm.pdus!.length).toBeGreaterThan(1);
+    const ucs2 = buildSubmitPdu({ to: '10086', text: '中'.repeat(80), outboxId: 'e4' });
+    expect(ucs2.encoding).toBe('ucs2');
+    expect(ucs2.pdus!.length).toBeGreaterThan(1);
+  });
+});
+
+describe('submitPduTpduLength（AT+CMGS=<len> 的 TPDU 八位组数）', () => {
+  it('排除 SMSC 地址字段：单段 20 八位组 → 19；两段 → 138/80', () => {
+    const single = buildSubmitPdu({ to: '+8613900000000', text: 'Hello', outboxId: 'l1' }).pdu!;
+    expect(single.length / 2).toBe(20);
+    expect(submitPduTpduLength(single)).toBe(19);
+
+    const multi = buildSubmitPdu({ to: '+8613900000000', text: 'A'.repeat(200), outboxId: 'l2' }).pdus!;
+    expect(multi.map((p) => p.length / 2)).toEqual([139, 81]);
+    expect(multi.map(submitPduTpduLength)).toEqual([138, 80]);
+  });
+
+  it('SMSC 地址非空时同样按首字节长度扣除（不把 SMSC 计入 TPDU）', () => {
+    const multi = buildSubmitPdu({ to: '+8613900000000', text: 'A'.repeat(200), outboxId: 'l3' }).pdus!;
+    // 用 8 字节 SMSC 字段（len=07 + 7 octets）替换默认 '00'
+    const withSmsc = '0791' + '2'.repeat(12) + multi[0].slice(2);
+    expect(withSmsc.length / 2).toBe(multi[0].length / 2 + 7);
+    expect(submitPduTpduLength(withSmsc)).toBe(138);
+  });
+
+  it('畸形 PDU fail-loud（空/奇数长度/非 hex/无 TPDU）', () => {
+    for (const bad of ['', '0', 'ABC', 'ZZ', '00', '0000']) {
+      expect(() => submitPduTpduLength(bad)).toThrow(SmsPduDecodeError);
+    }
   });
 });

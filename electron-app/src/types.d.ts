@@ -65,6 +65,12 @@ import type {
   Ec20DeviceView as _Ec20DeviceView,
   Ec20DeviceListEnvelope as _Ec20DeviceListEnvelope,
 } from './ec20/status';
+// EC20 P1-S2b（2026-11-23）：出站短信入参/信封形状唯一事实源＝src/ec20/smsOutbound.ts
+// （type-only 转发，不手抄字段，防漂移）。信封永不 reject。
+import type {
+  Ec20SmsSendInput as _Ec20SmsSendInput,
+  Ec20SmsSendResult as _Ec20SmsSendResult,
+} from './ec20/smsOutbound';
 // L-C 评审 P1-2（2026-11-13）：sync-completed 各相位形状单一出处＝src/deviceIdentity/syncProgress.ts
 // 的 SyncCompletedSummary（含 queryFailed/queryError）。曾手抄窄形状丢两键 ⇒ 事件流/对话框
 // 把「未读取」说成绿色 0；改为 type-only 转发，形状权威恒在 syncProgress 层（不手抄，防漂移）。
@@ -210,6 +216,14 @@ interface ElectronAPI {
    * （imeiMasked 尾 4 位），完整 IMEI 绝不跨 IPC。永不 reject。
    */
   ec20List: () => Promise<_Ec20DeviceListEnvelope>;
+  /**
+   * EC20 发送短信（P1-S2b）：入参 {destination,text,outboxId?}。
+   * 返回形状唯一事实源＝src/ec20/smsOutbound.ts（type-only 转发）：
+   * {ok,outboxId,smsId?,status,error?}；校验失败/未就绪/串口错误全部收敛进
+   * 信封，永不 reject。发送号码只允许 + / 00 国际前缀或纯数字，紧急号码拒绝；
+   * outbox 先落库再 CMGS，已提交分片绝不重发。
+   */
+  ec20SmsSend: (input: _Ec20SmsSendInput) => Promise<_Ec20SmsSendResult>;
   /**
    * ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
    * （iOS udid 无 canonical 族，stores/iosImport.ts 经 IosBridge 活消费）→ 保留 @deprecated。
@@ -1142,6 +1156,9 @@ declare global {
   // 后续 U1 组件直接用这个别名，不手抄字段）----
   type Ec20Status = _Ec20Status;
   type Ec20DeviceView = _Ec20DeviceView;
+  // ---- EC20 P1-S2b 出站短信形状（唯一出处 src/ec20/smsOutbound.ts，纯转发）----
+  type Ec20SmsSendInput = _Ec20SmsSendInput;
+  type Ec20SmsSendResult = _Ec20SmsSendResult;
 }
 
 export {};

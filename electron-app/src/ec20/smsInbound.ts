@@ -2,7 +2,7 @@
  * EC20 入站短信控制器（P1-S2a）：PDU 模式接收 + 幂等入库 + 设备侧删除。
  *
  * 数据流：
- *   ready → start(): AT+CMGF=0 → AT+CNMI=2,1,0,1,0 → AT+CMGL=4（补收离线期间存量）
+ *   ready → start(): AT+CMGF=0 → AT+CNMI=2,1,0,0,0 → AT+CMGL=4（补收离线期间存量）
  *   +CMTI: "ME",idx → AT+CMGR=idx → 解析 +CMGR 元数据/PDU → decodeSmsPdu
  *     → 单段直接完成 / 多段交组装器（按 SCTS/from/ref/total）
  *     → 仅完整消息 addSms（注入）→ isNew 才跑共享 afterNewSms
@@ -26,6 +26,11 @@
  *    不 push/不转发；live CMTI 保持三连；
  *  - P1-4：EC20 转发默认关闭（`forwardEnabled` 缺省 false）——转发链路仍会经过
  *    `lcm.npaicu.cn` 第三方代理，违反架构宪法，**待用户裁决**；court/push 不受影响。
+ *
+ * P1-S2b 契约变更：CNMI 的 `<ds>` 从 1 改为 **0**（`AT_CNMI_PDU_NO_CDS`）。
+ * P0 atEngine 不暴露 +CDS 的续行 PDU（只把首行当 URC），送达状态无法安全解析；
+ * 本波显式关闭投递报告、不伪造 delivered，+CDS 延后到引擎支持续行的卡片。
+ * 入站解析路径（CMTI/CMGR/CMGL）不受影响。
  */
 import { createHash } from 'node:crypto';
 import { normalizePhoneNumber } from '../db/partyContact.js';
@@ -35,6 +40,7 @@ import {
   type SmsPipelineLog,
 } from '../smsPipeline.js';
 import type { AtCommandResult, CommandOptions, UrcEvent } from './atEngine.js';
+import { AT_CNMI_PDU_NO_CDS } from './constants.js';
 import {
   createMultipartAssembler,
   decodeSmsPdu,
@@ -626,7 +632,8 @@ export function createSmsInboundController(deps: SmsInboundControllerDeps): SmsI
         report('AT+CMGF=0 失败，PDU 模式未启用，短信接收停用', cmgf.errorCode ?? cmgf.status);
         return;
       }
-      const cnmi = await command('AT+CNMI=2,1,0,1,0');
+      // <ds>=0：+CDS 续行本波无法安全解析，显式延后（见 constants.ts 注释）
+      const cnmi = await command(AT_CNMI_PDU_NO_CDS);
       if (disposed || !alive()) return;
       if (cnmi.status !== 'ok') {
         // 实时指示不可用仍继续补收：离线期间的消息不能因为一条配置失败而丢失

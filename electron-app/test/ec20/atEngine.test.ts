@@ -261,6 +261,10 @@ describe('atEngine prompt / CMGS payload', () => {
     tr.push('\r\n+CMGS: 42\r\nOK\r\n');
     const r = await p;
     expect(r.status).toBe('ok');
+    // +CMGS MR 是信息行：必须落入 result.lines（smsOutbound.parseCmgsMr 的唯一输入），
+    // 且仍是「OK 才结算」——不被中间行提前结算。
+    expect(r.lines).toContain('+CMGS: 42');
+    expect(r.matchedTerminators).toContain('+CMGS:');
   });
 
   it('prompt 态禁止插入普通命令：普通命令排队等待，不抢在 payload 前上链', async () => {

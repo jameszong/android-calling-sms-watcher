@@ -32,6 +32,19 @@ export type UrcName =
 export const CLCC_STAT_NAMES = ['active', 'held', 'dialing', 'alerting', 'incoming', 'waiting'] as const;
 export type ClccStatName = (typeof CLCC_STAT_NAMES)[number];
 
+/**
+ * PDU 模式的 CNMI 配置（P1-S2a/S2b）：`<mode>=2,<mt>=1,<bm>=0,<ds>=0,<bfr>=0`。
+ *
+ * `<mt>=1` = 新短信到达用 +CMTI 指示（入站靠它实时读消息）。
+ * `<ds>=0` = **关闭 +CDS 投递状态报告**（P1-S2b 显式决策）：
+ * P0 atEngine 只把 `+CDS:` 首行当 URC 事件；紧随其后的状态报告 PDU 续行没有归属
+ * （无在途命令时被丢弃，有在途命令时会被误当响应行），无法安全解析送达结果。
+ * 若强开 ds=1，既拿不到可信状态，又有污染命令流/入站 PDU 解析的风险。
+ * 因此本波不消费 +CDS、不伪造 delivered；出站行停留在 submitted。
+ * 真机验收（H1）也不断言送达回执；+CDS 延后到引擎支持续行捕获的卡片。
+ */
+export const AT_CNMI_PDU_NO_CDS = 'AT+CNMI=2,1,0,0,0';
+
 /** 命令终结符（atEngine 默认）：成功与失败两侧 */
 export const AT_FINAL_OK = 'OK';
 export const AT_FINAL_ERROR = 'ERROR';

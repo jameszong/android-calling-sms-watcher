@@ -38,6 +38,11 @@ import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMes
 // 无独立进程、无守护进程、不写 devices/device_names。
 import { createEc20Service, ec20DeviceListEnvelope } from './ec20/service';
 import { createSmsInboundController } from './ec20/smsInbound';
+import {
+  createEc20OutboxStoreAdapter,
+  createSmsOutboundController,
+  createSmsSendFailureResult,
+} from './ec20/smsOutbound';
 import { ec20StoppedStatus } from './ec20/status';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路）。
@@ -1567,6 +1572,9 @@ ipcMain.handle('app:info', async () => {
 // 失败语义：start()/reconnect() 永不 throw，错误落在 status.lastError/lastErrorCode；
 // ec20:status 在服务缺席时也返回合法快照（state='stopped'），渲染层无需判空。
 let ec20Service = null;
+// 出站短信的 boot epoch（与 +CDS 的 mr 一起供未来跨重启关联；本波 +CDS ds=0 延后）。
+// 取应用会话启动时刻，稳定且不含设备标识。
+const ec20BootEpoch = new Date().toISOString();
 
 function startEc20Service() {
   if (ec20Service) return;
@@ -1595,7 +1603,25 @@ function startEc20Service() {
         log: console,
         logSerial: ctx.displayName,
       }),
+      // P1-S2b：出站短信控制器。发件箱先落库再 CMGS；推送/日志只用 display_name。
+      // **push-only**：不接转发/法院链——EC20 转发链路仍经 lcm.npaicu.cn
+      // 第三方代理（架构宪法第 1 条禁止项），由控制器内部以 no-op +
+      // forward:false/court:false 双保险封死。SQL 只在 store.ts。
+      createOutboundSms: (ctx) => createSmsOutboundController({
+        imei: ctx.imei,
+        displayName: ctx.displayName,
+        command: ctx.command,
+        isAlive: ctx.isAlive,
+        store: createEc20OutboxStoreAdapter(),
+        insertSms: addSms,
+        pushNotification,
+        bootEpoch: ec20BootEpoch,
+        emitError: (e) => console.error('[EC20] 出站短信后处理失败:', (e && e.message) || e),
+        log: console,
+        logSerial: ctx.displayName,
+      }),
       onInboundError: (e) => console.error('[EC20] 入站短信控制器异常:', (e && e.message) || e),
+      onOutboundError: (e) => console.error('[EC20] 出站短信控制器异常:', (e && e.message) || e),
     });
   } catch (e) {
     // 构造期异常（例如原生依赖缺失）：记日志即可，ec20:status 仍返回 stopped 快照
@@ -1641,6 +1667,24 @@ ipcMain.handle('ec20:status', async () => ec20StatusEnvelope());
 // 「服务没起来」不等于「没有设备」。读数/脱敏/信封全在 src/ec20/service.ts
 // （ec20DeviceListEnvelope），本文件零 SQL、零投影；完整 IMEI 绝不跨 IPC。
 ipcMain.handle('ec20:list', async () => ec20DeviceListEnvelope(ec20Service));
+
+// ec20:smsSend（P1-S2b）：EC20 发送短信。校验/落 outbox/CMGS/入库/推送全在
+// src/ec20/smsOutbound.ts；本文件只做服务委派 + 最后一道 try/catch。
+// 信封 {ok,outboxId,smsId?,status,error?}（形状唯一出处 smsOutbound.ts），永不 reject。
+ipcMain.handle('ec20:smsSend', async (_event, input) => {
+  const outboxId =
+    input && typeof input === 'object' && typeof input.outboxId === 'string'
+      ? input.outboxId
+      : '';
+  try {
+    if (!ec20Service) {
+      return createSmsSendFailureResult(outboxId, 'EC20 服务未启动');
+    }
+    return await ec20Service.sendSms(input);
+  } catch (e) {
+    return createSmsSendFailureResult(outboxId, String((e && e.message) || e));
+  }
+});
 
 // ec20:reconnect：手动重连（重新枚举→打开→重放初始化）。信封 {ok,status,error}，永不 reject。
 ipcMain.handle('ec20:reconnect', async () => {

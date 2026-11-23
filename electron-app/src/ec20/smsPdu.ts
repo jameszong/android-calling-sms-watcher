@@ -270,10 +270,42 @@ export function createMultipartAssembler(): MultipartAssembler {
 
 export interface SubmitBuildResult {
   outboxId: string;
+  /**
+   * 本条短信实际使用的编码（outbox.encoding 的唯一出处）：
+   * node-pdu 的 `Data.isUnicode` 判定，不在这里另写一遍字符集规则。
+   */
+  encoding: 'gsm7' | 'ucs2';
   /** 单段时的唯一 PDU */
   pdu?: string;
   /** 多段时按序发送的 PDU 列表 */
   pdus?: string[];
+}
+
+/**
+ * PDU 模式 `AT+CMGS=<length>` 的 `<length>`：
+ * **TPDU 八位组数，不含 SMSC 地址字段**（3GPP 27.005 §4.5）。
+ *
+ * 首字节是 SMSC 地址长度（字节数，其后是 SMSC 地址字段）；缺省 SMSC 形如 `00`，
+ * 所以常见 PDU 的 length = `pdu.length / 2 - 1`。直接把 `pdu.length / 2`
+ * 填进 CMGS 会多算 SMSC 字段，真机按 CMS:305（invalid PDU）拒绝。
+ * 畸形输入 fail-loud（不猜、不截断）。
+ */
+export function submitPduTpduLength(pdu: string): number {
+  const hex = typeof pdu === 'string' ? pdu.trim() : '';
+  if (!hex.length || hex.length % 2 !== 0 || !HEX_RE.test(hex) || hex.length < 4) {
+    throw new SmsPduDecodeError('malformed', `CMGS 长度：PDU 不是合法 hex 串（len=${hex.length}）`);
+  }
+  const smscLength = Number.parseInt(hex.slice(0, 2), 16);
+  const totalOctets = hex.length / 2;
+  const tpduOctets = totalOctets - 1 - smscLength;
+  // 少于 2 个八位组不可能是 SMS-SUBMIT（连 TPDU 首字节+消息参考都放不下）
+  if (!Number.isInteger(tpduOctets) || tpduOctets < 2) {
+    throw new SmsPduDecodeError(
+      'malformed',
+      `CMGS 长度：TPDU 八位组数非法（total=${totalOctets} smsc=${smscLength}）`,
+    );
+  }
+  return tpduOctets;
 }
 
 /**
@@ -314,7 +346,8 @@ export function buildSubmitPdu(input: { to: string; text: string; outboxId: stri
   }
   const parts = s.getParts();
   const pdus = parts.map((p) => p.toString(s));
+  const encoding: SubmitBuildResult['encoding'] = s.data.isUnicode ? 'ucs2' : 'gsm7';
   return pdus.length === 1
-    ? { outboxId: input.outboxId, pdu: pdus[0] }
-    : { outboxId: input.outboxId, pdus };
+    ? { outboxId: input.outboxId, encoding, pdu: pdus[0] }
+    : { outboxId: input.outboxId, encoding, pdus };
 }

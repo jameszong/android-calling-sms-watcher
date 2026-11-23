@@ -28,7 +28,10 @@ import type {
   Ec20DeviceStorePort,
   Ec20InboundSmsContext,
   Ec20InboundSmsController,
+  Ec20OutboundSmsContext,
+  Ec20OutboundSmsController,
 } from '../../src/ec20/service';
+import type { Ec20SmsSendInput, Ec20SmsSendResult } from '../../src/ec20/smsOutbound';
 import type { UrcEvent } from '../../src/ec20/atEngine.js';
 import { CREATE_EC20_DEVICES_TABLE } from '../../src/ec20/schema';
 import {
@@ -285,6 +288,10 @@ interface HarnessOverrides {
   createInboundSms?: (ctx: Ec20InboundSmsContext) => Ec20InboundSmsController | null;
   /** P1-S2a：入站控制器构造/start 异常出口 */
   onInboundError?: (e: Error) => void;
+  /** P1-S2b：出站短信控制器工厂（缺省不装配；测试注入假件） */
+  createOutboundSms?: (ctx: Ec20OutboundSmsContext) => Ec20OutboundSmsController | null;
+  /** P1-S2b：出站控制器构造/start 异常出口 */
+  onOutboundError?: (e: Error) => void;
 }
 
 function createHarness(over: HarnessOverrides = {}) {
@@ -327,6 +334,8 @@ function createHarness(over: HarnessOverrides = {}) {
     ioTimeoutMs: over.ioTimeoutMs ?? 10_000,
     createInboundSms: over.createInboundSms,
     onInboundError: over.onInboundError,
+    createOutboundSms: over.createOutboundSms,
+    onOutboundError: over.onOutboundError,
     listPorts: async () => {
       if (listErrors > 0) {
         listErrors--;
@@ -1390,8 +1399,18 @@ describe('EC20 硬边界守卫（源码扫描）', () => {
       .replace(/(^|[^:'"])\/\/[^\n]*/g, '$1');
   }
 
-  /** AT 命令字面守卫只针对本卡新增的「会发命令」模块（P0 引擎合法解析 +CMGS:）。 */
-  const COMMAND_MODULES = new Set(['discovery.ts', 'serialTransport.ts', 'status.ts', 'service.ts', 'smsInbound.ts']);
+  /**
+   * AT 命令字面守卫只针对「会发命令」的模块（P0 引擎合法解析 +CMGS:）。
+   * P1-S2b 起 smsOutbound.ts 是**唯一**允许发 AT+CMGS 的模块（见下方专项守卫）。
+   */
+  const COMMAND_MODULES = new Set([
+    'discovery.ts',
+    'serialTransport.ts',
+    'status.ts',
+    'service.ts',
+    'smsInbound.ts',
+    'smsOutbound.ts',
+  ]);
 
   function importsOf(text: string): string[] {
     const out: string[] = [];
@@ -1431,7 +1450,6 @@ describe('EC20 硬边界守卫（源码扫描）', () => {
       { name: 'usbcfg 写', re: /AT\+QCFG\s*=\s*"usbcfg"/i },
       { name: 'QURCCFG 写', re: /AT\+QURCCFG\s*=\s*"urcport"\s*,/i },
       { name: '拨号 ATD', re: /\bATD[0-9+*#]/ },
-      { name: '发短信 CMGS', re: /AT\+CMGS/ },
     ];
     for (const { rel, text } of ec20Sources()) {
       if (!COMMAND_MODULES.has(rel)) continue;
@@ -1442,6 +1460,23 @@ describe('EC20 硬边界守卫（源码扫描）', () => {
     expect(offenders).toEqual([]);
   });
 
+  it('P1-S2b：AT+CMGS 只允许出现在 smsOutbound.ts（且只拼数字长度，不拼号码/正文）', () => {
+    const offenders: string[] = [];
+    let outbound = '';
+    for (const { rel, text } of ec20Sources()) {
+      if (rel === 'smsOutbound.ts') {
+        outbound = text;
+        continue;
+      }
+      if (/AT\+CMGS/i.test(text)) offenders.push(`${rel}: 非出站模块出现 AT+CMGS`);
+    }
+    expect(offenders).toEqual([]);
+    expect(outbound).toContain('AT+CMGS=');
+    // 命令只允许 `AT+CMGS=${<数字长度>}` 形态：不得出现 AT+CMGS="号码" 之类注入面
+    expect(outbound).not.toMatch(/AT\+CMGS\s*=\s*["'`]/);
+    expect(outbound).toMatch(/AT\+CMGS=\$\{\s*[^}]*length[^}]*\}/i);
+  });
+
   it('禁止写 devices/device_transports/device_names（既有 D1 SQL 守卫之外的文字面）', () => {
     const offenders: string[] = [];
     for (const { rel, text } of ec20Sources()) {
@@ -1450,5 +1485,151 @@ describe('EC20 硬边界守卫（源码扫描）', () => {
       }
     }
     expect(offenders).toEqual([]);
+  });
+});
+/* ============================== P1-S2b：出站短信控制器生命周期 ============================== */
+
+class FakeOutboundController implements Ec20OutboundSmsController {
+  starts = 0;
+  disposed = 0;
+  calls: Ec20SmsSendInput[] = [];
+  result: Ec20SmsSendResult = { ok: true, outboxId: 'ctx-outbox', status: 'submitted', smsId: 1 };
+  constructor(
+    readonly ctx: Ec20OutboundSmsContext,
+    private readonly startResult: () => Promise<void> = () => Promise.resolve(),
+    private readonly onSend?: (input: Ec20SmsSendInput) => Promise<Ec20SmsSendResult>,
+  ) {}
+  start(): Promise<void> {
+    this.starts += 1;
+    return this.startResult();
+  }
+  sendSms(input: Ec20SmsSendInput): Promise<Ec20SmsSendResult> {
+    this.calls.push(input);
+    if (this.onSend) return this.onSend(input);
+    return Promise.resolve(this.result);
+  }
+  dispose(): void {
+    this.disposed += 1;
+  }
+}
+
+describe('出站短信控制器：ready 装配 / sendSms 委派 / 未就绪信封 / stop 卸下', () => {
+  it('ready 后按 D1 身份装配并 start（补发 pending）；sendSms 委派；stop dispose', async () => {
+    const created: FakeOutboundController[] = [];
+    const h = createHarness({
+      createOutboundSms: (ctx) => {
+        const c = new FakeOutboundController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    const status = await h.service.start();
+    await flush();
+
+    expect(status.state).toBe('ready');
+    expect(created).toHaveLength(1);
+    const c = created[0];
+    expect(c.ctx.imei).toBe(IMEI);
+    expect(c.ctx.displayName).toBe('EC20 尾号0123');
+    expect(c.ctx.isAlive()).toBe(true);
+    expect(c.starts).toBe(1);
+
+    const input = { destination: '+8613900000000', text: 'Hello', outboxId: 'svc-1' };
+    await expect(h.service.sendSms(input)).resolves.toEqual(c.result);
+    expect(c.calls).toEqual([input]);
+
+    h.service.stop();
+    expect(c.disposed).toBe(1);
+    expect(c.ctx.isAlive()).toBe(false);
+  });
+
+  it('服务未 ready / 已停止：返回 failed 信封且保留 outboxId，绝不 reject', async () => {
+    const h = createHarness();
+    const before = await h.service.sendSms({ destination: '+8613900000000', text: 'Hi', outboxId: 'svc-2' });
+    expect(before.ok).toBe(false);
+    expect(before.outboxId).toBe('svc-2');
+    expect(before.status).toBe('failed');
+    expect(before.error).toMatch(/未就绪/);
+
+    await h.service.start();
+    h.service.stop();
+    const after = await h.service.sendSms({ destination: '+8613900000000', text: 'Hi', outboxId: 'svc-3' });
+    expect(after.ok).toBe(false);
+    expect(after.outboxId).toBe('svc-3');
+  });
+
+  it('控制器 sendSms 抛错：服务收敛成 {ok:false}，绝不抛进 IPC', async () => {
+    const h = createHarness({
+      createOutboundSms: (ctx) =>
+        new FakeOutboundController(ctx, () => Promise.resolve(), () => Promise.reject(new Error('send boom'))),
+    });
+    await h.service.start();
+    await flush();
+    const res = await h.service.sendSms({ destination: '+8613900000000', text: 'Hi', outboxId: 'svc-4' });
+    expect(res.ok).toBe(false);
+    expect(res.outboxId).toBe('svc-4');
+    expect(res.error).toContain('send boom');
+    h.service.stop();
+  });
+
+  it('工厂抛错 / start reject：ready 不被拖垮，错误经 onOutboundError 可见', async () => {
+    const errors: string[] = [];
+    const h = createHarness({
+      createOutboundSms: () => {
+        throw new Error('outbound wire boom');
+      },
+      onOutboundError: (e) => errors.push(e.message),
+    });
+    expect((await h.service.start()).state).toBe('ready');
+    await flush();
+    expect(errors).toContain('outbound wire boom');
+    h.service.stop();
+
+    const errors2: string[] = [];
+    const h2 = createHarness({
+      createOutboundSms: (ctx) =>
+        new FakeOutboundController(ctx, () => Promise.reject(new Error('outbound start boom'))),
+      onOutboundError: (e) => errors2.push(e.message),
+    });
+    expect((await h2.service.start()).state).toBe('ready');
+    await flush();
+    expect(errors2).toContain('outbound start boom');
+    h2.service.stop();
+  });
+
+  it('初始化失败（QURCCFG 非 usbat）不装配出站控制器', async () => {
+    let calls = 0;
+    const h = createHarness({
+      qurccfg: '+QURCCFG: "urcport",usbmodem',
+      createOutboundSms: (ctx) => {
+        calls++;
+        return new FakeOutboundController(ctx);
+      },
+    });
+    expect((await h.service.start()).state).toBe('error');
+    expect(calls).toBe(0);
+  });
+
+  it('needs-reinit：旧出站控制器 dispose，新连接装配新控制器', async () => {
+    const created: FakeOutboundController[] = [];
+    const h = createHarness({
+      createOutboundSms: (ctx) => {
+        const c = new FakeOutboundController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+    expect(created).toHaveLength(1);
+
+    h.transports[0].emitError(new Error('usb unplugged'));
+    await flush();
+    expect(created[0].disposed).toBe(1);
+    h.timer.advance(1_000);
+    await flush();
+    expect(created).toHaveLength(2);
+    expect(created[1].starts).toBe(1);
+    h.service.stop();
   });
 });

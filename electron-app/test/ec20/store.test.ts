@@ -259,13 +259,13 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
 
   it('createOutbox 默认 pending、目的地归一、device_id=ec20:<IMEI>、生成 UUID', () => {
     const row = createOutbox(
-      { imei: DEV, destination: '+86 138-0013-8000', body: '你好，法院', encoding: 'UCS2' },
+      { imei: DEV, destination: '+86 138-0013-8000', body: '你好，法院', encoding: 'ucs2' },
       dbFile,
     );
     expect(row.device_id).toBe(`ec20:${DEV}`);
     expect(row.destination).toBe('13800138000');
     expect(row.body).toBe('你好，法院');
-    expect(row.encoding).toBe('UCS2');
+    expect(row.encoding).toBe('ucs2');
     expect(row.parts).toBe(1);
     expect(row.status).toBe('pending');
     expect(row.attempts).toBe(0);
@@ -287,7 +287,7 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
         imei: DEV,
         destination: '13800138000',
         body: 'A',
-        encoding: 'UCS2',
+        encoding: 'ucs2',
         outboxId: 'fixed-outbox-1',
       },
       dbFile,
@@ -299,7 +299,7 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
         imei: DEV,
         destination: '13800138000',
         body: 'A',
-        encoding: 'UCS2',
+        encoding: 'ucs2',
         outboxId: 'fixed-outbox-1',
       },
       dbFile,
@@ -311,12 +311,12 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
 
   it('outboxId 复用但内容不同 ⇒ fail-loud（不静默丢消息）', () => {
     createOutbox(
-      { imei: DEV, destination: '13800138000', body: 'A', encoding: 'UCS2', outboxId: 'fixed-2' },
+      { imei: DEV, destination: '13800138000', body: 'A', encoding: 'ucs2', outboxId: 'fixed-2' },
       dbFile,
     );
     expect(() =>
       createOutbox(
-        { imei: DEV, destination: '13800138000', body: 'B', encoding: 'UCS2', outboxId: 'fixed-2' },
+        { imei: DEV, destination: '13800138000', body: 'B', encoding: 'ucs2', outboxId: 'fixed-2' },
         dbFile,
       ),
     ).toThrow(Ec20StoreError);
@@ -324,11 +324,11 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
 
   it('outboxId 只生成一次、与 SCTS 无关：同内容两次生成不同 id', () => {
     const g1 = createOutbox(
-      { imei: DEV, destination: '13800138000', body: 'same', encoding: 'UCS2' },
+      { imei: DEV, destination: '13800138000', body: 'same', encoding: 'ucs2' },
       dbFile,
     );
     const g2 = createOutbox(
-      { imei: DEV, destination: '13800138000', body: 'same', encoding: 'UCS2' },
+      { imei: DEV, destination: '13800138000', body: 'same', encoding: 'ucs2' },
       dbFile,
     );
     expect(g1.outbox_id).not.toBe(g2.outbox_id);
@@ -338,19 +338,19 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
 
   it('目的地归一后为空 / parts 非法 / body 为空 ⇒ fail-loud', () => {
     expect(() =>
-      createOutbox({ imei: DEV, destination: '未知', body: 'x', encoding: 'UCS2' }, dbFile),
+      createOutbox({ imei: DEV, destination: '未知', body: 'x', encoding: 'ucs2' }, dbFile),
     ).toThrow(Ec20StoreError);
     expect(() =>
-      createOutbox({ imei: DEV, destination: '13800138000', body: 'x', encoding: 'UCS2', parts: 0 }, dbFile),
+      createOutbox({ imei: DEV, destination: '13800138000', body: 'x', encoding: 'ucs2', parts: 0 }, dbFile),
     ).toThrow(Ec20StoreError);
     expect(() =>
-      createOutbox({ imei: DEV, destination: '13800138000', body: '', encoding: 'UCS2' }, dbFile),
+      createOutbox({ imei: DEV, destination: '13800138000', body: '', encoding: 'ucs2' }, dbFile),
     ).toThrow(Ec20StoreError);
   });
 
   it('生命周期 pending→submitted→delivered；delivered 幂等不覆盖时间', () => {
     createOutbox(
-      { imei: DEV, destination: '13800138000', body: 'life', encoding: 'UCS2', outboxId: 'life-1' },
+      { imei: DEV, destination: '13800138000', body: 'life', encoding: 'ucs2', outboxId: 'life-1' },
       dbFile,
     );
     const submitted = markOutboxSubmitted(
@@ -376,7 +376,7 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
 
   it('失败可重试：attempts 累加、error 不被重试清空、最新失败原因覆盖旧值', () => {
     createOutbox(
-      { imei: DEV, destination: '13800138000', body: 'retry', encoding: 'UCS2', outboxId: 'retry-1' },
+      { imei: DEV, destination: '13800138000', body: 'retry', encoding: 'ucs2', outboxId: 'retry-1' },
       dbFile,
     );
     const f1 = markOutboxFailed('retry-1', 'CMS ERROR 500', dbFile);
@@ -402,15 +402,15 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
   it('listPendingOutbox 只返回 pending/submitted；delivered/failed 一律排除', () => {
     const imei = testImei(11);
     createOutbox(
-      { imei, destination: '13800138000', body: 'p1', encoding: 'UCS2', outboxId: 'pend-1' },
+      { imei, destination: '13800138000', body: 'p1', encoding: 'ucs2', outboxId: 'pend-1' },
       dbFile,
     );
     createOutbox(
-      { imei, destination: '13800138000', body: 'p2', encoding: 'UCS2', outboxId: 'pend-2' },
+      { imei, destination: '13800138000', body: 'p2', encoding: 'ucs2', outboxId: 'pend-2' },
       dbFile,
     );
     createOutbox(
-      { imei, destination: '13800138000', body: 'p3', encoding: 'UCS2', outboxId: 'pend-3' },
+      { imei, destination: '13800138000', body: 'p3', encoding: 'ucs2', outboxId: 'pend-3' },
       dbFile,
     );
     markOutboxSubmitted('pend-2', {}, dbFile);
@@ -432,11 +432,11 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
     const a = testImei(12);
     const b = testImei(13);
     createOutbox(
-      { imei: a, destination: '13800138000', body: 'a', encoding: 'UCS2', outboxId: 'dev-a-1' },
+      { imei: a, destination: '13800138000', body: 'a', encoding: 'ucs2', outboxId: 'dev-a-1' },
       dbFile,
     );
     createOutbox(
-      { imei: b, destination: '13800138001', body: 'b', encoding: 'UCS2', outboxId: 'dev-b-1' },
+      { imei: b, destination: '13800138001', body: 'b', encoding: 'ucs2', outboxId: 'dev-b-1' },
       dbFile,
     );
     expect(listPendingOutbox(a, dbFile).map((r) => r.outbox_id)).toEqual(['dev-a-1']);
@@ -448,7 +448,7 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
 
   it('pending 直接 delivered、delivered 再 submit/fail、未知 id ⇒ fail-loud', () => {
     createOutbox(
-      { imei: DEV, destination: '13800138000', body: 'z', encoding: 'UCS2', outboxId: 'trans-3' },
+      { imei: DEV, destination: '13800138000', body: 'z', encoding: 'ucs2', outboxId: 'trans-3' },
       dbFile,
     );
     expect(() => markOutboxDelivered('trans-3', dbFile)).toThrow(Ec20StoreError);
@@ -464,7 +464,7 @@ describe('ec20_sms_outbox：状态机 / 重试 / pending 语义', () => {
     expect(getOutbox('no-such-outbox', dbFile)).toBeNull();
 
     createOutbox(
-      { imei: DEV, destination: '13800138000', body: 'e', encoding: 'UCS2', outboxId: 'trans-4' },
+      { imei: DEV, destination: '13800138000', body: 'e', encoding: 'ucs2', outboxId: 'trans-4' },
       dbFile,
     );
     expect(() => markOutboxFailed('trans-4', '   ', dbFile)).toThrow(Ec20StoreError);

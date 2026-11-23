@@ -3,7 +3,8 @@
  * —— 严格 TDD：本文件先于 src/ec20/smsInbound.ts 编写并跑红。
  *
  * 钉死任务书 S2a 的硬面：
- *  - 启动只发 AT+CMGF=0 / AT+CNMI=2,1,0,1,0，随后 AT+CMGL=4 补收离线期间的消息；
+ *  - 启动只发 AT+CMGF=0 / AT+CNMI=2,1,0,0,0（ds=0：+CDS 续行本波无法安全解析，延后），
+ *    随后 AT+CMGL=4 补收离线期间的消息；
  *  - +CMTI: "ME",idx → AT+CMGR=idx → 解析 +CMGR 元数据与 PDU → smsPdu 解码；
  *  - 多段按 SCTS/from/ref/total 重组（复用 smsPdu 组装器），缺段不落库；
  *  - 完整消息才入库：time=SCTS（缺省当前 ISO）、direction='接收'、号码归一、
@@ -231,10 +232,20 @@ describe('parseCmglResponse', () => {
 /* ============================== 启动配置 ============================== */
 
 describe('start：PDU 模式与新消息指示配置', () => {
-  it('只发 CMGF=0 → CNMI=2,1,0,1,0 → CMGL=4（PDU 全量补收）', async () => {
+  // P1-S2b：<ds>=0。P0 atEngine 只把 +CDS 首行当 URC，紧随的 PDU 续行没有归属
+  // （无在途命令被丢弃、有在途命令会被误当响应行），无法安全解析送达状态；
+  // 显式关闭投递报告，+CDS 延后到引擎支持续行捕获的卡片，绝不伪造 delivered。
+  it('只发 CMGF=0 → CNMI=2,1,0,0,0（ds=0，+CDS 延后）→ CMGL=4（PDU 全量补收）', async () => {
     const h = makeHarness({ responses: { 'AT+CMGL=4': ok([]) } });
     await h.controller.start();
-    expect(h.calls).toEqual(['AT+CMGF=0', 'AT+CNMI=2,1,0,1,0', 'AT+CMGL=4']);
+    expect(h.calls).toEqual(['AT+CMGF=0', 'AT+CNMI=2,1,0,0,0', 'AT+CMGL=4']);
+  });
+
+  it('+CDS URC 被忽略（本波 ds=0）：不发命令、不影响入站解析', async () => {
+    const h = makeHarness();
+    await h.controller.handleUrc({ urc: 'CDS', text: '+CDS: 6,12,0' });
+    expect(h.calls).toEqual([]);
+    expect(h.db.calls).toEqual([]);
   });
 
   it('CMGF 失败：不再发 CNMI/CMGL，记录错误但不抛', async () => {
@@ -246,10 +257,10 @@ describe('start：PDU 模式与新消息指示配置', () => {
 
   it('CNMI 失败：仍执行 CMGL 补收（实时指示不可用，存量消息不能丢）', async () => {
     const h = makeHarness({
-      responses: { 'AT+CNMI=2,1,0,1,0': err('CMS:303'), 'AT+CMGL=4': ok([]) },
+      responses: { 'AT+CNMI=2,1,0,0,0': err('CMS:303'), 'AT+CMGL=4': ok([]) },
     });
     await h.controller.start();
-    expect(h.calls).toEqual(['AT+CMGF=0', 'AT+CNMI=2,1,0,1,0', 'AT+CMGL=4']);
+    expect(h.calls).toEqual(['AT+CMGF=0', 'AT+CNMI=2,1,0,0,0', 'AT+CMGL=4']);
     expect(h.log.error).toHaveBeenCalled();
   });
 });
@@ -740,7 +751,7 @@ describe('生命周期', () => {
     const h = makeHarness({ responses: { 'AT+CMGL=4': ok([]) } });
     await h.controller.start();
     await h.controller.start();
-    expect(h.calls).toEqual(['AT+CMGF=0', 'AT+CNMI=2,1,0,1,0', 'AT+CMGL=4']);
+    expect(h.calls).toEqual(['AT+CMGF=0', 'AT+CNMI=2,1,0,0,0', 'AT+CMGL=4']);
   });
 });
 

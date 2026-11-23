@@ -415,6 +415,11 @@ export interface CreateOutboxInput {
   /** 原始收件号码；入库前归一到 normalizePhoneNumber 口径。 */
   destination: string;
   body: string;
+  /**
+   * 编码词表（canonical，小写唯一口径）：`gsm7` | `ucs2`。
+   * 写入方 = smsPdu.buildSubmitPdu 的 `Data.isUnicode` 判定；不接受 `UCS2`/`GSM7`
+   * 等变体拼写（本列是 TEXT，历史值读取不拦截，但新写入必须走统一词表）。
+   */
   encoding: string;
   parts?: number;
   /** 调用方给定则原样使用；缺省时只生成一次（UUID），绝不来自 SCTS。 */

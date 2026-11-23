@@ -52,6 +52,11 @@ import {
   type UpsertEc20DeviceInput,
 } from './store';
 import {
+  createSmsSendFailureResult,
+  type Ec20SmsSendInput,
+  type Ec20SmsSendResult,
+} from './smsOutbound';
+import {
   parseAtiFirmware,
   parseCereg,
   parseCopsOperator,
@@ -130,6 +135,24 @@ export interface Ec20InboundSmsController {
   dispose(): void;
 }
 
+/**
+ * 出站短信控制器拿到的连接上下文（P1-S2b）：与入站同形（IMEI 只在进程内，
+ * command 带 ready 守卫，isAlive 在 stop/reinit 后立即为 false）。
+ */
+export type Ec20OutboundSmsContext = Ec20InboundSmsContext;
+
+/**
+ * 出站短信控制器生命周期（P1-S2b）：
+ *  - ready 时 start()：补发 status='pending' 的 outbox（submitted 绝不重发）；
+ *  - sendSms 由 IPC 触发，永不 throw（结果在信封里）；
+ *  - stop/reinit/error 时 dispose()：此后不再下发任何 AT 命令。
+ */
+export interface Ec20OutboundSmsController {
+  start(): Promise<void>;
+  sendSms(input: Ec20SmsSendInput): Promise<Ec20SmsSendResult>;
+  dispose(): void;
+}
+
 export interface Ec20ServiceOptions {
   /** 串口枚举（缺省 = serialport.list 的惰性适配） */
   listPorts?: ListPortsFn;
@@ -157,6 +180,14 @@ export interface Ec20ServiceOptions {
   createInboundSms?: (ctx: Ec20InboundSmsContext) => Ec20InboundSmsController | null;
   /** 入站控制器构造/start/handleUrc 异常出口（不得回调抛穿引擎） */
   onInboundError?: (error: Error) => void;
+  /**
+   * P1-S2b：出站短信控制器工厂。每次 ready 装配一次（新连接 = 新控制器）；
+   * 缺省不装配（不改变既有宿主/单测行为）。工厂抛错或 start() 失败只记录
+   * onOutboundError，绝不改变服务状态机（短信故障 ≠ 模块不可用）。
+   */
+  createOutboundSms?: (ctx: Ec20OutboundSmsContext) => Ec20OutboundSmsController | null;
+  /** 出站控制器构造/start/sendSms 异常出口（不得回调抛穿引擎） */
+  onOutboundError?: (error: Error) => void;
 }
 
 export interface Ec20Service {
@@ -173,6 +204,11 @@ export interface Ec20Service {
   wake(): Promise<Ec20Status>;
   /** 立即刷新一次（单飞；生产中由 10s 定时器驱动）。 */
   refreshNow(): Promise<Ec20Status>;
+  /**
+   * P1-S2b：发送短信（IPC 唯一入口）。永不 throw / 永不 reject：
+   * 未就绪、校验失败、串口错误都收敛成 {ok:false,...} 信封。
+   */
+  sendSms(input: Ec20SmsSendInput): Promise<Ec20SmsSendResult>;
   getStatus(): Ec20Status;
   /**
    * 全部已登记设备（含缺席/离线；只读 D1 store，**不依赖活动串口**）。
@@ -310,6 +346,8 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   let engine: AtEngine | null = null;
   /** P1-S2a：当前连接的入站短信控制器（ready 装配；teardown 先 dispose 再清空） */
   let inbound: Ec20InboundSmsController | null = null;
+  /** P1-S2b：当前连接的出站短信控制器（ready 装配；teardown 先 dispose 再清空） */
+  let outbound: Ec20OutboundSmsController | null = null;
   let refreshTimerId: number | null = null;
   let reinitTimerId: number | null = null;
   let absentTimerId: number | null = null;
@@ -426,6 +464,61 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     }
   }
 
+  /* ---------- 出站短信控制器（P1-S2b） ---------- */
+
+  function reportOutboundError(error: unknown): void {
+    try {
+      options.onOutboundError?.(error instanceof Error ? error : new Error(String(error)));
+    } catch {
+      /* 错误出口异常绝不影响服务状态机 */
+    }
+  }
+
+  /** 解绑当前出站控制器：先置空再 dispose，回调里的 isAlive 立即为 false。 */
+  function detachOutbound(): void {
+    const current = outbound;
+    outbound = null;
+    if (!current) return;
+    try {
+      current.dispose();
+    } catch (e) {
+      reportOutboundError(e);
+    }
+  }
+
+  /**
+   * ready 后装配出站控制器。命令口加 ready 守卫：stop/reinit 后不再向旧引擎写，
+   * 在途命令返回 typed rejected 而不是把串口异常抛给业务链。
+   * start() 会补发 pending 发件箱（submitted 只等 +CDS，绝不重发）。
+   */
+  function attachOutbound(eng: AtEngine, alive: () => boolean): void {
+    detachOutbound();
+    if (!options.createOutboundSms || !imei) return;
+    const imeiValue = imei;
+    const displayName = device?.display_name ?? ec20DisplayName(imeiValue);
+    const isAlive = (): boolean => active && !closed && alive() && state === 'ready';
+    const command = (cmd: string, opts?: CommandOptions): Promise<AtCommandResult> => {
+      if (!isAlive()) {
+        return Promise.resolve({ status: 'rejected', lines: [], errorCode: 'NOT-READY' });
+      }
+      return eng.command(cmd, opts);
+    };
+    try {
+      const controller = options.createOutboundSms({
+        imei: imeiValue,
+        displayName,
+        command,
+        isAlive,
+      });
+      if (!controller) return;
+      outbound = controller;
+      // 补发 pending；不阻塞 ready，也绝不让失败拖垮服务
+      void Promise.resolve(controller.start()).catch(reportOutboundError);
+    } catch (e) {
+      reportOutboundError(e);
+    }
+  }
+
   /* ---------- 定时器/连接收尾 ---------- */
 
   function cancelRefresh(): void {
@@ -526,9 +619,10 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   }
 
   function teardownConnection(): void {
-    // 先卸入站控制器：其 isAlive 依赖 state/attemptSeq，dispose 后即使有在途命令
-    // 返回也不会再写库或删设备侧消息（P1-S2a）。
+    // 先卸入站/出站控制器：其 isAlive 依赖 state/attemptSeq，dispose 后即使有在途
+    // 命令返回也不会再写库、删设备侧消息或继续发送分片（P1-S2a/S2b）。
     detachInbound();
+    detachOutbound();
     const current = transport;
     transport = null;
     engine = null;
@@ -700,6 +794,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     recoveryScheduled = false;
     cancelAbsentPoll(); // 新尝试接管：旧的缺席轮询不能再叠加一次枚举
     detachInbound(); // 新连接不复用旧控制器的组装器/队列（残片留在设备侧，下次补收重新组装）
+    detachOutbound(); // 新连接重新装配出站控制器（在途分片由 isAlive 拦截）
     // P2-b：旧身份绝不带进新连接（模块互换时会把旧显示名/号码配到新 IMEI 上）
     resetIdentity();
     const alive = () => active && !closed && seq === attemptSeq;
@@ -829,8 +924,9 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       lastError = `设备信息落库失败：${toMessage(e)}`;
     }
 
-    // P1-S2a：ready 才装配入站短信（身份已落库；displayName 取 D1 行/尾号兜底）。
+    // P1-S2a/S2b：ready 才装配短信控制器（身份已落库；displayName 取 D1 行/尾号兜底）。
     attachInbound(eng, alive);
+    attachOutbound(eng, alive);
     emit();
     scheduleRefresh();
     return getStatus();
@@ -989,9 +1085,32 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     return getStatus();
   }
 
+  /**
+   * 发送短信（P1-S2b IPC 唯一入口）：未 ready / 控制器缺席 / 控制器内部异常
+   * 一律收敛成失败信封，绝不 throw 给调用方。
+   */
+  async function sendSms(input: Ec20SmsSendInput): Promise<Ec20SmsSendResult> {
+    const requestedId =
+      input && typeof input === 'object' && typeof input.outboxId === 'string'
+        ? input.outboxId.trim()
+        : '';
+    if (!active || closed || state !== 'ready' || !outbound) {
+      return createSmsSendFailureResult(requestedId, 'EC20 未就绪，短信未发送');
+    }
+    const controller = outbound;
+    try {
+      return await controller.sendSms(input);
+    } catch (e) {
+      return createSmsSendFailureResult(
+        requestedId,
+        e instanceof Error ? e.message : String(e),
+      );
+    }
+  }
+
   function listDevices(): Ec20DeviceView[] {
     return listPersistedEc20DeviceViews(store);
   }
 
-  return { start, stop, reconnect, wake, refreshNow, getStatus, listDevices };
+  return { start, stop, reconnect, wake, refreshNow, sendSms, getStatus, listDevices };
 }

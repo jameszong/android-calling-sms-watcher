@@ -162,3 +162,54 @@ describe('ec20:list 服务缺席回退（P1-S1 polish）', () => {
     );
   });
 });
+/* ============================== P1-S2b：ec20:smsSend 接线守卫 ============================== */
+
+describe('EC20 ec20:smsSend 接线守卫（P1-S2b）', () => {
+  it('A. main.js 注册 ec20:smsSend，经服务收敛且 try/catch 绝不把异常抛进 IPC', () => {
+    const main = readSrc('src/main.js');
+    expect(main).toContain("ipcMain.handle('ec20:smsSend'");
+    expect(main).toMatch(/ec20Service\.sendSms\(/);
+    expect(main).toMatch(/createSmsSendFailureResult\(/);
+    const start = main.indexOf("ipcMain.handle('ec20:smsSend'");
+    const block = main.slice(start, start + 900);
+    expect(block).toMatch(/try\s*\{/);
+    expect(block).toMatch(/catch\s*\(/);
+  });
+
+  it('B. main.js 装配出站控制器：D1 store 适配 + addSms + pushNotification；不接转发/法院链', () => {
+    const main = readSrc('src/main.js');
+    expect(main).toMatch(/createOutboundSms\s*:/);
+    expect(main).toMatch(/createSmsOutboundController\(/);
+    expect(main).toMatch(/createEc20OutboxStoreAdapter\(\s*\)/);
+    expect(main).toMatch(/insertSms\s*:\s*addSms/);
+    const start = main.indexOf('createOutboundSms');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const end = main.indexOf('onOutboundError', start);
+    expect(end).toBeGreaterThan(start);
+    const block = main.slice(start, end);
+    expect(block).toContain('pushNotification');
+    // 出站短信只跑 push：转发（lcm.npaicu.cn 代理）与法院链均不得接线
+    expect(block).not.toContain('forwardSmsViaRules');
+    expect(block).not.toContain('processCourtLinks');
+  });
+
+  it('C. preload.js 暴露 ec20SmsSend 桥并指向 ec20:smsSend', () => {
+    const preload = readSrc('src/preload.js');
+    expect(preload).toMatch(
+      /ec20SmsSend\s*:\s*\(input\)\s*=>\s*ipcRenderer\.invoke\('ec20:smsSend',\s*input\)/,
+    );
+  });
+
+  it('D. types.d.ts 声明 ec20SmsSend，形状 type-only 转发自 src/ec20/smsOutbound.ts', () => {
+    const types = readSrc('src/types.d.ts');
+    expect(types).toMatch(
+      /import\s+type\s*\{[\s\S]*?\bEc20SmsSendInput\b[\s\S]*?\bEc20SmsSendResult\b[\s\S]*?\}\s*from\s*'\.\/ec20\/smsOutbound'/,
+    );
+    expect(types).toMatch(
+      /ec20SmsSend\s*:\s*\(input:\s*_Ec20SmsSendInput\)\s*=>\s*Promise<_Ec20SmsSendResult>/,
+    );
+    // 渲染层全局别名（U2 直接消费，不手抄字段）
+    expect(types).toMatch(/type\s+Ec20SmsSendInput\s*=\s*_Ec20SmsSendInput/);
+    expect(types).toMatch(/type\s+Ec20SmsSendResult\s*=\s*_Ec20SmsSendResult/);
+  });
+});

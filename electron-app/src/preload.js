@@ -89,6 +89,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ec20:list（P1-1）：全部已登记设备（含缺席/离线）；视图只带脱敏 IMEI。
   // 信封 {ok:true,devices}|{ok:false,devices:[],error}，形状唯一出处 src/ec20/status.ts。
   ec20List: () => ipcRenderer.invoke('ec20:list'),
+  // ec20:smsSend（P1-S2b）：EC20 发送短信。入参 {destination,text,outboxId?}，
+  // 返回 {ok,outboxId,smsId?,status,error?}（形状唯一出处 src/ec20/smsOutbound.ts）；
+  // 永不 throw/reject——IPC 处理器把一切失败收敛进信封。本卡无 UI 组件。
+  ec20SmsSend: (input) => ipcRenderer.invoke('ec20:smsSend', input),
   // ⑤a 转发规则域（array⇄JSON 转换唯一出处 = src/ruleService.ts，store 边界只做逗号串⇄array）
   ruleList: () => ipcRenderer.invoke('rule:list'),
   ruleAdd: (rule) => ipcRenderer.invoke('rule:add', rule),
