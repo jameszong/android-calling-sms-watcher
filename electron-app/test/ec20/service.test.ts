@@ -1,0 +1,1261 @@
+/**
+ * EC20 P1-S1 服务状态机 / 发现 / 传输 / 持久化 / 生命周期契约
+ * （严格 TDD：本文件先于 src/ec20/service.ts 编写并跑红）。
+ *
+ * 钉死任务书 P1-S1 的硬面：
+ *  - 状态机 absent → discovering → connecting → ready；needs-reinit / error / stopped；
+ *  - 初始化序列只许 ATE0 / CMEE=2 / ATI / AT+GSN / CPIN? / CSQ / CEREG? / COPS? /
+ *    QURCCFG 读取；绝不 CFUN/usbcfg/QURCCFG 写、不拨号、不发短信；
+ *  - IMEI 必须 15 位才 upsert；QURCCFG 非 usbat 必须 fail-loud；
+ *  - 10s 刷新单飞；超时/io-error 走 P0 needs-reinit：close → 重新枚举 → 重开 →
+ *    重放初始化（有界退避，绝不盲发原命令）；
+ *  - COM 号变化后重新发现；启停随宿主进程（无独立进程）；失败不抛穿 app；
+ *  - 设备 upsert/seen 经注入 store（D1 单口），测试用假 store 或临时库。
+ *
+ * 零真实串口 / 零生产库 / 零网络：transport/timer/store/list 全部注入。
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3-multiple-ciphers';
+import type { AtTimer } from '../../src/ec20/atEngine.js';
+import type { SerialTransport } from '../../src/ec20/serialTransport';
+import type { SerialPortInfoLike } from '../../src/ec20/discovery';
+import { createEc20Service, createEc20StoreAdapter } from '../../src/ec20/service';
+import type { Ec20DeviceStorePort } from '../../src/ec20/service';
+import { CREATE_EC20_DEVICES_TABLE } from '../../src/ec20/schema';
+import {
+  ec20DisplayName,
+  getEc20Device,
+  maskImei,
+  type Ec20DeviceRow,
+  type Ec20SeenPatch,
+  type UpsertEc20DeviceInput,
+} from '../../src/ec20/store';
+
+const IMEI = '861234567890123';
+/** 模块互换场景用的第二个 IMEI（尾号 9999，与 IMEI 的 0123 不同） */
+const IMEI_B = '861234567899999';
+const AT_PNP = 'USB\\VID_2C7C&PID_0125&MI_02\\6&2A3B4C5D&0&2';
+const START_MS = 1_700_000_000_000;
+
+/* ============================== 假定时器 ============================== */
+
+function fakeTimer(start = START_MS) {
+  let now = start;
+  const pending: Array<{ at: number; fn: () => void; id: number }> = [];
+  let seq = 1;
+  const timer: AtTimer = {
+    now: () => now,
+    setTimeout(fn, ms) {
+      const id = seq++;
+      pending.push({ at: now + ms, fn, id });
+      return id;
+    },
+    clearTimeout(id) {
+      const i = pending.findIndex((p) => p.id === id);
+      if (i >= 0) pending.splice(i, 1);
+    },
+  };
+  return {
+    timer,
+    now: () => now,
+    advance(ms: number) {
+      const target = now + ms;
+      for (;;) {
+        const due = pending.filter((p) => p.at <= target).sort((a, b) => a.at - b.at);
+        if (!due.length) break;
+        const p = due[0];
+        pending.splice(pending.indexOf(p), 1);
+        now = p.at;
+        p.fn();
+      }
+      now = target;
+    },
+    pendingCount: () => pending.length,
+  };
+}
+
+/** 让所有微任务/一次宏任务排空（AT 应答用 queueMicrotask 注入）。 */
+async function flush(rounds = 4): Promise<void> {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/* ============================== 假 modem ============================== */
+
+type Resp = string[] | 'silent' | undefined;
+
+class FakeModemTransport implements SerialTransport {
+  readonly path: string;
+  commands: string[] = [];
+  closeCalls = 0;
+  private open = true;
+  private dataCb: ((chunk: Uint8Array) => void) | null = null;
+  private errCb: ((err: Error) => void) | null = null;
+
+  constructor(path: string, private respond: (cmd: string) => Resp) {
+    this.path = path;
+  }
+
+  write(buf: Uint8Array): void {
+    if (!this.open) throw new Error(`fake port ${this.path} is closed`);
+    const cmd = Buffer.from(buf).toString('latin1').replace(/\r$/, '');
+    this.commands.push(cmd);
+    const lines = this.respond(cmd);
+    if (!lines || lines === 'silent') return;
+    queueMicrotask(() => {
+      if (!this.open) return;
+      this.dataCb?.(new TextEncoder().encode(lines.join('\r\n') + '\r\n'));
+    });
+  }
+
+  close(): void {
+    this.closeCalls++;
+    this.open = false;
+  }
+
+  isOpen(): boolean {
+    return this.open;
+  }
+
+  onData(cb: (chunk: Uint8Array) => void): void {
+    this.dataCb = cb;
+  }
+
+  onError(cb: (err: Error) => void): void {
+    this.errCb = cb;
+  }
+
+  emitError(err: Error): void {
+    this.errCb?.(err);
+  }
+}
+
+/* ============================== 假 store ============================== */
+
+function deviceRow(over: Partial<Ec20DeviceRow> & { imei: string }): Ec20DeviceRow {
+  return {
+    imei: over.imei,
+    display_name: over.display_name ?? ec20DisplayName(over.imei),
+    phone_number: over.phone_number ?? null,
+    iccid: over.iccid ?? null,
+    firmware: over.firmware ?? null,
+    last_at_port: over.last_at_port ?? null,
+    last_seen_ms: over.last_seen_ms ?? 0,
+    created_ms: over.created_ms ?? 1,
+    updated_ms: over.updated_ms ?? 1,
+    enabled: over.enabled ?? 1,
+  };
+}
+
+class FakeStore implements Ec20DeviceStorePort {
+  upserts: UpsertEc20DeviceInput[] = [];
+  seen: Array<{ imei: string; patch: Ec20SeenPatch }> = [];
+  /** 注入落库失败（磁盘只读/库锁）：upsert 抛错，服务不得把旧设备身份顶上去 */
+  failUpsert: Error | null = null;
+  /** 注入列表读取失败（ec20:list 的 {ok:false,devices:[],error} 路径） */
+  failList: Error | null = null;
+  private rows = new Map<string, Ec20DeviceRow>();
+
+  constructor(seed?: Partial<Ec20DeviceRow>) {
+    if (seed) this.rows.set(IMEI, deviceRow({ imei: IMEI, ...seed }));
+  }
+
+  /** 直接登记一条设备行（多设备/离线设备列表断言用）。 */
+  addDevice(over: Partial<Ec20DeviceRow> & { imei: string }): Ec20DeviceRow {
+    const row = deviceRow(over);
+    this.rows.set(row.imei, row);
+    return row;
+  }
+
+  getDevice(imei: string): Ec20DeviceRow | null {
+    return this.rows.get(imei) ?? null;
+  }
+
+  list(): Ec20DeviceRow[] {
+    if (this.failList) throw this.failList;
+    return [...this.rows.values()].sort(
+      (a, b) => a.created_ms - b.created_ms || a.imei.localeCompare(b.imei),
+    );
+  }
+
+  upsertDevice(input: UpsertEc20DeviceInput): Ec20DeviceRow {
+    if (this.failUpsert) throw this.failUpsert;
+    this.upserts.push(input);
+    const base = this.rows.get(input.imei) ?? null;
+    const row = deviceRow({
+      imei: input.imei,
+      display_name: input.displayName ?? base?.display_name ?? ec20DisplayName(input.imei),
+      phone_number:
+        input.phoneNumber === undefined ? (base?.phone_number ?? null) : input.phoneNumber,
+      firmware: input.firmware === undefined ? (base?.firmware ?? null) : input.firmware,
+      last_at_port: input.lastAtPort ?? base?.last_at_port ?? null,
+      last_seen_ms: input.lastSeenMs ?? base?.last_seen_ms ?? 0,
+      created_ms: base?.created_ms ?? 1,
+    });
+    this.rows.set(row.imei, row);
+    return row;
+  }
+
+  markSeen(imei: string, patch: Ec20SeenPatch = {}): Ec20DeviceRow {
+    this.seen.push({ imei, patch });
+    const row = this.rows.get(imei);
+    if (!row) throw new Error(`unknown EC20 device: ${imei}`);
+    const next: Ec20DeviceRow = {
+      ...row,
+      last_seen_ms: patch.lastSeenMs ?? row.last_seen_ms,
+      last_at_port: patch.lastAtPort ?? row.last_at_port,
+      updated_ms: 2,
+    };
+    this.rows.set(imei, next);
+    return next;
+  }
+}
+
+/* ============================== 装配 ============================== */
+
+const INIT_COMMANDS = [
+  'ATE0',
+  'AT+CMEE=2',
+  'ATI',
+  'AT+GSN',
+  'AT+CPIN?',
+  'AT+CSQ',
+  'AT+CEREG?',
+  'AT+COPS?',
+  'AT+QURCCFG="urcport"',
+];
+
+interface HarnessOverrides {
+  imei?: string;
+  cpin?: string;
+  csq?: string;
+  cereg?: string;
+  cops?: string;
+  qurccfg?: string;
+  lists?: SerialPortInfoLike[][];
+  seed?: Partial<Ec20DeviceRow>;
+  failOpens?: number;
+  maxReinitAttempts?: number;
+  listError?: Error;
+  listErrorTimes?: number;
+  /** 前 N 次串口枚举永不返回（模拟驱动挂起） */
+  hangListTimes?: number;
+  /** 前 N 次打开串口永不返回（模拟驱动挂起；可用 releaseHangingOpens 放行以测迟到句柄） */
+  hangOpenTimes?: number;
+  absentPollMs?: number;
+  ioTimeoutMs?: number;
+}
+
+function createHarness(over: HarnessOverrides = {}) {
+  const timer = fakeTimer();
+  const transports: FakeModemTransport[] = [];
+  const listCalls: SerialPortInfoLike[][] = [];
+  const states: string[] = [];
+  const store = new FakeStore(over.seed);
+
+  const responses = new Map<string, Resp>([
+    ['ATE0', ['OK']],
+    ['AT+CMEE=2', ['OK']],
+    ['ATI', ['Quectel', 'EC20F', 'Revision: EC20CEFAGR08A03M4G', 'OK']],
+    ['AT+GSN', [over.imei ?? IMEI, 'OK']],
+    ['AT+CPIN?', [`+CPIN: ${over.cpin ?? 'READY'}`, 'OK']],
+    ['AT+CSQ', [over.csq ?? '+CSQ: 28,99', 'OK']],
+    ['AT+CEREG?', [over.cereg ?? '+CEREG: 0,1', 'OK']],
+    ['AT+COPS?', [over.cops ?? '+COPS: 0,0,"CHN-CT",7', 'OK']],
+    ['AT+QURCCFG="urcport"', [over.qurccfg ?? '+QURCCFG: "urcport",usbat', 'OK']],
+  ]);
+
+  const lists = (over.lists ?? []).map((l) => [...l]);
+  const fallbackList: SerialPortInfoLike[] = [{ path: 'COM17', pnpId: AT_PNP }];
+  let failOpens = over.failOpens ?? 0;
+  let listErrors = over.listErrorTimes ?? (over.listError ? 999 : 0);
+  let listHangs = over.hangListTimes ?? 0;
+  let openHangs = over.hangOpenTimes ?? 0;
+  let openCalls = 0;
+  let deferNextOpenFlag = false;
+  let deferredOpenRelease: (() => void) | null = null;
+  const hangingOpenReleases: Array<() => void> = [];
+
+  const service = createEc20Service({
+    timer: timer.timer,
+    refreshIntervalMs: 10_000,
+    backoffBaseMs: 1_000,
+    backoffMaxMs: 8_000,
+    maxReinitAttempts: over.maxReinitAttempts ?? 3,
+    absentPollMs: over.absentPollMs ?? 5_000,
+    ioTimeoutMs: over.ioTimeoutMs ?? 10_000,
+    listPorts: async () => {
+      if (listErrors > 0) {
+        listErrors--;
+        throw over.listError ?? new Error('serial list failed');
+      }
+      if (listHangs > 0) {
+        listHangs--;
+        await new Promise<readonly SerialPortInfoLike[]>(() => {});
+      }
+      const next = lists.length ? lists.shift()! : fallbackList;
+      listCalls.push(next);
+      return next;
+    },
+    openTransport: async (p) => {
+      openCalls++;
+      if (failOpens > 0) {
+        failOpens--;
+        throw new Error('Access denied (fake)');
+      }
+      const t = new FakeModemTransport(p, (cmd) => responses.get(cmd));
+      transports.push(t);
+      if (openHangs > 0) {
+        openHangs--;
+        await new Promise<void>((resolve) => hangingOpenReleases.push(resolve));
+      } else if (deferNextOpenFlag) {
+        deferNextOpenFlag = false;
+        await new Promise<void>((resolve) => {
+          deferredOpenRelease = resolve;
+        });
+      }
+      return t;
+    },
+    store,
+    onStatus: (s) => states.push(s.state),
+  });
+
+  return {
+    service,
+    timer,
+    transports,
+    store,
+    states,
+    responses,
+    listCalls,
+    get openCalls() {
+      return openCalls;
+    },
+    setFailOpens(n: number) {
+      failOpens = n;
+    },
+    setListError(n: number) {
+      listErrors = n;
+    },
+    /** 让下一次 openTransport 挂住，直到 releaseDeferredOpen()（观察 connecting 中间态） */
+    deferNextOpen() {
+      deferNextOpenFlag = true;
+    },
+    releaseDeferredOpen() {
+      const release = deferredOpenRelease;
+      deferredOpenRelease = null;
+      release?.();
+    },
+    /** 放行 hangOpenTimes 造成的挂起 open（模拟驱动很慢但最终成功） */
+    releaseHangingOpens() {
+      for (const release of hangingOpenReleases.splice(0)) release();
+    },
+    lastTransport: () => transports[transports.length - 1],
+  };
+}
+
+/* ============================== 用例 ============================== */
+
+describe('启动与初始化序列（happy path）', () => {
+  it('absent→discovering→connecting→ready；命令序列严格且只读', async () => {
+    const h = createHarness();
+    const status = await h.service.start();
+    await flush();
+
+    expect(status.state).toBe('ready');
+    const transitions = h.states.filter((s, i) => i === 0 || s !== h.states[i - 1]);
+    expect(transitions).toEqual(['discovering', 'connecting', 'ready']);
+
+    expect(h.transports).toHaveLength(1);
+    expect(h.transports[0].path).toBe('COM17');
+    expect(h.transports[0].commands).toEqual(INIT_COMMANDS);
+
+    // 红线：初始化绝不写 CFUN/usbcfg/QURCCFG 配置，也不拨号/发短信
+    const wire = h.transports[0].commands.join('|');
+    expect(wire).not.toMatch(/AT\+CFUN=/);
+    expect(wire).not.toMatch(/AT\+QCFG="usbcfg"/i);
+    expect(wire).not.toMatch(/AT\+QURCCFG="urcport",/i);
+    expect(wire).not.toMatch(/AT\+CMGS/);
+    // 拨号守卫（P2-f）：旧写法 `/^ATD/m` 作用在 join('|') 的单行串上恒不命中=假守卫。
+    // 改为逐条命令判定，并用一个 ATD 样本证明检测器本身有效（守卫的守卫）。
+    const dialCommand = /^ATD[0-9+*#]/;
+    expect(h.transports[0].commands.filter((c) => dialCommand.test(c))).toEqual([]);
+    expect(['ATE0', 'ATD10086;'].filter((c) => dialCommand.test(c))).toEqual(['ATD10086;']);
+  });
+
+  it('状态投影：脱敏 IMEI / 显示名 / 固件 / 端口 / 信号 / 注册 / 运营商', async () => {
+    const h = createHarness();
+    const status = await h.service.start();
+
+    expect(status.state).toBe('ready');
+    expect(status.imeiMasked).toBe('***********0123');
+    expect(status.displayName).toBe('EC20 尾号0123');
+    expect(status.firmware).toBe('EC20CEFAGR08A03M4G');
+    expect(status.atPort).toBe('COM17');
+    expect(status.signal).toBe(28);
+    expect(status.signalDbm).toBe(-57);
+    expect(status.registration).toBe('registered');
+    expect(status.registrationStat).toBe(1);
+    expect(status.operator).toBe('CHN-CT');
+    expect(status.sim).toBe('READY');
+    expect(status.lastSeenMs).toBe(START_MS);
+    expect(status.lastError).toBeNull();
+    expect(JSON.stringify(status)).not.toContain(IMEI);
+  });
+
+  it('upsert 走 D1 store 单口：15 位 IMEI / 固件 / 端口 / seen；显示名不含完整 IMEI', async () => {
+    const h = createHarness();
+    await h.service.start();
+    expect(h.store.upserts).toHaveLength(1);
+    expect(h.store.upserts[0].imei).toBe(IMEI);
+    expect(h.store.upserts[0].firmware).toBe('EC20CEFAGR08A03M4G');
+    expect(h.store.upserts[0].lastAtPort).toBe('COM17');
+    expect(h.store.upserts[0].lastSeenMs).toBe(START_MS);
+    expect(h.store.seen.length).toBeGreaterThanOrEqual(1);
+    expect(h.store.seen[0].patch.lastAtPort).toBe('COM17');
+    expect(h.service.getStatus().displayName).not.toContain(IMEI);
+  });
+
+  it('已有设备行的号码/用户命名被原样带出（不覆盖用户命名）', async () => {
+    const h = createHarness({
+      seed: { display_name: '办公室 EC20', phone_number: '13800138000' },
+    });
+    const status = await h.service.start();
+    expect(status.displayName).toBe('办公室 EC20');
+    expect(status.phone).toBe('13800138000');
+    expect(h.store.upserts[0].displayName).toBeUndefined();
+  });
+
+  it('CPIN 非 READY 不算启动失败（如实记 sim，不编造注册态）', async () => {
+    const h = createHarness({ cpin: 'SIM PIN', cereg: '+CEREG: 0,0' });
+    const status = await h.service.start();
+    expect(status.state).toBe('ready');
+    expect(status.sim).toBe('SIM PIN');
+    expect(status.registration).toBe('not-registered');
+    expect(status.registrationStat).toBe(0);
+  });
+});
+
+describe('发现失败与 fail-loud 初始化', () => {
+  it('无 EC20 → state=absent，不建 transport、不 upsert、不抛错；并排一次低成本缺席轮询', async () => {
+    const h = createHarness({ lists: [[]] });
+    const status = await h.service.start();
+    await flush();
+    expect(status.state).toBe('absent');
+    expect(h.transports).toHaveLength(0);
+    expect(h.store.upserts).toHaveLength(0);
+    // P1-2：缺席不是终点——每 absentPollMs(默认 5s) 重新枚举一次（模块随时可能插入）
+    expect(h.timer.pendingCount()).toBe(1);
+  });
+
+  it('多个 AT 口 → error + discovery 诊断（不猜一个）', async () => {
+    const h = createHarness({
+      lists: [
+        [
+          { path: 'COM17', pnpId: AT_PNP },
+          { path: 'COM18', pnpId: AT_PNP },
+        ],
+      ],
+    });
+    const status = await h.service.start();
+    expect(status.state).toBe('error');
+    expect(status.lastErrorCode).toBe('discovery');
+    expect(status.lastError).toContain('COM18');
+    expect(h.transports).toHaveLength(0);
+    expect(h.store.upserts).toHaveLength(0);
+  });
+
+  it('枚举抛错 → error + lastErrorCode=discovery（不抛穿 start）', async () => {
+    const h = createHarness({ listError: new Error('Access denied to serial enumeration') });
+    const status = await h.service.start();
+    expect(status.state).toBe('error');
+    expect(status.lastErrorCode).toBe('discovery');
+    expect(status.lastError).toContain('Access denied');
+  });
+
+  it('IMEI 非 15 位 → typed imei-invalid，绝不 upsert', async () => {
+    const h = createHarness({ imei: '86123456789012' });
+    const status = await h.service.start();
+    expect(status.state).toBe('error');
+    expect(status.lastErrorCode).toBe('imei-invalid');
+    expect(h.store.upserts).toHaveLength(0);
+    expect(h.transports[0].closeCalls).toBe(1);
+  });
+
+  it('QURCCFG 非 usbat → fail-loud urc-port-mismatch（消息含实际值），绝不 upsert', async () => {
+    const h = createHarness({ qurccfg: '+QURCCFG: "urcport",uart1' });
+    const status = await h.service.start();
+    expect(status.state).toBe('error');
+    expect(status.lastErrorCode).toBe('urc-port-mismatch');
+    expect(status.lastError).toContain('uart1');
+    expect(status.lastError).toContain('usbat');
+    expect(h.store.upserts).toHaveLength(0);
+  });
+
+  it('初始化命令 ERROR（ATE0）→ init-command-error，不盲重试', async () => {
+    const h = createHarness();
+    h.responses.set('ATE0', ['ERROR']);
+    const status = await h.service.start();
+    expect(status.state).toBe('error');
+    expect(status.lastErrorCode).toBe('init-command-error');
+    expect(status.lastError).toContain('ATE0');
+    expect(h.timer.pendingCount()).toBe(0);
+  });
+});
+
+describe('10s 状态刷新（单飞）', () => {
+  it('到时重查 CSQ/CEREG?/COPS? 并更新投影 + 心跳', async () => {
+    const h = createHarness();
+    await h.service.start();
+    const before = h.lastTransport().commands.length;
+
+    h.responses.set('AT+CSQ', ['+CSQ: 18,99', 'OK']);
+    h.responses.set('AT+CEREG?', ['+CEREG: 0,5', 'OK']);
+    h.responses.set('AT+COPS?', ['+COPS: 0,0,"CHN UNICOM",7', 'OK']);
+
+    h.timer.advance(10_000);
+    await flush();
+
+    expect(h.lastTransport().commands.slice(before)).toEqual([
+      'AT+CPIN?',
+      'AT+CSQ',
+      'AT+CEREG?',
+      'AT+COPS?',
+    ]);
+    const status = h.service.getStatus();
+    expect(status.signal).toBe(18);
+    expect(status.signalDbm).toBe(-77);
+    expect(status.registration).toBe('roaming');
+    expect(status.operator).toBe('CHN UNICOM');
+    expect(h.store.seen.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('单飞：并发 refreshNow 只跑一轮查询', async () => {
+    const h = createHarness();
+    await h.service.start();
+    const csqBefore = h.lastTransport().commands.filter((c) => c === 'AT+CSQ').length;
+
+    const p1 = h.service.refreshNow();
+    const p2 = h.service.refreshNow();
+    await Promise.all([p1, p2]);
+    await flush();
+
+    const csqAfter = h.lastTransport().commands.filter((c) => c === 'AT+CSQ').length;
+    expect(csqAfter - csqBefore).toBe(1);
+  });
+});
+
+describe('超时/io-error → needs-reinit：close → 重新枚举 → 重开 → 重放', () => {
+  it('刷新命令超时：关闭旧口、重新发现（COM 变化）、重放初始化，不盲发原命令', async () => {
+    const h = createHarness({
+      lists: [
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM23', pnpId: AT_PNP }],
+      ],
+    });
+    await h.service.start();
+    expect(h.transports).toHaveLength(1);
+
+    h.responses.set('AT+CSQ', 'silent');
+    h.timer.advance(10_000); // 触发刷新 → CSQ 挂起
+    await flush();
+    expect(h.lastTransport().commands.filter((c) => c === 'AT+CSQ')).toHaveLength(2); // init + refresh
+
+    h.timer.advance(5_000); // 命令超时（AT_DEFAULT_TIMEOUT_MS）
+    await flush();
+    expect(h.service.getStatus().state).toBe('needs-reinit');
+    expect(h.transports[0].closeCalls).toBe(1);
+    // 超时后旧口上不许再出现任何命令（无盲发）
+    expect(h.transports[0].commands.filter((c) => c === 'AT+CSQ')).toHaveLength(2);
+
+    h.responses.set('AT+CSQ', ['+CSQ: 28,99', 'OK']);
+    h.timer.advance(1_000); // 第一次退避到期 → 重新发现 + 重开
+    await flush();
+
+    expect(h.transports).toHaveLength(2);
+    expect(h.transports[1].path).toBe('COM23');
+    expect(h.transports[1].commands).toEqual(INIT_COMMANDS);
+    const status = h.service.getStatus();
+    expect(status.state).toBe('ready');
+    expect(status.atPort).toBe('COM23');
+    expect(status.lastError).toBeNull();
+  });
+
+  it('打开失败也触发重新发现（新 COM 号）并恢复到 ready', async () => {
+    const h = createHarness({
+      lists: [
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM24', pnpId: AT_PNP }],
+      ],
+      failOpens: 1,
+    });
+    const first = await h.service.start();
+    await flush();
+    expect(first.state).toBe('needs-reinit');
+    expect(first.lastErrorCode).toBe('open-failed');
+
+    h.timer.advance(1_000);
+    await flush();
+    expect(h.listCalls).toHaveLength(2);
+    expect(h.transports).toHaveLength(1);
+    expect(h.transports[0].path).toBe('COM24');
+    expect(h.service.getStatus().state).toBe('ready');
+  });
+
+  it('有界退避：连续失败 3 次后 state=error（reinit-exhausted），不再自动重试', async () => {
+    const h = createHarness({ maxReinitAttempts: 3 });
+    await h.service.start();
+    expect(h.transports).toHaveLength(1);
+
+    h.responses.set('AT+CSQ', 'silent');
+    h.setFailOpens(99);
+    h.timer.advance(10_000);
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.service.getStatus().state).toBe('needs-reinit');
+
+    h.timer.advance(1_000); // 尝试 1
+    await flush();
+    h.timer.advance(2_000); // 尝试 2
+    await flush();
+    h.timer.advance(4_000); // 尝试 3
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.state).toBe('error');
+    expect(status.lastErrorCode).toBe('reinit-exhausted');
+    expect(h.transports).toHaveLength(1); // 三次 open 全部失败，没有新 transport
+
+    h.timer.advance(60_000);
+    await flush();
+    expect(h.service.getStatus().state).toBe('error');
+    expect(h.timer.pendingCount()).toBe(0);
+  });
+
+  it('手动 reconnect 从 error 恢复（重新枚举 + 重放）并清零退避计数', async () => {
+    const h = createHarness({ maxReinitAttempts: 1 });
+    await h.service.start();
+    h.responses.set('AT+CSQ', 'silent');
+    h.setFailOpens(99);
+    h.timer.advance(10_000);
+    h.timer.advance(5_000);
+    await flush();
+    h.timer.advance(1_000);
+    await flush();
+    expect(h.service.getStatus().state).toBe('error');
+
+    h.setFailOpens(0);
+    h.responses.set('AT+CSQ', ['+CSQ: 20,99', 'OK']);
+    h.responses.set('AT+CEREG?', ['+CEREG: 0,1', 'OK']);
+    h.responses.set('AT+COPS?', ['+COPS: 0,0,"CHN-CT",7', 'OK']);
+    const status = await h.service.reconnect();
+    await flush();
+
+    expect(status.state).toBe('ready');
+    expect(h.service.getStatus().signal).toBe(20);
+    expect(h.transports).toHaveLength(2);
+    expect(h.transports[1].commands).toEqual(INIT_COMMANDS);
+  });
+});
+
+describe('生命周期：stop 幂等、无独立进程', () => {
+  it('stop 关闭串口、清定时器、状态 stopped；重复 stop 无副作用', async () => {
+    const h = createHarness();
+    await h.service.start();
+    const t = h.lastTransport();
+    h.service.stop();
+    expect(h.service.getStatus().state).toBe('stopped');
+    expect(t.closeCalls).toBe(1);
+    expect(h.timer.pendingCount()).toBe(0);
+
+    const before = t.commands.length;
+    h.timer.advance(60_000);
+    await flush();
+    expect(t.commands.length).toBe(before);
+
+    expect(() => h.service.stop()).not.toThrow();
+    expect(t.closeCalls).toBe(1);
+  });
+
+  it('start 幂等：重复调用不建第二条连接', async () => {
+    const h = createHarness();
+    await h.service.start();
+    const status = await h.service.start();
+    expect(status.state).toBe('ready');
+    expect(h.transports).toHaveLength(1);
+  });
+});
+
+describe('持久化接线：默认 D1 store adapter（临时库）', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apm-ec20-service-'));
+  const dbFile = path.join(tmpDir, 'test.db');
+
+  beforeAll(() => {
+    const db = new Database(dbFile);
+    try {
+      db.exec(CREATE_EC20_DEVICES_TABLE);
+    } finally {
+      db.close();
+    }
+  });
+
+  afterAll(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('ready 后设备行落库：固件/端口/seen/显示名，完整 IMEI 不进显示名', async () => {
+    const timer = fakeTimer();
+    const transport = new FakeModemTransport('COM17', (cmd) => {
+      const map: Record<string, string[]> = {
+        ATE0: ['OK'],
+        'AT+CMEE=2': ['OK'],
+        ATI: ['Quectel', 'EC20F', 'Revision: EC20CEFAGR08A03M4G', 'OK'],
+        'AT+GSN': [IMEI, 'OK'],
+        'AT+CPIN?': ['+CPIN: READY', 'OK'],
+        'AT+CSQ': ['+CSQ: 28,99', 'OK'],
+        'AT+CEREG?': ['+CEREG: 0,1', 'OK'],
+        'AT+COPS?': ['+COPS: 0,0,"CHN-CT",7', 'OK'],
+        'AT+QURCCFG="urcport"': ['+QURCCFG: "urcport",usbat', 'OK'],
+      };
+      return map[cmd];
+    });
+
+    const service = createEc20Service({
+      timer: timer.timer,
+      listPorts: async () => [{ path: 'COM17', pnpId: AT_PNP }],
+      openTransport: async () => transport,
+      store: createEc20StoreAdapter(dbFile),
+      refreshIntervalMs: 10_000,
+    });
+
+    const status = await service.start();
+    await flush();
+    expect(status.state).toBe('ready');
+
+    const row = getEc20Device(IMEI, dbFile);
+    expect(row).not.toBeNull();
+    expect(row!.display_name).toBe('EC20 尾号0123');
+    expect(row!.display_name).not.toContain(IMEI);
+    expect(row!.firmware).toBe('EC20CEFAGR08A03M4G');
+    expect(row!.last_at_port).toBe('COM17');
+    expect(row!.last_seen_ms).toBe(START_MS);
+    service.stop();
+  });
+});
+
+/* ============================== P1-1 设备列表（ec20:list） ============================== */
+
+describe('设备列表：缺席/离线设备可列，视图只带脱敏 IMEI', () => {
+  it('未启动服务也能列出全部已登记设备（无活动 COM 口），字段脱敏且布尔化 enabled', () => {
+    const h = createHarness();
+    h.store.addDevice({
+      imei: IMEI,
+      display_name: '办公室 EC20',
+      phone_number: '13800138000',
+      firmware: 'EC20CEFAGR08A03M4G',
+      last_at_port: 'COM17',
+      last_seen_ms: 111,
+      created_ms: 1,
+    });
+    h.store.addDevice({
+      imei: IMEI_B,
+      display_name: 'EC20 尾号9999',
+      phone_number: null,
+      firmware: null,
+      last_at_port: null,
+      last_seen_ms: 0,
+      created_ms: 2,
+      enabled: 0,
+    });
+
+    // 服务从未 start：列表只读 D1 store，绝不依赖活动串口
+    const views = h.service.listDevices();
+    expect(h.transports).toHaveLength(0);
+    expect(views).toEqual([
+      {
+        imeiMasked: '***********0123',
+        displayName: '办公室 EC20',
+        phoneNumber: '13800138000',
+        firmware: 'EC20CEFAGR08A03M4G',
+        lastAtPort: 'COM17',
+        lastSeenMs: 111,
+        enabled: true,
+      },
+      {
+        imeiMasked: maskImei(IMEI_B),
+        displayName: 'EC20 尾号9999',
+        phoneNumber: null,
+        firmware: null,
+        lastAtPort: null,
+        lastSeenMs: 0,
+        enabled: false,
+      },
+    ]);
+    // 红线：完整 IMEI 绝不跨 IPC（JSON 化后也不许出现）
+    const wire = JSON.stringify(views);
+    expect(wire).not.toContain(IMEI);
+    expect(wire).not.toContain(IMEI_B);
+  });
+
+  it('空库 → 空数组（不编造设备）', () => {
+    const h = createHarness();
+    expect(h.service.listDevices()).toEqual([]);
+  });
+
+  it('运行/停止后列表保持可读（stop 不影响已登记设备）', async () => {
+    const h = createHarness();
+    await h.service.start();
+    h.service.stop();
+    expect(h.service.listDevices().map((v) => v.imeiMasked)).toEqual(['***********0123']);
+  });
+
+  it('store 读取失败 → 抛出由 IPC 层收敛为 {ok:false,devices:[],error}', () => {
+    const h = createHarness();
+    h.store.failList = new Error('database is locked');
+    expect(() => h.service.listDevices()).toThrow('database is locked');
+  });
+});
+
+/* ============================== P1-2 缺席轮询 / 系统恢复 ============================== */
+
+describe('absent 低成本重新发现（模块后插入可自动连上）', () => {
+  it('每 absentPollMs 重新枚举一次且不消耗重连预算；插入后自动 ready', async () => {
+    const h = createHarness({
+      lists: [[], [], [{ path: 'COM31', pnpId: AT_PNP }]],
+      maxReinitAttempts: 1,
+    });
+    const first = await h.service.start();
+    await flush();
+    expect(first.state).toBe('absent');
+    expect(h.listCalls).toHaveLength(1);
+    expect(h.openCalls).toBe(0);
+    expect(h.timer.pendingCount()).toBe(1);
+
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.listCalls).toHaveLength(2);
+    expect(h.service.getStatus().state).toBe('absent');
+    expect(h.openCalls).toBe(0); // 缺席轮询只枚举，不开串口（低成本）
+    expect(h.timer.pendingCount()).toBe(1); // 继续排下一次
+
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.listCalls).toHaveLength(3);
+    const status = h.service.getStatus();
+    expect(status.state).toBe('ready');
+    expect(status.atPort).toBe('COM31');
+    expect(h.transports).toHaveLength(1);
+    expect(h.transports[0].commands).toEqual(INIT_COMMANDS);
+
+    // 三次缺席轮询没有吃掉自动重连预算：maxReinitAttempts=1 时仍能进 needs-reinit 重试窗口
+    h.lastTransport().emitError(new Error('device unplugged'));
+    await flush();
+    expect(h.service.getStatus().state).toBe('needs-reinit');
+  });
+
+  it('stop() 取消在途缺席轮询：不再枚举、无残留定时器', async () => {
+    const h = createHarness({ lists: [[]] });
+    const status = await h.service.start();
+    await flush();
+    expect(status.state).toBe('absent');
+    expect(h.timer.pendingCount()).toBe(1);
+
+    h.service.stop();
+    expect(h.timer.pendingCount()).toBe(0);
+    const listed = h.listCalls.length;
+    h.timer.advance(60_000);
+    await flush();
+    expect(h.listCalls.length).toBe(listed);
+    expect(h.transports).toHaveLength(0);
+    expect(h.service.getStatus().state).toBe('stopped');
+  });
+
+  it('手动 reconnect 取消在途缺席轮询（不重复枚举）', async () => {
+    const h = createHarness({ lists: [[], [{ path: 'COM25', pnpId: AT_PNP }]] });
+    await h.service.start();
+    await flush();
+    expect(h.service.getStatus().state).toBe('absent');
+
+    const status = await h.service.reconnect();
+    expect(status.state).toBe('ready');
+    const listed = h.listCalls.length;
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.listCalls.length).toBe(listed);
+  });
+
+  it('absent 轮询去抖：每轮只枚举一次，已 absent 时不再 emit discovering/absent；stop 取消', async () => {
+    const h = createHarness({
+      lists: [[], [], [], [{ path: 'COM31', pnpId: AT_PNP }]],
+    });
+    const first = await h.service.start();
+    await flush();
+    expect(first.state).toBe('absent');
+    // 首轮是 stopped→discovering→absent（结果确实变化，必须 emit）
+    expect(h.states).toEqual(['discovering', 'absent']);
+
+    // 第 1 轮缺席轮询：只枚举一次，状态保持 absent，零 emit
+    h.states.length = 0;
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.listCalls).toHaveLength(2);
+    expect(h.service.getStatus().state).toBe('absent');
+    expect(h.states).toEqual([]);
+
+    // 第 2 轮缺席轮询：同样零 emit
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.listCalls).toHaveLength(3);
+    expect(h.states).toEqual([]);
+
+    // 第 3 轮发现模块插入：结果变化才 emit（absent→connecting→ready，无 discovering）
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.listCalls).toHaveLength(4);
+    expect(h.service.getStatus().state).toBe('ready');
+    expect(h.states).toEqual(['connecting', 'ready']);
+
+    // stop 取消：不再枚举、无残留定时器
+    h.service.stop();
+    const listed = h.listCalls.length;
+    h.timer.advance(60_000);
+    await flush();
+    expect(h.listCalls).toHaveLength(listed);
+    expect(h.timer.pendingCount()).toBe(0);
+  });
+});
+
+describe('系统恢复唤醒（powerMonitor resume 的服务面）', () => {
+  it('wake() 在停止态是安全 no-op：不 throw、不枚举、不建连接', async () => {
+    const h = createHarness();
+    await expect(h.service.wake()).resolves.toMatchObject({ state: 'stopped' });
+    expect(h.listCalls).toHaveLength(0);
+    expect(h.transports).toHaveLength(0);
+  });
+
+  it('wake() 在运行中重新枚举/重连（睡眠后 COM 号可能变化）', async () => {
+    const h = createHarness({
+      lists: [
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM26', pnpId: AT_PNP }],
+      ],
+    });
+    await h.service.start();
+    const status = await h.service.wake();
+    expect(status.state).toBe('ready');
+    expect(h.transports).toHaveLength(2);
+    expect(h.transports[1].path).toBe('COM26');
+  });
+});
+
+/* ============================== P2 修复面 ============================== */
+
+describe('P2-a：状态刷新包含 AT+CPIN?（拔 SIM 可见）', () => {
+  it('SIM 拔出后 sim 变 null，且命令级错误不改写 ready（不是串口故障）', async () => {
+    const h = createHarness();
+    await h.service.start();
+    expect(h.service.getStatus().sim).toBe('READY');
+
+    h.responses.set('AT+CPIN?', ['+CME ERROR: 10']);
+    h.timer.advance(10_000);
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.sim).toBeNull();
+    expect(status.state).toBe('ready');
+    expect(status.lastErrorCode).toBeNull();
+  });
+});
+
+describe('P2-b：模块互换不得把旧设备身份配到新 IMEI 上', () => {
+  it('重连开始即清空旧身份（connecting 中间态不暴露旧设备名/号码）', async () => {
+    const h = createHarness({
+      seed: { display_name: '办公室 EC20', phone_number: '13800138000' },
+    });
+    await h.service.start();
+    expect(h.service.getStatus().displayName).toBe('办公室 EC20');
+
+    h.deferNextOpen();
+    h.responses.set('AT+GSN', [IMEI_B, 'OK']);
+    h.lastTransport().emitError(new Error('device unplugged'));
+    await flush();
+    expect(h.service.getStatus().state).toBe('needs-reinit');
+
+    h.timer.advance(1_000); // 退避到期 → 重新枚举 → connecting（open 被挂住）
+    await flush();
+    const mid = h.service.getStatus();
+    expect(mid.state).toBe('connecting');
+    expect(mid.imeiMasked).toBeNull();
+    expect(mid.displayName).toBeNull();
+    expect(mid.phone).toBeNull();
+
+    h.releaseDeferredOpen();
+    await flush();
+    const status = h.service.getStatus();
+    expect(status.state).toBe('ready');
+    expect(status.imeiMasked).toBe(maskImei(IMEI_B));
+    expect(status.displayName).toBe('EC20 尾号9999');
+    expect(status.phone).toBeNull();
+  });
+
+  it('落库失败时不保留旧设备行（旧显示名/号码绝不串到新 IMEI）', async () => {
+    const h = createHarness({
+      seed: { display_name: '办公室 EC20', phone_number: '13800138000' },
+    });
+    await h.service.start();
+    expect(h.service.getStatus().displayName).toBe('办公室 EC20');
+
+    h.responses.set('AT+GSN', [IMEI_B, 'OK']);
+    h.store.failUpsert = new Error('database is locked');
+    h.lastTransport().emitError(new Error('device unplugged'));
+    await flush();
+    h.timer.advance(1_000);
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.state).toBe('ready'); // 设备可用不因落库失败谎报故障
+    expect(status.imeiMasked).toBe(maskImei(IMEI_B));
+    expect(status.displayName).toBe('EC20 尾号9999'); // 新 IMEI 的尾号，不是旧设备名
+    expect(status.displayName).not.toContain('办公室');
+    expect(status.phone).toBeNull(); // 旧设备的号码不跟过来
+    expect(status.lastErrorCode).toBe('persist');
+    expect(status.lastError).toContain('落库失败');
+
+    // 心跳落库同样失败也不会把旧行重新贴回来
+    h.timer.advance(10_000);
+    await flush();
+    expect(h.service.getStatus().displayName).toBe('EC20 尾号9999');
+    expect(h.service.getStatus().phone).toBeNull();
+  });
+});
+
+describe('P2-c：stop() 后状态快照不暴露已停止设备', () => {
+  it('停止即清空身份（IMEI/显示名/号码/端口/固件/SIM/信号/注册/lastSeen）', async () => {
+    const h = createHarness();
+    await h.service.start();
+    expect(h.service.getStatus().displayName).toBe('EC20 尾号0123');
+
+    h.service.stop();
+    const status = h.service.getStatus();
+    expect(status.state).toBe('stopped');
+    for (const key of [
+      'imeiMasked',
+      'displayName',
+      'phone',
+      'operator',
+      'signal',
+      'signalDbm',
+      'registration',
+      'registrationStat',
+      'atPort',
+      'firmware',
+      'sim',
+      'lastSeenMs',
+    ] as const) {
+      expect(status[key], `stop 后 ${key} 必须为 null`).toBeNull();
+    }
+  });
+});
+
+describe('P2-d：有界 IO 超时（驱动挂起不得让 connecting 永挂）', () => {
+  it('串口枚举挂起：到时收敛为 error（io-timeout），不抛穿 start', async () => {
+    const h = createHarness({ hangListTimes: 1, ioTimeoutMs: 3_000 });
+    const pending = h.service.start();
+    await flush();
+    expect(h.service.getStatus().state).toBe('discovering');
+
+    h.timer.advance(3_000);
+    await flush();
+    const status = await pending;
+    expect(status.state).toBe('error');
+    expect(status.lastErrorCode).toBe('io-timeout');
+    expect(status.lastError).toContain('超时');
+    expect(h.transports).toHaveLength(0);
+    expect(h.timer.pendingCount()).toBe(0);
+  });
+
+  it('打开串口挂起：超时后按 needs-reinit 有界重来，最终 ready', async () => {
+    const h = createHarness({ hangOpenTimes: 1, ioTimeoutMs: 3_000 });
+    const pending = h.service.start();
+    await flush();
+    expect(h.service.getStatus().state).toBe('connecting');
+
+    h.timer.advance(3_000);
+    await flush();
+    const first = await pending;
+    expect(first.state).toBe('needs-reinit');
+    expect(first.lastErrorCode).toBe('io-timeout');
+    expect(first.lastError).toContain('超时');
+
+    h.timer.advance(1_000);
+    await flush();
+    expect(h.service.getStatus().state).toBe('ready');
+    expect(h.transports).toHaveLength(2);
+  });
+
+  it('超时后才成功的串口被立刻关闭（不把 COM 口永久占在手里）', async () => {
+    const h = createHarness({ hangOpenTimes: 1, ioTimeoutMs: 3_000 });
+    const pending = h.service.start();
+    await flush();
+    h.timer.advance(3_000);
+    await flush();
+    await pending;
+    expect(h.transports[0].closeCalls).toBe(0); // 服务从未拿到句柄
+
+    h.releaseHangingOpens(); // 迟到的 open 完成
+    await flush();
+    expect(h.transports[0].closeCalls).toBe(1);
+  });
+});
+
+describe('P2-e：运行中串口意外关闭/错误 → needs-reinit → 重新枚举/重开/重放', () => {
+  it('传输错误后换 COM 号重开并重放初始化；旧口不再收到任何命令', async () => {
+    const h = createHarness({
+      lists: [
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM29', pnpId: AT_PNP }],
+      ],
+    });
+    await h.service.start();
+    expect(h.service.getStatus().state).toBe('ready');
+
+    h.lastTransport().emitError(new Error('serial port COM17 closed unexpectedly'));
+    await flush();
+    const broken = h.service.getStatus();
+    expect(broken.state).toBe('needs-reinit');
+    expect(broken.lastError).toContain('closed unexpectedly');
+    expect(h.transports[0].closeCalls).toBe(1);
+
+    h.timer.advance(1_000);
+    await flush();
+    expect(h.transports).toHaveLength(2);
+    expect(h.transports[1].path).toBe('COM29');
+    expect(h.transports[1].commands).toEqual(INIT_COMMANDS);
+    expect(h.service.getStatus().state).toBe('ready');
+
+    const staleCommands = h.transports[0].commands.length;
+    h.timer.advance(10_000); // 刷新只许落在新口
+    await flush();
+    expect(h.transports[0].commands.length).toBe(staleCommands);
+    expect(h.transports[1].commands).toContain('AT+CPIN?');
+  });
+});
+
+describe('P2-g：ec20:reconnect 单飞（双击不并发跑两次尝试）', () => {
+  it('并发 reconnect 共用一次枚举/打开；完成后闩释放', async () => {
+    const h = createHarness({
+      lists: [
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM17', pnpId: AT_PNP }],
+      ],
+    });
+    await h.service.start();
+    const listed = h.listCalls.length;
+    const opened = h.openCalls;
+
+    const [s1, s2] = await Promise.all([h.service.reconnect(), h.service.reconnect()]);
+    await flush();
+
+    expect(s1.state).toBe('ready');
+    expect(s2.state).toBe('ready');
+    expect(h.listCalls.length - listed).toBe(1);
+    expect(h.openCalls - opened).toBe(1);
+    expect(h.transports).toHaveLength(2);
+
+    // 闩在完成时释放：下一次 reconnect 仍然生效
+    const s3 = await h.service.reconnect();
+    expect(s3.state).toBe('ready');
+    expect(h.transports).toHaveLength(3);
+  });
+});
+
+/* ============================== 边界守卫 ============================== */
+
+describe('EC20 硬边界守卫（源码扫描）', () => {
+  const SRC_ROOT = fileURLToPath(new URL('../../src/ec20', import.meta.url));
+
+  function ec20Sources(): Array<{ rel: string; text: string }> {
+    return fs
+      .readdirSync(SRC_ROOT)
+      .filter((f) => /\.(ts|js)$/.test(f))
+      .map((f) => ({
+        rel: f,
+        text: stripComments(fs.readFileSync(path.join(SRC_ROOT, f), 'utf8')),
+      }));
+  }
+
+  /** 注释里的「绝不硬编码 COM17」不是硬编码：与 store SQL 守卫同口径先剥注释。 */
+  function stripComments(text: string): string {
+    return text
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/(^|[^:'"])\/\/[^\n]*/g, '$1');
+  }
+
+  /** AT 命令字面守卫只针对本卡新增的「会发命令」模块（P0 引擎合法解析 +CMGS:）。 */
+  const COMMAND_MODULES = new Set(['discovery.ts', 'serialTransport.ts', 'status.ts', 'service.ts']);
+
+  function importsOf(text: string): string[] {
+    const out: string[] = [];
+    const re = /^\s*import\s+(?:type\s+)?[^;\n]*?from\s+['"]([^'"]+)['"]/gm;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text))) out.push(m[1]);
+    return out;
+  }
+
+  it('不 import adb/deviceIdentity/deviceMonitor/syncManager/callAudioService/scrcpyRunner/bootstrap/child_process', () => {
+    const forbidden = /(^|\/)(adb|deviceIdentity|deviceMonitor|syncManager|callAudioService|scrcpyRunner|bootstrap|child_process)(\.js|\.ts|\/|$)/;
+    const offenders: string[] = [];
+    for (const { rel, text } of ec20Sources()) {
+      for (const mod of importsOf(text)) {
+        if (forbidden.test(mod)) offenders.push(`${rel} -> ${mod}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it('源码里没有硬编码 COM 号 / adb 命令 / 第三方转发代理', () => {
+    const offenders: string[] = [];
+    for (const { rel, text } of ec20Sources()) {
+      if (/COM\d{1,3}/.test(text)) offenders.push(`${rel}: COM 号硬编码`);
+      if (/\badb\s+(devices|shell|start-server|kill-server)\b/.test(text)) {
+        offenders.push(`${rel}: adb 调用`);
+      }
+      if (/lcm\.npaicu\.cn/.test(text)) offenders.push(`${rel}: 违规代理`);
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it('源码里没有 CFUN/usbcfg/QURCCFG 写、拨号或发短信命令字面', () => {
+    const offenders: string[] = [];
+    const forbidden: Array<{ name: string; re: RegExp }> = [
+      { name: 'CFUN 写', re: /AT\+CFUN\s*=/i },
+      { name: 'usbcfg 写', re: /AT\+QCFG\s*=\s*"usbcfg"/i },
+      { name: 'QURCCFG 写', re: /AT\+QURCCFG\s*=\s*"urcport"\s*,/i },
+      { name: '拨号 ATD', re: /\bATD[0-9+*#]/ },
+      { name: '发短信 CMGS', re: /AT\+CMGS/ },
+    ];
+    for (const { rel, text } of ec20Sources()) {
+      if (!COMMAND_MODULES.has(rel)) continue;
+      for (const f of forbidden) {
+        if (f.re.test(text)) offenders.push(`${rel}: ${f.name}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it('禁止写 devices/device_transports/device_names（既有 D1 SQL 守卫之外的文字面）', () => {
+    const offenders: string[] = [];
+    for (const { rel, text } of ec20Sources()) {
+      if (/\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(devices|device_transports|device_names)\b/i.test(text)) {
+        offenders.push(`${rel}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+});

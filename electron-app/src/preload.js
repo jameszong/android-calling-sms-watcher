@@ -81,6 +81,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // app:info（2026-11-19）：应用/运行时版本快照（设置页内部版本显示）。
   // 信封 {ok:true,info}|{ok:false,error}（形状唯一出处 src/appInfo.ts）
   appInfo: () => ipcRenderer.invoke('app:info'),
+  // EC20 虚拟设备 P1-S1（2026-11-23）：进程内串口服务状态快照 / 手动重连。
+  // 信封形状唯一出处 src/ec20/status.ts（type-only 转发见 types.d.ts）；
+  // 无权参数、无 UI 组件——本卡只暴露状态面。
+  ec20Status: () => ipcRenderer.invoke('ec20:status'),
+  ec20Reconnect: () => ipcRenderer.invoke('ec20:reconnect'),
+  // ec20:list（P1-1）：全部已登记设备（含缺席/离线）；视图只带脱敏 IMEI。
+  // 信封 {ok:true,devices}|{ok:false,devices:[],error}，形状唯一出处 src/ec20/status.ts。
+  ec20List: () => ipcRenderer.invoke('ec20:list'),
   // ⑤a 转发规则域（array⇄JSON 转换唯一出处 = src/ruleService.ts，store 边界只做逗号串⇄array）
   ruleList: () => ipcRenderer.invoke('rule:list'),
   ruleAdd: (rule) => ipcRenderer.invoke('rule:add', rule),

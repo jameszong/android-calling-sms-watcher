@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog } from 'electron';
+import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog, powerMonitor } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import dgram from 'node:dgram';
@@ -32,6 +32,12 @@ import { IosImporter, scanBackupDevices, verifyBackup, defaultBackupRoots, encry
 // 同名查询函数留作存量导出不再被本文件引用（与 T8 的 *BySource 留待后续卡收编同模式）。
 import { initDb, runPostSchemaMigrations, getSetting, setSetting, getAllSettings, addCall, addSms, getSmsGroups, getSmsGroupsCount, getSmsByNumber, searchSms, pinSmsNumber, unpinSmsNumber, getMms, querySms, queryCalls, queryMms, queryMmsAttachments, addRule, updateRule, deleteRule, getRules, addCourtDocument, verifyAndRepairCourtDocumentPaths, getMissingCourtDocuments, getAllCaseNumbers, updateCourtDocumentCaseNumber, getCourtDocCountsBySms, addCourtHearing, updateCourtHearing, deleteCourtHearing, getCourtHearings, getCourtHearingsCount, getCourtHearingsByMonth, getUpcomingHearings, getIosDevices, deleteIosDevice } from './database.js';
 import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMessage, showLocalNotification, markCallAsRead, markSmsAsRead, pushHearingToWecom, isSmartSheetConfigured } from './pusher.js';
+// EC20 虚拟设备 P1-S1（2026-11-23）：进程内串口服务（发现/初始化/10s 刷新/needs-reinit 重连）。
+// 本文件只做「随 app 生命周期启停 + IPC 薄转发」；状态机/串口/持久化全在 src/ec20/。
+// 硬边界：不 import adb/deviceMonitor/syncManager/callAudioService/scrcpyRunner；
+// 无独立进程、无守护进程、不写 devices/device_names。
+import { createEc20Service, ec20DeviceListEnvelope } from './ec20/service';
+import { ec20StoppedStatus } from './ec20/status';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路）。
 // E1（2026-11-16，默认开监控）：D6「仅识别不自动监控」已废止——registry 只出事件，
@@ -492,6 +498,18 @@ app.whenReady().then(() => {
   createTray();
   // 非关键服务延迟批（判据见 scheduleDeferredServices 注释）。
   scheduleDeferredServices();
+  // EC20 虚拟设备 P1-S1：进程内服务随 app 启动（无独立进程/无 adb）。
+  // start() 永不 throw；失败写进 ec20:status 的 state/lastError，绝不阻断应用启动。
+  startEc20Service();
+  // EC20 P1-2：系统睡眠恢复后 USB/COM 栈可能重建（句柄失效、COM 号变化），
+  // 主动重新枚举重连。wake() 契约永不 throw/reject（失败落 status.lastError），
+  // 这里的 catch 只是最后一道日志防线（绝不把异常抛回 powerMonitor）。
+  powerMonitor.on('resume', () => {
+    if (!ec20Service) return;
+    void ec20Service.wake().catch((e) => {
+      console.warn('[EC20] resume wake failed:', (e && e.message) || e);
+    });
+  });
   // D11-5: 存量文件迁移——将已分类但未归入归档子目录的文件移动到正确位置。
   // 异步 fire-and-forget，不阻塞启动。
   import('./db/documentService.ts').then(({ migrateFilesToArchiveFolders }) => {
@@ -634,6 +652,9 @@ app.on('before-quit', async (e) => {
   monitorManager.stopAll();
   // ⑤a：停开庭提醒轮询（与 whenReady 的 startHearingReminder 对称）
   stopHearingReminder();
+  // EC20 P1-S1：关串口 + 清 10s 刷新/退避定时器（进程内服务，无外部子进程）；
+  // 必须早于 adb 收尾/退出竞速，避免串口句柄悬挂到进程终止。
+  stopEc20Service();
   // T4-quit-cleanup：fork-server 是孤儿进程、退出后 adb.exe 必然残留，但只杀
   // 「归属=本应用拉起」的 server 且 killAdbOnQuit 未关（默认 true）；归属未知
   // （无记录/旧版升级）不杀仅提示；失败/超时只 warn，整体预算 3s 不阻塞退出。
@@ -1537,6 +1558,80 @@ ipcMain.handle('app:info', async () => {
     };
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+// ── EC20 虚拟设备 P1-S1（2026-11-23）──────────────────────────────────────
+// 进程内单例：随 app ready 启动、before-quit 停止；IPC 只回状态快照（无 UI 组件，本卡）。
+// 失败语义：start()/reconnect() 永不 throw，错误落在 status.lastError/lastErrorCode；
+// ec20:status 在服务缺席时也返回合法快照（state='stopped'），渲染层无需判空。
+let ec20Service = null;
+
+function startEc20Service() {
+  if (ec20Service) return;
+  try {
+    ec20Service = createEc20Service();
+  } catch (e) {
+    // 构造期异常（例如原生依赖缺失）：记日志即可，ec20:status 仍返回 stopped 快照
+    console.error('[EC20] 服务构造失败:', (e && e.message) || e);
+    ec20Service = null;
+    return;
+  }
+  ec20Service
+    .start()
+    .then((s) => {
+      console.log(`[EC20] start: state=${s.state}${s.lastError ? ` error=${s.lastError}` : ''}`);
+    })
+    .catch((e) => {
+      // start() 契约永不 reject；这里只是最后一道日志防线
+      console.error('[EC20] start failed:', (e && e.message) || e);
+    });
+}
+
+function stopEc20Service() {
+  if (!ec20Service) return;
+  try {
+    ec20Service.stop();
+  } catch (e) {
+    console.warn('[EC20] stop failed:', (e && e.message) || e);
+  }
+  ec20Service = null;
+}
+
+/** ec20:status：始终返回 status 快照（absent/stopped 也是合法状态）。 */
+function ec20StatusEnvelope() {
+  try {
+    const status = ec20Service ? ec20Service.getStatus() : ec20StoppedStatus();
+    return { ok: true, status };
+  } catch (e) {
+    return { ok: false, status: ec20StoppedStatus(), error: String((e && e.message) || e) };
+  }
+}
+
+ipcMain.handle('ec20:status', async () => ec20StatusEnvelope());
+
+// ec20:list（P1-1 / P1-S1 polish）：全部已登记 EC20 设备（含缺席/离线）。
+// 服务缺席（null/构造失败/已停止）也继续从 D1 store 列出持久化设备——
+// 「服务没起来」不等于「没有设备」。读数/脱敏/信封全在 src/ec20/service.ts
+// （ec20DeviceListEnvelope），本文件零 SQL、零投影；完整 IMEI 绝不跨 IPC。
+ipcMain.handle('ec20:list', async () => ec20DeviceListEnvelope(ec20Service));
+
+// ec20:reconnect：手动重连（重新枚举→打开→重放初始化）。信封 {ok,status,error}，永不 reject。
+ipcMain.handle('ec20:reconnect', async () => {
+  if (!ec20Service) startEc20Service();
+  if (!ec20Service) {
+    return { ok: false, status: ec20StoppedStatus(), error: 'EC20 服务不可用' };
+  }
+  try {
+    const status = await ec20Service.reconnect();
+    const ok = status.state === 'ready';
+    return { ok, status, error: ok ? null : status.lastError || status.state };
+  } catch (e) {
+    return {
+      ok: false,
+      status: ec20Service.getStatus(),
+      error: String((e && e.message) || e),
+    };
   }
 });
 

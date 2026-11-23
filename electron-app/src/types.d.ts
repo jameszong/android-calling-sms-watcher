@@ -55,6 +55,16 @@ import type {
 // app:info（2026-11-19，设置页内部版本显示）：信封形状唯一事实源＝src/appInfo.ts，
 // 这里只做 type-only 转发（不手抄字段，防漂移；同 _HelperApkInfo 先例）。
 import type { AppInfoEnvelope as _AppInfoEnvelope } from './appInfo';
+// EC20 虚拟设备 P1-S1（2026-11-23）：服务状态快照与 IPC 信封形状唯一事实源＝
+// src/ec20/status.ts（type-only 转发，不手抄字段，防漂移；同 _AppInfoEnvelope 先例）。
+// 完整 IMEI 绝不在该形状中（只有 imeiMasked 尾 4 位）。
+import type {
+  Ec20Status as _Ec20Status,
+  Ec20StatusEnvelope as _Ec20StatusEnvelope,
+  Ec20ReconnectResult as _Ec20ReconnectResult,
+  Ec20DeviceView as _Ec20DeviceView,
+  Ec20DeviceListEnvelope as _Ec20DeviceListEnvelope,
+} from './ec20/status';
 // L-C 评审 P1-2（2026-11-13）：sync-completed 各相位形状单一出处＝src/deviceIdentity/syncProgress.ts
 // 的 SyncCompletedSummary（含 queryFailed/queryError）。曾手抄窄形状丢两键 ⇒ 事件流/对话框
 // 把「未读取」说成绿色 0；改为 type-only 转发，形状权威恒在 syncProgress 层（不手抄，防漂移）。
@@ -181,6 +191,25 @@ interface ElectronAPI {
    * （打包态 = package.json 版本）；handler 任何异常收敛为 {ok:false,error}，永不 reject。
    */
   appInfo: () => Promise<_AppInfoEnvelope>;
+  /**
+   * EC20 虚拟设备 P1-S1（2026-11-23）：进程内串口服务状态快照。
+   * 形状唯一事实源＝src/ec20/status.ts（type-only 转发）：{ok:true,status} |
+   * {ok:false,status,error}。服务未启动/设备缺席也返回合法 status
+   * （state='stopped'/'absent'），永不 reject；status 不含完整 IMEI。
+   */
+  ec20Status: () => Promise<_Ec20StatusEnvelope>;
+  /**
+   * EC20 手动重连：重新枚举 COM 口 → 打开 → 重放初始化（有界退避计数清零）。
+   * {ok,status,error}；失败也带当前快照，永不 reject。
+   */
+  ec20Reconnect: () => Promise<_Ec20ReconnectResult>;
+  /**
+   * EC20 设备列表（P1-1）：全部已登记设备，**含缺席/离线**（只读 D1 store，
+   * 不依赖活动 COM 口）。形状唯一事实源＝src/ec20/status.ts（type-only 转发）：
+   * {ok:true,devices} | {ok:false,devices:[],error}；devices 只带脱敏 IMEI
+   * （imeiMasked 尾 4 位），完整 IMEI 绝不跨 IPC。永不 reject。
+   */
+  ec20List: () => Promise<_Ec20DeviceListEnvelope>;
   /**
    * ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
    * （iOS udid 无 canonical 族，stores/iosImport.ts 经 IosBridge 活消费）→ 保留 @deprecated。
@@ -1109,6 +1138,10 @@ declare global {
   // ---- ⑤a 转发规则渲染层全局形状别名（唯一出处 src/ruleService.ts，纯转发）----
   type ForwardRuleView = _ForwardRuleView;
   type ForwardRuleInput = _ForwardRuleInput;
+  // ---- EC20 P1-S1 状态面（唯一出处 src/ec20/status.ts，纯转发；
+  // 后续 U1 组件直接用这个别名，不手抄字段）----
+  type Ec20Status = _Ec20Status;
+  type Ec20DeviceView = _Ec20DeviceView;
 }
 
 export {};

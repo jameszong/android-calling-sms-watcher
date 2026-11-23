@@ -1,0 +1,151 @@
+/**
+ * EC20 IPC 接线守卫（P1-S1 补齐 ec20:list，2026-11-23；形制同 test/appInfoIpc.test.ts）。
+ *
+ * 源码守卫（零运行时副作用：只读源码文本，无网络/无设备/无 DB）：
+ *  A. src/ec20/status.ts 是 Ec20DeviceView / Ec20DeviceListEnvelope 的唯一出处，
+ *     且视图结构只有脱敏 IMEI（无裸 imei 字段）；
+ *  B. src/ec20/service.ts 暴露 listDevices() 且 store 端口带 list（注入单口）；
+ *  C. src/main.js 注册 ec20:status / ec20:reconnect / ec20:list 三条通道，
+ *     并挂 powerMonitor 'resume' → 服务唤醒（P1-2）；
+ *  D. src/preload.js 暴露 ec20Status / ec20Reconnect / ec20List 桥并指向对应通道；
+ *  E. src/types.d.ts 声明三个成员且经 type-only 转发自 src/ec20/status.ts
+ *     （不手抄字段，防漂移；同 _AppInfoEnvelope 先例）。
+ */
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ec20DeviceListEnvelope } from '../../src/ec20/service';
+import type { Ec20DeviceRow } from '../../src/ec20/store';
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const readSrc = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+describe('EC20 IPC 接线守卫（ec20:status / ec20:reconnect / ec20:list）', () => {
+  it('A. status.ts 是 Ec20DeviceView / Ec20DeviceListEnvelope 唯一出处，视图无裸 imei', () => {
+    const src = readSrc('src/ec20/status.ts');
+    expect(src).toMatch(/export\s+interface\s+Ec20DeviceView\b/);
+    expect(src).toMatch(/export\s+type\s+Ec20DeviceListEnvelope\b/);
+
+    const block = /export\s+interface\s+Ec20DeviceView\b[^{]*\{([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
+    expect(block, 'Ec20DeviceView 结构体缺失').not.toBe('');
+    expect(block).toContain('imeiMasked');
+    // 裸 imei 字段（imei: ...）绝不允许出现在对外视图里
+    expect(block).not.toMatch(/(^|[^A-Za-z0-9_])imei\s*:/m);
+  });
+
+  it('B. service 暴露 listDevices()，store 端口带 list（注入单口，不散落 SQL）', () => {
+    const src = readSrc('src/ec20/service.ts');
+    expect(src).toMatch(/listDevices\s*\(\s*\)\s*:/);
+    const port = /export\s+interface\s+Ec20DeviceStorePort\b[^{]*\{([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
+    expect(port, 'Ec20DeviceStorePort 缺失').not.toBe('');
+    expect(port).toMatch(/\blist\s*\(\s*\)\s*:/);
+  });
+
+  it('C. main.js 注册三条 ec20 通道 + powerMonitor resume 唤醒', () => {
+    const main = readSrc('src/main.js');
+    for (const channel of ['ec20:status', 'ec20:reconnect', 'ec20:list']) {
+      expect(main, `缺少 ipcMain.handle('${channel}')`).toContain(`ipcMain.handle('${channel}'`);
+    }
+    // P1-2：睡眠恢复必须主动重新枚举（COM 栈重建），且调用永不 throw 的服务方法
+    expect(main).toContain("powerMonitor.on('resume'");
+    expect(main).toMatch(/ec20Service\.wake\(\)/);
+  });
+
+  it('D. preload.js 三个桥各自指向对应通道', () => {
+    const preload = readSrc('src/preload.js');
+    expect(preload).toMatch(/ec20Status\s*:\s*\(\)\s*=>\s*ipcRenderer\.invoke\('ec20:status'\)/);
+    expect(preload).toMatch(/ec20Reconnect\s*:\s*\(\)\s*=>\s*ipcRenderer\.invoke\('ec20:reconnect'\)/);
+    expect(preload).toMatch(/ec20List\s*:\s*\(\)\s*=>\s*ipcRenderer\.invoke\('ec20:list'\)/);
+  });
+
+  it('E. types.d.ts 三个成员齐备且 type-only 转发自 src/ec20/status.ts', () => {
+    const types = readSrc('src/types.d.ts');
+    expect(types).toMatch(
+      /import\s+type\s*\{[\s\S]*?\bEc20DeviceView\b[\s\S]*?\}\s*from\s*'\.\/ec20\/status'/,
+    );
+    expect(types).toMatch(/\bec20Status\s*:\s*\(\)\s*=>\s*Promise<_Ec20StatusEnvelope>/);
+    expect(types).toMatch(/\bec20Reconnect\s*:\s*\(\)\s*=>\s*Promise<_Ec20ReconnectResult>/);
+    expect(types).toMatch(/\bec20List\s*:\s*\(\)\s*=>\s*Promise<_Ec20DeviceListEnvelope>/);
+    // 渲染层全局别名（U1 直接消费，不手抄字段）
+    expect(types).toMatch(/type\s+Ec20DeviceView\s*=\s*_Ec20DeviceView/);
+  });
+});
+
+/* ============================== P1-S1 polish：服务缺席仍可列设备 ============================== */
+
+const OFFLINE_IMEI = '861234567890123';
+/** 持久化设备行（last_seen_ms 是历史值 ⇒ 当前离线；离线不是隐藏它的理由）。 */
+const offlineRow: Ec20DeviceRow = {
+  imei: OFFLINE_IMEI,
+  display_name: 'EC20 尾号0123',
+  phone_number: null,
+  iccid: null,
+  firmware: null,
+  last_at_port: 'COM17',
+  last_seen_ms: 111,
+  created_ms: 1,
+  updated_ms: 1,
+  enabled: 1,
+};
+/** 期望的脱敏视图（尾 4 位；完整 IMEI 绝不出现）。 */
+const offlineView = {
+  imeiMasked: '***********0123',
+  displayName: 'EC20 尾号0123',
+  phoneNumber: null,
+  firmware: null,
+  lastAtPort: 'COM17',
+  lastSeenMs: 111,
+  enabled: true,
+} as const;
+
+describe('ec20:list 服务缺席回退（P1-S1 polish）', () => {
+  it('service=null（构造失败/已停止）仍返回持久化离线设备，且 JSON 无裸 IMEI', () => {
+    let listCalls = 0;
+    const store = {
+      list: () => {
+        listCalls += 1;
+        return [offlineRow];
+      },
+    };
+    const envelope = ec20DeviceListEnvelope(null, store);
+    expect(listCalls).toBe(1);
+    expect(envelope.ok).toBe(true);
+    if (!envelope.ok) throw new Error(`期望 ok:true，实际：${envelope.error}`);
+    expect(envelope.devices).toEqual([offlineView]);
+    const wire = JSON.stringify(envelope);
+    expect(wire).not.toContain(OFFLINE_IMEI);
+    expect(wire).toContain('***********0123');
+  });
+
+  it('service 在时沿用 service.listDevices（不读回退 store）', () => {
+    const service = { listDevices: () => [offlineView] };
+    const store = {
+      list: () => {
+        throw new Error('服务在时不得走回退 store');
+      },
+    };
+    expect(ec20DeviceListEnvelope(service, store)).toEqual({ ok: true, devices: [offlineView] });
+  });
+
+  it('store 读取失败 → {ok:false,devices:[],error}（不回半份列表）', () => {
+    const store = {
+      list: () => {
+        throw new Error('database is locked');
+      },
+    };
+    expect(ec20DeviceListEnvelope(null, store)).toEqual({
+      ok: false,
+      devices: [],
+      error: 'database is locked',
+    });
+  });
+
+  it('main.js 的 ec20:list 经 ec20DeviceListEnvelope(ec20Service) 收敛（源码守卫）', () => {
+    const main = readSrc('src/main.js');
+    expect(main).toMatch(/import\s*\{[^}]*\bec20DeviceListEnvelope\b[^}]*\}\s*from\s*'\.\/ec20\/service'/);
+    expect(main).toMatch(
+      /ipcMain\.handle\('ec20:list',\s*async\s*\(\)\s*=>\s*ec20DeviceListEnvelope\(ec20Service\)\)/,
+    );
+  });
+});

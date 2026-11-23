@@ -1,0 +1,886 @@
+/**
+ * EC20 服务（P1-S1）：进程内状态机 + 初始化 + 10s 状态刷新 + needs-reinit 恢复。
+ *
+ * 状态机（任务书 §3 S1）：
+ *   absent → discovering → connecting → ready
+ *   ready --(命令超时/io-error)--> needs-reinit --(close→重新枚举→重开→重放)--> ready
+ *   重试耗尽 / 配置性失败 → error；宿主退出 → stopped
+ *
+ * 硬契约：
+ *  - 初始化只发 ATE0 / CMEE=2 / ATI / AT+GSN / CPIN? / CSQ / CEREG? / COPS? /
+ *    QURCCFG 读取；**绝不写 CFUN/usbcfg/QURCCFG、不拨号、不发短信**；
+ *  - QURCCFG 的 urcport 不是 usbat 时 fail-loud（否则 RING/+CMTI/+CDS 不会到本口）；
+ *  - IMEI 必须 15 位才 upsert（D1 store 单口），否则 typed imei-invalid；
+ *  - 10s 刷新单飞（AtEngine 天然串行 + 本层 in-flight 闩）；
+ *  - 命令超时/io-error：close → **重新枚举**（COM 号可能变化）→ 重开 → 重放初始化；
+ *    有界退避；绝不把失败命令盲发一遍；
+ *  - **absent 不是终点（P1-2）**：每 absentPollMs（默认 5s）只重新枚举一次（不开串口、
+ *    不消耗重连预算）；stop() 取消它；系统 resume 由宿主调 wake() 主动重连；
+ *  - **有界 IO（P2-d）**：listPorts/openTransport 都有可注入超时（默认 10s），
+ *    驱动挂起不会让 discovering/connecting 永挂；超时后迟到的串口句柄立刻释放；
+ *  - **reconnect 单飞（P2-g）**：并发调用共用同一次尝试（双击不并发跑两路）；
+ *  - **身份与会话绑定（P2-b/c）**：每次尝试开始先清空旧身份；落库失败清 device 行；
+ *    stop() 清空身份——模块互换绝不把旧显示名/号码配到新 IMEI 上；
+ *  - 全部依赖注入（transport/discovery/store/timer），单测零真实串口/生产库/网络；
+ *  - start() 永不 throw：失败写进 status.state/lastError（app 不因 EC20 崩）。
+ *
+ * 本卡不做短信/通话/音频（S2/S3）。
+ */
+import {
+  createAtEngine,
+  type AtCommandResult,
+  type AtEngine,
+  type AtTimer,
+  type NeedsReinitInfo,
+} from './atEngine.js';
+import { discoverEc20AtPort, Ec20DiscoveryError, type ListPortsFn, type Ec20PortMatch } from './discovery';
+import {
+  listSerialPorts,
+  openSerialTransport,
+  type SerialTransport,
+} from './serialTransport';
+import {
+  getEc20Device,
+  listEc20Devices,
+  markEc20Seen,
+  upsertEc20Device,
+  type Ec20DeviceRow,
+  type Ec20SeenPatch,
+  type UpsertEc20DeviceInput,
+} from './store';
+import {
+  parseAtiFirmware,
+  parseCereg,
+  parseCopsOperator,
+  parseCpin,
+  parseCsq,
+  parseImei,
+  parseQurcCfgPort,
+  projectEc20DeviceView,
+  projectEc20Status,
+  type Ec20DeviceListEnvelope,
+  type Ec20DeviceView,
+  type Ec20Status,
+} from './status';
+
+/* ============================== 默认参数（单一出处） ============================== */
+
+/** 状态刷新周期（任务书：10s）。 */
+export const EC20_REFRESH_INTERVAL_MS = 10_000;
+/** needs-reinit 退避：base * 2^attempt，封顶 max。 */
+export const EC20_BACKOFF_BASE_MS = 1_000;
+export const EC20_BACKOFF_MAX_MS = 8_000;
+/** 自动重连尝试上限（超过 → error，等用户手动 reconnect）。 */
+export const EC20_MAX_REINIT_ATTEMPTS = 3;
+/**
+ * absent 重新发现周期（P1-2）：模块随时可能被插入，缺席时只做低成本枚举轮询。
+ * 只 list 串口（不开串口、不建 transport、不消耗重连预算）。
+ */
+export const EC20_ABSENT_POLL_MS = 5_000;
+/**
+ * 单次 IO（串口枚举 / 打开）的等待上限（P2-d）：驱动挂起时必须有界失败，
+ * 否则 discovering/connecting 永挂、界面永远转圈且用户无法重试。
+ */
+export const EC20_IO_TIMEOUT_MS = 10_000;
+
+/** 真实计时器（测试注入假件；Node setTimeout 返回 Timeout，按 AtTimer 契约收为 number）。 */
+const systemAtTimer: AtTimer = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms) as unknown as number,
+  clearTimeout: (id) => globalThis.clearTimeout(id),
+};
+
+/* ============================== 注入端口 ============================== */
+
+/** 设备持久化单口（生产 = D1 store；测试 = 内存假件）。 */
+export interface Ec20DeviceStorePort {
+  getDevice(imei: string): Ec20DeviceRow | null;
+  upsertDevice(input: UpsertEc20DeviceInput): Ec20DeviceRow;
+  markSeen(imei: string, patch?: Ec20SeenPatch): Ec20DeviceRow;
+  /** 全部已登记设备行（含缺席/离线；`ec20:list` 的唯一读数口，SQL 只在 store.ts）。 */
+  list(): Ec20DeviceRow[];
+}
+
+export type Ec20OpenTransportFn = (path: string) => Promise<SerialTransport>;
+
+export interface Ec20ServiceOptions {
+  /** 串口枚举（缺省 = serialport.list 的惰性适配） */
+  listPorts?: ListPortsFn;
+  /** 打开传输（缺省 = serialTransport.openSerialTransport） */
+  openTransport?: Ec20OpenTransportFn;
+  /** 设备 store（缺省 = D1 store 适配器；测试注入假件或临时库） */
+  store?: Ec20DeviceStorePort;
+  /** 计时器（刷新/退避/缺席轮询/引擎超时共用；测试注入假件） */
+  timer?: AtTimer;
+  refreshIntervalMs?: number;
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
+  maxReinitAttempts?: number;
+  /** absent 时重新枚举周期（P1-2，默认 EC20_ABSENT_POLL_MS；测试注入短值） */
+  absentPollMs?: number;
+  /** listPorts/openTransport 的等待上限（P2-d，默认 EC20_IO_TIMEOUT_MS） */
+  ioTimeoutMs?: number;
+  /** 状态变化回调（IPC/日志）；回调异常绝不影响服务 */
+  onStatus?: (status: Ec20Status) => void;
+}
+
+export interface Ec20Service {
+  /** 启动（幂等）。永不 throw：失败信息在返回的 status 里。 */
+  start(): Promise<Ec20Status>;
+  /** 停止（幂等）：关串口、清定时器、清空设备身份、state=stopped。 */
+  stop(): void;
+  /** 手动重连：重新枚举/打开/重放初始化，重置退避计数。并发调用单飞（P2-g）。 */
+  reconnect(): Promise<Ec20Status>;
+  /**
+   * 系统恢复（宿主 powerMonitor 'resume'）：睡眠后 COM 栈可能重建，主动重新枚举重连。
+   * 永不 throw / 永不 reject；停止态是安全 no-op（不擅自拉起已停的服务）。
+   */
+  wake(): Promise<Ec20Status>;
+  /** 立即刷新一次（单飞；生产中由 10s 定时器驱动）。 */
+  refreshNow(): Promise<Ec20Status>;
+  getStatus(): Ec20Status;
+  /**
+   * 全部已登记设备（含缺席/离线；只读 D1 store，**不依赖活动串口**）。
+   * 视图只带脱敏 IMEI——完整 IMEI 绝不跨 IPC。store 读取失败会抛出，由 IPC 层收敛成
+   * {ok:false, devices:[], error}。
+   */
+  listDevices(): Ec20DeviceView[];
+}
+
+/** 配置性/契约性失败的机器可判别原因。 */
+export type Ec20ServiceErrorCode =
+  | 'imei-invalid'
+  | 'urc-port-mismatch'
+  | 'init-command-error'
+  | 'reinit-exhausted'
+  | 'discovery'
+  | 'open-failed'
+  | 'persist'
+  /** 串口枚举/打开超过 ioTimeoutMs（驱动挂起，P2-d） */
+  | 'io-timeout';
+
+export class Ec20ServiceError extends Error {
+  code: Ec20ServiceErrorCode;
+  constructor(code: Ec20ServiceErrorCode, message: string) {
+    super(message);
+    this.name = 'Ec20ServiceError';
+    this.code = code;
+  }
+}
+
+/* ============================== 内部类型 ============================== */
+
+interface InitData {
+  imei: string;
+  firmware: string | null;
+  sim: string | null;
+  signal: number | null;
+  registrationStat: number | null;
+  operator: string | null;
+}
+
+type InitOutcome =
+  | { kind: 'ok'; data: InitData }
+  | { kind: 'needs-reinit'; reason: 'command-timeout' | 'transport-error'; message: string }
+  | { kind: 'fatal'; code: Ec20ServiceErrorCode; message: string }
+  | { kind: 'stopped' };
+
+/** 初始化序列内部控制流异常（只在 runInitSequence 内部传播并收敛为 InitOutcome）。 */
+class InitAbort extends Error {
+  outcome: Exclude<InitOutcome, { kind: 'ok' }>;
+  constructor(outcome: Exclude<InitOutcome, { kind: 'ok' }>) {
+    super(outcome.kind);
+    this.name = 'InitAbort';
+    this.outcome = outcome;
+  }
+}
+
+function toMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function describeNeedsReinit(info: NeedsReinitInfo): string {
+  if (info.reason === 'command-timeout') {
+    return `AT 命令超时（${info.cmd ?? '未知命令'}）：串口状态不可信，重开并重放初始化`;
+  }
+  return `串口错误：${info.error ?? '未知 IO 错误'}，重开并重放初始化`;
+}
+
+/* ============================== store 适配器 ============================== */
+
+/** D1 store 单口适配（SQL 只在 store.ts；本层零 SQL）。 */
+export function createEc20StoreAdapter(dbPath?: string): Ec20DeviceStorePort {
+  return {
+    getDevice: (imei) => getEc20Device(imei, dbPath),
+    upsertDevice: (input) => upsertEc20Device(input, dbPath),
+    markSeen: (imei, patch) => markEc20Seen(imei, patch ?? {}, dbPath),
+    list: () => listEc20Devices(dbPath),
+  };
+}
+
+/** 设备列表只依赖 store 的 list 读数口（测试可注入最小假件；生产 = D1 适配器）。 */
+export type Ec20DeviceListStore = Pick<Ec20DeviceStorePort, 'list'>;
+
+/**
+ * 服务无关的设备列表读数口（P1-S1 polish）：服务 null/构造失败/停止时，
+ * `ec20:list` 仍能列出持久化设备（离线设备必须可见——「服务没起来」≠「没有设备」）。
+ * SQL 只在 store.ts、脱敏只在 status.ts，本函数只做组合。
+ */
+export function listPersistedEc20DeviceViews(
+  store: Ec20DeviceListStore = createEc20StoreAdapter(),
+): Ec20DeviceView[] {
+  return store.list().map(projectEc20DeviceView);
+}
+
+/**
+ * `ec20:list` 的信封收敛（IPC 层零判空/零投影）：
+ *  - 服务在（含 absent/needs-reinit/stopped 快照）：沿用 service.listDevices()；
+ *  - 服务缺席（null/构造失败/已停止）：回退到持久化 store 读数口；
+ *  - 读取失败：{ok:false, devices:[], error}（绝不回半份列表让人误以为设备丢了）。
+ */
+export function ec20DeviceListEnvelope(
+  service: Pick<Ec20Service, 'listDevices'> | null,
+  store?: Ec20DeviceListStore,
+): Ec20DeviceListEnvelope {
+  try {
+    const devices = service ? service.listDevices() : listPersistedEc20DeviceViews(store);
+    return { ok: true, devices };
+  } catch (e) {
+    return { ok: false, devices: [], error: toMessage(e) };
+  }
+}
+
+/* ============================== 服务 ============================== */
+
+export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service {
+  const timer = options.timer ?? systemAtTimer;
+  const listPorts: ListPortsFn = options.listPorts ?? listSerialPorts;
+  const openTransportFn: Ec20OpenTransportFn =
+    options.openTransport ?? ((path) => openSerialTransport({ path }));
+  const store = options.store ?? createEc20StoreAdapter();
+  const refreshIntervalMs = options.refreshIntervalMs ?? EC20_REFRESH_INTERVAL_MS;
+  const backoffBaseMs = options.backoffBaseMs ?? EC20_BACKOFF_BASE_MS;
+  const backoffMaxMs = options.backoffMaxMs ?? EC20_BACKOFF_MAX_MS;
+  const maxReinitAttempts = options.maxReinitAttempts ?? EC20_MAX_REINIT_ATTEMPTS;
+  const absentPollMs = options.absentPollMs ?? EC20_ABSENT_POLL_MS;
+  const ioTimeoutMs = options.ioTimeoutMs ?? EC20_IO_TIMEOUT_MS;
+
+  let state: Ec20Status['state'] = 'stopped';
+  let active = false;
+  let closed = true;
+  /** 每次连接尝试递增；旧尝试的回调/在途命令据此失效（绝不串到新连接）。 */
+  let attemptSeq = 0;
+
+  let transport: SerialTransport | null = null;
+  let engine: AtEngine | null = null;
+  let refreshTimerId: number | null = null;
+  let reinitTimerId: number | null = null;
+  let absentTimerId: number | null = null;
+  let reinitAttempts = 0;
+  let recoveryScheduled = false;
+  let refreshInFlight = false;
+  /** reconnect 单飞闩（P2-g）：双击不并发跑两路枚举/打开。 */
+  let reconnectInFlight: Promise<Ec20Status> | null = null;
+
+  let imei: string | null = null;
+  let firmware: string | null = null;
+  let sim: string | null = null;
+  let signal: number | null = null;
+  let operatorName: string | null = null;
+  let registrationStat: number | null = null;
+  let atPort: string | null = null;
+  let lastError: string | null = null;
+  let lastErrorCode: string | null = null;
+  let lastSeenMs: number | null = null;
+  let device: Ec20DeviceRow | null = null;
+
+  /* ---------- 状态投影 ---------- */
+
+  function getStatus(): Ec20Status {
+    return projectEc20Status({
+      state,
+      imei,
+      device,
+      operator: operatorName,
+      signal,
+      registrationStat,
+      atPort,
+      firmware,
+      sim,
+      lastError,
+      lastErrorCode,
+      lastSeenMs,
+    });
+  }
+
+  function emit(): Ec20Status {
+    const status = getStatus();
+    try {
+      options.onStatus?.(status);
+    } catch {
+      /* UI/日志回调异常绝不影响状态机 */
+    }
+    return status;
+  }
+
+  function resetIdentity(): void {
+    imei = null;
+    firmware = null;
+    sim = null;
+    signal = null;
+    operatorName = null;
+    registrationStat = null;
+    atPort = null;
+    lastSeenMs = null;
+    device = null;
+  }
+
+  /* ---------- 定时器/连接收尾 ---------- */
+
+  function cancelRefresh(): void {
+    if (refreshTimerId !== null) {
+      timer.clearTimeout(refreshTimerId);
+      refreshTimerId = null;
+    }
+  }
+
+  function cancelReinit(): void {
+    if (reinitTimerId !== null) {
+      timer.clearTimeout(reinitTimerId);
+      reinitTimerId = null;
+    }
+  }
+
+  function cancelAbsentPoll(): void {
+    if (absentTimerId !== null) {
+      timer.clearTimeout(absentTimerId);
+      absentTimerId = null;
+    }
+  }
+
+  /**
+   * 缺席轮询（P1-2）：只重新枚举（runAttempt 的开头会再 list 一次），不开串口、
+   * 不消耗重连预算（reinitAttempts 在 absent 分支已清零，轮询自身不递增）。
+   */
+  function scheduleAbsentPoll(): void {
+    cancelAbsentPoll();
+    if (!active || closed) return;
+    absentTimerId = timer.setTimeout(() => {
+      absentTimerId = null;
+      if (!active || closed) return;
+      // 定时器发起的尝试没有 await 方：补最后防线，避免未预期异常成为 unhandledRejection
+      void runAttempt().catch((e) => {
+        enterError('init-command-error', `EC20 重新发现异常：${toMessage(e)}`);
+      });
+    }, absentPollMs);
+  }
+
+  /**
+   * 有界 IO（P2-d）：超时以 typed io-timeout 拒绝。定时器在正常结算时撤销；
+   * **不随 stop() 撤销**——撤销会让在途 start()/reconnect() 永挂（那正是要修的缺陷），
+   * 到期后 catch 分支的 alive() 判定会把结果丢弃。
+   */
+  function withIoTimeout<T>(pending: Promise<T>, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const timerId = timer.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(
+          new Ec20ServiceError(
+            'io-timeout',
+            `${label}超时（${ioTimeoutMs}ms）：串口驱动可能挂起，已放弃本次等待`,
+          ),
+        );
+      }, ioTimeoutMs);
+      const settle = (): boolean => {
+        if (settled) return false;
+        settled = true;
+        timer.clearTimeout(timerId);
+        return true;
+      };
+      pending.then(
+        (value) => {
+          if (settle()) resolve(value);
+        },
+        (err) => {
+          if (settle()) reject(err);
+        },
+      );
+    });
+  }
+
+  /** 打开串口（有界）：超时后迟到的句柄立刻关闭，绝不把 COM 口秘密占住。 */
+  async function openTransportBounded(path: string): Promise<SerialTransport> {
+    const opening = openTransportFn(path);
+    try {
+      return await withIoTimeout(opening, `打开串口 ${path}`);
+    } catch (e) {
+      if (e instanceof Ec20ServiceError && e.code === 'io-timeout') {
+        void opening.then(
+          (late) => {
+            try {
+              late.close();
+            } catch {
+              /* 迟到句柄尽力释放；关不掉也不阻塞状态机 */
+            }
+          },
+          () => {
+            /* 迟到失败无需处理：超时已按失败上报 */
+          },
+        );
+      }
+      throw e;
+    }
+  }
+
+  function teardownConnection(): void {
+    const current = transport;
+    transport = null;
+    engine = null;
+    if (current) {
+      try {
+        current.close();
+      } catch {
+        /* 关闭失败不阻塞状态机；下一次尝试会重新打开 */
+      }
+    }
+  }
+
+  /* ---------- 失败路径 ---------- */
+
+  function enterError(code: Ec20ServiceErrorCode | string, message: string): void {
+    cancelRefresh();
+    cancelReinit();
+    cancelAbsentPoll();
+    teardownConnection();
+    state = 'error';
+    lastErrorCode = code;
+    lastError = message;
+    emit();
+  }
+
+  /**
+   * 引擎失效/打开失败：close → 排一次有界退避的重新发现+重开+重放。
+   * 同一 attempt 内只排一次（recoveryScheduled 闩），旧 attempt 的回调被 seq 拦掉。
+   */
+  function failConnection(seq: number, code: string, message: string): void {
+    if (!active || closed || seq !== attemptSeq || recoveryScheduled) return;
+    recoveryScheduled = true;
+    cancelRefresh();
+    teardownConnection();
+    state = 'needs-reinit';
+    lastErrorCode = code;
+    lastError = message;
+    emit();
+    scheduleReinit();
+  }
+
+  function scheduleReinit(): void {
+    if (!active || closed) return;
+    if (reinitAttempts >= maxReinitAttempts) {
+      state = 'error';
+      lastErrorCode = 'reinit-exhausted';
+      lastError = `EC20 重连失败：已达到自动重试上限（${maxReinitAttempts} 次），可手动重连`;
+      emit();
+      return;
+    }
+    const delay = Math.min(backoffBaseMs * 2 ** reinitAttempts, backoffMaxMs);
+    reinitAttempts += 1;
+    cancelReinit();
+    reinitTimerId = timer.setTimeout(() => {
+      reinitTimerId = null;
+      // 定时器发起的尝试没有 await 方：补最后防线，避免未预期异常成为 unhandledRejection
+      void runAttempt().catch((e) => {
+        enterError('init-command-error', `EC20 自动重连异常：${toMessage(e)}`);
+      });
+    }, delay);
+  }
+
+  /* ---------- 初始化序列 ---------- */
+
+  async function runInitSequence(eng: AtEngine, alive: () => boolean): Promise<InitOutcome> {
+    const command = async (cmd: string): Promise<AtCommandResult> => {
+      const result = await eng.command(cmd);
+      if (!alive()) throw new InitAbort({ kind: 'stopped' });
+      if (result.status === 'timeout') {
+        throw new InitAbort({
+          kind: 'needs-reinit',
+          reason: 'command-timeout',
+          message: `${cmd} 超时：串口状态不可信`,
+        });
+      }
+      if (result.status === 'io-error') {
+        throw new InitAbort({
+          kind: 'needs-reinit',
+          reason: 'transport-error',
+          message: `${cmd} IO 错误：${result.errorCode ?? '未知'}`,
+        });
+      }
+      if (result.status === 'rejected') {
+        throw new InitAbort({
+          kind: 'needs-reinit',
+          reason: 'transport-error',
+          message: `${cmd} 被引擎拒绝（needs-reinit）`,
+        });
+      }
+      return result;
+    };
+
+    const commandOk = async (cmd: string): Promise<AtCommandResult> => {
+      const result = await command(cmd);
+      if (result.status !== 'ok') {
+        throw new InitAbort({
+          kind: 'fatal',
+          code: 'init-command-error',
+          message: `${cmd} 失败：${result.errorCode ?? result.status}`,
+        });
+      }
+      return result;
+    };
+
+    try {
+      await commandOk('ATE0');
+      await commandOk('AT+CMEE=2');
+      const ati = await commandOk('ATI');
+      const firmwareValue = parseAtiFirmware(ati.lines);
+
+      const gsn = await commandOk('AT+GSN');
+      const imeiValue = parseImei(gsn.lines);
+      if (!imeiValue) {
+        throw new InitAbort({
+          kind: 'fatal',
+          code: 'imei-invalid',
+          message: 'IMEI 解析失败：期望 AT+GSN 返回 15 位数字',
+        });
+      }
+
+      // 以下为「信息类」查询：命令级 ERROR 如实记为未知（网络/SIM 未就绪不是服务故障），
+      // 但超时/io-error 仍走 needs-reinit（串口流已不可信）。
+      const cpin = await command('AT+CPIN?');
+      const simValue = cpin.status === 'ok' ? parseCpin(cpin.lines) : null;
+
+      const csq = await command('AT+CSQ');
+      const signalValue = csq.status === 'ok' ? parseCsq(csq.lines) : null;
+
+      const cereg = await command('AT+CEREG?');
+      const registrationValue =
+        cereg.status === 'ok' ? (parseCereg(cereg.lines)?.stat ?? null) : null;
+
+      const cops = await command('AT+COPS?');
+      const operatorValue = cops.status === 'ok' ? parseCopsOperator(cops.lines) : null;
+
+      // URC 输出端口必须是 usbat：否则 RING/+CMTI/+CDS 全到不了本 COM 口（像模块坏了）。
+      const urcCfg = await commandOk('AT+QURCCFG="urcport"');
+      const urcPort = parseQurcCfgPort(urcCfg.lines);
+      if (!urcPort || urcPort.toLowerCase() !== 'usbat') {
+        throw new InitAbort({
+          kind: 'fatal',
+          code: 'urc-port-mismatch',
+          message: `URC 输出端口必须为 usbat（当前：${urcPort ?? '未解析'}）；否则收不到 RING/+CMTI/+CDS`,
+        });
+      }
+
+      return {
+        kind: 'ok',
+        data: {
+          imei: imeiValue,
+          firmware: firmwareValue,
+          sim: simValue,
+          signal: signalValue,
+          registrationStat: registrationValue,
+          operator: operatorValue,
+        },
+      };
+    } catch (e) {
+      if (e instanceof InitAbort) return e.outcome;
+      throw e;
+    }
+  }
+
+  /* ---------- 连接尝试 ---------- */
+
+  async function runAttempt(): Promise<Ec20Status> {
+    if (!active || closed) return getStatus();
+    const seq = ++attemptSeq;
+    recoveryScheduled = false;
+    cancelAbsentPoll(); // 新尝试接管：旧的缺席轮询不能再叠加一次枚举
+    // P2-b：旧身份绝不带进新连接（模块互换时会把旧显示名/号码配到新 IMEI 上）
+    resetIdentity();
+    const alive = () => active && !closed && seq === attemptSeq;
+
+    // P1-S1 polish：缺席轮询去抖——已 absent 时保持状态、不重复 emit
+    // discovering/absent；只有结果变化（找到端口/故障）才发状态。
+    const wasAbsent = state === 'absent';
+    if (!wasAbsent) {
+      state = 'discovering';
+      lastError = null;
+      lastErrorCode = null;
+      emit();
+    }
+
+    let match: Ec20PortMatch;
+    try {
+      match = await withIoTimeout(discoverEc20AtPort(listPorts), '串口枚举');
+    } catch (e) {
+      if (!alive()) return getStatus();
+      if (e instanceof Ec20DiscoveryError && e.code === 'not-found') {
+        resetIdentity();
+        state = 'absent';
+        reinitAttempts = 0;
+        lastError = null;
+        lastErrorCode = null;
+        // 已是 absent 的轮询：状态未变，不 emit（避免每 5s 一次 discovering/absent 抖动）
+        if (!wasAbsent) emit();
+        // P1-2：缺席是可持续状态（模块随时可插入），排一次低成本重新枚举
+        scheduleAbsentPoll();
+        return getStatus();
+      }
+      // 超时/枚举失败是故障，不是缺席：如实报错（io-timeout / discovery）
+      enterError(e instanceof Ec20ServiceError ? e.code : 'discovery', toMessage(e));
+      return getStatus();
+    }
+    if (!alive()) return getStatus();
+
+    atPort = match.path;
+    state = 'connecting';
+    emit();
+
+    let opened: SerialTransport;
+    try {
+      opened = await openTransportBounded(match.path);
+    } catch (e) {
+      if (!alive()) return getStatus();
+      // 超时（io-timeout）与打开失败分开记账：前者是驱动挂起，后者是权限/占用/驱动错误
+      const isTimeout = e instanceof Ec20ServiceError && e.code === 'io-timeout';
+      failConnection(
+        seq,
+        isTimeout ? 'io-timeout' : 'open-failed',
+        isTimeout ? toMessage(e) : `打开串口 ${match.path} 失败：${toMessage(e)}`,
+      );
+      return getStatus();
+    }
+
+    if (!alive()) {
+      try {
+        opened.close();
+      } catch {
+        /* 已被 stop/reconnect 作废：静默释放 */
+      }
+      return getStatus();
+    }
+    transport = opened;
+
+    const eng = createAtEngine({
+      transport: opened,
+      timer,
+      onNeedsReinit: (info) => failConnection(seq, info.reason, describeNeedsReinit(info)),
+    });
+    engine = eng;
+
+    const outcome = await runInitSequence(eng, alive);
+    if (!alive()) return getStatus();
+    if (outcome.kind === 'stopped') return getStatus();
+    if (outcome.kind === 'needs-reinit') {
+      failConnection(seq, outcome.reason, outcome.message);
+      return getStatus();
+    }
+    if (outcome.kind === 'fatal') {
+      enterError(outcome.code, outcome.message);
+      return getStatus();
+    }
+
+    // 初始化成功
+    reinitAttempts = 0;
+    imei = outcome.data.imei;
+    firmware = outcome.data.firmware;
+    sim = outcome.data.sim;
+    signal = outcome.data.signal;
+    operatorName = outcome.data.operator;
+    registrationStat = outcome.data.registrationStat;
+    lastSeenMs = timer.now();
+    state = 'ready';
+    lastError = null;
+    lastErrorCode = null;
+
+    try {
+      device = store.upsertDevice({
+        imei,
+        firmware,
+        lastAtPort: match.path,
+        lastSeenMs,
+      });
+      store.markSeen(imei, { lastSeenMs, lastAtPort: match.path });
+    } catch (e) {
+      // P2-b：落库失败时绝不保留旧 device 行——否则模块互换后「新 IMEI + 旧显示名/号码」
+      // 会被投影成同一台设备（设备名张冠李戴）。显示名退化为新 IMEI 的尾号兜底。
+      device = null;
+      // 落库失败不把「设备可用」谎报成「设备故障」，但必须记账（D1 store 契约错误）
+      lastErrorCode = 'persist';
+      lastError = `设备信息落库失败：${toMessage(e)}`;
+    }
+
+    emit();
+    scheduleRefresh();
+    return getStatus();
+  }
+
+  /* ---------- 状态刷新 ---------- */
+
+  function scheduleRefresh(): void {
+    cancelRefresh();
+    if (!active || closed || state !== 'ready') return;
+    refreshTimerId = timer.setTimeout(() => {
+      refreshTimerId = null;
+      void refreshOnce().catch((e) => {
+        lastErrorCode = 'init-command-error';
+        lastError = `EC20 状态刷新异常：${toMessage(e)}`;
+        emit();
+      });
+    }, refreshIntervalMs);
+  }
+
+  async function refreshOnce(): Promise<void> {
+    if (!active || closed || state !== 'ready' || refreshInFlight) return;
+    const eng = engine;
+    if (!eng) return;
+    const seq = attemptSeq;
+    const alive = () => active && !closed && seq === attemptSeq && state === 'ready';
+
+    const query = async (cmd: string): Promise<AtCommandResult | null> => {
+      const result = await eng.command(cmd);
+      if (!alive()) return null;
+      // 超时/io-error 已由引擎回调推进 needs-reinit；绝不在坏流上继续发命令
+      if (result.status === 'timeout' || result.status === 'io-error' || result.status === 'rejected') {
+        return null;
+      }
+      return result;
+    };
+
+    refreshInFlight = true;
+    try {
+      // P2-a：SIM 状态也必须刷新——否则拔卡/换卡对界面完全不可见
+      const cpin = await query('AT+CPIN?');
+      if (!cpin) return;
+      sim = cpin.status === 'ok' ? parseCpin(cpin.lines) : null;
+
+      const csq = await query('AT+CSQ');
+      if (!csq) return;
+      signal = csq.status === 'ok' ? parseCsq(csq.lines) : null;
+
+      const cereg = await query('AT+CEREG?');
+      if (!cereg) return;
+      registrationStat = cereg.status === 'ok' ? (parseCereg(cereg.lines)?.stat ?? null) : null;
+
+      const cops = await query('AT+COPS?');
+      if (!cops) return;
+      operatorName = cops.status === 'ok' ? parseCopsOperator(cops.lines) : null;
+
+      if (imei) {
+        lastSeenMs = timer.now();
+        try {
+          device = store.markSeen(imei, { lastSeenMs, lastAtPort: atPort });
+        } catch (e) {
+          lastErrorCode = 'persist';
+          lastError = `设备心跳落库失败：${toMessage(e)}`;
+        }
+      }
+      emit();
+    } finally {
+      refreshInFlight = false;
+      // 只有仍 ready 才续排；needs-reinit/error/stopped 由各自路径接管
+      if (alive()) scheduleRefresh();
+    }
+  }
+
+  /* ---------- 生命周期 ---------- */
+
+  async function start(): Promise<Ec20Status> {
+    if (active) return getStatus();
+    active = true;
+    closed = false;
+    reinitAttempts = 0;
+    recoveryScheduled = false;
+    try {
+      return await runAttempt();
+    } catch (e) {
+      // 最后防线：任何未预期异常都收敛成 error 状态，绝不抛穿 app 启动
+      enterError('init-command-error', `EC20 服务启动异常：${toMessage(e)}`);
+      return getStatus();
+    }
+  }
+
+  function stop(): void {
+    if (!active && state === 'stopped') return;
+    active = false;
+    closed = true;
+    attemptSeq += 1; // 作废在途尝试
+    cancelRefresh();
+    cancelReinit();
+    cancelAbsentPoll();
+    teardownConnection();
+    // P2-c：停止后快照不得再暴露已停止设备（IMEI/显示名/号码/端口…全清）
+    resetIdentity();
+    reinitAttempts = 0;
+    recoveryScheduled = false;
+    refreshInFlight = false;
+    state = 'stopped';
+    lastError = null;
+    lastErrorCode = null;
+    emit();
+  }
+
+  async function doReconnect(): Promise<Ec20Status> {
+    active = true;
+    closed = false;
+    attemptSeq += 1; // 作废在途尝试与旧引擎回调
+    cancelRefresh();
+    cancelReinit();
+    cancelAbsentPoll();
+    teardownConnection();
+    reinitAttempts = 0;
+    recoveryScheduled = false;
+    refreshInFlight = false;
+    try {
+      return await runAttempt();
+    } catch (e) {
+      enterError('init-command-error', `EC20 手动重连异常：${toMessage(e)}`);
+      return getStatus();
+    }
+  }
+
+  /** P2-g：并发 reconnect 共用同一次尝试（双击不会并发开两路串口）。 */
+  function reconnect(): Promise<Ec20Status> {
+    if (reconnectInFlight) return reconnectInFlight;
+    const run = doReconnect().finally(() => {
+      if (reconnectInFlight === run) reconnectInFlight = null;
+    });
+    reconnectInFlight = run;
+    return run;
+  }
+
+  /**
+   * 系统恢复唤醒（powerMonitor 'resume'）：睡眠期间 COM 栈可能被重建/换号，
+   * 主动重枚举重连。永不 throw / 永不 reject；停止态 no-op。
+   */
+  async function wake(): Promise<Ec20Status> {
+    if (!active || closed) return getStatus();
+    try {
+      return await reconnect();
+    } catch {
+      // reconnect 契约不 reject；这是最后防线（绝不把异常抛回 powerMonitor 监听器）
+      return getStatus();
+    }
+  }
+
+  async function refreshNow(): Promise<Ec20Status> {
+    await refreshOnce();
+    return getStatus();
+  }
+
+  function listDevices(): Ec20DeviceView[] {
+    return listPersistedEc20DeviceViews(store);
+  }
+
+  return { start, stop, reconnect, wake, refreshNow, getStatus, listDevices };
+}
