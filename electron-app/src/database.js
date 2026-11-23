@@ -20,6 +20,10 @@ import { backfillCaseCourtsFromSms } from './db/courtBackfill';
 import { sha256FileSync } from './hashUtil';
 // 通话录音（2026-09-11）：call_recordings 的 DDL 单一事实源在 src/db/schema.ts，此处只做幂等执行。
 import { ensureCallRecordingSchema } from './db/callRecordingService';
+// EC20 虚拟设备 P1-D1（2026-11-23）：ec20_devices / ec20_sms_outbox 新表与 calls
+// 三列幂等 ALTER。DDL 单一出处 = src/ec20/schema.ts，此处只做接线；
+// 表读写唯一出处 = src/ec20/store.ts（服务层不得散落 SQL）。
+import { ensureEc20Schema } from './ec20/schema';
 // 设备身份归一 T5b1：写入路径 canonical 两列与内容级孪生判定的纯函数事实源
 // （零 IO，.js 直接 import .ts，esbuild 编译）。规则口径见
 // src/deviceIdentity/writeCanonical.ts 与任务书 T5b1。
@@ -629,6 +633,14 @@ function initDb() {
   if (suggestionLegacyRows > 0) {
     console.log(`[DB] 建议忽略遗留态回填：${suggestionLegacyRows} 行 open 翻为 dismissed`);
   }
+
+  // ==========================================================================
+  // 2026-11-23 EC20 虚拟设备 P1-D1：ec20_devices / ec20_sms_outbox 新表 +
+  // calls 的 call_status / call_end_ms / joined_mid_call 三列（幂等 ALTER）。
+  // 只追加：不重建 calls、不修改/删除既有表与行、不新增 marker 表；重跑 no-op。
+  // DDL 单一出处 = src/ec20/schema.ts（ensureEc20Schema）；读写单口 = src/ec20/store.ts。
+  // ==========================================================================
+  ensureEc20Schema(db);
 
   // 注意：耗时的存量迁移（读文件算哈希）不在这里跑，由主进程在窗口创建后
   // 调用 runPostSchemaMigrations()，避免老库升级后首次启动“双击没反应”。
