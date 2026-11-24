@@ -64,12 +64,51 @@ const DEVICE_ROW = {
   enabled: true,
 };
 
+const IDLE_CALL = {
+  phase: 'idle' as const,
+  callId: null,
+  callStatus: null,
+  direction: null,
+  number: null,
+  startedAtMs: null,
+  audio: 'off' as const,
+  recording: false,
+  lastError: null,
+};
+
+const INCOMING_CALL = {
+  ...IDLE_CALL,
+  phase: 'incoming' as const,
+  callId: 7,
+  callStatus: 'ringing' as const,
+  direction: '呼入' as const,
+  number: '13900001111',
+  startedAtMs: 1700000000000,
+};
+
+const ACTIVE_CALL = {
+  ...IDLE_CALL,
+  phase: 'active' as const,
+  callId: 7,
+  callStatus: 'active' as const,
+  direction: '呼入' as const,
+  number: '13900001111',
+  startedAtMs: 1700000000000,
+  audio: 'running' as const,
+  recording: true,
+};
+
 function bridges(over: Record<string, unknown> = {}) {
   return {
     ec20Status: async () => ({ ok: true, status: READY_STATUS }),
     ec20List: async () => ({ ok: true, devices: [DEVICE_ROW] }),
     ec20Reconnect: async () => ({ ok: true, status: READY_STATUS, error: null }),
     ec20SmsSend: async () => ({ ok: true, outboxId: 'o1', status: 'submitted' }),
+    ec20CallState: async () => ({ ok: true, state: IDLE_CALL }),
+    ec20CallDial: async () => ({ ok: true, state: IDLE_CALL }),
+    ec20CallAnswer: async () => ({ ok: true, state: IDLE_CALL }),
+    ec20CallReject: async () => ({ ok: true, state: IDLE_CALL }),
+    ec20CallHangup: async () => ({ ok: true, state: IDLE_CALL }),
     ...over,
   };
 }
@@ -259,5 +298,285 @@ describe('ec20 store（P1-U1）', () => {
     expect(miss).toBe('EC20 尾号9999');
     expect(miss).not.toMatch(/\d{15}/);
     expect(miss).not.toBe('ec20:8613800009999');
+  });
+});
+
+/* ============================== P1-S3b：通话态轮询 + 动作 ============================== */
+
+describe('ec20 store 通话（P1-S3b）', () => {
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  it('startCallPoll 首拉 callState 并起 1s 轮询；stopCallPoll 清定时器零 IPC', async () => {
+    let calls = 0;
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => {
+          calls += 1;
+          return { ok: true, state: IDLE_CALL };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    store.startCallPoll();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    expect(store.callState?.phase).toBe('idle');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toBeGreaterThanOrEqual(3);
+    store.stopCallPoll();
+    const before = calls;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(calls).toBe(before);
+  });
+
+  it('callPoll 引用计数：面板+横幅同时订阅，一次 stopCallPoll 不停轮询', async () => {
+    let calls = 0;
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => {
+          calls += 1;
+          return { ok: true, state: IDLE_CALL };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    store.startCallPoll();
+    store.startCallPoll();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBeGreaterThanOrEqual(1);
+    store.stopCallPoll(); // 还剩一个订阅者
+    await vi.advanceTimersByTimeAsync(2000);
+    const mid = calls;
+    expect(mid).toBeGreaterThan(1); // 仍在轮询
+    store.stopCallPoll(); // 归零停
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(calls).toBe(mid);
+  });
+
+  it('ec20CallState 信封直用：{ok:true,state} 落到 callState；{ok:false} 也落 state', async () => {
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => ({ ok: true, state: INCOMING_CALL }),
+      }),
+    );
+    const store = useEc20Store();
+    await store.refreshCallState();
+    expect(store.callState?.phase).toBe('incoming');
+    expect(store.callState?.number).toBe('13900001111');
+
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => ({ ok: false, state: IDLE_CALL, error: '服务未启动' }),
+      }),
+    );
+    await store.refreshCallState();
+    expect(store.callState?.phase).toBe('idle');
+  });
+
+  it('ec20CallState rejection → callState=null（诚实失联，不冒异常）', async () => {
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => {
+          throw new Error('ipc dead');
+        },
+      }),
+    );
+    const store = useEc20Store();
+    await expect(store.refreshCallState()).resolves.toBeUndefined();
+    expect(store.callState).toBeNull();
+  });
+
+  it('dial 成功信封落 state；rejection 归并 {ok:false,state,error} 不冒异常', async () => {
+    mockElectronAPI(
+      bridges({
+        ec20CallDial: async () => ({ ok: true, state: { ...IDLE_CALL, phase: 'dialing', number: '139' } }),
+      }),
+    );
+    const store = useEc20Store();
+    const r = await store.dial({ number: '139' });
+    expect(r.ok).toBe(true);
+    expect(store.callState?.phase).toBe('dialing');
+
+    mockElectronAPI(
+      bridges({
+        ec20CallDial: async () => {
+          throw new Error('ipc gone');
+        },
+      }),
+    );
+    const r2 = await store.dial({ number: '139' });
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) expect(r2.error).toBe('ipc gone');
+    expect(r2.state).toBeDefined();
+  });
+
+  it('dial 无桥 → {ok:false,error:Electron 桥不可用}，state 不落 null', async () => {
+    (globalThis as Record<string, unknown>).window = {}; // 无 electronAPI
+    const store = useEc20Store();
+    const r = await store.dial({ number: '1' });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toBe('Electron 桥不可用');
+    expect(r.state).toBeDefined();
+  });
+
+  it('answer/reject/hangup 三动作各转发对应桥方法；失败信封原样', async () => {
+    const calls: string[] = [];
+    mockElectronAPI(
+      bridges({
+        ec20CallAnswer: async () => {
+          calls.push('answer');
+          return { ok: true, state: ACTIVE_CALL };
+        },
+        ec20CallReject: async () => {
+          calls.push('reject');
+          return { ok: false, state: IDLE_CALL, error: 'CHUP failed' };
+        },
+        ec20CallHangup: async () => {
+          calls.push('hangup');
+          return { ok: true, state: IDLE_CALL };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    const a = await store.answer();
+    expect(a.ok).toBe(true);
+    expect(store.callState?.phase).toBe('active');
+    const r = await store.reject();
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toBe('CHUP failed');
+    const h = await store.hangup();
+    expect(h.ok).toBe(true);
+    expect(calls).toEqual(['answer', 'reject', 'hangup']);
+  });
+
+  it('无 electronAPI 时 answer/reject/hangup 同口径归并', async () => {
+    (globalThis as Record<string, unknown>).window = {};
+    const store = useEc20Store();
+    for (const fn of [store.answer, store.reject, store.hangup]) {
+      const r = await fn();
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error).toBe('Electron 桥不可用');
+    }
+  });
+
+  it('stop() 连通话轮询一起清（幂等）', async () => {
+    let calls = 0;
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => {
+          calls += 1;
+          return { ok: true, state: IDLE_CALL };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    store.start();
+    store.startCallPoll();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBeGreaterThanOrEqual(1);
+    store.stop();
+    const before = calls;
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(calls).toBe(before);
+  });
+
+  /* ---- 终态本地关闭（S3b：会话级标记，按 endMs 键控；轮询不复活已关闭的终态） ---- */
+
+  const TERMINAL_IDLE = {
+    ...IDLE_CALL,
+    terminalStatus: 'busy' as const,
+    terminalReason: 'remote-busy' as const,
+    endMs: 1700000001234,
+  };
+
+  it('dismissCallTerminal 关闭当前终态：callState 置 null 且轮询回来不再复活', async () => {
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => ({ ok: true, state: TERMINAL_IDLE }),
+      }),
+    );
+    const store = useEc20Store();
+    store.startCallPoll();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.callState?.terminalStatus).toBe('busy');
+
+    store.dismissCallTerminal();
+    expect(store.callState?.terminalStatus).toBeNull();
+    expect(store.callState?.endMs).toBeNull();
+
+    // 后端仍保留同一终态（同一 endMs）：轮询回来不得复活
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(store.callState?.terminalStatus).toBeNull();
+    store.stopCallPoll();
+  });
+
+  it('已关闭的终态在新终态（不同 endMs）出现时恢复显示', async () => {
+    let state: typeof IDLE_CALL & {
+      terminalStatus?: string | null;
+      terminalReason?: string | null;
+      endMs?: number | null;
+    } = TERMINAL_IDLE;
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => ({ ok: true, state }),
+      }),
+    );
+    const store = useEc20Store();
+    await store.refreshCallState();
+    store.dismissCallTerminal();
+    expect(store.callState?.terminalStatus).toBeNull();
+
+    // 下一通电话产生新终态（endMs 不同）→ 旧的 dismissed 标记不再压制
+    state = { ...TERMINAL_IDLE, terminalStatus: 'no_answer', endMs: 1700000009999 };
+    await store.refreshCallState();
+    expect(store.callState?.terminalStatus).toBe('no_answer');
+    expect(store.callState?.endMs).toBe(1700000009999);
+  });
+
+  it('终态被后端清空（新通话起点/无终态）后，dismissed 标记自动复位', async () => {
+    let state: typeof IDLE_CALL & {
+      terminalStatus?: string | null;
+      terminalReason?: string | null;
+      endMs?: number | null;
+    } = TERMINAL_IDLE;
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => ({ ok: true, state }),
+      }),
+    );
+    const store = useEc20Store();
+    await store.refreshCallState();
+    store.dismissCallTerminal();
+
+    // 后端清掉终态（如用户又拨了一通）→ 标记复位
+    state = IDLE_CALL;
+    await store.refreshCallState();
+
+    // 同一 endMs 的终态若再次出现（控制器重建重放），因标记已复位会重新显示——
+    // 这不可区分于「复活」，但复位语义保证标记不会泄漏到无关终态上。
+    state = TERMINAL_IDLE;
+    await store.refreshCallState();
+    expect(store.callState?.terminalStatus).toBe('busy');
+  });
+
+  it('dismissCallTerminal 在无终态时为幂等 no-op（不置乱 callState）', async () => {
+    mockElectronAPI(
+      bridges({
+        ec20CallState: async () => ({ ok: true, state: IDLE_CALL }),
+      }),
+    );
+    const store = useEc20Store();
+    await store.refreshCallState();
+    store.dismissCallTerminal();
+    expect(store.callState?.phase).toBe('idle');
+    expect(store.callState?.terminalStatus ?? null).toBeNull();
   });
 });

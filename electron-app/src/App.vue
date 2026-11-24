@@ -46,6 +46,14 @@
          各页取数正确性不受影响（各页 onMounted 首拉）。若要恢复「开机即记账」，
          需要另一张卡把账本改成主进程侧事件源（不能在 App 根重挂这三个频道——那是 T15a 红线）。 -->
     <el-main class="app-main">
+      <!-- S3b：EC20 应用内来电横幅（app 开着时任何页面可见；只有 phase=incoming 才显示。
+           不自称 Windows 通知可直接接听——点击「去面板」切到面板再接听/拒接。 -->
+      <div v-if="ec20IncomingBanner.visible" class="ec20-incoming-banner">
+        <span class="ec20-incoming-title">{{ ec20IncomingBanner.title }}</span>
+        <span class="ec20-incoming-actions">
+          <el-button size="small" type="primary" @click="goEc20Panel">去面板</el-button>
+        </span>
+      </div>
       <div v-if="mountedTabs.has('dashboard')" v-show="activeTab === 'dashboard'">
         <WorkbenchPage :visible="activeTab === 'dashboard'" :now-epoch-ms="clock.nowEpochMs" :clock-source="clock.ntpSource" @navigate="onWbNavigate" />
       </div>
@@ -136,6 +144,8 @@ import { useIosImportStore } from './stores/iosImport'
 import { useMmsStore } from './stores/mms'
 import { useSmsStore, type SmsEventOptions } from './stores/sms'
 import { useWorkbenchStore } from './stores/workbench'
+import { useEc20Store } from './stores/ec20'
+import { ec20CallBannerView } from './rendererUtil/ec20CallDisplay'
 import { describeExtractOutcome, type HearingToast } from './rendererUtil/hearingExtractDisplay'
 import { syncCompletedEventParts } from './rendererUtil/deviceCompatDisplay'
 
@@ -177,6 +187,7 @@ const smsStore = useSmsStore()
 const mmsStore = useMmsStore()
 const workbenchStore = useWorkbenchStore()
 const iosImport = useIosImportStore() // §2-H onIosImportProgress 订阅归队
+const ec20Store = useEc20Store() // P1-S3b：通话态轮询驱动来电横幅（app 存续期常驻）
 
 // Sync state——T1 目标键（canonicalId|legacy 裸 serial）统一口径；进度唯一写入口在
 // devices store（T11a），此处只读别名（getter 不返回新对象）
@@ -208,6 +219,28 @@ const smsClaim = ref<NumberClaimTarget | null>(null)
 // P1-2 评审后不带号码参数，不谎称按号预填）。
 const onEc20NavigateSms = () => {
   activeTab.value = 'sms'
+}
+
+// P1-S3b：应用内来电横幅投影（唯一出处 ec20CallDisplay.ec20CallBannerView）。
+// 不自动接听；横幅只给「去面板」入口，接听/拒接在面板里——不谎称
+// Windows 通知可直接接听（首期无系统级通知动作）。
+const ec20IncomingBanner = computed(() =>
+  ec20CallBannerView(
+    ec20Store.callState ?? {
+      phase: 'idle',
+      callId: null,
+      callStatus: null,
+      direction: null,
+      number: null,
+      startedAtMs: null,
+      audio: 'off',
+      recording: false,
+      lastError: null,
+    },
+  ),
+)
+const goEc20Panel = () => {
+  activeTab.value = 'ec20-panel'
 }
 
 // 工作台点击导航（目的地口径唯一出处=workbenchDisplay.todoNavTarget，App 只切 tab/复用装载器）
@@ -320,6 +353,10 @@ onMounted(() => {
   callRecordings.attach() // 通话录音主进程事件走 store 订阅
   iosImport.attach() // §2-H：导入跨页面存续，回调只转发 handleProgress
 
+  // P1-S3b：应用存续期启动 EC20 通话态轮询——任何页面都能看到来电横幅。
+  // 引用计数 1（App 层级）；面板挂载时会再 +1，卸时 -1 不停 App 这路。
+  ec20Store.startCallPoll()
+
   // 托盘 hide/show：回窗即重读，使隐藏期间的编辑立即可见；
   // 渲染定时器隐藏期被节流 → 同时重校准，防日计数停留旧日期
   listenIpc('onWindowShown', window.electronAPI['onWindowShown']?.(() => {
@@ -412,6 +449,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   // T15a：全部事件订阅可退订（store detach 各自清零；本地数组逐项调用）
+  ec20Store.stopCallPoll() // S3b：退订 App 层级通话轮询（计数归零即停）
   callRecordings.detach()
   physicalDevices.detach()
   physicalDevices.release()
@@ -490,4 +528,21 @@ onBeforeUnmount(() => {
 /* 定位全交 EP is-fixed（absolute）；旧 vertical-align 带 px 为非法声明已删（⑨b §2-I） */
 .menu-badge { margin-left: 6px; }
 .menu-badge-anchor { display: inline-block; width: 0; height: 14px; }
+/* S3b：应用内来电横幅（顶部条；不遮侧栏）。非模态——不打断当前操作，
+   点击「去面板」切到面板接听/拒接。不谎称系统通知可直接接听。 */
+.ec20-incoming-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  margin-bottom: 12px;
+  background: var(--el-color-warning-light-9);
+  border: 1px solid var(--el-color-warning-light-7);
+  border-radius: 4px;
+}
+.ec20-incoming-title {
+  font-weight: 600;
+  color: var(--el-color-warning-dark-2);
+}
 </style>

@@ -11,7 +11,7 @@
  */
 import { parseClccLine, type ClccRecord } from './atLines.js';
 import type { AtCommandResult } from './atEngine.js';
-import type { Ec20CallStatus } from './store.js';
+import type { Ec20TerminalCallStatus } from './callTypes.js';
 
 /* ============================== 拨号白名单 ============================== */
 
@@ -183,7 +183,7 @@ export type Ec20TerminalUrc = 'NO_CARRIER' | 'BUSY' | 'NO_ANSWER';
 export function terminalStatusForUrc(
   urc: Ec20TerminalUrc,
   ctx: { active: boolean; direction: '呼入' | '呼出' | null },
-): Ec20CallStatus {
+): Ec20TerminalCallStatus {
   if (urc === 'BUSY') return 'busy';
   if (urc === 'NO_ANSWER') return 'no_answer';
   if (ctx.active) return 'ended';

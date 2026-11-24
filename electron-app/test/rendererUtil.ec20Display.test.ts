@@ -22,7 +22,6 @@ import {
   ec20RegistrationLabel,
   ec20SignalText,
   ec20CapabilityTags,
-  ec20CallCapabilityNote,
   ec20SmsHistoryLabel,
   ec20SmsValidationMessage,
   ec20DeviceLabel,
@@ -126,7 +125,7 @@ describe('ec20SignalText（①：99/未读绝不谎称 0 格）', () => {
 
 /* ============================== ② 能力标签 ============================== */
 
-describe('ec20CapabilityTags / ec20CallCapabilityNote（②）', () => {
+describe('ec20CapabilityTags（②）', () => {
   it('能力表含「屏幕投影：不支持」且明确不谎称镜像', () => {
     const tags = ec20CapabilityTags();
     const proj = tags.find((t: Ec20CapabilityTag) => t.key === 'projection');
@@ -139,22 +138,18 @@ describe('ec20CapabilityTags / ec20CallCapabilityNote（②）', () => {
     }
   });
 
-  it('能力表含短信已接入 + 通话未接入两态', () => {
+  it('能力表含短信已接入 + 通话已接入两态（S3b：真实 IPC 已落地）', () => {
     const tags = ec20CapabilityTags();
     const sms = tags.find((t: Ec20CapabilityTag) => t.key === 'sms');
     const call = tags.find((t: Ec20CapabilityTag) => t.key === 'call');
     expect(sms?.supported).toBe(true);
-    expect(call?.supported).toBe(false);
+    expect(call?.supported).toBe(true);
   });
 
-  it('通话标签可见文案标出「未接入」（P2：不得只藏 tooltip）', () => {
+  it('通话标签不再标「未接入」（S3b 起真实控制已落地；不得谎报）', () => {
     const call = ec20CapabilityTags().find((t: Ec20CapabilityTag) => t.key === 'call');
     expect(call).toBeDefined();
-    expect(call!.text).toContain('未接入');
-  });
-
-  it('通话占位文案固定（不得伪造按钮）', () => {
-    expect(ec20CallCapabilityNote()).toBe('通话能力未接入');
+    expect(call!.text).not.toContain('未接入');
   });
 
   it('最近短信入口文案＝「短信记录」，不夹带号码（P1-2：跳转无号码预筛能力，不谎述）', () => {

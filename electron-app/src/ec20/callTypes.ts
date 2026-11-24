@@ -20,10 +20,44 @@ export const EC20_CALL_AUDIO_STATES = ['off', 'starting', 'running', 'failed'] a
 export type Ec20CallAudioState = (typeof EC20_CALL_AUDIO_STATES)[number];
 
 /**
+ * calls.call_status 中的**终态子集**（沿用 store.ts 的闭集，只排除进行态
+ * ringing/active）。终态投影字段用它，从类型上杜绝「把 active 当终态保留」。
+ */
+export type Ec20TerminalCallStatus = Exclude<Ec20CallStatus, 'ringing' | 'active'>;
+
+/**
+ * 终态来源（机器可读闭集，绝不编造）：
+ *  - remote-busy / remote-no-answer / remote-no-carrier：modem 的终止 URC；
+ *  - user-rejected / user-hangup：用户显式动作（拒接 / 挂断）；
+ *  - command-failed：ATA/ATD/QPCMV 等 AT 命令失败；
+ *  - audio-failed：运行中音频四路失败（诚实结束，绝不静默变单向）；
+ *  - local-error：控制器内部异常（保留 lastError 原文）；
+ *  - shutdown：宿主停止/断线收尾结束通话。
+ * 只用于诊断/去歧义；面向用户的文案走 call_status（ec20CallStatusLabel）。
+ */
+export const EC20_CALL_TERMINAL_REASONS = [
+  'remote-busy',
+  'remote-no-answer',
+  'remote-no-carrier',
+  'user-rejected',
+  'user-hangup',
+  'command-failed',
+  'audio-failed',
+  'local-error',
+  'shutdown',
+] as const;
+export type Ec20CallTerminalReason = (typeof EC20_CALL_TERMINAL_REASONS)[number];
+
+/**
  * 对渲染层暴露的通话实时视图（`ec20:callState`）。
  * - `phase` 是进程内阶段；`callStatus` 是对应 calls 行的真实 DB 状态（可为 null）；
  * - `audio` 只有四路全就绪才是 'running'，绝不谎报；
- * - `recording` 只在 call_recordings 行已落库后为 true。
+ * - `recording` 只在 call_recordings 行已落库后为 true；
+ * - 终态投影（`terminalStatus`/`terminalReason`/`endMs`）在通话结束后**跨 idle 保留**，
+ *   直到下一次拨号/接听/新来电（或控制器重建）才清空；它只取真实终态（见
+ *   Ec20TerminalCallStatus），绝不把 ringing/active 当终态保留，也绝不伪造结果。
+ *   三个字段在控制器/空闲快照里**恒填**（真实值或 null）；类型上标可选只是为了
+ *   兼容既有的最小对象字面量（渲染层兜底/测试假件）——消费方不得把「缺失」当终态。
  */
 export interface Ec20CallStateView {
   phase: Ec20CallPhase;
@@ -35,6 +69,12 @@ export interface Ec20CallStateView {
   audio: Ec20CallAudioState;
   recording: boolean;
   lastError: string | null;
+  /** 最近一次通话终态（ended/missed/rejected/failed/busy/no_answer）；无则 null */
+  terminalStatus?: Ec20TerminalCallStatus | null;
+  /** 终态来源（机器可读闭集）；无终态为 null */
+  terminalReason?: Ec20CallTerminalReason | null;
+  /** 终态结束时刻（epoch ms）；无终态为 null */
+  endMs?: number | null;
 }
 
 /** `ec20:callDial` 入参（号码校验/AT 拼接全在控制器，IPC 只透传原串）。 */
@@ -62,6 +102,9 @@ export function ec20CallIdleState(): Ec20CallStateView {
     audio: 'off',
     recording: false,
     lastError: null,
+    terminalStatus: null,
+    terminalReason: null,
+    endMs: null,
   };
 }
 

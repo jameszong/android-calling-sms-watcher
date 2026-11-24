@@ -28,7 +28,11 @@ import {
   createEc20CallStoreAdapter,
   type Ec20CallRecordingIo,
 } from '../../src/ec20/callController';
-import type { Ec20CallActionResult, Ec20CallController } from '../../src/ec20/callTypes';
+import type {
+  Ec20CallActionResult,
+  Ec20CallController,
+  Ec20CallStateView,
+} from '../../src/ec20/callTypes';
 import type { WindowsAudioRegistryRaw } from '../../src/ec20/registrySnapshot';
 import { FakeAudioPort, MemoryWavFile } from './fakes';
 
@@ -1067,5 +1071,167 @@ describe('P2：拒绝竞态、时长、尾帧', () => {
     expect(rec.status).toBe('finalized');
     expect(rec.captured_sec).toBeGreaterThan(0);
     expect(h.finalizedIds).toHaveLength(1);
+  });
+});
+
+/* ============================== S3b 终态投影 ============================== */
+
+/**
+ * 终态（busy/no_answer/missed/rejected/failed/ended）必须在 idle 后仍可从
+ * ec20:callState 读到——旧实现把 call/callStatus 全部清空，渲染层永远看不到
+ * 「对方忙/无应答/未接/已拒接/通话失败/已结束」。
+ * 终态只保留到下一次拨号/接听/新来电（或控制器重建），绝不把终态伪装成 active。
+ */
+describe('S3b 终态投影：idle 后保留，下一次通话起点才清', () => {
+  function expectTerminal(
+    state: Ec20CallStateView,
+    status: string,
+    reason: string,
+  ): void {
+    // 当前通话已收口为 idle，终态走独立字段（绝不继续占着 callStatus/active）
+    expect(state.phase).toBe('idle');
+    expect(state.callId).toBeNull();
+    expect(state.callStatus).toBeNull();
+    expect(state.terminalStatus).toBe(status);
+    expect(state.terminalReason).toBe(reason);
+    expect(typeof state.endMs).toBe('number');
+    expect(state.endMs).not.toBeNull();
+    expect(state.terminalStatus).not.toBe('active');
+  }
+
+  it('BUSY ⇒ busy / remote-busy，idle 后可见且与落库 call_end_ms 一致；迟到 URC 不覆盖', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.dial({ number: CALL_NUMBER });
+    await h.controller.handleUrc({ urc: 'BUSY', text: 'BUSY' });
+
+    const state = h.controller.getState();
+    expectTerminal(state, 'busy', 'remote-busy');
+    expect(state.endMs).toBe(calls()[0].call_end_ms);
+
+    // 不是一次性快照：重复读取仍保留
+    expect(h.controller.getState().terminalStatus).toBe('busy');
+    // 迟到的 NO CARRIER 不得把 busy 改写成 missed/no_answer
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+    expectTerminal(h.controller.getState(), 'busy', 'remote-busy');
+  });
+
+  it('NO ANSWER ⇒ no_answer / remote-no-answer', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.dial({ number: CALL_NUMBER });
+    await h.controller.handleUrc({ urc: 'NO_ANSWER', text: 'NO ANSWER' });
+
+    expectTerminal(h.controller.getState(), 'no_answer', 'remote-no-answer');
+    expect(h.controller.getState().endMs).toBe(calls()[0].call_end_ms);
+  });
+
+  it('呼入未接（NO CARRIER 未接通）⇒ missed / remote-no-carrier', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    expectTerminal(h.controller.getState(), 'missed', 'remote-no-carrier');
+  });
+
+  it('已接通后 NO CARRIER ⇒ ended / remote-no-carrier（绝不记成 missed）', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    expectTerminal(h.controller.getState(), 'ended', 'remote-no-carrier');
+  });
+
+  it('拒接 ⇒ rejected / user-rejected', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    const res = await h.controller.reject();
+    expect(res.ok).toBe(true);
+    expectTerminal(h.controller.getState(), 'rejected', 'user-rejected');
+    expect(h.controller.getState().endMs).toBe(calls()[0].call_end_ms);
+  });
+
+  it('通话中挂断 ⇒ ended / user-hangup', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    const res = await h.controller.hangup();
+    expect(res.ok).toBe(true);
+    expectTerminal(h.controller.getState(), 'ended', 'user-hangup');
+  });
+
+  it('ATD 命令失败 ⇒ failed / command-failed；lastError 保留原码', async () => {
+    const h = makeHarness();
+    h.commands.set(`ATD${CALL_NUMBER};`, { status: 'error', lines: [], errorCode: 'CME:11' });
+    await h.controller.start();
+
+    const res = await h.controller.dial({ number: CALL_NUMBER });
+    failed(res, /CME:11/);
+
+    const state = h.controller.getState();
+    expectTerminal(state, 'failed', 'command-failed');
+    expect(state.lastError).toMatch(/CME:11/);
+  });
+
+  it('运行中音频失败 ⇒ failed / audio-failed（不把失败通话留在 active）', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    h.port.emitInputError(hostMic.id, new Error('mic unplugged'));
+    await flush(20);
+
+    expectTerminal(h.controller.getState(), 'failed', 'audio-failed');
+  });
+
+  it('退出收尾结束通话 ⇒ ended / shutdown（终态不被 shutdown 清掉）', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.shutdown({ timeoutMs: 1000 });
+
+    expectTerminal(h.controller.getState(), 'ended', 'shutdown');
+  });
+
+  it('下一次拨号清掉上一条终态（terminalStatus/reason/endMs 全清）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.dial({ number: CALL_NUMBER });
+    await h.controller.handleUrc({ urc: 'BUSY', text: 'BUSY' });
+    expectTerminal(h.controller.getState(), 'busy', 'remote-busy');
+
+    const res = await h.controller.dial({ number: CALL_NUMBER });
+    expect(res.ok).toBe(true);
+    const state = h.controller.getState();
+    expect(state.phase).toBe('dialing');
+    expect(state.terminalStatus).toBeNull();
+    expect(state.terminalReason).toBeNull();
+    expect(state.endMs).toBeNull();
+  });
+
+  it('新一轮来电清掉上一条终态（不让旧结果混进新来电）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+    expectTerminal(h.controller.getState(), 'missed', 'remote-no-carrier');
+
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    const state = h.controller.getState();
+    expect(state.phase).toBe('incoming');
+    expect(state.terminalStatus).toBeNull();
+    expect(state.terminalReason).toBeNull();
+    expect(state.endMs).toBeNull();
   });
 });

@@ -1,14 +1,18 @@
 /**
- * EC20 渲染层 store（P1-U1，2026-11-23）。
+ * EC20 渲染层 store（P1-U1，2026-11-23；P1-S3b 2026-11-24 扩通话轮询/动作）。
  *
  * 纪律（CLAUDE.md §4）：
  *  - store 只转发 IPC 与持有状态/列表；文案/判定全在
- *    `rendererUtil/ec20Display.ts`（纯函数，唯一出处）；
+ *    `rendererUtil/ec20Display.ts` / `rendererUtil/ec20CallDisplay.ts`（纯函数，唯一出处）；
  *  - 轮询模型：U1 无事件流，start() 首拉 status+list 并起 5s 状态轮询；
- *    stop() 清定时器，卸载后零 IPC（无泄漏）；
- *  - 信封直用：ec20:status/list/reconnect/smsSend 全部 envelope.ok 判定，
- *    零字符串嗅探；rejection 归并 {ok:false,error} 不冒出；
+ *    S3b 加 `startCallPoll/stopCallPoll`——面板/横幅挂载期才跑 1s 通话态轮询
+ *    （比状态轮询高频：来电→接听必须秒级响应）；stop() 清两路定时器；
+ *  - 信封直用：ec20:status/list/reconnect/smsSend/callState/callDial/callAnswer/
+ *    callReject/callHangup 全部 envelope.ok 判定，零字符串嗅探；
+ *    rejection 归并 {ok:false,error} 不冒出；
  *  - 诚实口径：sendSms 原样转发结果——submitted 绝不在渲染层升格为 delivered；
+ *    通话视图原样转发——audio/recording/lastError 绝不本地伪造；
+ *  - 不自动接听：answer/reject 只是 IPC 意图转发，裁决在主进程控制器；
  *  - 标签：labelFor 只走本 store 的 ec20 标签表（`ec20:` 键命中；miss 按
  *    键尾 4 位回退「EC20 尾号<tail>」，完整 IMEI 绝不穿透）；ADB 键原样返回
  *    （行为零变化）。
@@ -23,13 +27,21 @@ import {
   type Ec20Status,
   type Ec20SmsSendResult,
 } from '../rendererUtil/ec20Display';
+import type { Ec20CallStateViewLike } from '../rendererUtil/ec20CallDisplay';
 
 /** 状态轮询间隔（ms）：U1 无事件流，5s 足够反映模块在线/注册态。 */
 export const EC20_STATUS_POLL_MS = 5000;
+/**
+ * 通话态轮询间隔（ms）：S3b 面板/横幅期 1s——来电→接听必须秒级响应，
+ * 又不过度 IPC（envelope 恒 <1KB）。
+ */
+export const EC20_CALL_POLL_MS = 1000;
 
 type Ec20StatusEnvelope = Awaited<ReturnType<typeof window.electronAPI.ec20Status>>;
 type Ec20DeviceListEnvelope = Awaited<ReturnType<typeof window.electronAPI.ec20List>>;
 type Ec20ReconnectEnvelope = Awaited<ReturnType<typeof window.electronAPI.ec20Reconnect>>;
+type Ec20CallStateEnvelope = Awaited<ReturnType<typeof window.electronAPI.ec20CallState>>;
+type Ec20CallActionEnvelope = Awaited<ReturnType<typeof window.electronAPI.ec20CallDial>>;
 
 function api(): typeof window.electronAPI | undefined {
   return typeof window !== 'undefined' ? window.electronAPI : undefined;
@@ -42,10 +54,27 @@ export const useEc20Store = defineStore('ec20', () => {
   const devices = ref<Ec20DeviceView[]>([]);
   /** 最近一次读/写错误（null=正常）；rejection 归并不冒出 */
   const lastError = ref<string | null>(null);
+  /**
+   * 最近一次 ec20:callState 快照（服务未启动/控制器缺席也返回合法 idle 快照）。
+   * 只在面板/横幅挂载期轮询；未挂载时保持最后一次已知态。
+   */
+  const callState = ref<Ec20CallStateViewLike | null>(null);
+  /**
+   * 终态「本地关闭」标记（S3b）：用户点「知道了」后按 endMs 记下该条终态——
+   * 后端终态跨 idle 保留（下通电话才清），轮询回来不能把已关闭的结果复活；
+   * 新终态（endMs 变化）或后端清空（terminalStatus 为 null）时标记自动失效/复位。
+   * 纯渲染层标记，不改后端状态（无 IPC/DB 变更）。
+   */
+  let dismissedTerminalEndMs: number | null = null;
+  /** dismiss 前最后一次看到的 endMs——区分「无终态」与「终态刚被点掉」。 */
+  let lastSeenTerminalEndMs: number | null = null;
 
   /* ==================== 轮询生命周期 ==================== */
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let callPollTimer: ReturnType<typeof setInterval> | null = null;
+  /** 引用计数：面板与全局横幅可同时订阅通话轮询，互不干扰。 */
+  let callPollRefs = 0;
 
   /**
    * 首拉 status+list，并起状态轮询（list 低频——设备表变化慢，
@@ -66,6 +95,34 @@ export const useEc20Store = defineStore('ec20', () => {
     if (pollTimer !== null) {
       clearInterval(pollTimer);
       pollTimer = null;
+    }
+    callPollRefs = 0;
+    if (callPollTimer !== null) {
+      clearInterval(callPollTimer);
+      callPollTimer = null;
+    }
+  }
+
+  /**
+   * 通话态轮询（S3b）：首拉一次 callState 并起 1s 轮询。
+   * 引用计数——面板与全局横幅可同时 startCallPoll；归零才停。
+   * 幂等：同周期重复调用只加计数不叠定时器。
+   */
+  function startCallPoll(): void {
+    callPollRefs += 1;
+    void refreshCallState();
+    if (callPollTimer !== null) return;
+    callPollTimer = setInterval(() => {
+      void refreshCallState();
+    }, EC20_CALL_POLL_MS);
+  }
+
+  /** 通话态轮询退订（计数归零才真停）。 */
+  function stopCallPoll(): void {
+    callPollRefs = Math.max(0, callPollRefs - 1);
+    if (callPollRefs === 0 && callPollTimer !== null) {
+      clearInterval(callPollTimer);
+      callPollTimer = null;
     }
   }
 
@@ -125,6 +182,68 @@ export const useEc20Store = defineStore('ec20', () => {
   }
 
   /**
+   * 终态快照入库前的统一过滤：应用「本地关闭」标记。
+   * 命中已关闭的同一条终态（同 endMs）→ 返回剥掉终态字段的新对象（不变异入参）；
+   * 新终态/无终态 → 原样返回并维护标记生命周期（无终态时若已记过 dismissed 则复位，
+   * 只复位一次：用 lastSeenTerminalEndMs 区分「从未有终态」与「终态刚消失」）。
+   */
+  function applyTerminalDismiss(state: Ec20CallStateViewLike): Ec20CallStateViewLike {
+    const status = state.terminalStatus ?? null;
+    const endMs = typeof state.endMs === 'number' ? state.endMs : null;
+
+    if (status === null) {
+      // 后端无终态：若此前记过 dismissed（说明那条终态已消失），复位标记。
+      if (dismissedTerminalEndMs !== null && lastSeenTerminalEndMs !== null) {
+        dismissedTerminalEndMs = null;
+      }
+      lastSeenTerminalEndMs = null;
+      return state;
+    }
+
+    lastSeenTerminalEndMs = endMs;
+    if (endMs !== null && endMs === dismissedTerminalEndMs) {
+      // 同一条已关闭终态被轮询带回 → 剥掉（不复活）；不变异入参。
+      return { ...state, terminalStatus: null, terminalReason: null, endMs: null };
+    }
+    // 不同的终态到达：旧标记对这条新终态无意义，随手复位防串扰。
+    if (dismissedTerminalEndMs !== null) dismissedTerminalEndMs = null;
+    return state;
+  }
+
+  /**
+   * 本地关闭当前终态结果条（S3b）：不发 IPC、不写库——后端终态投影照旧
+   * （下通电话才真正清），这里只让渲染层不再展示这一条。幂等：
+   * 无终态时调用是 no-op；重复关闭同一条无副作用。
+   */
+  function dismissCallTerminal(): void {
+    const endMs = callState.value?.endMs ?? null;
+    if (callState.value?.terminalStatus == null) return; // 无终态：no-op
+    dismissedTerminalEndMs = endMs;
+    if (callState.value) {
+      callState.value = {
+        ...callState.value,
+        terminalStatus: null,
+        terminalReason: null,
+        endMs: null,
+      };
+    }
+  }
+
+  async function refreshCallState(): Promise<void> {
+    const bridge = api();
+    if (!bridge) {
+      callState.value = null;
+      return;
+    }
+    try {
+      const r: Ec20CallStateEnvelope = await bridge.ec20CallState();
+      callState.value = r.state ? applyTerminalDismiss(r.state) : r.state;
+    } catch {
+      callState.value = null;
+    }
+  }
+
+  /**
    * 发送短信（ec20:smsSend）：信封永不 reject；渲染层原样转发，
    * **不伪造 delivered**——submitted 即 submitted，组件文案走
    * ec20SmsSendResultText（唯一出处）。
@@ -146,6 +265,67 @@ export const useEc20Store = defineStore('ec20', () => {
     }
   }
 
+  /* ==================== 通话动作（P1-S3b） ==================== */
+
+  const IDLE_CALL_STATE: Ec20CallStateViewLike = {
+    phase: 'idle',
+    callId: null,
+    callStatus: null,
+    direction: null,
+    number: null,
+    startedAtMs: null,
+    audio: 'off',
+    recording: false,
+    lastError: null,
+  };
+
+  /**
+   * 通话动作统一转发：信封永不 reject——IPC rejection 归并
+   * {ok:false,state,error}（state 回落当前快照，无快照给 idle，不冒 null）。
+   * 成功后立刻把信封里的最新 state 落到 callState（不等到下个轮询周期——
+   * 按钮反馈秒级）。不自动接听：answer/reject 只是 IPC 意图转发。
+   */
+  async function callAction(
+    fn: (bridge: NonNullable<ReturnType<typeof api>>) => Promise<Ec20CallActionEnvelope>,
+    unavailableError: string,
+  ): Promise<Ec20CallActionEnvelope> {
+    const bridge = api();
+    const fallbackState = callState.value ?? IDLE_CALL_STATE;
+    if (!bridge) {
+      return { ok: false, state: fallbackState, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await fn(bridge);
+      // 动作信封的 state 同样过 dismissed 过滤（与轮询同口径，
+      // 但动作本身会清后端终态——dial/answer 后 terminalStatus 应为 null）。
+      callState.value = r.state ? applyTerminalDismiss(r.state) : r.state;
+      return r;
+    } catch (err) {
+      return {
+        ok: false,
+        state: fallbackState,
+        error: String((err as Error)?.message ?? unavailableError),
+      };
+    }
+  }
+
+  /** 拨号（ec20:callDial）：号码校验在主进程，本层只转发原串。 */
+  function dial(input: globalThis.Ec20CallDialInput): Promise<Ec20CallActionEnvelope> {
+    return callAction((b) => b.ec20CallDial(input), '拨号未执行');
+  }
+  /** 接听（ec20:callAnswer）：用户显式意图，主进程裁决；不自动接听。 */
+  function answer(): Promise<Ec20CallActionEnvelope> {
+    return callAction((b) => b.ec20CallAnswer(), '接听未执行');
+  }
+  /** 拒接（ec20:callReject）。 */
+  function reject(): Promise<Ec20CallActionEnvelope> {
+    return callAction((b) => b.ec20CallReject(), '拒接未执行');
+  }
+  /** 挂断（ec20:callHangup）。 */
+  function hangup(): Promise<Ec20CallActionEnvelope> {
+    return callAction((b) => b.ec20CallHangup(), '挂断未执行');
+  }
+
   /* ==================== 标签 ==================== */
 
   /** ec20:list 派生的 `ec20:` 标签表（唯一出处 buildEc20LabelMap） */
@@ -165,12 +345,21 @@ export const useEc20Store = defineStore('ec20', () => {
     status,
     devices,
     lastError,
+    callState,
     start,
     stop,
+    startCallPoll,
+    stopCallPoll,
     refreshStatus,
     refreshDevices,
+    refreshCallState,
     reconnect,
     sendSms,
+    dial,
+    answer,
+    reject,
+    hangup,
+    dismissCallTerminal,
     ec20LabelMap,
     labelFor,
   };

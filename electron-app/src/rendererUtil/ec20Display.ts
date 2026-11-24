@@ -11,7 +11,8 @@
  *
  * 红线：
  *  - 完整 IMEI 绝不出现在任何标签/文案（只许用 IPC 已脱敏的 imeiMasked 尾 4 位）；
- *  - 「屏幕投影」恒为不支持（EC20 无屏幕）；「通话能力」U1 恒为未接入（S3 才落地）；
+ *  - 「屏幕投影」恒为不支持（EC20 无屏幕）；通话能力自 S3b 起已接入（真实
+ *    ec20:call* IPC）；
  *  - 短信发送状态诚实——submitted 只写「已提交」，绝不伪造「已送达」；
  *  - 信号 99/未读 = 「未知」，绝不谎报 0 格。
  */
@@ -96,9 +97,9 @@ export interface Ec20CapabilityTag {
 }
 
 /**
- * EC20 能力表（首期 U1 口径，唯一出处）：
- *  - 短信已接入（S2 落地）；通话未接入（S3 才落地，**可见文案**如实标「未接入」，
- *    不得只藏 tooltip——评审核查 P2）；
+ * EC20 能力表（S3b 口径，唯一出处）：
+ *  - 短信已接入（S2 落地）；通话已接入（S3a 后端 + S3b UI 落地——
+ *    面板拨号/接听/拒接/挂断走真实 ec20:call* IPC）；
  *  - 屏幕投影**恒不支持**（EC20 无屏幕，不接入 scrcpy/ADB/镜像）；
  *  - 彩信/USSD/联系人同步首期不做（需求规格 §1 非目标）。
  */
@@ -113,10 +114,10 @@ export function ec20CapabilityTags(): Ec20CapabilityTag[] {
     },
     {
       key: 'call',
-      text: '通话：未接入',
-      supported: false,
-      tooltip: '通话能力未接入（后续切片落地）',
-      type: 'info',
+      text: '通话',
+      supported: true,
+      tooltip: '拨号/接听/拒接/挂断已接入（需 PC 麦克风/扬声器宿主端点）',
+      type: 'success',
     },
     {
       key: 'projection',
@@ -133,11 +134,6 @@ export function ec20CapabilityTags(): Ec20CapabilityTag[] {
       type: 'info',
     },
   ];
-}
-
-/** 通话能力占位文案（U1 面板固定提示；不得伪造拨号/接听/挂断按钮）。 */
-export function ec20CallCapabilityNote(): string {
-  return '通话能力未接入';
 }
 
 /**

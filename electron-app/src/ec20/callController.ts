@@ -83,6 +83,7 @@ import {
   parseClccRecords,
   terminalStatusForUrc,
   validateDialNumber,
+  type Ec20TerminalUrc,
 } from './callState';
 import {
   ec20CallFailure,
@@ -93,6 +94,8 @@ import {
   type Ec20CallPhase,
   type Ec20CallShutdownOptions,
   type Ec20CallStateView,
+  type Ec20CallTerminalReason,
+  type Ec20TerminalCallStatus,
 } from './callTypes';
 
 /* ============================== 默认参数（单一出处） ============================== */
@@ -122,6 +125,13 @@ const TERMINAL_STATUSES: ReadonlySet<Ec20CallStatus> = new Set([
   'busy',
   'no_answer',
 ]);
+
+/** 终止 URC → 终态来源（机器可读；面向用户文案仍走 call_status）。 */
+const TERMINAL_URC_REASONS: Readonly<Record<Ec20TerminalUrc, Ec20CallTerminalReason>> = {
+  BUSY: 'remote-busy',
+  NO_ANSWER: 'remote-no-answer',
+  NO_CARRIER: 'remote-no-carrier',
+};
 
 const systemAtTimer: AtTimer = {
   now: () => Date.now(),
@@ -274,7 +284,9 @@ function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-function isTerminal(status: Ec20CallStatus | null | undefined): boolean {
+function isTerminal(
+  status: Ec20CallStatus | null | undefined,
+): status is Ec20TerminalCallStatus {
   return !!status && TERMINAL_STATUSES.has(status);
 }
 
@@ -306,6 +318,14 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
   let audioSession: AudioSession | null = null;
   let recordingId: number | null = null;
   let lastError: string | null = null;
+  /**
+   * 最近一次通话终态投影（S3b）：endCall 写入，**跨 idle 保留**，
+   * 仅在下一次拨号/接听/新来电时清空。只装真实终态（Ec20TerminalCallStatus），
+   * 绝不把 ringing/active 当终态保留（P1：旧实现 idle 后全清，UI 永远看不到结果）。
+   */
+  let terminalStatus: Ec20TerminalCallStatus | null = null;
+  let terminalReason: Ec20CallTerminalReason | null = null;
+  let terminalEndMs: number | null = null;
 
   let started = false;
   let disposed = false;
@@ -315,7 +335,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
    * 拒接等「用户意图终态」：必须在 CHUP 之前记下，否则 CHUP 期间先到的
    * NO CARRIER 会被诚实映射成 missed，把 rejected 竞态写丢（P2）。
    */
-  let pendingTerminalStatus: Ec20CallStatus | null = null;
+  let pendingTerminalStatus: Ec20TerminalCallStatus | null = null;
   let ending = false;
   let actionInFlight = false;
   let audioStarting = false;
@@ -350,6 +370,23 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     }
   }
 
+  function rememberTerminal(
+    status: Ec20TerminalCallStatus,
+    reason: Ec20CallTerminalReason,
+    endMs: number,
+  ): void {
+    terminalStatus = status;
+    terminalReason = reason;
+    terminalEndMs = endMs;
+  }
+
+  /** 新一通电话开始（拨号/接听/来电）才清上一条终态；idle 期间一直保留。 */
+  function clearTerminal(): void {
+    terminalStatus = null;
+    terminalReason = null;
+    terminalEndMs = null;
+  }
+
   function getState(): Ec20CallStateView {
     const idle = phase === 'idle';
     return {
@@ -362,6 +399,10 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
       audio: audioState,
       recording: recordingId !== null,
       lastError,
+      // 终态是独立投影：idle 后仍保留（不混进 callStatus/callId，也不伪装 active）
+      terminalStatus,
+      terminalReason,
+      endMs: terminalEndMs,
     };
   }
 
@@ -619,7 +660,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
           // 运行中失败意味着无法继续双向通话 ⇒ 诚实结束，绝不静默变单向/仅监听。
           if (!audioStarting && !disposed && phase !== 'idle' && !ending) {
             audioState = 'failed';
-            void endCall('failed', { endMs: now() });
+            void endCall('failed', { endMs: now(), reason: 'audio-failed' });
           }
         },
       });
@@ -841,14 +882,16 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
    * 先 QPCMV=0（若桥曾启动或调用方要求），再停桥封录音，最后写 calls 结果。
    */
   async function endCall(
-    status: Ec20CallStatus,
+    status: Ec20TerminalCallStatus,
     opts: {
       endMs?: number;
       aborted?: boolean;
       skipQpcmv?: boolean;
       forceQpcmv?: boolean;
       error?: string;
-    } = {},
+      /** 终态来源（必填：每个结束路径必须如实说明为什么结束） */
+      reason: Ec20CallTerminalReason;
+    },
   ): Promise<boolean> {
     if (ending) return false;
     const current = call;
@@ -891,8 +934,13 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         duration: formatCallDuration(callStartedAtMs, endMs),
       });
     } catch (e) {
+      // 落库失败不改变「这通电话确实以该终态结束」的事实；原因在 lastError 里如实暴露，
+      // 终态仍投影给渲染层（绝不把已结束的通话说成仍在进行）。
       report(e, '通话结果落库失败');
     }
+
+    // 终态投影必须在清空当前通话之前落定，并跨 idle 保留（S3b）。
+    rememberTerminal(status, opts.reason, endMs);
 
     phase = 'idle';
     number = null;
@@ -911,6 +959,8 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     if (disposed || !alive()) return;
     if (phase !== 'idle') return; // 重复 RING/呼叫等待：首期只维护一路
 
+    // 新一轮来电：上一条终态不再代表当前，清掉（终态只跨 idle 保留）。
+    clearTerminal();
     const startMs = now();
     callSeq += 1;
     const seq = callSeq;
@@ -965,6 +1015,8 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     if (phase !== 'incoming' || !call || call.direction !== '呼入') {
       return ec20CallFailure('当前没有可接听的来电', getState());
     }
+    // 接听也是一通新通话的起点：清掉上一条终态（正常已由 RING 清过，这里幂等兜底）。
+    clearTerminal();
     actionInFlight = true;
     const seq = callSeq;
     const current = call;
@@ -1036,9 +1088,12 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     try {
       raw = validateDialNumber(input?.number);
     } catch (e) {
+      // 校验失败没有发起新通话：保留上一条终态（不因一次非法输入抹掉真实结果）。
       return ec20CallFailure(e, getState());
     }
 
+    // 真正开始拨号 = 新一通电话起点：上一条终态到此为止（S3b）。
+    clearTerminal();
     actionInFlight = true;
     const startMs = now();
     callSeq += 1;
@@ -1082,7 +1137,12 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
       }
       if (pcmv.status !== 'ok') {
         const msg = describeCallCommandFailure('音频通路开启', pcmv);
-        await endCall('failed', { endMs: now(), error: msg, forceQpcmv: true });
+        await endCall('failed', {
+          endMs: now(),
+          error: msg,
+          forceQpcmv: true,
+          reason: 'command-failed',
+        });
         return ec20CallFailure(msg, getState());
       }
 
@@ -1092,7 +1152,12 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
       }
       if (atd.status !== 'ok') {
         const msg = describeCallCommandFailure('拨号', atd);
-        await endCall('failed', { endMs: now(), error: msg, forceQpcmv: true });
+        await endCall('failed', {
+          endMs: now(),
+          error: msg,
+          forceQpcmv: true,
+          reason: 'command-failed',
+        });
         return ec20CallFailure(msg, getState());
       }
 
@@ -1108,7 +1173,12 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         await rollbackAudio(session, false);
       }
       if (call && !isTerminal(call.call_status)) {
-        await endCall('failed', { endMs: now(), error: errText(e), forceQpcmv: true });
+        await endCall('failed', {
+          endMs: now(),
+          error: errText(e),
+          forceQpcmv: true,
+          reason: 'local-error',
+        });
       } else {
         phase = 'idle';
         audioState = 'off';
@@ -1145,7 +1215,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         lastError = msg;
         return ec20CallFailure(msg, getState());
       }
-      const finalStatus: Ec20CallStatus =
+      const finalStatus: Ec20TerminalCallStatus =
         target === 'rejected'
           ? 'rejected'
           : call.call_status === 'active'
@@ -1153,7 +1223,10 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
             : call.direction === '呼入'
               ? 'rejected'
               : 'ended';
-      await endCall(finalStatus, { endMs: now(), forceQpcmv: true });
+      // 终态来源与结果同口径：rejected=用户拒接；其余=用户主动挂断。
+      const reason: Ec20CallTerminalReason =
+        finalStatus === 'rejected' ? 'user-rejected' : 'user-hangup';
+      await endCall(finalStatus, { endMs: now(), forceQpcmv: true, reason });
       return { ok: true, state: getState() };
     } catch (e) {
       pendingTerminalStatus = null;
@@ -1210,7 +1283,13 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
             active,
             direction: (call.direction as '呼入' | '呼出' | null) ?? null,
           });
-        await endCall(status, { endMs: now() });
+        // 拒接竞态：用户意图已先记下（pendingTerminalStatus），来源必须是用户动作，
+        // 不得把随后的 NO CARRIER 说成远端结束。
+        const reason: Ec20CallTerminalReason =
+          pendingTerminalStatus === 'rejected'
+            ? 'user-rejected'
+            : TERMINAL_URC_REASONS[e.urc];
+        await endCall(status, { endMs: now(), reason });
         return;
       }
       default:
@@ -1263,7 +1342,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     // 1) 停采 → 封 WAV → 写库
     if (current && !isTerminal(current.call_status)) {
       // 保留 audioSession 给 endCall 消费（它会 stopAndFinalize 并置空）。
-      const finalStatus: Ec20CallStatus =
+      const finalStatus: Ec20TerminalCallStatus =
         current.call_status === 'active'
           ? 'ended'
           : current.direction === '呼入'
@@ -1273,6 +1352,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         endMs,
         aborted: true,
         skipQpcmv: true, // QPCMV=0 按规范放在封存/写库之后、串口关闭之前
+        reason: 'shutdown',
       }).then(() => undefined);
       const r = await withBudget(pending, remaining());
       if (r.timedOut) report(new Error(`通话收尾超时（${reason}）`), '退出收尾');

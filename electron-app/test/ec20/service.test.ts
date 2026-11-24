@@ -1661,6 +1661,10 @@ function fakeCallState(): Ec20CallStateView {
     audio: 'off',
     recording: false,
     lastError: null,
+    // S3b：终态投影（idle 仍保留；无终态为 null）
+    terminalStatus: null,
+    terminalReason: null,
+    endMs: null,
   };
 }
 
@@ -1764,6 +1768,43 @@ describe('通话控制器：ready 装配 / URC 派发 / 动作委派 / stop 卸�
     h.transports[0].emit('RING\r\n');
     await flush();
     expect(c.events.filter((e) => e.urc === 'RING')).toHaveLength(1);
+  });
+
+  it('getCallState / 动作信封原样转发终态投影（terminalStatus/reason/endMs）', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+
+    const c = created[0];
+    c.state = {
+      ...fakeCallState(),
+      terminalStatus: 'busy',
+      terminalReason: 'remote-busy',
+      endMs: 1_700_000_123_000,
+    };
+
+    const view = h.service.getCallState();
+    expect(view.phase).toBe('idle');
+    expect(view.callStatus).toBeNull();
+    expect(view.terminalStatus).toBe('busy');
+    expect(view.terminalReason).toBe('remote-busy');
+    expect(view.endMs).toBe(1_700_000_123_000);
+
+    // 动作信封同构：终态字段随 state 一起回给渲染层，不丢字段
+    const res = await h.service.answerCall();
+    expect(res.ok).toBe(true);
+    expect(res.state.terminalStatus).toBe('busy');
+    expect(res.state.terminalReason).toBe('remote-busy');
+    expect(res.state.endMs).toBe(1_700_000_123_000);
+
+    await h.service.stop();
   });
 
   it('未 ready / 已停止：通话动作返回失败信封，绝不 reject', async () => {
