@@ -24,6 +24,7 @@ import {
   buildEc20LabelMap,
   ec20LabelForDeviceId,
   type Ec20DeviceView,
+  type Ec20SmsArrivedPayloadLike,
   type Ec20Status,
   type Ec20SmsSendResult,
 } from '../rendererUtil/ec20Display';
@@ -69,6 +70,46 @@ export const useEc20Store = defineStore('ec20', () => {
   /** dismiss 前最后一次看到的 endMs——区分「无终态」与「终态刚被点掉」。 */
   let lastSeenTerminalEndMs: number | null = null;
 
+  /**
+   * 最近一条 EC20 新短信事件载荷（ec20:sms-arrived，P1-S2c）。
+   * App 横幅消费；主进程已过滤历史补收（historical=true 不广播）。
+   * null = 无新短信/已关闭。点击横幅消费后由 App 复位（原始值载荷，组件零归一）。
+   */
+  const smsArrived = ref<Ec20SmsArrivedPayloadLike | null>(null);
+
+  /* ---- 全局新短信事件订阅（T15a：attach/detach 配对，组合根 App 挂载） ---- */
+  const smsEventOffs: Array<() => void> = [];
+
+  /**
+   * 订阅 ec20:sms-arrived（应用存续期一次，App 挂载）。
+   * 幂等：重复 attach 先 detach 再装；载荷原样落 smsArrived（不加工、不持久）。
+   */
+  function attachSmsArrived(): void {
+    detachSmsArrived();
+    const bridge = api();
+    if (!bridge || typeof bridge.onEc20SmsArrived !== 'function') return;
+    const off = bridge.onEc20SmsArrived((data) => {
+      smsArrived.value = data;
+    });
+    if (typeof off === 'function') smsEventOffs.push(off);
+  }
+
+  /** 反订阅（幂等）。 */
+  function detachSmsArrived(): void {
+    for (const off of smsEventOffs.splice(0)) {
+      try {
+        off();
+      } catch {
+        /* 反订阅异常可忽略（与各 store detach 同口径） */
+      }
+    }
+  }
+
+  /** 横幅关闭/消费后复位（幂等）。 */
+  function clearSmsArrived(): void {
+    smsArrived.value = null;
+  }
+
   /* ==================== 轮询生命周期 ==================== */
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -90,7 +131,7 @@ export const useEc20Store = defineStore('ec20', () => {
     }, EC20_STATUS_POLL_MS);
   }
 
-  /** 停止轮询（幂等）；卸载后不再发任何 IPC。 */
+  /** 停止全部轮询（幂等）；卸载后不再发任何 IPC。 */
   function stop(): void {
     if (pollTimer !== null) {
       clearInterval(pollTimer);
@@ -346,6 +387,10 @@ export const useEc20Store = defineStore('ec20', () => {
     devices,
     lastError,
     callState,
+    smsArrived,
+    attachSmsArrived,
+    detachSmsArrived,
+    clearSmsArrived,
     start,
     stop,
     startCallPoll,

@@ -27,6 +27,7 @@ import {
   parseCmgrResponse,
   parseCmtiIndex,
   SmsInboundParseError,
+  type Ec20InboundSmsEvent,
   type InboundSmsRow,
   type SmsInboundControllerDeps,
 } from '../../src/ec20/smsInbound.js';
@@ -135,6 +136,8 @@ interface HarnessOverrides {
   displayName?: string;
   /** P1-4：EC20 转发开关（缺省 false） */
   forwardEnabled?: boolean;
+  /** P1-S2c：新短信事件（全局横幅数据源） */
+  onNewInboundSms?: SmsInboundControllerDeps['onNewInboundSms'];
 }
 
 function makeHarness(over: HarnessOverrides = {}) {
@@ -645,6 +648,135 @@ describe('P1-4 EC20 转发默认关闭（lcm 代理待用户裁决）', () => {
     });
     await h.controller.handleUrc(cmti(7));
     expect(h.pipeline.forward).toEqual([[LABEL, '13900000000', 'Hello']]);
+  });
+});
+
+/* ============================== P1-S2c：全局新短信事件 ============================== */
+
+/**
+ * 窄事件：只在「完整消息 + 首次持久化（isNew）」之后触发，供主进程向所有窗口广播
+ * `ec20:sms-arrived`（任意页面横幅）。drain 历史补收也触发，但必须带 historical=true，
+ * 宿主据此不弹横幅（防启动/重连排空风暴）。
+ * 载荷只有预览，绝不携带全文/完整 IMEI；回调异常不得阻断入库后的设备侧删除。
+ */
+describe('P1-S2c 新短信事件（全局横幅数据源）', () => {
+  function makeEventHarness(over: HarnessOverrides = {}) {
+    const events: Ec20InboundSmsEvent[] = [];
+    const h = makeHarness({
+      ...over,
+      onNewInboundSms: (e) => events.push(e),
+    });
+    return { ...h, events };
+  }
+
+  it('live CMTI isNew：入库后回调一次，载荷脱敏且只含截断预览', async () => {
+    const h = makeEventHarness({
+      responses: { 'AT+CMGR=7': ok(['+CMGR: 0,,29', GSM7_PDU]), 'AT+CMGD=7': ok() },
+    });
+    await h.controller.handleUrc(cmti(7));
+
+    expect(h.events).toHaveLength(1);
+    expect(h.events[0]).toEqual({
+      smsId: 1,
+      number: '13900000000',
+      preview: 'Hello',
+      time: SCTS_ISO,
+      displayName: LABEL,
+      deviceIdMasked: 'ec20:***********0123',
+      historical: false,
+    });
+    const wire = JSON.stringify(h.events[0]);
+    expect(wire).not.toContain(IMEI);
+    expect(wire).not.toContain(DEVICE_ID);
+  });
+
+  it('重投 isNew=false：不重复发事件（全局横幅不重复弹）', async () => {
+    const h = makeEventHarness({
+      responses: { 'AT+CMGR=7': ok(['+CMGR: 0,,29', GSM7_PDU]), 'AT+CMGD=7': ok() },
+    });
+    await h.controller.handleUrc(cmti(7));
+    await h.controller.handleUrc(cmti(7));
+    expect(h.db.rows.size).toBe(1);
+    expect(h.events).toHaveLength(1);
+  });
+
+  it('入库失败：不发事件（没有持久化就没有「新短信」）', async () => {
+    const h = makeEventHarness({
+      responses: { 'AT+CMGR=7': ok(['+CMGR: 0,,29', GSM7_PDU]), 'AT+CMGD=7': ok() },
+    });
+    h.db.setFailNext(new Error('disk full'));
+    await h.controller.handleUrc(cmti(7));
+    expect(h.events).toEqual([]);
+  });
+
+  it('CMGL 历史补收：仍发事件但 historical=true（宿主据此不弹横幅）', async () => {
+    const h = makeEventHarness({
+      responses: { 'AT+CMGL=4': ok(['+CMGL: 10,0,,29', GSM7_PDU]), 'AT+CMGD=10': ok() },
+    });
+    await h.controller.drain();
+    expect(h.events).toHaveLength(1);
+    expect(h.events[0].historical).toBe(true);
+    expect(h.events[0].number).toBe('13900000000');
+  });
+
+  it('多段组任一分片来自历史补收 ⇒ 完成事件 historical=true（不误弹实时横幅）', async () => {
+    const h = makeEventHarness({
+      responses: {
+        'AT+CMGL=4': ok(['+CMGL: 10,0,,29', MP[0]]),
+        'AT+CMGR=13': ok(['+CMGR: 0,,31', MP[1]]),
+        'AT+CMGD=10': ok(),
+        'AT+CMGD=13': ok(),
+      },
+    });
+    await h.controller.drain();
+    expect(h.events).toEqual([]); // 未到齐不落库、不报事件
+    await h.controller.handleUrc(cmti(13));
+    expect(h.events).toHaveLength(1);
+    expect(h.events[0].historical).toBe(true);
+  });
+
+  it('预览截断 100 字符：事件不含全文，正文只以预览形态出现', async () => {
+    const longText = 'A'.repeat(250);
+    const h = makeEventHarness({
+      decode: () => ({
+        from: '13900000000',
+        text: longText,
+        sentAtIso: SCTS_ISO,
+        encoding: 'gsm7',
+        concat: null,
+      }),
+      responses: { 'AT+CMGR=1': ok(['+CMGR: 0,,2', '00']), 'AT+CMGD=1': ok() },
+    });
+    await h.controller.handleUrc(cmti(1));
+    expect(h.events).toHaveLength(1);
+    expect(h.events[0].preview).toHaveLength(100);
+    expect(h.events[0].preview).toBe('A'.repeat(100));
+    expect(JSON.stringify(h.events[0])).not.toContain(longText);
+  });
+
+  it('回调抛错：不阻断设备侧删除/共享管线，也不向调用链外抛（日志不含正文）', async () => {
+    const h = makeHarness({
+      onNewInboundSms: () => {
+        throw new Error('banner boom');
+      },
+      responses: { 'AT+CMGR=7': ok(['+CMGR: 0,,29', GSM7_PDU]), 'AT+CMGD=7': ok() },
+    });
+    await expect(h.controller.handleUrc(cmti(7))).resolves.toBeUndefined();
+    expect(h.calls).toEqual(['AT+CMGR=7', 'AT+CMGD=7']);
+    expect(h.db.rows.size).toBe(1);
+    expect(h.pipeline.push).toHaveLength(1);
+    expect(h.log.error).toHaveBeenCalled();
+    const logged = h.log.error.mock.calls.flat().join(' ');
+    expect(logged).not.toContain('Hello');
+  });
+
+  it('未完成多段：不落库也不发事件', async () => {
+    const h = makeEventHarness({
+      responses: { 'AT+CMGL=4': ok(['+CMGL: 10,0,,29', MP[0]]) },
+    });
+    await h.controller.drain();
+    expect(h.db.calls).toEqual([]);
+    expect(h.events).toEqual([]);
   });
 });
 

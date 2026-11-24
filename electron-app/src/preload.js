@@ -101,6 +101,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   ec20CallAnswer: () => ipcRenderer.invoke('ec20:callAnswer'),
   ec20CallReject: () => ipcRenderer.invoke('ec20:callReject'),
   ec20CallHangup: () => ipcRenderer.invoke('ec20:callHangup'),
+  // ec20:sms-arrived（P1-S2c）：全局新短信事件（任意页面横幅数据源）。
+  // 只在完整消息首次入库后由主进程广播（历史补收不广播）；载荷已脱敏/截断，
+  // 形状唯一出处 src/ec20/smsInbound.ts。返回反订阅函数（T15a 同口径）。
+  onEc20SmsArrived: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('ec20:sms-arrived', listener);
+    return () => ipcRenderer.removeListener('ec20:sms-arrived', listener);
+  },
   // ⑤a 转发规则域（array⇄JSON 转换唯一出处 = src/ruleService.ts，store 边界只做逗号串⇄array）
   ruleList: () => ipcRenderer.invoke('rule:list'),
   ruleAdd: (rule) => ipcRenderer.invoke('rule:add', rule),

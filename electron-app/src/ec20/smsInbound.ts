@@ -48,7 +48,7 @@ import {
   type DecodedSms,
   type MultipartAssembler,
 } from './smsPdu.js';
-import { ec20AndroidId, ec20DeviceId, ec20DisplayName } from './store.js';
+import { ec20AndroidId, ec20DeviceId, ec20DisplayName, maskImei } from './store.js';
 
 /* ============================== 解析器（纯函数） ============================== */
 
@@ -210,6 +210,39 @@ export interface InboundSmsInsertResult {
 export type InboundSmsInsert = (row: InboundSmsRow) => InboundSmsInsertResult;
 
 /**
+ * 全局新短信事件的正文预览上限（字符）。与手机链桌面 toast 的 100 字口径一致；
+ * 全文只留在库里，事件/日志绝不携带。
+ */
+export const EC20_SMS_PREVIEW_MAX_CHARS = 100;
+
+/**
+ * `ec20:sms-arrived` 跨进程载荷（唯一形状出处；type-only 转发进 types.d.ts）。
+ * 安全边界：无完整 IMEI（deviceIdMasked 只留尾 4 位）、无全文（preview 已截断）。
+ */
+export interface Ec20SmsArrivedPayload {
+  /** 已持久化的 sms 行 id（渲染层据此取详情/跳转） */
+  smsId: number;
+  /** 发件号码（库内归一形态；未知 =「未知」） */
+  number: string;
+  /** 正文预览（至多 EC20_SMS_PREVIEW_MAX_CHARS 字符） */
+  preview: string;
+  /** 短信时间（SCTS ISO；缺失时 = 入库时刻 ISO） */
+  time: string;
+  /** D1 display_name（不含完整 IMEI） */
+  displayName: string;
+  /** 脱敏设备 id（`ec20:` + 尾 4 位掩码；完整 IMEI 绝不跨 IPC） */
+  deviceIdMasked: string;
+}
+
+/**
+ * 入站控制器的新短信窄事件：安全载荷 + 来源标记。
+ * `historical=true`（CMGL 补收/重连排空）时宿主不得弹全局横幅/通知（防刷屏）。
+ */
+export interface Ec20InboundSmsEvent extends Ec20SmsArrivedPayload {
+  historical: boolean;
+}
+
+/**
  * 短信来源：live = +CMTI 实时指示；drain = CMGL 历史补收（启动/重连/诊断）。
  * 历史来源抑制 push/forward（防一次重连把整箱旧短信逐条弹通知/转发），
  * 法院文书链与建案照跑（旧短信里的 12368 文书链接仍必须处理）。
@@ -228,6 +261,13 @@ export interface SmsInboundControllerDeps {
   pushNotification: SmsPipelineDeps['pushNotification'];
   forwardSmsViaRules: SmsPipelineDeps['forwardSmsViaRules'];
   processCourtLinks: SmsPipelineDeps['processCourtLinks'];
+  /**
+   * P1-S2c：新短信窄事件（全局横幅数据源）。只在**完整消息首次持久化成功后**
+   * （result.isNew）触发一次；重投/已存在/入库失败均不触发。drain 历史补收也
+   * 触发，但 historical=true——宿主据此不弹横幅（防启动/重连排空风暴）。
+   * 回调异常被隔离，绝不影响设备侧删除/后续接收；载荷无完整 IMEI、无全文。
+   */
+  onNewInboundSms?: (event: Ec20InboundSmsEvent) => void;
   emitError?: (error: Error) => void;
   log?: SmsPipelineLog;
   /**
@@ -291,6 +331,14 @@ function contentHash(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex').slice(0, CONTENT_HASH_LEN);
 }
 
+/** 事件预览（纯函数）：只截前 N 个字符；全文绝不进入事件/日志。 */
+function previewSmsText(text: string): string {
+  const s = typeof text === 'string' ? text : '';
+  return s.length > EC20_SMS_PREVIEW_MAX_CHARS
+    ? s.slice(0, EC20_SMS_PREVIEW_MAX_CHARS)
+    : s;
+}
+
 /**
  * 稳定 android_id 种子（`scts|from|hash[|ref|total]`）：
  *  - 单段：`<scts>|<from>|<contentHash>`；
@@ -316,6 +364,8 @@ export function createSmsInboundController(deps: SmsInboundControllerDeps): SmsI
   const imei = String(deps.imei ?? '').trim();
   if (!imei) throw new Error('EC20 入站短信控制器需要 IMEI');
   const deviceId = ec20DeviceId(imei);
+  // 事件用脱敏设备 id：保留 ec20: 命名域 + 只留尾 4 位（完整 IMEI 绝不跨进程）
+  const deviceIdMasked = `ec20:${maskImei(imei)}`;
   const label = String(deps.displayName ?? '').trim() || ec20DisplayName(imei);
   const logSerial = String(deps.logSerial ?? '').trim() || label;
   const log = deps.log ?? console;
@@ -450,6 +500,34 @@ export function createSmsInboundController(deps: SmsInboundControllerDeps): SmsI
     }
   }
 
+  /**
+   * P1-S2c：完整消息首次持久化成功后广播窄事件。
+   * 只在 isNew 时调用；drain 也发，但 historical=true 由宿主拦截（不弹横幅）。
+   * 回调异常绝不外抛——设备侧删除与后续接收必须继续。
+   */
+  function emitNewInboundSms(
+    row: InboundSmsRow,
+    smsId: number,
+    source: InboundSmsSource,
+  ): void {
+    const notify = deps.onNewInboundSms;
+    if (!notify) return;
+    try {
+      notify({
+        smsId,
+        number: row.number,
+        preview: previewSmsText(row.content),
+        time: row.time,
+        displayName: label,
+        deviceIdMasked,
+        historical: source === 'drain',
+      });
+    } catch (e) {
+      // 日志只带错误消息，不带正文（report 的 detail 由订阅方异常提供）
+      report('新短信事件回调失败', e);
+    }
+  }
+
   async function deleteIndices(indices: readonly number[]): Promise<void> {
     for (const idx of indices) {
       if (disposed || !alive()) return;
@@ -491,6 +569,8 @@ export function createSmsInboundController(deps: SmsInboundControllerDeps): SmsI
       // 被 stop（alive=false），也不跳过后处理——否则下次重投 isNew=false，
       // 推送/转发/法院链将永久丢失。动作全部注入且 fire-and-forget，不依赖串口。
       runPipeline(row, result.id, source);
+      // P1-S2c：持久化成功后的窄事件（全局横幅）。drain 带 historical=true 由宿主拦截。
+      emitNewInboundSms(row, result.id, source);
     }
 
     if (key) {

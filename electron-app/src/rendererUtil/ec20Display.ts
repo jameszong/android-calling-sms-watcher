@@ -355,3 +355,87 @@ export function ec20SmsSendResultText(result: Ec20SmsSendResult): string {
   const err = (result.error ?? '').trim();
   return err || '发送失败';
 }
+
+/* ============================== ⑦ 第三栏（dock）可见性门禁 ============================== */
+
+/**
+ * EC20 常驻第三栏可见性（唯一出处；三栏化卡评审 P1 修复）：
+ * 只在「模块已登记/已见」时挂 dock——
+ *  - devices 非空（D1 已登记过模块，离线也占一席，不闪现）→ 可见；
+ *  - status.imeiMasked 非空（本次会话真读到过模块 IMEI）→ 可见；
+ *  - state ∈ {ready, connecting, needs-reinit}（这三态只有链上真见过模块
+ *    才进得去：connecting 前提是发现到端口，needs-reinit 前提是 ready 过）→ 可见；
+ *  - 其余（absent/stopped/discovering/error 且无登记无 IMEI）→ 不可见。
+ * 绝不给「从未接过模块」挂空 dock（假存在）：stopped 是服务未启动/未接
+ * 模块时的合法快照态，单看 state 无法区分「见过又停了」与「从未见过」——
+ * 必须看 devices/imeiMasked 证据。
+ */
+export function ec20DockVisible(
+  status: Pick<Ec20Status, 'state' | 'imeiMasked'> | null | undefined,
+  devices: readonly Pick<Ec20DeviceView, 'imeiMasked'>[],
+): boolean {
+  if (devices.length > 0) return true;
+  if (status == null) return false;
+  if ((status.imeiMasked ?? '').trim()) return true;
+  return status.state === 'ready' || status.state === 'connecting' || status.state === 'needs-reinit';
+}
+
+/* ============================== ⑧ 全局新短信横幅投影（P1-S2c 载荷消费面） ============================== */
+
+/**
+ * `ec20:sms-arrived` 载荷的最小消费面（形状唯一事实源 = src/ec20/smsInbound.ts
+ * 的 Ec20SmsArrivedPayload，经 types.d.ts 全局别名；本地接口钉住消费字段，
+ * 防渲染层反向依赖 src/ec20/*——同 ec20CallDisplay 先例）。
+ * 载荷安全边界已由主进程保证：deviceIdMasked 只有尾 4 位、preview ≤100 字。
+ */
+export interface Ec20SmsArrivedPayloadLike {
+  smsId: number;
+  number: string;
+  preview: string;
+  time: string;
+  displayName: string;
+  deviceIdMasked: string;
+}
+
+export interface Ec20SmsBannerView {
+  visible: boolean;
+  /** 标题：「<displayName> 新短信 <号码>」；号码缺失如实「未知号码」 */
+  title: string;
+  /** 预览（主进程已截断，渲染层不再二截） */
+  preview: string;
+  /** 短信时间（SCTS ISO，原样透出，格式化留给组件） */
+  time: string;
+  /** 已持久化 sms 行 id */
+  smsId: number;
+  /** 发件号码（横幅点击 → 短信页认领深链的号码） */
+  number: string;
+}
+
+/**
+ * 应用内新短信横幅投影（唯一出处）：displayName/号码/预览原样透出；
+ * 号码缺失如实「未知号码」（绝不编造）；不自称 Windows 通知可交互。
+ */
+export function ec20SmsBannerView(payload: Ec20SmsArrivedPayloadLike): Ec20SmsBannerView {
+  const number = (payload.number ?? '').trim() || '未知号码';
+  const name = (payload.displayName ?? '').trim();
+  return {
+    visible: true,
+    title: `${name ? `${name} ` : ''}新短信 ${number}`,
+    preview: payload.preview ?? '',
+    time: payload.time ?? '',
+    smsId: payload.smsId,
+    number: (payload.number ?? '').trim(),
+  };
+}
+
+/**
+ * 横幅点击目的地（⑩c-1 认领深链同口径）：号码非空 → claim 预填；
+ * 号码为空 → 只切短信 tab（不谎称按号预填）。
+ */
+export function ec20SmsBannerTarget(
+  payload: Pick<Ec20SmsArrivedPayloadLike, 'number'>,
+): { tab: 'sms'; claim?: { number: string; hint: string } } {
+  const number = (payload.number ?? '').trim();
+  if (!number) return { tab: 'sms' };
+  return { tab: 'sms', claim: { number, hint: 'EC20 新短信' } };
+}

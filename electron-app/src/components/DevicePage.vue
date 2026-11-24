@@ -21,8 +21,8 @@
     <!-- T4 物理设备折叠视图（主视图）；断开操作在面板行内（⑤b N/屏8） -->
     <DeviceListPanel @sync="(t: string) => emit('sync', t)" @cancel-sync="(t: string) => emit('cancel-sync', t)" />
 
-    <!-- P1-U1：EC20 4G 模块卡（与手机同一区块；打开面板深链上抛 App 切页） -->
-    <Ec20DeviceCard @open-panel="emit('open-ec20-panel')" />
+    <!-- P1-U1：EC20 4G 模块卡（与手机同一区块；「打开面板」上抛 App 展开右侧 EC20 dock） -->
+    <Ec20DeviceCard @open-panel="emit('open-ec20-dock')" />
 
     <!-- B2/L-C：辅助 APK 信息卡——老机型历史读取通道的状态与授权指引（判据/文案单源 display） -->
     <HelperApkCard />
@@ -202,11 +202,11 @@ import { adbDiagnosticTitle } from '../deviceIdentity/display';
 import { formatLocaleDateTime } from '../rendererUtil/format';
 
 // 同步对话框编排留 App.vue（L 裁决）：本组件只透传面板 emit；
-// open-ec20-panel 同路上抛（App 切页属主，本页不直接改 activeTab）。
+// open-ec20-dock 同路上抛（App 展开 EC20 dock 的属主，本页不直接控制 dock 折叠态）。
 const emit = defineEmits<{
   (e: 'sync', target: string): void;
   (e: 'cancel-sync', target: string): void;
-  (e: 'open-ec20-panel'): void;
+  (e: 'open-ec20-dock'): void;
 }>();
 
 const store = useDevicesStore();

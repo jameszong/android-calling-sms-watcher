@@ -88,13 +88,19 @@ export function ec20CallPhaseLabel(phase: Ec20CallStateViewLike['phase']): strin
   return PHASE_LABELS[phase] ?? '未知';
 }
 
+/**
+ * call_status → 中文标签（与 callStatusDisplay.STATUS_VIEWS 同一口径，
+ * 一致性由 test/rendererUtil.callStatusDisplay.test.ts §4 钉死）：
+ * ended=已接通（ended 只在真接过才落库，绝不把未接通说成已接通）、
+ * failed=未接通——同一 DB 串在话单页与面板终态条绝不出现两套文案。
+ */
 const CALL_STATUS_LABELS: Readonly<Record<NonNullable<Ec20CallStateViewLike['callStatus']>, string>> = {
-  ringing: '振铃',
+  ringing: '呼叫中',
   active: '通话中',
-  ended: '已结束',
+  ended: '已接通',
   missed: '未接',
   rejected: '已拒接',
-  failed: '失败',
+  failed: '未接通',
   busy: '对方忙',
   no_answer: '无应答',
 };
@@ -161,13 +167,23 @@ const PHASE_ACTION_MATRIX: Readonly<
 /**
  * phase → 四键可点性（闭集，唯一出处）：
  *  - idle 只可拨号；incoming 只可接听/拒接；dialing/answering/active 只可挂断；
- *  - 禁用键必有非空原因（绝不静默不可点）。
+ *  - 禁用键必有非空原因（绝不静默不可点）；
+ *  - 可选 moduleGate（ec20OpenPanelGate 投影，P2 修复）：模块未就绪时收紧
+ *    dial（phase 允许但模块没 ready → 禁用并给模块真实原因）；moduleGate
+ *    只收紧不放松——phase 已禁的键仍保留 phase 原因。
  */
-export function ec20CallButtons(state: Ec20CallStateViewLike): Ec20CallButtonsView {
+export function ec20CallButtons(
+  state: Ec20CallStateViewLike,
+  moduleGate?: Ec20CallButtonGate,
+): Ec20CallButtonsView {
   const row = PHASE_ACTION_MATRIX[state.phase] ?? PHASE_ACTION_MATRIX.idle;
-  // 浅拷贝防消费方改表
+  const dial = { ...row.dial };
+  if (moduleGate && dial.enabled && !moduleGate.enabled) {
+    dial.enabled = false;
+    dial.reason = moduleGate.reason || '模块未就绪';
+  }
   return {
-    dial: { ...row.dial },
+    dial,
     answer: { ...row.answer },
     reject: { ...row.reject },
     hangup: { ...row.hangup },

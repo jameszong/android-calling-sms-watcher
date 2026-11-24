@@ -75,14 +75,14 @@ describe('ec20CallPhaseLabel（①）', () => {
   }
 });
 
-describe('ec20CallStatusLabel（①：终态如实，绝不把 missed 说成 ended）', () => {
+describe('ec20CallStatusLabel（①：终态如实，与 callStatusDisplay 同口径）', () => {
   const cases: Array<[string, string]> = [
-    ['ringing', '振铃'],
+    ['ringing', '呼叫中'],
     ['active', '通话中'],
-    ['ended', '已结束'],
+    ['ended', '已接通'],
     ['missed', '未接'],
     ['rejected', '已拒接'],
-    ['failed', '失败'],
+    ['failed', '未接通'],
     ['busy', '对方忙'],
     ['no_answer', '无应答'],
   ];
@@ -148,6 +148,41 @@ describe('ec20CallButtons（②：phase→四键可点性闭集）', () => {
         if (!b[key].enabled) expect(b[key].reason.length).toBeGreaterThan(0);
       }
     }
+  });
+
+  it('模块门禁（P2 修复）：模块未就绪时 idle 拨号禁用并给真实原因（绝不伪造可点）', () => {
+    // moduleGate=ec20OpenPanelGate 投影（唯一出处）：非 ready 一律禁拨
+    const b = ec20CallButtons(callState({ phase: 'idle' }), { enabled: false, reason: '已停止' });
+    expect(b.dial.enabled).toBe(false);
+    expect(b.dial.reason).toBe('已停止');
+  });
+
+  it('模块门禁：ready（enabled）不收紧——idle 仍可拨号', () => {
+    const b = ec20CallButtons(callState({ phase: 'idle' }), { enabled: true, reason: '' });
+    expect(b.dial.enabled).toBe(true);
+  });
+
+  it('模块门禁不松 phase 门禁：incoming 时 dial 仍按 phase 原因禁用（模块 ready 也不放行）', () => {
+    const b = ec20CallButtons(callState({ phase: 'incoming', direction: '呼入' }), {
+      enabled: true,
+      reason: '',
+    });
+    expect(b.dial.enabled).toBe(false);
+    expect(b.dial.reason).toBe('来电振铃中，不能拨号');
+  });
+
+  it('模块门禁原因优先于空但让位 phase 原因：dialing 中模块断开 → 保留 phase 原因', () => {
+    const b = ec20CallButtons(callState({ phase: 'dialing', direction: '呼出' }), {
+      enabled: false,
+      reason: '错误：串口断开',
+    });
+    expect(b.dial.enabled).toBe(false);
+    expect(b.dial.reason).toBe('拨号进行中');
+  });
+
+  it('不传模块门禁 → 行为同旧（仅 phase 决定，向后兼容）', () => {
+    const b = ec20CallButtons(callState({ phase: 'idle' }));
+    expect(b.dial.enabled).toBe(true);
   });
 });
 
@@ -281,12 +316,12 @@ describe('ec20CallTerminalResultView（⑧：idle+终态才出结果条）', () 
     expect(v?.endMs).toBe(1700000000000);
   });
 
-  it('六种终态各如实出标签（绝不把 missed 说成「已结束」）', () => {
+  it('六种终态各如实出标签（绝不把 missed 说成「已接通」）', () => {
     const cases: Array<[string, string]> = [
-      ['ended', '已结束'],
+      ['ended', '已接通'],
       ['missed', '未接'],
       ['rejected', '已拒接'],
-      ['failed', '失败'],
+      ['failed', '未接通'],
       ['busy', '对方忙'],
       ['no_answer', '无应答'],
     ];

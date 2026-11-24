@@ -46,23 +46,33 @@
          各页取数正确性不受影响（各页 onMounted 首拉）。若要恢复「开机即记账」，
          需要另一张卡把账本改成主进程侧事件源（不能在 App 根重挂这三个频道——那是 T15a 红线）。 -->
     <el-main class="app-main">
-      <!-- S3b：EC20 应用内来电横幅（app 开着时任何页面可见；只有 phase=incoming 才显示。
-           不自称 Windows 通知可直接接听——点击「去面板」切到面板再接听/拒接。 -->
+      <!-- EC20 应用内来电横幅（三栏化卡：app 开着时任何页面可见；仅 phase=incoming。
+           接听/拒接是用户显式点击——绝不自动接听；「打开面板」展开右侧 dock。 -->
       <div v-if="ec20IncomingBanner.visible" class="ec20-incoming-banner">
         <span class="ec20-incoming-title">{{ ec20IncomingBanner.title }}</span>
         <span class="ec20-incoming-actions">
-          <el-button size="small" type="primary" @click="goEc20Panel">去面板</el-button>
+          <el-button size="small" type="success" :loading="ec20BannerBusy === 'answer'" :disabled="ec20BannerBusy !== null" @click="onBannerAnswer">接听</el-button>
+          <el-button size="small" type="danger" :loading="ec20BannerBusy === 'reject'" :disabled="ec20BannerBusy !== null" @click="onBannerReject">拒接</el-button>
+          <el-button size="small" @click="openEc20Dock">打开面板</el-button>
         </span>
       </div>
+      <!-- EC20 新短信横幅（ec20:sms-arrived 载荷投影，任何页面可见；
+           点击 → 短信页认领深链，关闭 → 本地复位。不自称系统通知可交互。） -->
+      <div v-if="ec20SmsBanner" class="ec20-sms-banner">
+        <span class="ec20-sms-main" @click="onEc20SmsBannerClick">
+          <span class="ec20-sms-title">{{ ec20SmsBanner.title }}</span>
+          <span v-if="ec20SmsBanner.preview" class="ec20-sms-preview">{{ ec20SmsBanner.preview }}</span>
+          <span class="ec20-sms-time">{{ formatLocaleDateTime(ec20SmsBanner.time) }}</span>
+        </span>
+        <el-button size="small" text class="ec20-sms-close" @click="ec20Store.clearSmsArrived()">✕</el-button>
+      </div>
+      <div class="app-body">
+      <div class="app-pages">
       <div v-if="mountedTabs.has('dashboard')" v-show="activeTab === 'dashboard'">
         <WorkbenchPage :visible="activeTab === 'dashboard'" :now-epoch-ms="clock.nowEpochMs" :clock-source="clock.ntpSource" @navigate="onWbNavigate" />
       </div>
       <div v-if="mountedTabs.has('devices')" v-show="activeTab === 'devices'">
-        <DevicePage @sync="startSyncDevice" @cancel-sync="cancelSyncDevice" @open-ec20-panel="activeTab = 'ec20-panel'" />
-      </div>
-      <!-- P1-U1：EC20 全页面板（非模态）；无菜单入口，经设备管理卡「打开面板」进入 -->
-      <div v-if="mountedTabs.has('ec20-panel')" v-show="activeTab === 'ec20-panel'">
-        <Ec20PanelPage @navigate-sms="onEc20NavigateSms" />
+        <DevicePage @sync="startSyncDevice" @cancel-sync="cancelSyncDevice" @open-ec20-dock="openEc20Dock" />
       </div>
       <!-- 通信三页：eventHooks＝App 的到达事件 UI 副作用注入（展示账本） -->
       <div v-if="mountedTabs.has('calls')" v-show="activeTab === 'calls'">
@@ -98,6 +108,22 @@
       <div v-if="mountedTabs.has('settings')" v-show="activeTab === 'settings'">
         <SettingsPage />
       </div>
+      </div>
+
+      <!-- EC20 常驻第三栏（三栏化卡）：已登记/已接模块才出现（ec20DockVisible 门禁，
+           唯一出处 ec20Display）；可折叠——「打开面板」/横幅「打开面板」都走
+           openEc20Dock 展开。能力=旧全页面板逐字承接（拨号/接听/拒接/挂断/短信/诊断）。 -->
+      <div v-if="ec20DockShown" class="ec20-dock-col">
+        <div v-if="ec20DockCollapsed" class="ec20-dock-rail" @click="ec20DockCollapsed = false">
+          <span class="ec20-dock-rail-text">EC20</span>
+          <span class="ec20-dock-rail-arrow">«</span>
+        </div>
+        <!-- P2 修复（三栏化卡评审）：折叠用 v-show 不卸载——拨号草稿/短信草稿/
+             诊断展开态/终态条 dismiss 全部保留；rail 仍 v-if（无状态，且
+             :has(.ec20-dock-rail) 宽度收缩需要它真不在 DOM）。 -->
+        <Ec20Dock v-show="!ec20DockCollapsed" @navigate-sms="onEc20NavigateSms" @collapse="ec20DockCollapsed = true" />
+      </div>
+      </div>
     </el-main>
 
     <!-- 同步进度对话框展示已抽 SyncProgressDialog（§2-I）；编排（开关/取消/关窗重读）留 App＝L 裁决 -->
@@ -125,7 +151,7 @@ import CourtCalendarPage from './components/CourtCalendarPage.vue'
 import CourtLibrary from './components/CourtLibrary.vue'
 import DevicePage from './components/DevicePage.vue'
 import DocumentsPage from './components/DocumentsPage.vue'
-import Ec20PanelPage from './components/Ec20PanelPage.vue'
+import Ec20Dock from './components/Ec20Dock.vue'
 import HelperApkPrompt from './components/HelperApkPrompt.vue'
 import MmsPage from './components/MmsPage.vue'
 import SettingsPage from './components/SettingsPage.vue'
@@ -146,6 +172,8 @@ import { useSmsStore, type SmsEventOptions } from './stores/sms'
 import { useWorkbenchStore } from './stores/workbench'
 import { useEc20Store } from './stores/ec20'
 import { ec20CallBannerView } from './rendererUtil/ec20CallDisplay'
+import { ec20DockVisible, ec20SmsBannerTarget, ec20SmsBannerView } from './rendererUtil/ec20Display'
+import { formatLocaleDateTime } from './rendererUtil/format'
 import { describeExtractOutcome, type HearingToast } from './rendererUtil/hearingExtractDisplay'
 import { syncCompletedEventParts } from './rendererUtil/deviceCompatDisplay'
 
@@ -215,15 +243,23 @@ const onMenuSelect = (index: string) => {
 // 弹窗实例与取数全在 SmsPage/NumberBindDialog（④b 消费者守卫：NumberBindDialog 恰三屏）。
 const smsClaim = ref<NumberClaimTarget | null>(null)
 
-// P1-U1：EC20 面板「短信记录」→ 短信记录页。只切 tab（无号码预筛能力，
+// EC20 三栏化卡：dock「短信记录」→ 短信记录页。只切 tab（无号码预筛能力，
 // P1-2 评审后不带号码参数，不谎称按号预填）。
 const onEc20NavigateSms = () => {
   activeTab.value = 'sms'
 }
 
-// P1-S3b：应用内来电横幅投影（唯一出处 ec20CallDisplay.ec20CallBannerView）。
-// 不自动接听；横幅只给「去面板」入口，接听/拒接在面板里——不谎称
-// Windows 通知可直接接听（首期无系统级通知动作）。
+// EC20 三栏化卡：常驻右侧第三栏。可见性唯一出处 ec20DockVisible（已登记/已接
+// 模块才挂）；折叠态本地 ref，「打开面板」/横幅都经 openEc20Dock 展开。
+const ec20DockCollapsed = ref(false)
+const ec20DockShown = computed(() => ec20DockVisible(ec20Store.status, ec20Store.devices))
+const openEc20Dock = () => {
+  ec20DockCollapsed.value = false
+}
+
+// EC20 应用内来电横幅投影（唯一出处 ec20CallDisplay.ec20CallBannerView）。
+// 接听/拒接是用户显式点击（store.answer/reject 仅 IPC 意图转发，裁决在主进程）
+// ——绝不自动接听；「打开面板」展开右侧 dock。不谎称 Windows 通知可交互。
 const ec20IncomingBanner = computed(() =>
   ec20CallBannerView(
     ec20Store.callState ?? {
@@ -239,8 +275,32 @@ const ec20IncomingBanner = computed(() =>
     },
   ),
 )
-const goEc20Panel = () => {
-  activeTab.value = 'ec20-panel'
+const ec20BannerBusy = ref<'answer' | 'reject' | null>(null)
+const runEc20BannerAction = async (kind: 'answer' | 'reject', fn: () => Promise<{ ok: boolean; error?: string }>) => {
+  if (ec20BannerBusy.value !== null) return
+  ec20BannerBusy.value = kind
+  try {
+    const r = await fn()
+    if (!r.ok) ElMessage.warning(r.error || '操作失败')
+  } finally {
+    ec20BannerBusy.value = null
+  }
+}
+const onBannerAnswer = () => void runEc20BannerAction('answer', () => ec20Store.answer())
+const onBannerReject = () => void runEc20BannerAction('reject', () => ec20Store.reject())
+
+// EC20 新短信横幅（ec20:sms-arrived 载荷投影，唯一出处 ec20SmsBannerView）。
+// 主进程已过滤历史补收；载荷号码原样（库内归一形态），点击 → 短信页认领深链
+// （ec20SmsBannerTarget 唯一出处）；关闭 → store.clearSmsArrived 本地复位。
+const ec20SmsBanner = computed(() => (ec20Store.smsArrived ? ec20SmsBannerView(ec20Store.smsArrived) : null))
+const onEc20SmsBannerClick = () => {
+  const payload = ec20Store.smsArrived
+  if (!payload) return
+  const target = ec20SmsBannerTarget(payload)
+  ec20Store.clearSmsArrived()
+  activeTab.value = 'sms'
+  smsClaim.value = null
+  if (target.claim) smsClaim.value = { number: target.claim.number, hint: target.claim.hint }
 }
 
 // 工作台点击导航（目的地口径唯一出处=workbenchDisplay.todoNavTarget，App 只切 tab/复用装载器）
@@ -356,6 +416,10 @@ onMounted(() => {
   // P1-S3b：应用存续期启动 EC20 通话态轮询——任何页面都能看到来电横幅。
   // 引用计数 1（App 层级）；面板挂载时会再 +1，卸时 -1 不停 App 这路。
   ec20Store.startCallPoll()
+  // EC20 三栏化卡：dock 可见性要 status+devices（App 层级常驻轮询，与通话轮询同路）；
+  // 全局新短信横幅订阅（ec20:sms-arrived，T15a attach/detach 配对）。
+  ec20Store.start()
+  ec20Store.attachSmsArrived()
 
   // 托盘 hide/show：回窗即重读，使隐藏期间的编辑立即可见；
   // 渲染定时器隐藏期被节流 → 同时重校准，防日计数停留旧日期
@@ -450,6 +514,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   // T15a：全部事件订阅可退订（store detach 各自清零；本地数组逐项调用）
   ec20Store.stopCallPoll() // S3b：退订 App 层级通话轮询（计数归零即停）
+  ec20Store.detachSmsArrived() // 三栏化卡：退订全局新短信横幅
+  ec20Store.stop() // 三栏化卡：退订 App 层级状态轮询
   callRecordings.detach()
   physicalDevices.detach()
   physicalDevices.release()
@@ -522,14 +588,58 @@ onBeforeUnmount(() => {
   background: #f5f7fa;
   padding: 20px;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+/* EC20 三栏化卡：主区+常驻第三栏（flex 布局；dock 定宽 320px，可折叠成细 rail） */
+.app-body {
+  display: flex;
+  gap: 16px;
+  flex: 1;
+  min-height: 0;
+}
+.app-pages {
+  flex: 1;
+  min-width: 0;
+}
+.ec20-dock-col {
+  width: 320px;
+  flex-shrink: 0;
+  background: #fff;
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 6px;
+  padding: 12px;
+  overflow-y: auto;
+  max-height: calc(100vh - 40px);
+}
+.ec20-dock-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  padding: 6px 0;
+  color: var(--el-text-color-secondary);
+}
+.ec20-dock-col:has(.ec20-dock-rail) {
+  width: 36px;
+  padding: 8px 4px;
+}
+.ec20-dock-rail-text {
+  writing-mode: vertical-rl;
+  letter-spacing: 2px;
+  font-weight: 600;
+}
+.ec20-dock-rail-arrow {
+  font-size: 14px;
 }
 /* .page-header/.el-calendar-table 深选择器随开庭日历页迁 CourtCalendarPage scoped；全局
    style 块按 §2-K 删除（index.css 唯一出处）；`.sms-*`/`.attachment-*` 已随页迁出（④b）。 */
 /* 定位全交 EP is-fixed（absolute）；旧 vertical-align 带 px 为非法声明已删（⑨b §2-I） */
 .menu-badge { margin-left: 6px; }
 .menu-badge-anchor { display: inline-block; width: 0; height: 14px; }
-/* S3b：应用内来电横幅（顶部条；不遮侧栏）。非模态——不打断当前操作，
-   点击「去面板」切到面板接听/拒接。不谎称系统通知可直接接听。 */
+/* 应用内来电横幅（顶部条；不遮侧栏）。非模态——不打断当前操作；
+   接听/拒接是用户显式点击，「打开面板」展开右侧 dock。不谎称系统通知可交互。 */
 .ec20-incoming-banner {
   display: flex;
   align-items: center;
@@ -544,5 +654,50 @@ onBeforeUnmount(() => {
 .ec20-incoming-title {
   font-weight: 600;
   color: var(--el-color-warning-dark-2);
+}
+.ec20-incoming-actions {
+  display: inline-flex;
+  gap: 8px;
+}
+/* EC20 新短信横幅（顶部条，任何页面可见）：点击主体跳短信页认领深链；
+   ✕ 仅本地关闭，不自称系统通知可交互。 */
+.ec20-sms-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  margin-bottom: 12px;
+  background: var(--el-color-primary-light-9);
+  border: 1px solid var(--el-color-primary-light-7);
+  border-radius: 4px;
+}
+.ec20-sms-main {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.ec20-sms-title {
+  font-weight: 600;
+  color: var(--el-color-primary-dark-2);
+  white-space: nowrap;
+}
+.ec20-sms-preview {
+  color: var(--el-text-color-regular);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.ec20-sms-time {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ec20-sms-close {
+  flex-shrink: 0;
 }
 </style>

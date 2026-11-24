@@ -19,6 +19,7 @@ import {
   Ec20CallValidationError,
   clccSignals,
   describeCallCommandFailure,
+  hangupTerminalStatus,
   parseClipNumber,
   parseClccRecords,
   terminalStatusForUrc,
@@ -200,6 +201,74 @@ describe('describeCallCommandFailure：+CME/+CMS 原码如实带出', () => {
       describeCallCommandFailure('拨号', { status: 'io-error', lines: [], errorCode: 'port gone' }),
     ).toContain('port gone');
   });
+});
+
+/* ============================== 用户结束动作 → call_status ============================== */
+
+/**
+ * 用户结束动作的诚实映射（EC20 通话结果修复）：
+ *  - 明确拒接 ⇒ rejected；
+ *  - 振铃中挂断（未接听）⇒ rejected（等价拒接，不是 missed/ended）；
+ *  - 呼入已发 ATA 但尚未 active ⇒ failed（接听过但从未接通，不是 rejected/ended）；
+ *  - 已接通 ⇒ ended；
+ *  - 呼出未接通时用户取消 ⇒ no_answer（**ended 只能代表已接通**：
+ *    旧口径把拨号/响铃中取消写成 ended，通话页因此显示绿色「已接通」）。
+ */
+describe('hangupTerminalStatus：拒接 vs 挂断（active 之前不得伪装已接通）', () => {
+  type Ctx = Parameters<typeof hangupTerminalStatus>[0];
+  const cases: Array<[string, Ctx, string]> = [
+    [
+      'reject() 振铃中明确拒接',
+      { target: 'rejected', callStatus: 'ringing', direction: '呼入', answered: false },
+      'rejected',
+    ],
+    [
+      'hangup() 振铃中未接听',
+      { target: 'auto', callStatus: 'ringing', direction: '呼入', answered: false },
+      'rejected',
+    ],
+    [
+      'hangup() 已 ATA 但 CLCC 尚未 active（answering）',
+      { target: 'auto', callStatus: 'ringing', direction: '呼入', answered: true },
+      'failed',
+    ],
+    [
+      'hangup() 已接通（active）',
+      { target: 'auto', callStatus: 'active', direction: '呼入', answered: true },
+      'ended',
+    ],
+    [
+      'hangup() 已接通（active，answered 标志缺失也不得降级）',
+      { target: 'auto', callStatus: 'active', direction: '呼入', answered: false },
+      'ended',
+    ],
+    [
+      'hangup() 呼出响铃中取消（从未 active，ended 只能代表已接通）',
+      { target: 'auto', callStatus: 'ringing', direction: '呼出', answered: false },
+      'no_answer',
+    ],
+    [
+      'hangup() 呼出拨号中（ringing 行，未接通）',
+      { target: 'auto', callStatus: 'ringing', direction: '呼出', answered: false },
+      'no_answer',
+    ],
+    [
+      'hangup() 方向未知且从未 active（不得猜成已接通）',
+      { target: 'auto', callStatus: 'ringing', direction: null, answered: false },
+      'no_answer',
+    ],
+    [
+      'hangup() 呼出已接通（active）',
+      { target: 'auto', callStatus: 'active', direction: '呼出', answered: true },
+      'ended',
+    ],
+  ];
+
+  for (const [label, ctx, expected] of cases) {
+    it(`${label} ⇒ ${expected}`, () => {
+      expect(hangupTerminalStatus(ctx)).toBe(expected);
+    });
+  }
 });
 
 /* ============================== URC 形状守卫 ============================== */

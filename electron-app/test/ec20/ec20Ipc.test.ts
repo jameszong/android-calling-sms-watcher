@@ -162,6 +162,43 @@ describe('ec20:list 服务缺席回退（P1-S1 polish）', () => {
     );
   });
 });
+/* ============================== P1-S2c：全局新短信事件接线守卫 ============================== */
+
+describe('EC20 ec20:sms-arrived 接线守卫（P1-S2c）', () => {
+  it('A. main.js 装配 onNewInboundSms，只把 live 事件发到所有窗口（历史补收不推）', () => {
+    const main = readSrc('src/main.js');
+    expect(main).toContain('onNewInboundSms');
+    expect(main).toContain("webContents.send('ec20:sms-arrived'");
+    // historical=true（CMGL 排空/重连补收）不得跨 IPC 触发全局横幅
+    expect(main).toMatch(/historical/);
+    // 载荷字段齐备（smsId/number/preview/time/displayName/deviceIdMasked）
+    for (const key of ['smsId', 'number', 'preview', 'time', 'displayName', 'deviceIdMasked']) {
+      expect(main, `ec20:sms-arrived 载荷缺少 ${key}`).toContain(`${key}:`);
+    }
+  });
+
+  it('B. preload.js 暴露 onEc20SmsArrived，指向通道并返回反订阅函数', () => {
+    const preload = readSrc('src/preload.js');
+    expect(preload).toMatch(/onEc20SmsArrived\s*:\s*\(callback\)\s*=>\s*\{/);
+    expect(preload).toContain("ipcRenderer.on('ec20:sms-arrived', listener)");
+    expect(preload).toMatch(
+      /return\s*\(\)\s*=>\s*ipcRenderer\.removeListener\('ec20:sms-arrived',\s*listener\)/,
+    );
+  });
+
+  it('C. types.d.ts 声明 onEc20SmsArrived，形状 type-only 转发自 src/ec20/smsInbound.ts', () => {
+    const types = readSrc('src/types.d.ts');
+    expect(types).toMatch(
+      /import\s+type\s*\{[\s\S]*?\bEc20SmsArrivedPayload\b[\s\S]*?\}\s*from\s*'\.\/ec20\/smsInbound'/,
+    );
+    expect(types).toMatch(
+      /onEc20SmsArrived\s*:\s*\(callback:\s*\(data:\s*_Ec20SmsArrivedPayload\)\s*=>\s*void\)\s*=>\s*\(\)\s*=>\s*void/,
+    );
+    // 渲染层全局别名（后续 U 卡直接消费，不手抄字段）
+    expect(types).toMatch(/type\s+Ec20SmsArrivedPayload\s*=\s*_Ec20SmsArrivedPayload/);
+  });
+});
+
 /* ============================== P1-S2b：ec20:smsSend 接线守卫 ============================== */
 
 describe('EC20 ec20:smsSend 接线守卫（P1-S2b）', () => {

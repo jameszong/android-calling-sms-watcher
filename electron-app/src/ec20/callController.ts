@@ -79,6 +79,7 @@ import {
   clccSignals,
   describeCallCommandFailure,
   formatCallDuration,
+  hangupTerminalStatus,
   parseClipNumber,
   parseClccRecords,
   terminalStatusForUrc,
@@ -1198,8 +1199,17 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     }
     actionInFlight = true;
     const seq = callSeq;
-    // P2：用户意图终态先于 CHUP 记下；CHUP 期间先到的 NO CARRIER 仍写 rejected。
-    if (target === 'rejected') pendingTerminalStatus = 'rejected';
+    const direction = call.direction as '呼入' | '呼出';
+    // 用户意图终态先于 CHUP 记下；CHUP 期间先到的 NO CARRIER 必须写同一终态
+    //（拒接竞态先例）。同时区分「拒接 / 接听后未接通 / 振铃挂断 / 已接通挂断」：
+    // answered=true 而 call_status 仍非 active ⇒ failed（未接通），绝不写 rejected/ended。
+    const pendingIntent = hangupTerminalStatus({
+      target,
+      callStatus: call.call_status,
+      direction,
+      answered: answerSent,
+    });
+    pendingTerminalStatus = pendingIntent;
     try {
       const res = await command(AT_CALL_HANGUP);
       if (disposed || !alive()) {
@@ -1215,15 +1225,15 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         lastError = msg;
         return ec20CallFailure(msg, getState());
       }
-      const finalStatus: Ec20TerminalCallStatus =
-        target === 'rejected'
-          ? 'rejected'
-          : call.call_status === 'active'
-            ? 'ended'
-            : call.direction === '呼入'
-              ? 'rejected'
-              : 'ended';
-      // 终态来源与结果同口径：rejected=用户拒接；其余=用户主动挂断。
+      // CHUP 往返期间 CLCC 可能刚好 promote active：以**响应返回时**的 DB 状态
+      // 重算（决不能用点击瞬间的快照把已接通的通话写成 failed）。
+      const finalStatus = hangupTerminalStatus({
+        target,
+        callStatus: call.call_status,
+        direction,
+        answered: answerSent,
+      });
+      // 终态来源与结果同口径：rejected=用户拒接；其余（含 failed 未接通）=用户主动挂断。
       const reason: Ec20CallTerminalReason =
         finalStatus === 'rejected' ? 'user-rejected' : 'user-hangup';
       await endCall(finalStatus, { endMs: now(), forceQpcmv: true, reason });
@@ -1342,12 +1352,16 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     // 1) 停采 → 封 WAV → 写库
     if (current && !isTerminal(current.call_status)) {
       // 保留 audioSession 给 endCall 消费（它会 stopAndFinalize 并置空）。
-      const finalStatus: Ec20TerminalCallStatus =
-        current.call_status === 'active'
-          ? 'ended'
-          : current.direction === '呼入'
-            ? 'missed'
-            : 'ended';
+      // 终态与用户挂断同一出处（hangupTerminalStatus）：active→ended；
+      // 呼入未接听→rejected；呼入已 ATA 未 active→failed（不是 missed）；
+      // 呼出未接通→no_answer（不是 ended）。绝不把接听过的通话写成 missed，
+      // 也绝不把从未 active 的通话写成 ended。
+      const finalStatus: Ec20TerminalCallStatus = hangupTerminalStatus({
+        target: 'auto',
+        callStatus: current.call_status,
+        direction: (current.direction as '呼入' | '呼出' | null) ?? null,
+        answered: answerSent,
+      });
       const pending = endCall(finalStatus, {
         endMs,
         aborted: true,

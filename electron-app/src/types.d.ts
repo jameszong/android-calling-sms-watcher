@@ -79,6 +79,10 @@ import type {
   Ec20CallStateEnvelope as _Ec20CallStateEnvelope,
   Ec20CallStateView as _Ec20CallStateView,
 } from './ec20/callTypes';
+// EC20 P1-S2c（2026-11-24）：全局新短信事件载荷形状唯一事实源＝src/ec20/smsInbound.ts
+// （type-only 转发，不手抄字段，防漂移）。只含截断预览与脱敏设备 id，
+// 完整 IMEI/全文绝不跨 IPC。
+import type { Ec20SmsArrivedPayload as _Ec20SmsArrivedPayload } from './ec20/smsInbound';
 // L-C 评审 P1-2（2026-11-13）：sync-completed 各相位形状单一出处＝src/deviceIdentity/syncProgress.ts
 // 的 SyncCompletedSummary（含 queryFailed/queryError）。曾手抄窄形状丢两键 ⇒ 事件流/对话框
 // 把「未读取」说成绿色 0；改为 type-only 转发，形状权威恒在 syncProgress 层（不手抄，防漂移）。
@@ -242,6 +246,14 @@ interface ElectronAPI {
   ec20CallAnswer: () => Promise<_Ec20CallActionResult>;
   ec20CallReject: () => Promise<_Ec20CallActionResult>;
   ec20CallHangup: () => Promise<_Ec20CallActionResult>;
+  /**
+   * EC20 全局新短信事件（P1-S2c）：任意页面横幅的数据源。
+   * 只在完整消息首次持久化成功后由主进程广播；CMGL 历史补收不广播（防排空风暴）。
+   * 载荷形状唯一事实源＝src/ec20/smsInbound.ts：{smsId,number,preview,time,
+   * displayName,deviceIdMasked}；preview 已截断、deviceId 已脱敏，
+   * 完整 IMEI/全文绝不跨 IPC。返回反订阅函数（T15a 同口径）。
+   */
+  onEc20SmsArrived: (callback: (data: _Ec20SmsArrivedPayload) => void) => () => void;
   /**
    * ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
    * （iOS udid 无 canonical 族，stores/iosImport.ts 经 IosBridge 活消费）→ 保留 @deprecated。
@@ -1182,6 +1194,8 @@ declare global {
   type Ec20CallStateEnvelope = _Ec20CallStateEnvelope;
   type Ec20CallActionResult = _Ec20CallActionResult;
   type Ec20CallDialInput = _Ec20CallDialInput;
+  // ---- EC20 P1-S2c 全局新短信事件载荷（唯一出处 src/ec20/smsInbound.ts，纯转发）----
+  type Ec20SmsArrivedPayload = _Ec20SmsArrivedPayload;
 }
 
 export {};

@@ -14,7 +14,7 @@ import { useCallsStore, type CallsEventOptions } from '../stores/calls';
 import { useCallRecordingsStore, type CallRecordingLinkRow } from '../stores/callRecordings';
 import { useDevicesStore } from '../stores/devices';
 import { formatLocaleDateTime } from '../rendererUtil/format';
-import { callDirectionTag } from './commDisplay';
+import { callRowDirectionTag, callStatusView } from '../rendererUtil/callStatusDisplay';
 import { recordingLinkDisplay } from './caseDisplay';
 import type { WorkbenchNav } from './workbenchDisplay';
 import NumberBindDialog from './NumberBindDialog.vue';
@@ -97,9 +97,23 @@ onBeforeUnmount(() => {
       <el-table-column prop="time" label="时间" width="180">
         <template #default="{ row }">{{ formatLocaleDateTime(row.time) }}</template>
       </el-table-column>
+      <!-- P2 修复（三栏化卡评审）：方向列配色唯一出处 callRowDirectionTag——
+           EC20 未接通行（rejected/missed/failed/busy/no_answer）绝不染绿装
+           已接通（事故 id 28408）；ADB 行/已接通态照旧 direction 配色。 -->
       <el-table-column prop="direction" label="方向" width="80">
         <template #default="{ row }">
-          <el-tag size="small" :type="callDirectionTag(row.direction)">{{ row.direction }}</el-tag>
+          <el-tag size="small" :type="callRowDirectionTag(row)">{{ row.direction }}</el-tag>
+        </template>
+      </el-table-column>
+      <!-- EC20 三栏化卡：通话结果列（唯一出处 callStatusView）——EC20 行如实显示
+           已拒接/未接/未接通/对方忙/无应答/已接通/通话中/呼叫中；ADB 行 call_status
+           为空返回 null，只显方向列（生产事故钉：rejected 行不得再染绿装已接通）。 -->
+      <el-table-column label="状态" width="90">
+        <template #default="{ row }">
+          <el-tag v-if="callStatusView(row)" size="small" :type="callStatusView(row)!.tagType">
+            {{ callStatusView(row)!.label }}
+          </el-tag>
+          <span v-else class="no-rec">—</span>
         </template>
       </el-table-column>
       <el-table-column prop="number" label="号码" width="180">

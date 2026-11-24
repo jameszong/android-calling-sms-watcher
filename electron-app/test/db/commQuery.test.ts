@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
+import type { CallRow } from '../../src/db/types';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apm-commquery-'));
 vi.mock('electron', () => ({
@@ -208,6 +209,50 @@ describe('call:query queryCalls', () => {
 
   it('非法分页回 { error }', () => {
     expect(dbJs.queryCalls({ limit: -3 })).toHaveProperty('error');
+  });
+});
+
+/* ==================== EC20 通话结果列：type/API 契约 ==================== */
+
+/**
+ * 生产事故（call id 28408）：EC20 已把 call_status='rejected' 写进 calls，
+ * 但共享 CallRow 类型与通话读口没有声明/暴露这三列 ⇒ 接口消费方无法如实显示结果。
+ * 这里同时钉住：
+ *  A. 类型契约：src/db/types.ts 的 CallRow 必须接受三列（tsc 门禁，运行时只做形状回读）；
+ *  B. API 契约：call:query（queryCalls）SELECT * 原样透出三列，值不做二次改写。
+ */
+describe('EC20 通话结果列 type/API 契约', () => {
+  it('共享 CallRow 类型接受 call_status / call_end_ms / joined_mid_call', () => {
+    const row: CallRow = {
+      id: 28408,
+      time: '2026-11-24T06:58:57.528Z',
+      direction: '呼入',
+      number: '18500006523',
+      duration: '0:00:08',
+      call_status: 'failed',
+      call_end_ms: 1_795_503_546_460,
+      joined_mid_call: 0,
+    };
+    expect(row.call_status).toBe('failed');
+    expect(row.call_end_ms).toBe(1_795_503_546_460);
+    expect(row.joined_mid_call).toBe(0);
+  });
+
+  it('call:query 原样返回三列（rejected + 结束时刻 + 中途接入标记）', () => {
+    x(
+      `INSERT INTO calls
+         (id, time, direction, number, duration, call_status, call_end_ms, joined_mid_call)
+       VALUES (28408, '2026-11-24T06:58:57.528Z', '呼入', '18500006523', '0:00:08', 'rejected', 1795503546460, 0)`,
+    );
+
+    const res = okEnv(dbJs.queryCalls({}));
+    expect(res.rows).toHaveLength(1);
+    expect(res.rows[0]).toMatchObject({
+      id: 28408,
+      call_status: 'rejected',
+      call_end_ms: 1_795_503_546_460,
+      joined_mid_call: 0,
+    });
   });
 });
 

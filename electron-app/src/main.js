@@ -1663,6 +1663,23 @@ function startEc20Service() {
           const { processSmsCourtLinks } = await import('./courtPdfDownloader.js');
           return processSmsCourtLinks(smsId, smsContent, serial);
         },
+        // P1-S2c：全局新短信事件（任意页面横幅的数据源）。控制器保证：只在完整
+        // 消息首次持久化成功后触发、预览已截断、无完整 IMEI/全文。只广播 live
+        // （CMTI）；CMGL 历史补收 historical=true 不广播（防启动/重连排空刷屏）。
+        onNewInboundSms: (event) => {
+          if (!event || event.historical) return;
+          const payload = {
+            smsId: event.smsId,
+            number: event.number,
+            preview: event.preview,
+            time: event.time,
+            displayName: event.displayName,
+            deviceIdMasked: event.deviceIdMasked,
+          };
+          BrowserWindow.getAllWindows().forEach((window) => {
+            window.webContents.send('ec20:sms-arrived', payload);
+          });
+        },
         emitError: (e) => console.error('[EC20] 短信后处理失败:', (e && e.message) || e),
         log: console,
         logSerial: ctx.displayName,

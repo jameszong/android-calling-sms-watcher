@@ -12,6 +12,7 @@
 import { parseClccLine, type ClccRecord } from './atLines.js';
 import type { AtCommandResult } from './atEngine.js';
 import type { Ec20TerminalCallStatus } from './callTypes.js';
+import type { Ec20CallDirection, Ec20CallStatus } from './store.js';
 
 /* ============================== 拨号白名单 ============================== */
 
@@ -194,6 +195,33 @@ export function terminalStatusForUrc(
 export function describeCallCommandFailure(label: string, result: AtCommandResult): string {
   const detail = result.errorCode ?? result.status;
   return `${label}失败（${detail}）`;
+}
+
+/**
+ * 用户主动结束（reject/hangup）→ calls.call_status 的诚实映射（单一出处）。
+ *
+ * 生产事故 call id 28408：呼入振铃中用户结束，controller 写 rejected 而通话页
+ * 只显示 direction+duration ⇒ 看起来像「已接通」。本函数钉死下列路径：
+ *  - target='rejected'（明确拒接）⇒ rejected；
+ *  - 已接通（active）⇒ ended；
+ *  - 呼入已接听（answered=ATA 已成功）但 CLCC 尚未 promote active ⇒ failed：
+ *    接听动作已发生、通话却从未建立，既不是「用户拒接」也不是「已结束」；
+ *  - 呼入未接听（仍 ringing/dialing）⇒ rejected：振铃中挂断语义等价拒接，不是 missed；
+ *  - 呼出未接通时用户取消 ⇒ no_answer：**ended 只能代表已接通**，拨号/响铃中
+ *    取消从未 active，写 ended 会让通话页显示绿色「已接通」（旧口径缺陷）；
+ *  - 方向未知且从未 active ⇒ no_answer：不知道方向也不能猜成已接通。
+ */
+export function hangupTerminalStatus(ctx: {
+  target: 'auto' | 'rejected';
+  callStatus: Ec20CallStatus;
+  direction: Ec20CallDirection | null;
+  /** 呼入已发 ATA 成功（answerSent），但尚未被 CLCC promote 为 active */
+  answered?: boolean;
+}): Ec20TerminalCallStatus {
+  if (ctx.target === 'rejected') return 'rejected';
+  if (ctx.callStatus === 'active') return 'ended';
+  if (ctx.direction === '呼入') return ctx.answered === true ? 'failed' : 'rejected';
+  return 'no_answer';
 }
 
 /**

@@ -34,6 +34,7 @@ import type {
   Ec20CallStateView,
 } from '../../src/ec20/callTypes';
 import type { WindowsAudioRegistryRaw } from '../../src/ec20/registrySnapshot';
+import { callStatusView, type CallRowStatus } from '../../src/rendererUtil/callStatusDisplay';
 import { FakeAudioPort, MemoryWavFile } from './fakes';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apm-ec20-calls-'));
@@ -1233,5 +1234,244 @@ describe('S3b 终态投影：idle 后保留，下一次通话起点才清', () =
     expect(state.terminalStatus).toBeNull();
     expect(state.terminalReason).toBeNull();
     expect(state.endMs).toBeNull();
+  });
+});
+
+/* ==================== EC20 通话结果口径：拒接 vs 挂断 ==================== */
+
+/**
+ * 生产事故（call id 28408）：呼入振铃中用户操作结束，DB 写 rejected，但通话页
+ * 只渲染方向+时长 ⇒ 看起来像「已接通 8 秒」。本组钉死**用户结束动作**的诚实终态：
+ *   - reject()（明确拒接）                     ⇒ rejected；
+ *   - hangup() 而振铃中尚未接听（ringing）      ⇒ rejected（等价拒接，不是 missed/ended）；
+ *   - answer() 已发 ATA 但 CLCC 尚未 promote active（answering）⇒ failed（未接通：
+ *     接听动作已发生但通话从未建立；既不写成 rejected=用户拒接，也不写成 ended=已通话）；
+ *   - 已接通（active）后 hangup()               ⇒ ended。
+ * 四条路径都必须保留 call_end_ms 与 duration，且终态投影同口径。
+ */
+describe('用户结束通话的终态口径：拒接 / 响铃挂断 / 接听后未接通 / 已接通挂断', () => {
+  it('reject()（振铃中拒接）⇒ rejected / user-rejected', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    const res = await h.controller.reject();
+    expect(res.ok).toBe(true);
+
+    const [row] = calls();
+    expect(row.call_status).toBe('rejected');
+    expect(row.call_end_ms).toBe(START_MS);
+    expect(row.duration).toBe('0:00:00');
+    const state = h.controller.getState();
+    expect(state.phase).toBe('idle');
+    expect(state.terminalStatus).toBe('rejected');
+    expect(state.terminalReason).toBe('user-rejected');
+    expect(state.endMs).toBe(row.call_end_ms);
+  });
+
+  it('hangup()（振铃中未接听直接挂断）⇒ rejected / user-rejected（不写 missed/ended）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    const res = await h.controller.hangup();
+    expect(res.ok).toBe(true);
+    expect(h.commands.log).toContain('AT+CHUP');
+
+    const [row] = calls();
+    expect(row.call_status).toBe('rejected');
+    expect(row.call_status).not.toBe('missed');
+    expect(row.call_status).not.toBe('ended');
+    expect(row.call_end_ms).toBe(START_MS);
+    expect(recordingCount()).toBe(0);
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('rejected');
+    expect(state.terminalReason).toBe('user-rejected');
+    expect(state.endMs).toBe(row.call_end_ms);
+  });
+
+  it('接听已发 ATA 但 CLCC 尚未 active 时 hangup() ⇒ failed / user-hangup（未接通，不是 rejected/ended）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    const answered = await h.controller.answer();
+    expect(answered.ok).toBe(true);
+    // ATA 已成功、CLCC 尚未 promote：阶段仍是 answering，DB 仍是 ringing。
+    expect(h.controller.getState().phase).toBe('answering');
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(h.commands.log).toContain('ATA');
+
+    h.timer.advance(3_000);
+    await flush();
+
+    const res = await h.controller.hangup();
+    expect(res.ok).toBe(true);
+
+    const [row] = calls();
+    expect(row.call_status).toBe('failed');
+    expect(row.call_status).not.toBe('rejected');
+    expect(row.call_status).not.toBe('ended');
+    expect(row.call_end_ms).toBe(START_MS + 3_000);
+    expect(row.duration).toBe('0:00:03');
+    expect(recordingCount()).toBe(0);
+
+    const state = h.controller.getState();
+    expect(state.phase).toBe('idle');
+    expect(state.terminalStatus).toBe('failed');
+    expect(state.terminalReason).toBe('user-hangup');
+    expect(state.endMs).toBe(row.call_end_ms);
+  });
+
+  it('active 后 hangup() ⇒ ended / user-hangup，duration/call_end_ms 保留', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    expect(calls()[0].call_status).toBe('active');
+
+    h.timer.advance(5_000);
+    await flush();
+
+    const res = await h.controller.hangup();
+    expect(res.ok).toBe(true);
+
+    const [row] = calls();
+    expect(row.call_status).toBe('ended');
+    expect(row.call_end_ms).toBe(START_MS + 6_000);
+    expect(row.duration).toBe('0:00:06');
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('ended');
+    expect(state.terminalReason).toBe('user-hangup');
+    expect(state.endMs).toBe(row.call_end_ms);
+  });
+});
+
+/* ==================== P1：ended 只能代表已接通（外呼取消 / 退出收尾） ==================== */
+
+/**
+ * 评审 P1（卡重设计核心整改）：
+ *   - 外呼拨号/响铃中用户取消（从未 active）旧口径写 ended ⇒ 通话页显示绿色
+ *     「已接通」。必须写 no_answer（未接通族），CallsPage 视图不得为 success；
+ *   - doShutdown 旧口径自写「active→ended / 呼入→missed / 其余→ended」：
+ *     呼入已 ATA 但未 active 时谎报 missed，外呼取消谎报 ended。必须复用
+ *     hangupTerminalStatus，与用户挂断同口径。
+ * 交叉层断言：落库 call_status → callStatusView（CallsPage 唯一出处）绝不染绿。
+ */
+describe('P1 修复：ended 只能代表已接通（外呼取消 / 退出收尾复用 hangup 口径）', () => {
+  /** 测试夹具的 call_status 是 DB 裸串；显式收窄到闭集再喂渲染层唯一出处。 */
+  function viewOf(row: CallRow) {
+    return callStatusView({ call_status: row.call_status as CallRowStatus | null });
+  }
+
+  function expectNotAnsweredDisplay(row: CallRow): void {
+    const view = viewOf(row);
+    expect(view).not.toBeNull();
+    expect(view?.answered).toBe(false);
+    expect(view?.tagType).not.toBe('success');
+    expect(view?.label).not.toBe('已接通');
+  }
+
+  it('外呼拨号中（未 active）hangup ⇒ no_answer / user-hangup，CallsPage 不为绿', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    expect((await h.controller.dial({ number: CALL_NUMBER })).ok).toBe(true);
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(h.controller.getState().phase).toBe('dialing');
+
+    const res = await h.controller.hangup();
+    expect(res.ok).toBe(true);
+    expect(h.commands.log).toContain('AT+CHUP');
+
+    const [row] = calls();
+    expect(row.call_status).toBe('no_answer');
+    expect(row.call_status).not.toBe('ended');
+    expect(row.call_end_ms).not.toBeNull();
+    expect(recordingCount()).toBe(0);
+
+    const state = h.controller.getState();
+    expect(state.phase).toBe('idle');
+    expect(state.terminalStatus).toBe('no_answer');
+    expect(state.terminalReason).toBe('user-hangup');
+    expect(state.endMs).toBe(row.call_end_ms);
+    expectNotAnsweredDisplay(row);
+  });
+
+  it('退出收尾：呼入振铃中 shutdown ⇒ rejected / shutdown（复用 hangup 口径，不写 missed/ended）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    await h.controller.shutdown({ timeoutMs: 1000 });
+
+    const [row] = calls();
+    expect(row.call_status).toBe('rejected');
+    expect(row.call_status).not.toBe('missed');
+    expect(row.call_status).not.toBe('ended');
+    expect(row.call_end_ms).not.toBeNull();
+
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('rejected');
+    expect(state.terminalReason).toBe('shutdown');
+    expect(state.endMs).toBe(row.call_end_ms);
+    expectNotAnsweredDisplay(row);
+  });
+
+  it('退出收尾：呼入已 ATA 但未 active ⇒ failed / shutdown（不是 missed）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    expect((await h.controller.answer()).ok).toBe(true);
+    // ATA 已成功但 CLCC 尚未 promote：DB 仍是 ringing、阶段 answering。
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(h.controller.getState().phase).toBe('answering');
+
+    await h.controller.shutdown({ timeoutMs: 1000 });
+
+    const [row] = calls();
+    expect(row.call_status).toBe('failed');
+    expect(row.call_status).not.toBe('missed');
+    expect(row.call_status).not.toBe('ended');
+    expect(recordingCount()).toBe(0);
+
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('failed');
+    expect(state.terminalReason).toBe('shutdown');
+    expect(state.endMs).toBe(row.call_end_ms);
+    expectNotAnsweredDisplay(row);
+  });
+
+  it('退出收尾：呼出拨号中 shutdown ⇒ no_answer / shutdown（不是 ended）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    expect((await h.controller.dial({ number: CALL_NUMBER })).ok).toBe(true);
+
+    await h.controller.shutdown({ timeoutMs: 1000 });
+
+    const [row] = calls();
+    expect(row.call_status).toBe('no_answer');
+    expect(row.call_status).not.toBe('ended');
+
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('no_answer');
+    expect(state.terminalReason).toBe('shutdown');
+    expectNotAnsweredDisplay(row);
+  });
+
+  it('退出收尾：已接通（active）shutdown ⇒ ended / shutdown，通话页为已接通', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.shutdown({ timeoutMs: 1000 });
+
+    const [row] = calls();
+    expect(row.call_status).toBe('ended');
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('ended');
+    expect(state.terminalReason).toBe('shutdown');
+    const view = viewOf(row);
+    expect(view?.answered).toBe(true);
+    expect(view?.tagType).toBe('success');
+    expect(view?.label).toBe('已接通');
   });
 });
