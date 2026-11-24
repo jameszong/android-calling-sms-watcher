@@ -7,6 +7,7 @@
  * 网络失败统一 resolve、不 reject，sendWecomApi 失败载荷在 data 字段）。
  * pusher.js 其余内部实现（httpPost / sendWecomSmartSheet / 队列实例）不在导出面。
  */
+import type { Notification } from 'electron';
 
 /** 推送通道通用结果（webhook / telegram / smartSheet 系：message 给人看）。 */
 export interface PushMessageResult {
@@ -99,7 +100,34 @@ export function showLocalNotification(
   title: string,
   body: string,
   onClick?: () => void,
-): void;
+  options?: LocalNotificationOptions,
+): Notification | null;
+
+/**
+ * 本地通知交互能力（EC20 来电接听/拒接、新短信内联回复）。
+ * 形状只覆盖本项目实际用到的 Electron Notification 选项；不手抄 Electron 内部类型。
+ */
+export interface LocalNotificationAction {
+  /** 'button' = 普通按钮；'selection' 仅 Windows 支持 */
+  type: 'button' | 'selection';
+  /** 按钮文案（type='button' 必填） */
+  text?: string;
+  /** 下拉选项（type='selection' 时使用） */
+  items?: string[];
+}
+
+export interface LocalNotificationOptions {
+  /** 通知按钮（Windows/macOS，Electron 42 起 action 事件双平台可用） */
+  actions?: LocalNotificationAction[];
+  /** 是否提供内联文本输入（Windows/macOS） */
+  hasReply?: boolean;
+  /** 内联输入框占位文案 */
+  replyPlaceholder?: string;
+  /** 按钮点击：actionIndex 与 actions 数组下标一致 */
+  onAction?: (actionIndex: number) => void;
+  /** 内联回复：reply 为用户输入文本 */
+  onReply?: (reply: string) => void;
+}
 
 /** adb 本地置已读（非出站网络，不经渠道队列）；任何失败吞掉。 */
 export function markCallAsRead(serial: string, number: string): Promise<void>;

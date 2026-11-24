@@ -71,6 +71,12 @@ export interface Ec20CallStateViewLike {
     | null;
   /** 终态结束时刻（epoch ms）；无终态为 null */
   endMs?: number | null;
+  /**
+   * 终态通话号码（后端 callTypes.Ec20CallStateView 的可选消费面，与 terminalStatus
+   * 同一生命周期）：结束瞬间取 calls 行号码，跨 idle 保留，下一次通话起点清空。
+   * 供渲染层拼「上一条通话『号码』未接」；缺失/「未知」一律按无号码处理。
+   */
+  terminalNumber?: string | null;
 }
 
 /* ============================== ① 阶段/终态标签 ============================== */
@@ -333,7 +339,12 @@ export interface Ec20CallTerminalResultView {
   /** 终态中文标签（与 ec20CallStatusLabel 同口径，裸状态词如「未接」）。 */
   label: string;
   /**
-   * 结果条整句文案（如「上一条通话：未接」）——必须自带「通话」二字：
+   * 终态号码（投影解析后的消费面）：state.terminalNumber 非空且非「未知」→ 原样透出；
+   * 否则如实「未知号码」。绝不编造、绝不省略号码槽位。
+   */
+  number: string;
+  /**
+   * 结果条整句文案（如「上一条通话「139…」未接」）——必须自带「通话」二字：
    * 裸「上一条：未接」曾被用户误认作上一条短信（dock 同栏有短信区），
    * 故整句文案唯一出处在投影层，组件不得再自拼前缀。
    */
@@ -358,10 +369,15 @@ export function ec20CallTerminalResultView(
   if (status == null) return null;
   const label = ec20CallStatusLabel(status);
   if (!label) return null;
+  // 终态号码投影（唯一出处）：state.terminalNumber 非空且非后端「未知」占位
+  // → 原样透出；否则如实「未知号码」（绝不编造、绝不省略号码槽位）。
+  const rawNumber = (state.terminalNumber ?? '').trim();
+  const number = rawNumber && rawNumber !== '未知' ? rawNumber : '未知号码';
   return {
     status,
     label,
-    text: `上一条通话：${label}`,
+    number,
+    text: `上一条通话「${number}」${label}`,
     endMs: typeof state.endMs === 'number' && Number.isFinite(state.endMs) ? state.endMs : null,
   };
 }

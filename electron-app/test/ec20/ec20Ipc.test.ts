@@ -199,6 +199,118 @@ describe('EC20 ec20:sms-arrived 接线守卫（P1-S2c）', () => {
   });
 });
 
+/* ==================== Windows 本地通知接线（来电 + 新短信） ==================== */
+
+/**
+ * 用户要求「来电/来短信时用 Windows 推送」。通知出口只有一个
+ * pusher.showLocalNotification（内部已尊重 local_notification_enabled）：
+ *  - 来电：控制器 onIncomingCall → 主进程装配处弹「来电」；
+ *  - 新短信：既有 onNewInboundSms 的 live 分支弹通知（historical 仍早退）；
+ *  - 点击通知聚焦主窗口；绝不自动接听。
+ */
+describe('EC20 Windows 本地通知接线守卫（来电 + 新短信）', () => {
+  it('A. createCall 装配 onIncomingCall → showLocalNotification("来电") + 点击聚焦，且不自动接听', () => {
+    const main = readSrc('src/main.js');
+    const start = main.indexOf('createCall:');
+    const end = main.indexOf('onInboundError:', start);
+    expect(start, '缺少 createCall 装配').toBeGreaterThanOrEqual(0);
+    expect(end, '缺少 createCall 块结束锚点').toBeGreaterThan(start);
+    const block = main.slice(start, end);
+
+    expect(block).toMatch(/onIncomingCall\s*:/);
+    expect(block, '来电通知必须走 showLocalNotification（统一尊重本地通知开关）').toContain(
+      'showLocalNotification',
+    );
+    expect(block).toContain("'来电'");
+    expect(block).toMatch(/displayName/);
+    expect(block).toMatch(/number/);
+    expect(block).toMatch(/mainWindow\.show\(\)/);
+    expect(block).toMatch(/mainWindow\.focus\(\)/);
+    // 交互式通知（本卡）：接听/拒接两个按钮，动作只经 onAction 触发
+    expect(block).toContain('actions');
+    expect(block).toContain("'接听'");
+    expect(block).toContain("'拒接'");
+    expect(block).toMatch(/onAction\s*:/);
+    expect(block).toMatch(/ec20Service\.answerCall\(\)/);
+    expect(block).toMatch(/ec20Service\.rejectCall\(\)/);
+    // 通知只是提醒：不得在回调里接听
+    expect(block).not.toMatch(/\.answer\(\)/);
+  });
+
+  it('B. onNewInboundSms（live only）弹本地通知（设备/号码/预览），historical 仍早退且应用内事件保留', () => {
+    const main = readSrc('src/main.js');
+    const start = main.indexOf('onNewInboundSms:');
+    const end = main.indexOf('emitError:', start);
+    expect(start, '缺少 onNewInboundSms 装配').toBeGreaterThanOrEqual(0);
+    expect(end, '缺少 onNewInboundSms 块结束锚点').toBeGreaterThan(start);
+    const block = main.slice(start, end);
+
+    // 历史补收（启动/重连排空）不得弹通知
+    expect(block).toMatch(/if\s*\(!event\s*\|\|\s*event\.historical\)\s*return;/);
+    expect(block).toContain('showLocalNotification');
+    for (const key of ['displayName', 'number', 'preview']) {
+      expect(block, `本地通知正文缺少 event.${key}`).toContain(`event.${key}`);
+    }
+    expect(block).toMatch(/mainWindow\.show\(\)/);
+    expect(block).toMatch(/mainWindow\.focus\(\)/);
+    // 交互式回复（本卡）：内联输入框，回复只经 onReply → sendSms 发出
+    expect(block).toContain('hasReply');
+    expect(block).toContain('replyPlaceholder');
+    expect(block).toMatch(/onReply\s*:/);
+    expect(block).toMatch(/ec20Service\.sendSms\(/);
+    expect(block).toMatch(/destination:\s*event\.number/);
+    // 既有应用内事件不得被通知替换
+    expect(block).toContain("webContents.send('ec20:sms-arrived'");
+  });
+
+  it('C. 通知路径日志不含完整 IMEI / 短信正文（脱敏红线）', () => {
+    const main = readSrc('src/main.js');
+    for (const [startAnchor, endAnchor] of [
+      ['onNewInboundSms:', 'emitError:'],
+      ['createCall:', 'onInboundError:'],
+    ] as const) {
+      const start = main.indexOf(startAnchor);
+      const end = main.indexOf(endAnchor, start);
+      expect(start).toBeGreaterThanOrEqual(0);
+      expect(end).toBeGreaterThan(start);
+      const block = main.slice(start, end);
+      const logLines = block
+        .split('\n')
+        .filter((line) => /console\.(log|warn|error)/.test(line));
+      for (const line of logLines) {
+        expect(line, `通知路径日志泄露完整 IMEI：${line}`).not.toMatch(/ctx\.imei|\.imei\b/);
+        expect(line, `通知路径日志泄露短信正文：${line}`).not.toMatch(/event\.(preview|content|text)\b/);
+      }
+    }
+  });
+});
+
+/* ==================== showLocalNotification 交互扩展（单一通知出口） ==================== */
+
+describe('showLocalNotification 交互 options 源码守卫', () => {
+  it('pusher.js 接受 options（actions/hasReply/replyPlaceholder/onAction/onReply）并返回通知', () => {
+    const pusher = readSrc('src/pusher.js');
+    expect(pusher).toMatch(/function\s+showLocalNotification\s*\(\s*title\s*,\s*body\s*,\s*onClick\s*,\s*options/);
+    for (const key of ['actions', 'hasReply', 'replyPlaceholder', 'onAction', 'onReply']) {
+      expect(pusher, `pusher.js 缺少 options.${key}`).toContain(key);
+    }
+    // 既有开关与点击行为保留
+    expect(pusher).toContain("getSetting('local_notification_enabled', 'true')");
+    expect(pusher).toContain('Notification.isSupported()');
+    expect(pusher).toMatch(/notif\.on\('click'/);
+    expect(pusher).toMatch(/return\s+notif\b/);
+  });
+
+  it('pusher.d.ts 同步声明交互 options 与返回类型（不手抄 Electron 内部形状）', () => {
+    const dts = readSrc('src/pusher.d.ts');
+    expect(dts).toMatch(/interface\s+LocalNotificationOptions\b/);
+    for (const key of ['actions', 'hasReply', 'replyPlaceholder', 'onAction', 'onReply']) {
+      expect(dts, `pusher.d.ts 缺少 ${key}`).toContain(key);
+    }
+    expect(dts).toMatch(/showLocalNotification\s*\([\s\S]*?options\?:\s*LocalNotificationOptions[\s\S]*?\)\s*:/);
+  });
+});
+
 /* ============================== P1-S2b：ec20:smsSend 接线守卫 ============================== */
 
 describe('EC20 ec20:smsSend 接线守卫（P1-S2b）', () => {

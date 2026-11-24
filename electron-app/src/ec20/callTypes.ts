@@ -49,14 +49,33 @@ export const EC20_CALL_TERMINAL_REASONS = [
 export type Ec20CallTerminalReason = (typeof EC20_CALL_TERMINAL_REASONS)[number];
 
 /**
+ * 新来电窄事件（RING 后 calls 行已创建；每通来电只触发一次）。
+ *
+ * 用途：主进程据此弹 Windows 本地通知（title 来电 + 设备别名 + 号码）。
+ *  - number 取 calls 行（+CLIP 若先于 RING 到达则已归一；否则如实「未知」）；
+ *  - 绝不携带完整 IMEI（displayName 已是 D1 别名）；
+ *  - 只读提醒，不代表已接听（本产品绝不自动接听）。
+ */
+export interface Ec20IncomingCallEvent {
+  /** 已落库的 calls 行 id */
+  callId: number;
+  /** 来电号码（库内归一形态；未知 =「未知」） */
+  number: string;
+  /** D1 display_name（不含完整 IMEI） */
+  displayName: string;
+  /** 来电开始时刻（epoch ms） */
+  startedAtMs: number;
+}
+
+/**
  * 对渲染层暴露的通话实时视图（`ec20:callState`）。
  * - `phase` 是进程内阶段；`callStatus` 是对应 calls 行的真实 DB 状态（可为 null）；
  * - `audio` 只有四路全就绪才是 'running'，绝不谎报；
  * - `recording` 只在 call_recordings 行已落库后为 true；
- * - 终态投影（`terminalStatus`/`terminalReason`/`endMs`）在通话结束后**跨 idle 保留**，
- *   直到下一次拨号/接听/新来电（或控制器重建）才清空；它只取真实终态（见
- *   Ec20TerminalCallStatus），绝不把 ringing/active 当终态保留，也绝不伪造结果。
- *   三个字段在控制器/空闲快照里**恒填**（真实值或 null）；类型上标可选只是为了
+ * - 终态投影（`terminalStatus`/`terminalReason`/`endMs`/`terminalNumber`）在通话结束后
+ *   **跨 idle 保留**，直到下一次拨号/接听/新来电（或控制器重建）才清空；它只取真实终态
+ *   （见 Ec20TerminalCallStatus），绝不把 ringing/active 当终态保留，也绝不伪造结果。
+ *   字段在控制器/空闲快照里**恒填**（真实值或 null）；类型上标可选只是为了
  *   兼容既有的最小对象字面量（渲染层兜底/测试假件）——消费方不得把「缺失」当终态。
  */
 export interface Ec20CallStateView {
@@ -75,6 +94,12 @@ export interface Ec20CallStateView {
   terminalReason?: Ec20CallTerminalReason | null;
   /** 终态结束时刻（epoch ms）；无终态为 null */
   endMs?: number | null;
+  /**
+   * 终态通话号码（与 terminalStatus 同一生命周期）：结束瞬间取当前 calls 行号码，
+   * 跨 idle 保留，下一次拨号/接听/新来电清空。供渲染层拼「上一条通话『号码』未接」；
+   * +CLIP 未到达即结束如实「未知」，绝不编造。
+   */
+  terminalNumber?: string | null;
 }
 
 /** `ec20:callDial` 入参（号码校验/AT 拼接全在控制器，IPC 只透传原串）。 */
@@ -105,6 +130,7 @@ export function ec20CallIdleState(): Ec20CallStateView {
     terminalStatus: null,
     terminalReason: null,
     endMs: null,
+    terminalNumber: null,
   };
 }
 

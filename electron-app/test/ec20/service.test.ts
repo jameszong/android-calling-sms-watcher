@@ -267,6 +267,7 @@ const INIT_COMMANDS = [
   'ATI',
   'AT+GSN',
   'AT+CPIN?',
+  'AT+CNUM',
   'AT+CSQ',
   'AT+CEREG?',
   'AT+COPS?',
@@ -276,6 +277,8 @@ const INIT_COMMANDS = [
 interface HarnessOverrides {
   imei?: string;
   cpin?: string;
+  /** AT+CNUM 应答（缺省 ERROR：模组/SIM 不提供本机号码，初始化必须照常 ready） */
+  cnum?: Resp;
   csq?: string;
   cereg?: string;
   cops?: string;
@@ -319,6 +322,7 @@ function createHarness(over: HarnessOverrides = {}) {
     ['ATI', ['Quectel', 'EC20F', 'Revision: EC20CEFAGR08A03M4G', 'OK']],
     ['AT+GSN', [over.imei ?? IMEI, 'OK']],
     ['AT+CPIN?', [`+CPIN: ${over.cpin ?? 'READY'}`, 'OK']],
+    ['AT+CNUM', over.cnum ?? ['ERROR']],
     ['AT+CSQ', [over.csq ?? '+CSQ: 28,99', 'OK']],
     ['AT+CEREG?', [over.cereg ?? '+CEREG: 0,1', 'OK']],
     ['AT+COPS?', [over.cops ?? '+COPS: 0,0,"CHN-CT",7', 'OK']],
@@ -584,6 +588,7 @@ describe('10s 状态刷新（单飞）', () => {
 
     expect(h.lastTransport().commands.slice(before)).toEqual([
       'AT+CPIN?',
+      'AT+CNUM',
       'AT+CSQ',
       'AT+CEREG?',
       'AT+COPS?',
@@ -608,6 +613,85 @@ describe('10s 状态刷新（单飞）', () => {
 
     const csqAfter = h.lastTransport().commands.filter((c) => c === 'AT+CSQ').length;
     expect(csqAfter - csqBefore).toBe(1);
+  });
+});
+
+/* ============================== AT+CNUM（本机号码） ============================== */
+
+describe('AT+CNUM：初始化/刷新读本机号码（信息类，ERROR 不致命）', () => {
+  it('初始化读到号码：status.phone 为完整号码（不掩码），D1 upsert 带归一号码', async () => {
+    const h = createHarness({ cnum: ['+CNUM: "中国移动","+8613800138000",145', 'OK'] });
+    const status = await h.service.start();
+
+    expect(status.state).toBe('ready');
+    expect(status.phone).toBe('13800138000');
+    expect(h.store.upserts).toHaveLength(1);
+    expect(h.store.upserts[0].phoneNumber).toBe('13800138000');
+    // 号码不是敏感脱敏对象：完整出现在状态里（与 IMEI 脱敏不同）
+    expect(JSON.stringify(status)).toContain('13800138000');
+  });
+
+  it('CNUM ERROR：初始化照常 ready，phone 如实 null，不记错误', async () => {
+    const h = createHarness(); // 缺省 AT+CNUM → ERROR
+    const status = await h.service.start();
+
+    expect(status.state).toBe('ready');
+    expect(status.phone).toBeNull();
+    expect(status.lastError).toBeNull();
+    expect(status.lastErrorCode).toBeNull();
+    // 未读到号码时不写 phoneNumber（不编造、不清空既有行）
+    expect(h.store.upserts[0].phoneNumber).toBeUndefined();
+  });
+
+  it('CNUM 空号码（SIM 未写号）：phone 如实 null', async () => {
+    const h = createHarness({ cnum: ['+CNUM: "","",145', 'OK'] });
+    const status = await h.service.start();
+    expect(status.state).toBe('ready');
+    expect(status.phone).toBeNull();
+  });
+
+  it('刷新读到新号码：仅号码变化时 upsert，并更新 status.phone', async () => {
+    const h = createHarness({ cnum: ['+CNUM: "","+8613800138000",145', 'OK'] });
+    await h.service.start();
+    expect(h.store.upserts).toHaveLength(1);
+
+    h.responses.set('AT+CNUM', ['+CNUM: "","+8613900139000",145', 'OK']);
+    h.timer.advance(10_000);
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.state).toBe('ready');
+    expect(status.phone).toBe('13900139000');
+    expect(h.store.upserts).toHaveLength(2);
+    expect(h.store.upserts[1]).toMatchObject({ imei: IMEI, phoneNumber: '13900139000' });
+  });
+
+  it('刷新读到同一号码：不重复 upsert（when changed）', async () => {
+    const h = createHarness({ cnum: ['+CNUM: "","+8613800138000",145', 'OK'] });
+    await h.service.start();
+    expect(h.store.upserts).toHaveLength(1);
+
+    h.timer.advance(10_000);
+    await flush();
+
+    expect(h.service.getStatus().phone).toBe('13800138000');
+    expect(h.store.upserts).toHaveLength(1);
+  });
+
+  it('刷新 CNUM ERROR：保持既有号码与 ready（命令级错误不是串口故障）', async () => {
+    const h = createHarness({ cnum: ['+CNUM: "","+8613800138000",145', 'OK'] });
+    await h.service.start();
+    expect(h.service.getStatus().phone).toBe('13800138000');
+
+    h.responses.set('AT+CNUM', ['ERROR']);
+    h.timer.advance(10_000);
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.state).toBe('ready');
+    expect(status.lastErrorCode).toBeNull();
+    expect(status.phone).toBe('13800138000');
+    expect(h.store.upserts).toHaveLength(1);
   });
 });
 
@@ -936,6 +1020,7 @@ describe('持久化接线：默认 D1 store adapter（临时库）', () => {
         ATI: ['Quectel', 'EC20F', 'Revision: EC20CEFAGR08A03M4G', 'OK'],
         'AT+GSN': [IMEI, 'OK'],
         'AT+CPIN?': ['+CPIN: READY', 'OK'],
+        'AT+CNUM': ['+CNUM: "","+8613800138000",145', 'OK'],
         'AT+CSQ': ['+CSQ: 28,99', 'OK'],
         'AT+CEREG?': ['+CEREG: 0,1', 'OK'],
         'AT+COPS?': ['+COPS: 0,0,"CHN-CT",7', 'OK'],
@@ -963,6 +1048,8 @@ describe('持久化接线：默认 D1 store adapter（临时库）', () => {
     expect(row!.firmware).toBe('EC20CEFAGR08A03M4G');
     expect(row!.last_at_port).toBe('COM17');
     expect(row!.last_seen_ms).toBe(START_MS);
+    // AT+CNUM 读到的本机号码经 D1 upsert 落库（归一形态，完整不掩码）
+    expect(row!.phone_number).toBe('13800138000');
     service.stop();
   });
 });

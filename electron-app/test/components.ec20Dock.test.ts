@@ -94,6 +94,47 @@ describe('EC20 三栏化 ②：dock 接线与可见性单一出处', () => {
     expect(dock).toMatch(/audioEndpointNote/);
     expect(dock).not.toMatch(/Realtek|Speaker|Headset \d/i);
   });
+  it('dock 头显示完整手机号（不脱敏；唯一出处 ec20DockPhoneLabel）', () => {
+    expect(dock).toMatch(/ec20DockPhoneLabel\(/);
+    // 头区不得直写 imeiMasked（IMEI 只在诊断区）
+    const headerBlock = dock.match(/dock-sub[\s\S]*?<\/div>/)?.[0] ?? '';
+    expect(headerBlock).not.toMatch(/imeiMasked/);
+    // 手机号不脱敏——头区不得出现 * 号拼接
+    expect(headerBlock).not.toMatch(/\*{2,}/);
+  });
+  it('解释性文字折叠为 ⓘ 图标 + el-tooltip（不占段落；键盘可聚焦）', () => {
+    // 音频端点说明走图标+tooltip，不再裸露段落
+    expect(dock).toMatch(/InfoFilled/);
+    expect(dock).toMatch(/el-tooltip[\s\S]*audioEndpointNote/);
+    // 不再出现独立的 dock-audio-note 段落
+    expect(dock).not.toMatch(/dock-audio-note/);
+    // tooltip 可聚焦（tabindex 或 focusable）
+    expect(dock).toMatch(/tabindex|focusable/i);
+  });
+  it('诊断区含模块识别（尾号）行；头区不直露 imeiMasked', () => {
+    const diagBlock = dock.match(/dock-diag-grid[\s\S]*?<\/div>/)?.[0] ?? '';
+    expect(diagBlock).toMatch(/imeiMasked/i);
+    expect(diagBlock).toMatch(/尾号|识别/);
+  });
+  it('EC20 header diagnostics 卡（2026-11-24）：诊断区并入 dock-header，折叠于 InfoFilled/chevron 按钮后', () => {
+    // 头区必含 displayName + 完整手机号 + 状态徽标
+    const headerBlock = dock.match(/dock-header[\s\S]*?<\/div>\s*<\/div>/)?.[0] ?? '';
+    expect(headerBlock).toMatch(/deviceLabel/);
+    expect(headerBlock).toMatch(/phoneLabel/);
+    expect(headerBlock).toMatch(/stateText|stateType/);
+    // 折叠按钮：aria-expanded 绑定 diagOpen，可访问（button 或 tabindex）
+    expect(dock).toMatch(/aria-expanded/);
+    expect(dock).toMatch(/InfoFilled|ArrowDown|ArrowUp|CaretTop|CaretBottom/);
+    // 诊断 grid 不再作为独立 dock-section 底部块（头区之下、通话区之上）
+    const diagIdx = dock.indexOf('dock-diag-grid');
+    const callIdx = dock.indexOf('dock-section-head');
+    expect(diagIdx).toBeGreaterThan(-1);
+    expect(callIdx).toBeGreaterThan(-1);
+    expect(diagIdx).toBeLessThan(callIdx);
+    // 不得残留独立的「状态/诊断」 dock-section（诊断区已并入头区）
+    const diagSection = dock.match(/dock-section-head[^>]*>[\s\S]*?状态\/诊断[\s\S]*?<\/div>/)?.[0] ?? '';
+    expect(diagSection).toBe('');
+  });
 });
 
 /* ==================== ③ 全局横幅 ==================== */

@@ -11,7 +11,7 @@
 -->
 <template>
   <div class="ec20-dock">
-    <!-- ===== 状态头 ===== -->
+    <!-- ===== 状态头（诊断并入：默认只显设备名+手机号+状态，ⓘ/chevron 展开诊断面板） ===== -->
     <div class="dock-header">
       <div class="dock-title-row">
         <span class="dock-title">EC20</span>
@@ -22,13 +22,44 @@
       </div>
       <div class="dock-sub">
         <span>{{ deviceLabel }}</span>
-        <span class="mono">{{ status?.imeiMasked ?? '' }}</span>
+        <span class="mono">{{ phoneLabel }}</span>
+        <el-tooltip :content="diagOpen ? '收起诊断' : '展开诊断'" placement="top">
+          <el-button
+            size="small"
+            text
+            class="dock-diag-toggle-btn"
+            :aria-expanded="diagOpen"
+            aria-label="诊断信息"
+            @click="diagOpen = !diagOpen"
+          >
+            <el-icon><InfoFilled /></el-icon>
+            <el-icon class="dock-diag-chevron" :class="{ 'is-open': diagOpen }"><ArrowDown /></el-icon>
+          </el-button>
+        </el-tooltip>
       </div>
       <div class="dock-signal">
         <span>信号 {{ ec20SignalText(status?.signal ?? null, status?.signalDbm ?? null) }}</span>
         <span>{{ ec20RegistrationLabel(status?.registration ?? null) }}</span>
         <span>{{ status?.operator ?? '' }}</span>
       </div>
+
+      <!-- 诊断面板：并入头区折叠（不再占底部独立 section） -->
+      <template v-if="diagOpen">
+        <div class="dock-diag-grid">
+          <span class="dock-diag-k">SIM</span><span>{{ status?.sim ?? '未读取' }}</span>
+          <span class="dock-diag-k">模块识别（尾号）</span><span class="mono">{{ status?.imeiMasked ?? '—' }}</span>
+          <span class="dock-diag-k">本机号码</span><span>{{ status?.phone ?? '—' }}</span>
+          <span class="dock-diag-k">AT 口</span><span>{{ status?.atPort ?? '—' }}</span>
+          <span class="dock-diag-k">固件</span><span>{{ status?.firmware ?? '—' }}</span>
+        </div>
+        <div class="caps-row">
+          <el-tooltip v-for="t in ec20CapabilityTags()" :key="t.key" :content="t.tooltip" placement="top">
+            <el-tag size="small" :type="t.type" class="cap-tag">{{ t.text }}</el-tag>
+          </el-tooltip>
+        </div>
+        <el-button size="small" :loading="reconnecting" class="dock-reconnect" @click="reconnect">重连模块</el-button>
+        <div v-if="status?.lastError" class="dock-diag-error">最近错误：{{ status.lastError }}</div>
+      </template>
     </div>
 
     <el-alert
@@ -154,8 +185,13 @@
           {{ dialValidationMsg }}
         </div>
         <!-- P2 修复（三栏化卡评审）：idle 恢复端点诚实说明——首期无显式端点选择
-             UI，文案唯一出处 ec20CallAudioEndpointNote，绝不编造设备列表。 -->
-        <div class="dock-audio-note">{{ audioEndpointNote }}</div>
+             UI，文案唯一出处 ec20CallAudioEndpointNote，绝不编造设备列表。
+             2026-11-24 起折叠为 ⓘ 图标 + tooltip（不占段落，键盘可聚焦）。 -->
+        <el-tooltip :content="audioEndpointNote" placement="top" :enterable="false">
+          <el-icon class="dock-info-icon" tabindex="0" role="img" aria-label="音频端点说明">
+            <InfoFilled />
+          </el-icon>
+        </el-tooltip>
       </div>
 
       <el-alert
@@ -203,38 +239,18 @@
       />
     </div>
 
-    <!-- ===== 状态/诊断（折叠） ===== -->
-    <div class="dock-section">
-      <div class="dock-section-head dock-diag-head" @click="diagOpen = !diagOpen">
-        <span>状态/诊断</span>
-        <span class="dock-diag-toggle">{{ diagOpen ? '▲' : '▼' }}</span>
-      </div>
-      <template v-if="diagOpen">
-        <div class="dock-diag-grid">
-          <span class="dock-diag-k">SIM</span><span>{{ status?.sim ?? '未读取' }}</span>
-          <span class="dock-diag-k">本机号码</span><span>{{ status?.phone ?? '—' }}</span>
-          <span class="dock-diag-k">AT 口</span><span>{{ status?.atPort ?? '—' }}</span>
-          <span class="dock-diag-k">固件</span><span>{{ status?.firmware ?? '—' }}</span>
-        </div>
-        <div class="caps-row">
-          <el-tooltip v-for="t in ec20CapabilityTags()" :key="t.key" :content="t.tooltip" placement="top">
-            <el-tag size="small" :type="t.type" class="cap-tag">{{ t.text }}</el-tag>
-          </el-tooltip>
-        </div>
-        <el-button size="small" :loading="reconnecting" class="dock-reconnect" @click="reconnect">重连模块</el-button>
-        <div v-if="status?.lastError" class="dock-diag-error">最近错误：{{ status.lastError }}</div>
-      </template>
-    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import { ElMessage } from 'element-plus';
+import { ArrowDown, InfoFilled } from '@element-plus/icons-vue';
 import { useEc20Store } from '../stores/ec20';
 import {
   ec20ActiveDeviceLabel,
   ec20CapabilityTags,
+  ec20DockPhoneLabel,
   ec20OpenPanelGate,
   ec20RegistrationLabel,
   ec20SignalText,
@@ -272,6 +288,7 @@ const status = computed(() => store.status);
 const stateText = computed(() => (status.value ? ec20StateLabel(status.value.state) : '检测中'));
 const stateType = computed(() => (status.value ? ec20StateTagType(status.value.state) : 'info'));
 const deviceLabel = computed(() => ec20ActiveDeviceLabel(status.value, store.devices));
+const phoneLabel = computed(() => ec20DockPhoneLabel(status.value?.phone));
 const gate = computed(() => ec20OpenPanelGate(status.value));
 
 // ---------------- 通话（与面板同口径，唯一出处 ec20CallDisplay） ----------------
@@ -530,11 +547,17 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--el-color-warning);
 }
-.dock-audio-note {
+.dock-info-icon {
   margin-top: 6px;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--el-text-color-secondary);
-  line-height: 1.5;
+  cursor: default;
+  vertical-align: middle;
+}
+.dock-info-icon:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 .dock-sms-dest {
   margin-bottom: 6px;
@@ -549,12 +572,15 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--el-text-color-secondary);
 }
-.dock-diag-head {
-  cursor: pointer;
-  user-select: none;
+.dock-diag-toggle-btn {
+  margin-left: auto;
+  padding: 0 4px;
 }
-.dock-diag-toggle {
-  color: var(--el-text-color-secondary);
+.dock-diag-chevron {
+  transition: transform 0.2s;
+}
+.dock-diag-chevron.is-open {
+  transform: rotate(180deg);
 }
 .dock-diag-grid {
   display: grid;

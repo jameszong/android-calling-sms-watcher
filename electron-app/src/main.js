@@ -1679,6 +1679,40 @@ function startEc20Service() {
           BrowserWindow.getAllWindows().forEach((window) => {
             window.webContents.send('ec20:sms-arrived', payload);
           });
+          // Windows 本地通知（live 新短信）：history 已在上方早退，绝不因启动/重连
+          // 排空刷屏。展示设备别名 + 发件号码 + 已截断预览；showLocalNotification
+          // 内部尊重 local_notification_enabled。点击聚焦主窗口（只提醒，不标记已读）。
+          // 交互式回复（本卡）：内联输入直接回发给发件号码；失败如实记录（绝不泄露正文）。
+          showLocalNotification(
+            '新短信',
+            `${event.displayName} · ${event.number}：${event.preview}`,
+            () => {
+              if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+            },
+            {
+              hasReply: true,
+              replyPlaceholder: '回复短信…',
+              onReply: (replyText) => {
+                const text = typeof replyText === 'string' ? replyText.trim() : '';
+                if (!text) {
+                  console.warn('[EC20] 短信回复为空，未发送');
+                  return;
+                }
+                if (!ec20Service) {
+                  console.warn('[EC20] 短信回复失败：EC20 服务未启动');
+                  return;
+                }
+                // destination 用事件里的发件号码（库内归一形态）；正文只进 AT/库，不进日志。
+                ec20Service.sendSms({ destination: event.number, text }).then((result) => {
+                  if (!result || !result.ok) {
+                    console.warn(`[EC20] 短信回复失败：${(result && result.error) || '未知错误'}`);
+                  }
+                }).catch((e) => {
+                  console.warn('[EC20] 短信回复异常：', (e && e.message) || e);
+                });
+              },
+            },
+          );
         },
         emitError: (e) => console.error('[EC20] 短信后处理失败:', (e && e.message) || e),
         log: console,
@@ -1710,6 +1744,45 @@ function startEc20Service() {
         command: ctx.command,
         isAlive: ctx.isAlive,
         store: createEc20CallStoreAdapter(),
+        // EC20 来电 Windows 本地通知（用户要求）：控制器保证每个新来电只回调一次
+        //（重复 RING/呼叫等待/接听不再触发）。标题「来电」+ 设备别名 + 号码；
+        // showLocalNotification 内部尊重 local_notification_enabled；点击聚焦主窗口。
+        // 交互式按钮（本卡）：接听/拒接只在用户点击 onAction 时执行——
+        // **通知本身绝不自动接听**（自动接听在架构上不存在）。
+        // 失败（通话已结束/服务已停止）如实记录，不泄露 IMEI/号码以外内容。
+        onIncomingCall: (event) => {
+          const displayName = event?.displayName || ctx.displayName;
+          const number = event?.number || '未知';
+          showLocalNotification('来电', `${displayName}：${number}`, () => {
+            if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+          }, {
+            actions: [
+              { type: 'button', text: '接听' },
+              { type: 'button', text: '拒接' },
+            ],
+            onAction: (actionIndex) => {
+              if (!ec20Service) {
+                console.warn('[EC20] 来电操作失败：EC20 服务未启动');
+                return;
+              }
+              let pending = null;
+              if (actionIndex === 0) {
+                pending = ec20Service.answerCall();
+              } else if (actionIndex === 1) {
+                pending = ec20Service.rejectCall();
+              }
+              if (!pending) return;
+              pending.then((result) => {
+                if (!result || !result.ok) {
+                  const actionLabel = actionIndex === 0 ? '接听' : '拒接';
+                  console.warn(`[EC20] 来电${actionLabel}失败：${(result && result.error) || '未知错误'}`);
+                }
+              }).catch((e) => {
+                console.warn('[EC20] 来电操作异常：', (e && e.message) || e);
+              });
+            },
+          });
+        },
         audio: {
           hostMic: ec20HostAudioSelector('ec20_host_mic'),
           hostSpeaker: ec20HostAudioSelector('ec20_host_speaker'),

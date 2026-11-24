@@ -357,14 +357,14 @@ describe('ec20CallTerminalResultView（⑧：idle+终态才出结果条）', () 
     expect(v?.endMs).toBeNull();
   });
 
-  it('text 明示「上一条通话：<状态>」（用户曾把「上一条：未接」误认作上一条短信——文案必须自带「通话」二字）', () => {
+  it('text 明示「上一条通话「<号码>」<状态>」（用户曾把「上一条：未接」误认作上一条短信——文案必须自带「通话」二字）', () => {
     const cases: Array<[string, string]> = [
-      ['ended', '上一条通话：已接通'],
-      ['missed', '上一条通话：未接'],
-      ['rejected', '上一条通话：已拒接'],
-      ['failed', '上一条通话：未接通'],
-      ['busy', '上一条通话：对方忙'],
-      ['no_answer', '上一条通话：无应答'],
+      ['ended', '上一条通话「未知号码」已接通'],
+      ['missed', '上一条通话「未知号码」未接'],
+      ['rejected', '上一条通话「未知号码」已拒接'],
+      ['failed', '上一条通话「未知号码」未接通'],
+      ['busy', '上一条通话「未知号码」对方忙'],
+      ['no_answer', '上一条通话「未知号码」无应答'],
     ];
     for (const [status, want] of cases) {
       const v = ec20CallTerminalResultView(
@@ -374,6 +374,84 @@ describe('ec20CallTerminalResultView（⑧：idle+终态才出结果条）', () 
       // label 仍是裸终态标签（不并入前缀，双字段各司其职）
       expect(v?.label, status).not.toContain('上一条');
     }
+  });
+
+  /* ==================== 终态号码投影（terminalNumber） ==================== */
+
+  describe('ec20CallTerminalResultView：terminalNumber 号码格式（上一条通话「<号码>」<状态>）', () => {
+    it('terminalNumber 存在 → 「上一条通话「<号码>」<状态>」', () => {
+      const v = ec20CallTerminalResultView(
+        callState({
+          phase: 'idle',
+          terminalStatus: 'missed',
+          terminalReason: 'remote-no-carrier',
+          endMs: 1700000000000,
+          terminalNumber: '13900001111',
+        }),
+      );
+      expect(v?.text).toBe('上一条通话「13900001111」未接');
+    });
+
+    it('terminalNumber 为 null → 如实「未知号码」（不编造、不省略号码槽位）', () => {
+      const v = ec20CallTerminalResultView(
+        callState({
+          phase: 'idle',
+          terminalStatus: 'missed',
+          terminalReason: 'remote-no-carrier',
+          endMs: 1700000000000,
+          terminalNumber: null,
+        }),
+      );
+      expect(v?.text).toBe('上一条通话「未知号码」未接');
+    });
+
+    it('terminalNumber 为空串/空白 → 如实「未知号码」', () => {
+      const v = ec20CallTerminalResultView(
+        callState({
+          phase: 'idle',
+          terminalStatus: 'rejected',
+          terminalReason: 'user-rejected',
+          endMs: 1700000000000,
+          terminalNumber: '  ',
+        }),
+      );
+      expect(v?.text).toBe('上一条通话「未知号码」已拒接');
+    });
+
+    it('terminalNumber 为「未知」→ 如实「未知号码」（不把后端「未知」原样塞进引号）', () => {
+      const v = ec20CallTerminalResultView(
+        callState({
+          phase: 'idle',
+          terminalStatus: 'ended',
+          terminalReason: 'remote-no-carrier',
+          endMs: 1700000000000,
+          terminalNumber: '未知',
+        }),
+      );
+      expect(v?.text).toBe('上一条通话「未知号码」已接通');
+    });
+
+    it('六种终态各如实带号码槽位（绝不把号码丢掉）', () => {
+      const cases: Array<[string, string]> = [
+        ['ended', '上一条通话「13900001111」已接通'],
+        ['missed', '上一条通话「13900001111」未接'],
+        ['rejected', '上一条通话「13900001111」已拒接'],
+        ['failed', '上一条通话「13900001111」未接通'],
+        ['busy', '上一条通话「13900001111」对方忙'],
+        ['no_answer', '上一条通话「13900001111」无应答'],
+      ];
+      for (const [status, want] of cases) {
+        const v = ec20CallTerminalResultView(
+          callState({
+            phase: 'idle',
+            terminalStatus: status as Ec20CallStateViewLike['terminalStatus'],
+            terminalNumber: '13900001111',
+            endMs: 1,
+          }),
+        );
+        expect(v?.text, status).toBe(want);
+      }
+    });
   });
 });
 

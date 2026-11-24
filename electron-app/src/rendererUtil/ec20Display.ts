@@ -380,6 +380,19 @@ export function ec20DockVisible(
   return status.state === 'ready' || status.state === 'connecting' || status.state === 'needs-reinit';
 }
 
+/* ============================== ⑦b dock 头手机号标签 ============================== */
+
+/**
+ * dock 头「本机号码」投影（唯一出处）：
+ *  - status.phone 非空 → **原样透出完整号码**（手机号非 IMEI，绝不脱敏）；
+ *  - null/空/空白 → 诚实兜底「手机号未读取」（不编造、不回退 IMEI）。
+ * 完整 IMEI 只允许出现在诊断区（imeiMasked 脱敏串），绝不出现在头区。
+ */
+export function ec20DockPhoneLabel(phone: string | null | undefined): string {
+  const trimmed = (phone ?? '').trim();
+  return trimmed || '手机号未读取';
+}
+
 /* ============================== ⑧ 全局新短信横幅投影（P1-S2c 载荷消费面） ============================== */
 
 /**

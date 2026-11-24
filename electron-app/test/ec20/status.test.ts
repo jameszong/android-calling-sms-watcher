@@ -16,6 +16,7 @@ import {
   ec20StoppedStatus,
   parseAtiFirmware,
   parseCereg,
+  parseCnum,
   parseCopsOperator,
   parseCpin,
   parseCsq,
@@ -171,6 +172,73 @@ describe('COPS / CPIN / ATI / QURCCFG 解析', () => {
     expect(parseQurcCfgPort(['+QURCCFG: "urcport",uart1', 'OK'])).toBe('uart1');
     expect(parseQurcCfgPort(['+QURCCFG: "urcport","usbmodem"', 'OK'])).toBe('usbmodem');
     expect(parseQurcCfgPort(['OK'])).toBeNull();
+  });
+});
+
+/* ============================== AT+CNUM（本机号码） ============================== */
+
+/**
+ * 3GPP 27.007 §7.12：`+CNUM: <alpha>,<number>,<type>`。
+ * 号码可能为空（未写卡）、带引号、带 +86 前缀；name 可空可含逗号。
+ * 解析必须给归一形态（normalizePhoneNumber 单源）；空/缺行/畸形一律 null，绝不编造。
+ */
+describe('CNUM 本机号码解析（空 name/空号码/引号/归一）', () => {
+  const cases: Array<{ name: string; lines: string[]; expected: string | null }> = [
+    {
+      name: '空 name + 带引号 +86 号码 → 归一（剥 86）',
+      lines: ['+CNUM: "","+8613800138000",145', 'OK'],
+      expected: '13800138000',
+    },
+    {
+      name: '带 name 的号码',
+      lines: ['+CNUM: "中国移动","13800138000",129', 'OK'],
+      expected: '13800138000',
+    },
+    {
+      name: 'name 含逗号（引号感知切分）',
+      lines: ['+CNUM: "Doe, John","13900139000",145', 'OK'],
+      expected: '13900139000',
+    },
+    {
+      name: '未加引号的号码',
+      lines: ['+CNUM: ,13800138000,129', 'OK'],
+      expected: '13800138000',
+    },
+    {
+      name: '号码带空格/横线 → 归一',
+      lines: ['+CNUM: "","+86 138-0013-8000",145', 'OK'],
+      expected: '13800138000',
+    },
+    {
+      name: '空号码（SIM 未写号）→ null',
+      lines: ['+CNUM: "","",145', 'OK'],
+      expected: null,
+    },
+    {
+      name: '逗号占位但无号码 → null',
+      lines: ['+CNUM: ,,145', 'OK'],
+      expected: null,
+    },
+    {
+      name: '多行时取第一条有效号码',
+      lines: ['+CNUM: "","",145', '+CNUM: "副卡","13900139000",129', 'OK'],
+      expected: '13900139000',
+    },
+    { name: '只有 OK → null（未读取）', lines: ['OK'], expected: null },
+    { name: 'ERROR 响应 → null', lines: ['ERROR'], expected: null },
+    { name: '+CNUM: 空体 → null', lines: ['+CNUM:', 'OK'], expected: null },
+    { name: '缺号码字段 → null', lines: ['+CNUM: "name"', 'OK'], expected: null },
+  ];
+  it.each(cases)('$name', ({ lines, expected }) => {
+    expect(parseCnum(lines)).toBe(expected);
+  });
+
+  it('国际号码保留 +；不截断/不掩码（与 IMEI 脱敏不同）', () => {
+    expect(parseCnum(['+CNUM: "","+14155550123",145', 'OK'])).toBe('+14155550123');
+  });
+
+  it('0086 前缀与 +86 同口径归一', () => {
+    expect(parseCnum(['+CNUM: "","008613800138000",145', 'OK'])).toBe('13800138000');
   });
 });
 

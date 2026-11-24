@@ -96,6 +96,7 @@ import {
   type Ec20CallShutdownOptions,
   type Ec20CallStateView,
   type Ec20CallTerminalReason,
+  type Ec20IncomingCallEvent,
   type Ec20TerminalCallStatus,
 } from './callTypes';
 
@@ -200,6 +201,13 @@ export interface Ec20CallControllerDeps {
   onAudioError?: (error: Error) => void;
   /** 录音 finalized 后的 ASR 入队钩子（本卡只暴露，绝不 import callAudioService） */
   onRecordingFinalized?: (recordingId: number, callId: number) => void;
+  /**
+   * 新来电窄事件（Windows 本地通知的数据源）：只在**每个新来电 RING 落库后**
+   * 触发一次；重复 RING / 呼叫等待 / 接听动作均不再触发。号码取 calls 行
+   * （+CLIP 若先到则已归一，否则「未知」）。回调异常被隔离，绝不影响通话链。
+   * 绝不自动接听——宿主只做提醒。
+   */
+  onIncomingCall?: (event: Ec20IncomingCallEvent) => void;
   onError?: (error: Error) => void;
   log?: { error: (...args: unknown[]) => void };
 }
@@ -327,6 +335,12 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
   let terminalStatus: Ec20TerminalCallStatus | null = null;
   let terminalReason: Ec20CallTerminalReason | null = null;
   let terminalEndMs: number | null = null;
+  /**
+   * 终态号码（与终态三字段同一生命周期）：结束瞬间取当前 calls 行号码，
+   * 跨 idle 保留，下一次拨号/接听/新来电清空。供渲染层拼
+   * 「上一条通话『号码』未接」；+CLIP 未到即结束如实「未知」。
+   */
+  let terminalNumber: string | null = null;
 
   let started = false;
   let disposed = false;
@@ -375,10 +389,12 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     status: Ec20TerminalCallStatus,
     reason: Ec20CallTerminalReason,
     endMs: number,
+    callNumber: string,
   ): void {
     terminalStatus = status;
     terminalReason = reason;
     terminalEndMs = endMs;
+    terminalNumber = String(callNumber ?? '').trim() || null;
   }
 
   /** 新一通电话开始（拨号/接听/来电）才清上一条终态；idle 期间一直保留。 */
@@ -386,6 +402,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     terminalStatus = null;
     terminalReason = null;
     terminalEndMs = null;
+    terminalNumber = null;
   }
 
   function getState(): Ec20CallStateView {
@@ -404,6 +421,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
       terminalStatus,
       terminalReason,
       endMs: terminalEndMs,
+      terminalNumber,
     };
   }
 
@@ -941,7 +959,8 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     }
 
     // 终态投影必须在清空当前通话之前落定，并跨 idle 保留（S3b）。
-    rememberTerminal(status, opts.reason, endMs);
+    // 号码与终态同一生命周期：取当前 calls 行（+CLIP 已回填则用回填值）。
+    rememberTerminal(status, opts.reason, endMs, current.number);
 
     phase = 'idle';
     number = null;
@@ -988,6 +1007,31 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     pendingTerminalStatus = null;
     pollCount = 0;
     lastError = null;
+
+    // Windows 本地通知：每个新来电（新 RING）只回调一次——重复 RING / 呼叫等待 / 接听
+    // 都在上方 phase !== 'idle' 或动作面被挡住。号码取已落库的 calls 行
+    //（+CLIP 若先于 RING 到达已归一；否则如实「未知」，绝不编造）。
+    // 回调异常隔离：通知失败绝不影响落库/响铃。
+    try {
+      deps.onIncomingCall?.({
+        callId: call.id,
+        number: call.number,
+        displayName,
+        startedAtMs: startMs,
+      });
+    } catch (e) {
+      const err = e instanceof Error ? e : new Error(String(e));
+      try {
+        deps.log?.error('[EC20 通话]', '来电通知回调异常', err.message);
+      } catch {
+        /* 日志出口异常绝不影响通话链 */
+      }
+      try {
+        deps.onError?.(err);
+      } catch {
+        /* 回调异常绝不影响通话链 */
+      }
+    }
     schedulePoll();
   }
 

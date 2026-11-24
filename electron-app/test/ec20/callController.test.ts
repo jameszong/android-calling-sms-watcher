@@ -32,6 +32,7 @@ import type {
   Ec20CallActionResult,
   Ec20CallController,
   Ec20CallStateView,
+  Ec20IncomingCallEvent,
 } from '../../src/ec20/callTypes';
 import type { WindowsAudioRegistryRaw } from '../../src/ec20/registrySnapshot';
 import { callStatusView, type CallRowStatus } from '../../src/rendererUtil/callStatusDisplay';
@@ -240,6 +241,8 @@ interface HarnessOverrides {
   /** 让控制器走「音频端点不可用」路径（无任何宿主端点） */
   ec20OnlyEndpoints?: boolean;
   clccMaxPolls?: number;
+  /** 额外监听来电通知回调（抛错隔离测试用）；harness 自身总会记录到 incomingCalls */
+  onIncomingCall?: (event: Ec20IncomingCallEvent) => void;
 }
 
 function makeHarness(over: HarnessOverrides = {}) {
@@ -256,6 +259,7 @@ function makeHarness(over: HarnessOverrides = {}) {
   const io = new FakeRecordingIo(events);
   const finalizedIds: number[] = [];
   const errors: Error[] = [];
+  const incomingCalls: Ec20IncomingCallEvent[] = [];
 
   const recordingStore = createEc20CallRecordingStoreAdapter(dbFile);
   const store = over.failInsertCapturing
@@ -290,10 +294,24 @@ function makeHarness(over: HarnessOverrides = {}) {
     clccPollMs: 1000,
     clccMaxPolls: over.clccMaxPolls ?? 4,
     onRecordingFinalized: (id) => finalizedIds.push(id),
+    onIncomingCall: (event) => {
+      incomingCalls.push(event);
+      over.onIncomingCall?.(event);
+    },
     onError: (e) => errors.push(e),
   });
 
-  return { controller, timer, commands, port, io, events, finalizedIds, errors };
+  return {
+    controller,
+    timer,
+    commands,
+    port,
+    io,
+    events,
+    finalizedIds,
+    errors,
+    incomingCalls,
+  };
 }
 
 /* ============================== DB 读数 ============================== */
@@ -1234,6 +1252,212 @@ describe('S3b 终态投影：idle 后保留，下一次通话起点才清', () =
     expect(state.terminalStatus).toBeNull();
     expect(state.terminalReason).toBeNull();
     expect(state.endMs).toBeNull();
+  });
+});
+
+/* ==================== 终态号码投影（terminalNumber） ==================== */
+
+/**
+ * 用户要求「上一条通话『来电号码』未接」这种文案：终态必须同时保留**号码**，
+ * 否则 idle 后只剩状态词，渲染层无从拼出「谁打来的」。
+ * 口径与 terminalStatus/terminalReason/endMs 完全一致：
+ *  - 结束瞬间从当前 calls 行取号码（+CLIP 已回填则用回填值，未回填如实「未知」）；
+ *  - 跨 idle 保留（重复读取仍是同一号码）；
+ *  - 只在下一次拨号/接听/新来电（clearTerminal）清空。
+ */
+describe('终态号码投影（terminalNumber）：结束即记住，idle 保留，下一次通话起点清空', () => {
+  it('呼入未接（missed）⇒ terminalNumber=来电号码，idle 后重复读取仍保留', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const state = h.controller.getState();
+    expect(state.phase).toBe('idle');
+    expect(state.terminalStatus).toBe('missed');
+    expect(state.terminalNumber).toBe(NORMALIZED_NUMBER);
+    // 不是一次性快照：重复读取仍保留同一条终态的号码
+    expect(h.controller.getState().terminalNumber).toBe(NORMALIZED_NUMBER);
+  });
+
+  it('呼入拒接（rejected）⇒ terminalNumber=来电号码', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+
+    expect((await h.controller.reject()).ok).toBe(true);
+
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('rejected');
+    expect(state.terminalNumber).toBe(NORMALIZED_NUMBER);
+  });
+
+  it('呼入已接通后 NO CARRIER（ended）⇒ terminalNumber=来电号码', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    expect(calls()[0].call_status).toBe('active');
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('ended');
+    expect(state.terminalNumber).toBe(NORMALIZED_NUMBER);
+  });
+
+  it('呼出未接通 NO CARRIER（no_answer）⇒ terminalNumber=拨出号码', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    expect((await h.controller.dial({ number: CALL_NUMBER })).ok).toBe(true);
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('no_answer');
+    expect(state.terminalNumber).toBe(NORMALIZED_NUMBER);
+  });
+
+  it('+CLIP 未到达即结束 ⇒ terminalNumber 如实「未知」（不编造号码）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const state = h.controller.getState();
+    expect(state.terminalStatus).toBe('missed');
+    expect(state.terminalNumber).toBe('未知');
+  });
+
+  it('下一次拨号清空 terminalNumber（与 terminalStatus 同一生命周期）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+    expect(h.controller.getState().terminalNumber).toBe('未知');
+
+    expect((await h.controller.dial({ number: CALL_NUMBER })).ok).toBe(true);
+    const state = h.controller.getState();
+    expect(state.phase).toBe('dialing');
+    expect(state.terminalStatus).toBeNull();
+    expect(state.terminalNumber).toBeNull();
+  });
+
+  it('新一轮来电清空 terminalNumber（旧结果不得混进新来电）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+    await h.controller.reject();
+    expect(h.controller.getState().terminalNumber).toBe(NORMALIZED_NUMBER);
+
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    const state = h.controller.getState();
+    expect(state.phase).toBe('incoming');
+    expect(state.terminalStatus).toBeNull();
+    expect(state.terminalNumber).toBeNull();
+  });
+
+  it('通话进行中 terminalNumber 为 null（只在结束后投影）', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    expect(h.controller.getState().phase).toBe('active');
+    expect(h.controller.getState().terminalNumber).toBeNull();
+  });
+});
+
+/* ==================== 来电通知回调（onIncomingCall） ==================== */
+
+/**
+ * Windows 本地通知的**唯一触发点**：控制器在每个新来电 RING 落库后回调一次。
+ *  - 重复 RING / 呼叫等待（phase != idle）/ 接听动作都不得再触发；
+ *  - +CLIP 已先到 ⇒ 事件携带归一号码；RING 后才到的 +CLIP 只回填，不补发通知；
+ *  - 回调异常隔离：绝不阻断 calls 行落库/响铃。
+ */
+describe('onIncomingCall：每个新来电 RING 恰好一次', () => {
+  it('RING 建行后回调一次（号码未知如实「未知」）；重复 RING/接听不重复回调', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    expect(h.incomingCalls).toHaveLength(1);
+    expect(h.incomingCalls[0]).toEqual({
+      callId: calls()[0].id,
+      number: '未知',
+      displayName: DISPLAY,
+      startedAtMs: START_MS,
+    });
+
+    // 重复 RING（同一通电话的后续振铃）不得再弹通知
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    expect(h.incomingCalls).toHaveLength(1);
+
+    // 接听动作不是新来电
+    expect((await h.controller.answer()).ok).toBe(true);
+    expect(h.incomingCalls).toHaveLength(1);
+  });
+
+  it('+CLIP 先于 RING ⇒ 事件携带归一号码；RING 后到的 +CLIP 不补发通知', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+    expect(h.incomingCalls).toHaveLength(0); // 没有 RING 就不算新来电
+
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    expect(h.incomingCalls).toHaveLength(1);
+    expect(h.incomingCalls[0].number).toBe(NORMALIZED_NUMBER);
+
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+    expect(h.incomingCalls).toHaveLength(1);
+    expect(calls()[0].number).toBe(NORMALIZED_NUMBER);
+  });
+
+  it('通话中（active）再来的 RING（呼叫等待）不触发通知', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    expect(h.incomingCalls).toHaveLength(1);
+
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    expect(h.incomingCalls).toHaveLength(1);
+    expect(h.controller.getState().phase).toBe('active');
+  });
+
+  it('回调抛错被隔离：RING 仍落库、仍响铃、错误进 onError', async () => {
+    const h = makeHarness({
+      onIncomingCall: () => {
+        throw new Error('notify boom');
+      },
+    });
+    await h.controller.start();
+
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    expect(h.incomingCalls).toHaveLength(1);
+    expect(callCount()).toBe(1);
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(h.controller.getState().phase).toBe('incoming');
+    expect(h.errors.some((e) => /notify boom/.test(e.message))).toBe(true);
   });
 });
 

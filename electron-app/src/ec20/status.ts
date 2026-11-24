@@ -9,9 +9,10 @@
  *  - 未读到的字段一律 null / 'unknown'——不编造（99 ≠ 0 格信号；
  *    缺 CEREG ≠ 未注册；未读 CPIN ≠ READY）。
  *
- * 零 IO / 零依赖（除 store 的纯函数）：表驱动可单测。
+ * 零 IO / 零依赖（除 store / db/partyContact 的纯函数）：表驱动可单测。
  */
 import { ec20DisplayName, maskImei, type Ec20DeviceRow } from './store';
+import { normalizePhoneNumber } from '../db/partyContact';
 
 /* ============================== 状态闭集 ============================== */
 
@@ -168,6 +169,30 @@ export function parseCpin(lines: readonly string[]): string | null {
     if (!line.startsWith('+CPIN:')) continue;
     const value = line.slice('+CPIN:'.length).trim();
     return value || null;
+  }
+  return null;
+}
+
+/**
+ * +CNUM 本机号码行解析（3GPP 27.007 §7.12）：
+ * `+CNUM: <alpha>,<number>,<type>`，alpha 可空、可省略引号，number 可空。
+ *  - 多行（多号 SIM）取第一条**非空**号码；
+ *  - 号码统一走 normalizePhoneNumber（全库唯一归一出处）后再返回；
+ *  - 空号/缺字段/无 +CNUM 行（ERROR、OK-only）一律 null——**未读取 ≠ 编造号码**。
+ * 号码与 IMEI 不同：这里返回完整号码（不做脱敏/掩码）。
+ */
+export function parseCnum(lines: readonly string[]): string | null {
+  for (const raw of lines) {
+    const line = typeof raw === 'string' ? raw.trim() : '';
+    if (!line.startsWith('+CNUM:')) continue;
+    const tokens = splitQuotedCsv(line.slice('+CNUM:'.length));
+    if (tokens.length < 2) continue;
+    const numberRaw = unquote(tokens[1] ?? '');
+    if (!numberRaw) continue;
+    const normalized = normalizePhoneNumber(numberRaw);
+    // 只有 + / 分隔符而没有数字的脏值不算号码
+    if (!/\d/.test(normalized)) continue;
+    return normalized;
   }
   return null;
 }

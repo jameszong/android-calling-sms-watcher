@@ -30,6 +30,7 @@ import {
   buildEc20LabelMap,
   ec20OpenPanelGate,
   ec20SmsSendResultText,
+  ec20DockPhoneLabel,
   type Ec20CapabilityTag,
 } from '../src/rendererUtil/ec20Display';
 import type { Ec20Status, Ec20DeviceView } from '../src/rendererUtil/ec20Display';
@@ -372,5 +373,27 @@ describe('ec20SmsSendResultText（⑥）', () => {
   });
   it('failed 无 error → 兜底文案', () => {
     expect(ec20SmsSendResultText({ ok: false, outboxId: 'x', status: 'failed' })).toContain('失败');
+  });
+});
+
+/* ============================== ⑦ dock 头手机号标签（不脱敏） ============================== */
+
+describe('ec20DockPhoneLabel（⑦：手机号原样透出，绝不脱敏）', () => {
+  it('有手机号 → 原样返回（完整数字，不打码）', () => {
+    expect(ec20DockPhoneLabel('13800001234')).toBe('13800001234');
+    expect(ec20DockPhoneLabel('+8613800001234')).toBe('+8613800001234');
+  });
+  it('null/空串 → 「手机号未读取」诚实兜底', () => {
+    expect(ec20DockPhoneLabel(null)).toBe('手机号未读取');
+    expect(ec20DockPhoneLabel('')).toBe('手机号未读取');
+    expect(ec20DockPhoneLabel('  ')).toBe('手机号未读取');
+  });
+  it('undefined → 「手机号未读取」', () => {
+    expect(ec20DockPhoneLabel(undefined)).toBe('手机号未读取');
+  });
+  it('输出绝不出现脱敏星号（手机号非 IMEI，不打码）', () => {
+    const label = ec20DockPhoneLabel('13800001234');
+    expect(label).not.toContain('*');
+    expect(label).not.toMatch(/\*{2,}/);
   });
 });

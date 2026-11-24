@@ -71,6 +71,7 @@ import {
 import {
   parseAtiFirmware,
   parseCereg,
+  parseCnum,
   parseCopsOperator,
   parseCpin,
   parseCsq,
@@ -286,6 +287,8 @@ interface InitData {
   imei: string;
   firmware: string | null;
   sim: string | null;
+  /** AT+CNUM 读到的本机号码（已归一；未读到 = null，绝不编造） */
+  phone: string | null;
   signal: number | null;
   registrationStat: number | null;
   operator: string | null;
@@ -950,6 +953,12 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       const cpin = await command('AT+CPIN?');
       const simValue = cpin.status === 'ok' ? parseCpin(cpin.lines) : null;
 
+      // 本机号码（信息类）：命令级 ERROR（SIM 未写号/运营商不提供）不是服务故障，
+      // 如实落 null；超时/io-error 仍由共享的串口失效策略处理（needs-reinit 自愈，
+      // 不把 CNUM 单独标成 fatal/error）。
+      const cnum = await command('AT+CNUM');
+      const phoneValue = cnum.status === 'ok' ? parseCnum(cnum.lines) : null;
+
       const csq = await command('AT+CSQ');
       const signalValue = csq.status === 'ok' ? parseCsq(csq.lines) : null;
 
@@ -977,6 +986,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
           imei: imeiValue,
           firmware: firmwareValue,
           sim: simValue,
+          phone: phoneValue,
           signal: signalValue,
           registrationStat: registrationValue,
           operator: operatorValue,
@@ -1154,6 +1164,8 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
         firmware,
         lastAtPort: match.path,
         lastSeenMs,
+        // 号码只在本次真正读到（AT+CNUM ok）时写入；未读到时保留既有行值，不编造也不清空。
+        ...(outcome.data.phone ? { phoneNumber: outcome.data.phone } : {}),
       });
       store.markSeen(imei, { lastSeenMs, lastAtPort: match.path });
     } catch (e) {
@@ -1214,6 +1226,20 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       const cpin = await query('AT+CPIN?');
       if (!cpin) return;
       sim = cpin.status === 'ok' ? parseCpin(cpin.lines) : null;
+
+      // 本机号码（信息类）：换卡后号码变化要可见；ERROR/空号保持既有值（未读取 ≠ 换号）。
+      // 只有真正读到且与 D1 行不同才 upsert（when changed，避免每 10s 无谓写库）。
+      const cnum = await query('AT+CNUM');
+      if (!cnum) return;
+      const cnumPhone = cnum.status === 'ok' ? parseCnum(cnum.lines) : null;
+      if (cnumPhone && imei && cnumPhone !== (device?.phone_number ?? null)) {
+        try {
+          device = store.upsertDevice({ imei, phoneNumber: cnumPhone });
+        } catch (e) {
+          lastErrorCode = 'persist';
+          lastError = `设备号码落库失败：${toMessage(e)}`;
+        }
+      }
 
       const csq = await query('AT+CSQ');
       if (!csq) return;
