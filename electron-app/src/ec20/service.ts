@@ -16,6 +16,9 @@
  *    有界退避；绝不把失败命令盲发一遍；
  *  - **absent 不是终点（P1-2）**：每 absentPollMs（默认 5s）只重新枚举一次（不开串口、
  *    不消耗重连预算）；stop() 取消它；系统 resume 由宿主调 wake() 主动重连；
+ *  - **error 也不是终点（EC20 重连自愈）**：needs-reinit 退避耗尽 → error/reinit-exhausted
+ *    后仍排同一 5s 低成本发现轮询；缺席期间如实保持 error（不伪装 absent/discovering，
+ *    不清 lastError），发现端口即清零重试预算并自动重连；stop()/reconnect() 取消它。
  *  - **有界 IO（P2-d）**：listPorts/openTransport 都有可注入超时（默认 10s），
  *    驱动挂起不会让 discovering/connecting 永挂；超时后迟到的串口句柄立刻释放；
  *  - **reconnect 单飞（P2-g）**：并发调用共用同一次尝试（双击不并发跑两路）；
@@ -87,10 +90,11 @@ export const EC20_REFRESH_INTERVAL_MS = 10_000;
 /** needs-reinit 退避：base * 2^attempt，封顶 max。 */
 export const EC20_BACKOFF_BASE_MS = 1_000;
 export const EC20_BACKOFF_MAX_MS = 8_000;
-/** 自动重连尝试上限（超过 → error，等用户手动 reconnect）。 */
+/** 自动重连尝试上限（超过 → error；仍保留低成本发现轮询，模块重插后自愈）。 */
 export const EC20_MAX_REINIT_ATTEMPTS = 3;
 /**
- * absent 重新发现周期（P1-2）：模块随时可能被插入，缺席时只做低成本枚举轮询。
+ * 低成本发现周期（P1-2 / 重连自愈）：模块随时可能被插入，缺席或重连耗尽后
+ * 只做低成本枚举轮询。
  * 只 list 串口（不开串口、不建 transport、不消耗重连预算）。
  */
 export const EC20_ABSENT_POLL_MS = 5_000;
@@ -394,6 +398,12 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   let refreshTimerId: number | null = null;
   let reinitTimerId: number | null = null;
   let absentTimerId: number | null = null;
+  /**
+   * 当前排队的低成本发现轮询语义（单一 5s 定时器槽位）：
+   *  - 'absent'：模块缺席，state 如实为 absent；
+   *  - 'error'：重连耗尽后的 error 恢复，缺席时保持 error/lastError 不变。
+   */
+  let discoveryPollKind: 'absent' | 'error' | null = null;
   let reinitAttempts = 0;
   let recoveryScheduled = false;
   let refreshInFlight = false;
@@ -680,26 +690,40 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     }
   }
 
-  function cancelAbsentPoll(): void {
+  function cancelDiscoveryPoll(): void {
     if (absentTimerId !== null) {
       timer.clearTimeout(absentTimerId);
       absentTimerId = null;
     }
+    discoveryPollKind = null;
   }
 
   /**
-   * 缺席轮询（P1-2）：只重新枚举（runAttempt 的开头会再 list 一次），不开串口、
-   * 不消耗重连预算（reinitAttempts 在 absent 分支已清零，轮询自身不递增）。
+   * 低成本发现轮询（P1-2 / 重连自愈）：只重新枚举（runAttempt 的开头会再 list 一次），
+   * 不开串口、不消耗重连预算（reinitAttempts 由 runAttempt 的分支清零，轮询自身不递增）。
+   *
+   * 两种语义共用**同一颗**定时器槽位（排新的先取消旧的，绝不叠加）：
+   *  - 'absent'：模块缺席，state 可如实报 absent；
+   *  - 'error'：reinit 退避耗尽后的恢复，缺席期间保持 error/lastError 不变，
+   *    发现端口后清零预算并走正常连接流程。
    */
-  function scheduleAbsentPoll(): void {
-    cancelAbsentPoll();
+  function scheduleDiscoveryPoll(kind: 'absent' | 'error'): void {
+    cancelDiscoveryPoll();
     if (!active || closed || stopping) return;
+    discoveryPollKind = kind;
     absentTimerId = timer.setTimeout(() => {
       absentTimerId = null;
       if (!active || closed) return;
+      const nextKind: 'absent' | 'error' = discoveryPollKind === 'error' ? 'error' : 'absent';
+      discoveryPollKind = null;
       // 定时器发起的尝试没有 await 方：补最后防线，避免未预期异常成为 unhandledRejection
-      void runAttempt().catch((e) => {
-        void enterError('init-command-error', `EC20 重新发现异常：${toMessage(e)}`);
+      void runAttempt(nextKind).catch((e) => {
+        if (nextKind === 'error') {
+          // 恢复轮询自己异常也不得让 error 变成死状态：如实记账并续排下一轮。
+          void retainRecoveryError(e);
+        } else {
+          void enterError('init-command-error', `EC20 重新发现异常：${toMessage(e)}`);
+        }
       });
     }, absentPollMs);
   }
@@ -792,7 +816,10 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     if (stopping || (!active && state === 'stopped')) return;
     cancelRefresh();
     cancelReinit();
-    cancelAbsentPoll();
+    // reinit-exhausted 是可恢复错误（模块可能被重新插入）：绝不在错误路径取消恢复轮询；
+    // 配置性/枚举故障仍走终态，由用户手动 reconnect。
+    const recoverViaDiscovery = code === 'reinit-exhausted';
+    if (!recoverViaDiscovery) cancelDiscoveryPoll();
     // 状态仍是 ready/discovering 时先做有界通话收尾；state 改成 error 之后
     // 受 ready 守卫的 command 端口会拒绝 CHUP——所以顺序不能反。
     await teardownConnection('error');
@@ -800,6 +827,23 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     lastErrorCode = code;
     lastError = message;
     emit();
+    if (recoverViaDiscovery) scheduleDiscoveryPoll('error');
+  }
+
+  /**
+   * 恢复轮询里的未预期异常：保持 error 如实呈现，续排下一轮低成本发现。
+   * 一次瞬态异常绝不能把自动恢复永久停掉，也绝不成为 unhandledRejection。
+   */
+  async function retainRecoveryError(e: unknown): Promise<void> {
+    if (!active || closed || stopping) return;
+    cancelRefresh();
+    cancelReinit();
+    await teardownConnection('error');
+    state = 'error';
+    lastErrorCode = 'init-command-error';
+    lastError = `EC20 自动恢复异常：${toMessage(e)}`;
+    emit();
+    scheduleDiscoveryPoll('error');
   }
 
   /**
@@ -824,8 +868,11 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     if (reinitAttempts >= maxReinitAttempts) {
       state = 'error';
       lastErrorCode = 'reinit-exhausted';
-      lastError = `EC20 重连失败：已达到自动重试上限（${maxReinitAttempts} 次），可手动重连`;
+      lastError = `EC20 重连失败：已达到自动重试上限（${maxReinitAttempts} 次），将在后台持续重新发现；也可手动重连`;
       emit();
+      // error 不是终点（与 absent 同一条低成本发现通道）：保持 error 如实展示，
+      // 每 absentPollMs 只枚举一次；模块重新插入即清零预算并自动重连。
+      scheduleDiscoveryPoll('error');
       return;
     }
     const delay = Math.min(backoffBaseMs * 2 ** reinitAttempts, backoffMaxMs);
@@ -943,10 +990,11 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
 
   /* ---------- 连接尝试 ---------- */
 
-  async function runAttempt(): Promise<Ec20Status> {
+  async function runAttempt(poll: 'absent' | 'error' = 'absent'): Promise<Ec20Status> {
     if (!active || closed || stopping) return getStatus();
+    const errorPoll = poll === 'error';
     recoveryScheduled = false;
-    cancelAbsentPoll(); // 新尝试接管：旧的缺席轮询不能再叠加一次枚举
+    cancelDiscoveryPoll(); // 新尝试接管：旧的发现轮询不能再叠加一次枚举
     detachInbound(); // 新连接不复用旧控制器的组装器/队列（残片留在设备侧，下次补收重新组装）
     detachOutbound(); // 新连接重新装配出站控制器（在途分片由 isAlive 拦截）
     // P1-3：旧通话控制器先有界收尾。**必须在 attemptSeq 递增之前**——旧控制器的
@@ -960,8 +1008,10 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
 
     // P1-S1 polish：缺席轮询去抖——已 absent 时保持状态、不重复 emit
     // discovering/absent；只有结果变化（找到端口/故障）才发状态。
+    // **error 恢复轮询**：缺席期间保持 error/lastError 如实呈现，绝不伪装成
+    // discovering/absent（用户看到的就是真实故障，只是我们在后台继续找模块）。
     const wasAbsent = state === 'absent';
-    if (!wasAbsent) {
+    if (!errorPoll && !wasAbsent) {
       state = 'discovering';
       lastError = null;
       lastErrorCode = null;
@@ -975,14 +1025,28 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       if (!alive()) return getStatus();
       if (e instanceof Ec20DiscoveryError && e.code === 'not-found') {
         resetIdentity();
-        state = 'absent';
         reinitAttempts = 0;
+        if (errorPoll) {
+          // 模块仍未插回：状态/错误原样保留（不 emit、不降级成 absent），续排下一轮。
+          scheduleDiscoveryPoll('error');
+          return getStatus();
+        }
+        state = 'absent';
         lastError = null;
         lastErrorCode = null;
         // 已是 absent 的轮询：状态未变，不 emit（避免每 5s 一次 discovering/absent 抖动）
         if (!wasAbsent) emit();
         // P1-2：缺席是可持续状态（模块随时可插入），排一次低成本重新枚举
-        scheduleAbsentPoll();
+        scheduleDiscoveryPoll('absent');
+        return getStatus();
+      }
+      if (errorPoll) {
+        // 枚举本身故障（驱动挂起/权限/多模块）同样可恢复：如实更新错误并继续轮询，
+        // 一次瞬态枚举失败不得让自动恢复永久停摆。
+        lastErrorCode = e instanceof Ec20ServiceError ? e.code : 'discovery';
+        lastError = toMessage(e);
+        emit();
+        scheduleDiscoveryPoll('error');
         return getStatus();
       }
       // 超时/枚举失败是故障，不是缺席：如实报错（io-timeout / discovery）
@@ -990,6 +1054,9 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       return getStatus();
     }
     if (!alive()) return getStatus();
+
+    // 恢复轮询命中了端口 = 模块被重新插入：给足一整轮重连预算。
+    if (errorPoll) reinitAttempts = 0;
 
     atPort = match.path;
     atPnpId = typeof match.pnpId === 'string' && match.pnpId.trim() ? match.pnpId.trim() : null;
@@ -1203,7 +1270,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     stopping = true;
     cancelRefresh();
     cancelReinit();
-    cancelAbsentPoll();
+    cancelDiscoveryPoll();
     try {
       // P1-3：停采→封 WAV→写库→CHUP→QPCMV=0→关串口，全程有界。
       await teardownConnection('quit', EC20_SERVICE_STOP_TIMEOUT_MS);
@@ -1259,7 +1326,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     closed = false;
     cancelRefresh();
     cancelReinit();
-    cancelAbsentPoll();
+    cancelDiscoveryPoll();
     // 旧连接先有界收尾（此时 state 仍可能是 ready，CHUP/QPCMV 才发得出去），
     // 再作废旧 attempt 并重连——顺序反过来会让收尾命令被 ready 守卫拒绝。
     await teardownConnection('reinit');

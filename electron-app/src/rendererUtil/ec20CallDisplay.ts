@@ -330,8 +330,14 @@ export function ec20CallBannerView(state: Ec20CallStateViewLike): Ec20CallBanner
 export interface Ec20CallTerminalResultView {
   /** 终态 DB 码（ended/missed/rejected/failed/busy/no_answer）。 */
   status: NonNullable<Ec20CallStateViewLike['callStatus']>;
-  /** 终态中文标签（与 ec20CallStatusLabel 同口径）。 */
+  /** 终态中文标签（与 ec20CallStatusLabel 同口径，裸状态词如「未接」）。 */
   label: string;
+  /**
+   * 结果条整句文案（如「上一条通话：未接」）——必须自带「通话」二字：
+   * 裸「上一条：未接」曾被用户误认作上一条短信（dock 同栏有短信区），
+   * 故整句文案唯一出处在投影层，组件不得再自拼前缀。
+   */
+  text: string;
   /** 结束时刻（epoch ms）；缺失为 null（不猜时刻）。 */
   endMs: number | null;
 }
@@ -355,6 +361,7 @@ export function ec20CallTerminalResultView(
   return {
     status,
     label,
+    text: `上一条通话：${label}`,
     endMs: typeof state.endMs === 'number' && Number.isFinite(state.endMs) ? state.endMs : null,
   };
 }

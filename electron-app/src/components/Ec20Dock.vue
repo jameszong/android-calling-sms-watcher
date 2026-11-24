@@ -125,7 +125,7 @@
         >
           <template #title>
             <div class="dock-terminal-row">
-              <span>上一条：{{ terminalResult.label }}</span>
+              <span>{{ terminalResult.text }}</span>
               <el-button size="small" link type="info" @click="onDismissTerminal">知道了</el-button>
             </div>
           </template>

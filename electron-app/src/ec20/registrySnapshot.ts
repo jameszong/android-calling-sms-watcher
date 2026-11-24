@@ -39,9 +39,9 @@ export interface RegKeyBlock {
 
 /** 注册表原始两表（后续与 decibri 端点合成 RegistrySnapshot）。 */
 export interface WindowsAudioRegistryRaw {
-  /** 键（大写规范化）→ ContainerID */
+  /** 设备实例路径（大写、已剥 `HKEY...\Enum\` 前缀）→ ContainerID */
   usbContainers: Record<string, string>;
-  /** SWD 子键（大写规范化）→ ContainerID */
+  /** SWD 子键（大写、已剥 `HKEY...\Enum\` 前缀）→ ContainerID */
   swdContainers: Record<string, string>;
 }
 
@@ -67,8 +67,17 @@ export function parseRegQueryBlocks(stdout: string): RegKeyBlock[] {
   return blocks;
 }
 
+/**
+ * `reg query` 回显的是 HIVE 全路径；endpointResolver 消费的 pnpId 是设备实例路径
+ * （`USB\VID...&MI_05\<inst>`）。两处口径必须在**这里**归一，否则
+ * `resolveEc20AudioEndpoint` 的 `startsWith('USB\VID...&MI_05\')` 永远匹配不上
+ * （2026-11-24 生产事故：硬件健康却恒报 no-audio-interface）。
+ * 只剥固定的 Enum 根，尾部接口键/实例原样保留（大小写统一由上面的 toUpperCase 负责）。
+ */
+const REG_ENUM_PREFIX_RE = /^(?:HKEY_LOCAL_MACHINE|HKLM)\\SYSTEM\\CURRENTCONTROLSET\\ENUM\\/;
+
 function normalizeRegKey(key: string): string {
-  return key.replaceAll('/', '\\').toUpperCase();
+  return key.replaceAll('/', '\\').toUpperCase().replace(REG_ENUM_PREFIX_RE, '');
 }
 
 /**

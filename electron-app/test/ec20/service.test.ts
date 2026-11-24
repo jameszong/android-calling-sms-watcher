@@ -668,7 +668,7 @@ describe('超时/io-error → needs-reinit：close → 重新枚举 → 重开 �
     expect(h.service.getStatus().state).toBe('ready');
   });
 
-  it('有界退避：连续失败 3 次后 state=error（reinit-exhausted），不再自动重试', async () => {
+  it('有界退避：连续失败 3 次后 state=error（reinit-exhausted），但保留低成本恢复轮询', async () => {
     const h = createHarness({ maxReinitAttempts: 3 });
     await h.service.start();
     expect(h.transports).toHaveLength(1);
@@ -692,10 +692,13 @@ describe('超时/io-error → needs-reinit：close → 重新枚举 → 重开 �
     expect(status.lastErrorCode).toBe('reinit-exhausted');
     expect(h.transports).toHaveLength(1); // 三次 open 全部失败，没有新 transport
 
-    h.timer.advance(60_000);
+    // 耗尽不是终点：仍排一颗 5s 恢复轮询（只枚举，不快速重试/不盲开串口）
+    expect(h.timer.pendingCount()).toBe(1);
+    h.timer.advance(5_000);
     await flush();
-    expect(h.service.getStatus().state).toBe('error');
-    expect(h.timer.pendingCount()).toBe(0);
+    expect(h.listCalls).toHaveLength(5);
+    expect(h.transports).toHaveLength(1);
+    expect(h.service.getStatus().state).toBe('needs-reinit');
   });
 
   it('手动 reconnect 从 error 恢复（重新枚举 + 重放）并清零退避计数', async () => {
@@ -1143,6 +1146,181 @@ describe('absent 低成本重新发现（模块后插入可自动连上）', () 
     await flush();
     expect(h.listCalls).toHaveLength(listed);
     expect(h.timer.pendingCount()).toBe(0);
+  });
+});
+
+/* ============================== 错误态自动重新发现（重连耗尽后重插自愈） ============================== */
+
+describe('error 态低成本重新发现（reinit 耗尽不是终点）', () => {
+  /**
+   * 把服务推到 reinit 耗尽：ready → 串口错误 → 每次自动重连打开都失败。
+   * 返回时 state=error / lastErrorCode=reinit-exhausted，且恢复轮询已排定。
+   */
+  async function exhaustReinit(h: ReturnType<typeof createHarness>, attempts: number): Promise<void> {
+    h.lastTransport().emitError(new Error('EC20 unplugged'));
+    await flush();
+    expect(h.service.getStatus().state).toBe('needs-reinit');
+    h.setFailOpens(99);
+    for (let i = 0; i < attempts; i += 1) {
+      h.timer.advance(1_000 * 2 ** i);
+      await flush();
+    }
+    expect(h.service.getStatus().state).toBe('error');
+    expect(h.service.getStatus().lastErrorCode).toBe('reinit-exhausted');
+    // 只留一颗恢复轮询：不是 reinit + absent 双定时器叠加
+    expect(h.timer.pendingCount()).toBe(1);
+  }
+
+  it('断开→重试耗尽→error→重新插入→自动 ready；缺席期间保持 error 且不开串口', async () => {
+    const h = createHarness({
+      maxReinitAttempts: 2,
+      lists: [
+        [{ path: 'COM17', pnpId: AT_PNP }], // 初始连接
+        [{ path: 'COM17', pnpId: AT_PNP }], // 重试 1（打开失败）
+        [{ path: 'COM17', pnpId: AT_PNP }], // 重试 2（打开失败）
+        [], // 恢复轮询 1：模块仍不在
+        [], // 恢复轮询 2：模块仍不在
+        [{ path: 'COM31', pnpId: AT_PNP }], // 重新插入
+      ],
+    });
+    await h.service.start();
+    await flush();
+    expect(h.service.getStatus().state).toBe('ready');
+
+    await exhaustReinit(h, 2);
+    const errored = h.service.getStatus();
+    expect(errored.lastError).toContain('自动重试上限');
+    const openCallsAtError = h.openCalls; // 初始 1 次 + 两次失败重试
+    const statesAtError = h.states.length;
+
+    // 第 1 轮恢复：枚举到 0 端口 → 保持 error/reinit-exhausted，不 emit、不开串口
+    h.setFailOpens(0);
+    const listedAtError = h.listCalls.length;
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.listCalls).toHaveLength(listedAtError + 1);
+    expect(h.service.getStatus().state).toBe('error');
+    expect(h.service.getStatus().lastErrorCode).toBe('reinit-exhausted');
+    expect(h.openCalls).toBe(openCallsAtError); // 未发现端口前绝不 open
+    expect(h.states).toHaveLength(statesAtError); // 状态不变不抖动
+    expect(h.timer.pendingCount()).toBe(1);
+
+    // 第 2 轮恢复：仍缺席，继续诚实的 error
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.service.getStatus().state).toBe('error');
+    expect(h.service.getStatus().lastErrorCode).toBe('reinit-exhausted');
+    expect(h.states).toHaveLength(statesAtError);
+    expect(h.timer.pendingCount()).toBe(1);
+
+    // 重新插入：恢复轮询发现新端口 → 自动重连 → ready（错误清空）
+    h.timer.advance(5_000);
+    await flush();
+    const ready = h.service.getStatus();
+    expect(ready.state).toBe('ready');
+    expect(ready.atPort).toBe('COM31');
+    expect(ready.lastError).toBeNull();
+    expect(ready.lastErrorCode).toBeNull();
+    expect(h.transports).toHaveLength(2);
+    expect(h.transports[1].path).toBe('COM31');
+    expect(h.transports[1].commands).toEqual(INIT_COMMANDS);
+    // 只有 10s 刷新定时器，没有恢复轮询残留
+    expect(h.timer.pendingCount()).toBe(1);
+    await h.service.stop();
+  });
+
+  it('恢复轮询不叠加定时器；stop 取消恢复轮询且不再枚举', async () => {
+    const h = createHarness({
+      maxReinitAttempts: 1,
+      lists: [
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [],
+        [],
+        [],
+        [],
+      ],
+    });
+    await h.service.start();
+    await flush();
+    await exhaustReinit(h, 1);
+
+    // 连续缺席周期：每轮恰好一颗定时器（不叠加），状态保持 error
+    for (let i = 0; i < 3; i += 1) {
+      const listed = h.listCalls.length;
+      h.timer.advance(5_000);
+      await flush();
+      expect(h.listCalls).toHaveLength(listed + 1);
+      expect(h.service.getStatus().state).toBe('error');
+      expect(h.timer.pendingCount()).toBe(1);
+    }
+
+    const listedBeforeStop = h.listCalls.length;
+    await h.service.stop();
+    expect(h.timer.pendingCount()).toBe(0);
+    h.timer.advance(60_000);
+    await flush();
+    expect(h.listCalls).toHaveLength(listedBeforeStop);
+    expect(h.service.getStatus().state).toBe('stopped');
+  });
+
+  it('手动 reconnect 取消恢复轮询（不重复枚举），成功后只剩刷新定时器', async () => {
+    const h = createHarness({
+      maxReinitAttempts: 1,
+      lists: [
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM41', pnpId: AT_PNP }], // 手动 reconnect 的枚举
+      ],
+    });
+    await h.service.start();
+    await flush();
+    await exhaustReinit(h, 1);
+
+    h.setFailOpens(0);
+    const status = await h.service.reconnect();
+    await flush();
+    expect(status.state).toBe('ready');
+    expect(status.atPort).toBe('COM41');
+    expect(h.timer.pendingCount()).toBe(1); // 只剩 refresh
+
+    const listed = h.listCalls.length;
+    h.timer.advance(5_000); // 原恢复轮询周期已过，不得再枚举
+    await flush();
+    expect(h.listCalls).toHaveLength(listed);
+    expect(h.service.getStatus().state).toBe('ready');
+  });
+
+  it('恢复轮询期间枚举故障不取消恢复：如实更新错误并继续轮询', async () => {
+    const h = createHarness({
+      maxReinitAttempts: 1,
+      lists: [
+        [{ path: 'COM17', pnpId: AT_PNP }],
+        [{ path: 'COM17', pnpId: AT_PNP }],
+      ],
+    });
+    await h.service.start();
+    await flush();
+    await exhaustReinit(h, 1);
+    h.setFailOpens(0);
+
+    h.setListError(1);
+    h.timer.advance(5_000);
+    await flush();
+    // 枚举本身故障也要如实报，但仍留在 error 态继续恢复（不是死状态）
+    expect(h.service.getStatus().state).toBe('error');
+    expect(h.service.getStatus().lastErrorCode).toBe('discovery');
+    expect(h.service.getStatus().lastError).toContain('串口枚举失败');
+    expect(h.transports).toHaveLength(1);
+    expect(h.timer.pendingCount()).toBe(1);
+
+    // 下一轮枚举恢复正常：自动连上
+    h.timer.advance(5_000);
+    await flush();
+    expect(h.service.getStatus().state).toBe('ready');
+    expect(h.transports).toHaveLength(2);
+    expect(h.timer.pendingCount()).toBe(1);
+    await h.service.stop();
   });
 });
 

@@ -356,6 +356,25 @@ describe('ec20CallTerminalResultView（⑧：idle+终态才出结果条）', () 
     expect(v).not.toBeNull();
     expect(v?.endMs).toBeNull();
   });
+
+  it('text 明示「上一条通话：<状态>」（用户曾把「上一条：未接」误认作上一条短信——文案必须自带「通话」二字）', () => {
+    const cases: Array<[string, string]> = [
+      ['ended', '上一条通话：已接通'],
+      ['missed', '上一条通话：未接'],
+      ['rejected', '上一条通话：已拒接'],
+      ['failed', '上一条通话：未接通'],
+      ['busy', '上一条通话：对方忙'],
+      ['no_answer', '上一条通话：无应答'],
+    ];
+    for (const [status, want] of cases) {
+      const v = ec20CallTerminalResultView(
+        callState({ phase: 'idle', terminalStatus: status as Ec20CallStateViewLike['terminalStatus'], endMs: 1 }),
+      );
+      expect(v?.text, status).toBe(want);
+      // label 仍是裸终态标签（不并入前缀，双字段各司其职）
+      expect(v?.label, status).not.toContain('上一条');
+    }
+  });
 });
 
 /* ============================== lastError 文案 ============================== */
