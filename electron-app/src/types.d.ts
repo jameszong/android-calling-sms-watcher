@@ -71,6 +71,14 @@ import type {
   Ec20SmsSendInput as _Ec20SmsSendInput,
   Ec20SmsSendResult as _Ec20SmsSendResult,
 } from './ec20/smsOutbound';
+// EC20 P1-S3a（2026-11-23）：通话状态/动作信封/拨号入参形状唯一事实源＝src/ec20/callTypes.ts
+// （type-only 转发，不手抄字段，防漂移）。信封永不 reject；视图不含完整 IMEI。
+import type {
+  Ec20CallActionResult as _Ec20CallActionResult,
+  Ec20CallDialInput as _Ec20CallDialInput,
+  Ec20CallStateEnvelope as _Ec20CallStateEnvelope,
+  Ec20CallStateView as _Ec20CallStateView,
+} from './ec20/callTypes';
 // L-C 评审 P1-2（2026-11-13）：sync-completed 各相位形状单一出处＝src/deviceIdentity/syncProgress.ts
 // 的 SyncCompletedSummary（含 queryFailed/queryError）。曾手抄窄形状丢两键 ⇒ 事件流/对话框
 // 把「未读取」说成绿色 0；改为 type-only 转发，形状权威恒在 syncProgress 层（不手抄，防漂移）。
@@ -224,6 +232,16 @@ interface ElectronAPI {
    * outbox 先落库再 CMGS，已提交分片绝不重发。
    */
   ec20SmsSend: (input: _Ec20SmsSendInput) => Promise<_Ec20SmsSendResult>;
+  /**
+   * EC20 通话（P1-S3a）：实时视图 + 接听/拒接/挂断/拨号。
+   * 形状唯一事实源＝src/ec20/callTypes.ts（type-only 转发）；全部永不 reject。
+   * 视图只有 phase/callStatus/number/audio/recording 等运行态，不含完整 IMEI。
+   */
+  ec20CallState: () => Promise<_Ec20CallStateEnvelope>;
+  ec20CallDial: (input: Ec20CallDialInput) => Promise<_Ec20CallActionResult>;
+  ec20CallAnswer: () => Promise<_Ec20CallActionResult>;
+  ec20CallReject: () => Promise<_Ec20CallActionResult>;
+  ec20CallHangup: () => Promise<_Ec20CallActionResult>;
   /**
    * ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
    * （iOS udid 无 canonical 族，stores/iosImport.ts 经 IosBridge 活消费）→ 保留 @deprecated。
@@ -1159,6 +1177,11 @@ declare global {
   // ---- EC20 P1-S2b 出站短信形状（唯一出处 src/ec20/smsOutbound.ts，纯转发）----
   type Ec20SmsSendInput = _Ec20SmsSendInput;
   type Ec20SmsSendResult = _Ec20SmsSendResult;
+  // ---- EC20 P1-S3a 通话形状（唯一出处 src/ec20/callTypes.ts，纯转发）----
+  type Ec20CallStateView = _Ec20CallStateView;
+  type Ec20CallStateEnvelope = _Ec20CallStateEnvelope;
+  type Ec20CallActionResult = _Ec20CallActionResult;
+  type Ec20CallDialInput = _Ec20CallDialInput;
 }
 
 export {};

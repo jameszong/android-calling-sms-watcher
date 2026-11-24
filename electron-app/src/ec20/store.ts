@@ -671,6 +671,8 @@ export function createEc20Call(input: CreateEc20CallInput, dbPath?: string): Ec2
 export interface CallOutcomePatch {
   callStatus: Ec20CallStatus;
   callEndMs?: number | null;
+  /** 通话时长（H:MM:SS；控制器按 start/end 计算，store 只持久化） */
+  duration?: string;
   joinedMidCall?: boolean;
 }
 
@@ -678,6 +680,7 @@ export interface CallOutcomePatch {
  * 通话结果单口（结束/拒接/未接/失败/忙/无应答/中途接入都在这里写）：
  *  - callStatus 必填且必须在闭集内；
  *  - callEndMs undefined 不动、null 清空、数字落库；
+ *  - duration undefined 不动；空串拒绝（绝不把时长清成空串）；
  *  - joinedMidCall undefined 不动、boolean 落 0/1。
  */
 export function updateCallOutcome(
@@ -698,6 +701,12 @@ export function updateCallOutcome(
       outcome.callEndMs === null ? null : assertNonNegativeInt(outcome.callEndMs, 'callEndMs'),
     );
   }
+  if (outcome.duration !== undefined) {
+    const duration = typeof outcome.duration === 'string' ? outcome.duration.trim() : '';
+    if (!duration) throw new Ec20StoreError('duration must be a non-empty H:MM:SS string');
+    sets.push('duration = ?');
+    params.push(duration);
+  }
   if (outcome.joinedMidCall !== undefined) {
     if (typeof outcome.joinedMidCall !== 'boolean') {
       throw new Ec20StoreError('joinedMidCall must be a boolean');
@@ -709,6 +718,27 @@ export function updateCallOutcome(
     const res = db
       .prepare(`UPDATE calls SET ${sets.join(', ')} WHERE id = ?`)
       .run(...params, id);
+    if (res.changes === 0) throw new Ec20StoreError(`unknown EC20 call: ${id}`);
+    return selectCall(db, id)!;
+  });
+}
+
+/**
+ * 回填通话号码（P1-S3a）：+CLIP 常在 RING 之后到达，行先以「未知」落库。
+ * 与 createEc20Call 同一归一出处（normalizePhoneNumber；纯字母原样保留）。
+ * 未知 id fail-loud；空号码拒绝（绝不把行清成空串）。
+ */
+export function updateEc20CallNumber(
+  callId: number,
+  number: string,
+  dbPath?: string,
+): Ec20CallRow {
+  const id = assertPositiveInt(callId, 'callId');
+  const raw = typeof number === 'string' ? number.trim() : '';
+  if (!raw) throw new Ec20StoreError('EC20 call number is required');
+  const normalized = normalizePhoneNumber(raw) || raw;
+  return withDb(dbPath, (db) => {
+    const res = db.prepare('UPDATE calls SET number = ? WHERE id = ?').run(normalized, id);
     if (res.changes === 0) throw new Ec20StoreError(`unknown EC20 call: ${id}`);
     return selectCall(db, id)!;
   });
@@ -730,5 +760,24 @@ export function findActiveEc20Call(imei: string, dbPath?: string): Ec20CallRow |
            ORDER BY id DESC LIMIT 1`,
         )
         .get(deviceId) as Ec20CallRow | undefined) ?? null,
+  );
+}
+
+/**
+ * 崩溃对账读数口（P1-4）：所有 EC20 设备的非终态通话行（ringing/active）。
+ * 只认 `device_id LIKE 'ec20:%'`——旧 ADB 行 call_status IS NULL 天然不命中。
+ * 返回按 id 升序，便于启动日志稳定。
+ */
+export function listNonTerminalEc20Calls(dbPath?: string): Ec20CallRow[] {
+  return withDb(
+    dbPath,
+    (db) =>
+      db
+        .prepare(
+          `SELECT ${CALL_COLUMNS} FROM calls
+           WHERE device_id LIKE 'ec20:%' AND call_status IN ('ringing', 'active')
+           ORDER BY id ASC`,
+        )
+        .all() as Ec20CallRow[],
   );
 }

@@ -57,6 +57,15 @@ import {
   type Ec20SmsSendResult,
 } from './smsOutbound';
 import {
+  ec20CallFailure,
+  ec20CallIdleState,
+  type Ec20CallActionResult,
+  type Ec20CallContext,
+  type Ec20CallController,
+  type Ec20CallDialInput,
+  type Ec20CallStateView,
+} from './callTypes';
+import {
   parseAtiFirmware,
   parseCereg,
   parseCopsOperator,
@@ -90,6 +99,13 @@ export const EC20_ABSENT_POLL_MS = 5_000;
  * 否则 discovering/connecting 永挂、界面永远转圈且用户无法重试。
  */
 export const EC20_IO_TIMEOUT_MS = 10_000;
+/**
+ * 退出总预算（P1-3）：含通话控制器 shutdown（停采/封 WAV/写库/CHUP/QPCMV）与关串口。
+ * main before-quit 另有 5s 硬上限；本层 4.5s 留 0.5s 给宿主日志/收尾。
+ */
+export const EC20_SERVICE_STOP_TIMEOUT_MS = 4_500;
+/** 重连/needs-reinit 断线时收尾通话控制器的预算（比退出短，避免拖慢重连）。 */
+export const EC20_CALL_DETACH_TIMEOUT_MS = 2_000;
 
 /** 真实计时器（测试注入假件；Node setTimeout 返回 Timeout，按 AtTimer 契约收为 number）。 */
 const systemAtTimer: AtTimer = {
@@ -117,6 +133,8 @@ export interface Ec20InboundSmsContext {
   imei: string;
   /** D1 display_name（或尾号兜底）：推送展示/日志的唯一来源 */
   displayName: string;
+  /** AT 口 pnpId（P1-S3a 音频端点解析用；短信控制器不消费） */
+  atPnpId?: string | null;
   /** ready 守卫的 AT 命令口：stop/reinit 后立即 rejected，不再写串口 */
   command: (cmd: string, opts?: CommandOptions) => Promise<AtCommandResult>;
   /** 本连接尝试是否仍有效（stop/reinit 后 false） */
@@ -188,13 +206,25 @@ export interface Ec20ServiceOptions {
   createOutboundSms?: (ctx: Ec20OutboundSmsContext) => Ec20OutboundSmsController | null;
   /** 出站控制器构造/start/sendSms 异常出口（不得回调抛穿引擎） */
   onOutboundError?: (error: Error) => void;
+  /**
+   * P1-S3a：通话控制器工厂。每次 ready 装配一次（新连接 = 新控制器）；
+   * 缺省不装配（S3a 之前的宿主/单测零行为变化）。工厂抛错或 start() 失败只记录
+   * onCallError，绝不改变服务状态机（通话故障 ≠ 模块不可用）。
+   */
+  createCall?: (ctx: Ec20CallContext) => Ec20CallController | null;
+  /** 通话控制器构造/start/动作异常出口（不得回调抛穿引擎） */
+  onCallError?: (error: Error) => void;
 }
 
 export interface Ec20Service {
   /** 启动（幂等）。永不 throw：失败信息在返回的 status 里。 */
   start(): Promise<Ec20Status>;
-  /** 停止（幂等）：关串口、清定时器、清空设备身份、state=stopped。 */
-  stop(): void;
+  /**
+   * 停止（幂等，可 await，有界）：先 await 通话控制器 shutdown（停采→封 WAV→写库
+   * →CHUP→QPCMV=0），再关串口/清定时器/清空设备身份、state=stopped。
+   * 总预算 EC20_SERVICE_STOP_TIMEOUT_MS，永不 reject/吊死。
+   */
+  stop(): Promise<void>;
   /** 手动重连：重新枚举/打开/重放初始化，重置退避计数。并发调用单飞（P2-g）。 */
   reconnect(): Promise<Ec20Status>;
   /**
@@ -209,6 +239,13 @@ export interface Ec20Service {
    * 未就绪、校验失败、串口错误都收敛成 {ok:false,...} 信封。
    */
   sendSms(input: Ec20SmsSendInput): Promise<Ec20SmsSendResult>;
+  /** P1-S3a：实时通话视图（控制器缺席 = 合法 idle 快照，绝不 throw 到 IPC） */
+  getCallState(): Ec20CallStateView;
+  /** P1-S3a：接听/拒接/挂断/拨号（IPC 唯一入口；永不 throw，结果在信封里） */
+  answerCall(): Promise<Ec20CallActionResult>;
+  rejectCall(): Promise<Ec20CallActionResult>;
+  hangupCall(): Promise<Ec20CallActionResult>;
+  dialCall(input: Ec20CallDialInput): Promise<Ec20CallActionResult>;
   getStatus(): Ec20Status;
   /**
    * 全部已登记设备（含缺席/离线；只读 D1 store，**不依赖活动串口**）。
@@ -339,6 +376,10 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   let state: Ec20Status['state'] = 'stopped';
   let active = false;
   let closed = true;
+  /** 停止进行中：阻止新连接尝试，但保持 active/closed/state 让收尾 AT 仍可发出。 */
+  let stopping = false;
+  /** stop() 单飞（幂等；重复调用共用同一轮有界收尾）。 */
+  let stopPromise: Promise<void> | null = null;
   /** 每次连接尝试递增；旧尝试的回调/在途命令据此失效（绝不串到新连接）。 */
   let attemptSeq = 0;
 
@@ -348,6 +389,8 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   let inbound: Ec20InboundSmsController | null = null;
   /** P1-S2b：当前连接的出站短信控制器（ready 装配；teardown 先 dispose 再清空） */
   let outbound: Ec20OutboundSmsController | null = null;
+  /** P1-S3a：当前连接的通话控制器（ready 装配；teardown 先 dispose 再清空） */
+  let callController: Ec20CallController | null = null;
   let refreshTimerId: number | null = null;
   let reinitTimerId: number | null = null;
   let absentTimerId: number | null = null;
@@ -364,6 +407,8 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   let operatorName: string | null = null;
   let registrationStat: number | null = null;
   let atPort: string | null = null;
+  /** AT 口 pnpId（S3a 音频端点解析；随身份一起清空，绝不串到新模块） */
+  let atPnpId: string | null = null;
   let lastError: string | null = null;
   let lastErrorCode: string | null = null;
   let lastSeenMs: number | null = null;
@@ -406,6 +451,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     operatorName = null;
     registrationStat = null;
     atPort = null;
+    atPnpId = null;
     lastSeenMs = null;
     device = null;
   }
@@ -519,6 +565,105 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     }
   }
 
+  /* ---------- 通话控制器（P1-S3a） ---------- */
+
+  function reportCallError(error: unknown): void {
+    try {
+      options.onCallError?.(error instanceof Error ? error : new Error(String(error)));
+    } catch {
+      /* 错误出口异常绝不影响服务状态机 */
+    }
+  }
+
+  /**
+   * 解绑当前通话控制器（P1-3）：先置空（后续回调 isAlive 立即 false），
+   * 再 **await** 有界 shutdown——绝不能 void fire-and-forget 后就关串口，
+   * 否则退出/断线时 CHUP/QPCMV=0 与录音封存会被串口关闭打断。
+   */
+  async function detachCall(
+    reason: 'quit' | 'reinit' | 'error' = 'reinit',
+    timeoutMs: number = EC20_CALL_DETACH_TIMEOUT_MS,
+  ): Promise<void> {
+    const current = callController;
+    callController = null;
+    if (!current) return;
+    const budget = Math.max(1, timeoutMs);
+    const pending = (async (): Promise<void> => {
+      await current.shutdown({ reason, timeoutMs: budget });
+    })();
+    // withBoundedShutdown 内部已在超时时记账；这里只需等结果（超时也继续关串口）。
+    await withBoundedShutdown(pending, budget, `通话控制器收尾（${reason}）`);
+  }
+
+  /**
+   * 服务层的最后一道有界闸：控制器自己也有预算，但这里保证即使实现挂死，
+   * teardown 仍会继续到关串口（退出永不吊死）。计时器注入，测试可推进假时钟。
+   */
+  function withBoundedShutdown(
+    pending: Promise<void>,
+    ms: number,
+    label: string,
+  ): Promise<'done' | 'timeout'> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const id = timer.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reportCallError(new Error(`${label}超时（${ms}ms）`));
+        resolve('timeout');
+      }, Math.max(1, ms));
+      pending.then(
+        () => {
+          if (settled) return;
+          settled = true;
+          timer.clearTimeout(id);
+          resolve('done');
+        },
+        (e) => {
+          if (settled) return;
+          settled = true;
+          timer.clearTimeout(id);
+          reportCallError(e);
+          resolve('done');
+        },
+      );
+    });
+  }
+
+  /**
+   * ready 后装配通话控制器（身份已落库；atPnpId 供 UAC 端点解析）。
+   * 命令口加 ready 守卫：stop/reinit 后不再向旧引擎写。
+   */
+  async function attachCall(eng: AtEngine, alive: () => boolean): Promise<void> {
+    // 新连接不复用旧控制器；旧控制器先有界收尾完（不再 void fire-and-forget）。
+    await detachCall('reinit');
+    if (!active || closed || stopping || !options.createCall || !imei) return;
+    const imeiValue = imei;
+    const displayName = device?.display_name ?? ec20DisplayName(imeiValue);
+    const isAlive = (): boolean => active && !closed && alive() && state === 'ready';
+    const command = (cmd: string, opts?: CommandOptions): Promise<AtCommandResult> => {
+      if (!isAlive()) {
+        return Promise.resolve({ status: 'rejected', lines: [], errorCode: 'NOT-READY' });
+      }
+      return eng.command(cmd, opts);
+    };
+    try {
+      const controller = options.createCall({
+        imei: imeiValue,
+        displayName,
+        atPnpId,
+        command,
+        isAlive,
+      });
+      if (!controller) return;
+      callController = controller;
+      // 配置 AT+CLIP=1；不阻塞 ready，失败只记录（来电仍可接，但没有号码）
+      void Promise.resolve(controller.start()).catch(reportCallError);
+    } catch (e) {
+      reportCallError(e);
+    }
+  }
+
   /* ---------- 定时器/连接收尾 ---------- */
 
   function cancelRefresh(): void {
@@ -548,13 +693,13 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
    */
   function scheduleAbsentPoll(): void {
     cancelAbsentPoll();
-    if (!active || closed) return;
+    if (!active || closed || stopping) return;
     absentTimerId = timer.setTimeout(() => {
       absentTimerId = null;
       if (!active || closed) return;
       // 定时器发起的尝试没有 await 方：补最后防线，避免未预期异常成为 unhandledRejection
       void runAttempt().catch((e) => {
-        enterError('init-command-error', `EC20 重新发现异常：${toMessage(e)}`);
+        void enterError('init-command-error', `EC20 重新发现异常：${toMessage(e)}`);
       });
     }, absentPollMs);
   }
@@ -618,11 +763,16 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     }
   }
 
-  function teardownConnection(): void {
+  async function teardownConnection(
+    reason: 'quit' | 'reinit' | 'error' = 'reinit',
+    callTimeoutMs: number = reason === 'quit' ? EC20_SERVICE_STOP_TIMEOUT_MS : EC20_CALL_DETACH_TIMEOUT_MS,
+  ): Promise<void> {
     // 先卸入站/出站控制器：其 isAlive 依赖 state/attemptSeq，dispose 后即使有在途
     // 命令返回也不会再写库、删设备侧消息或继续发送分片（P1-S2a/S2b）。
     detachInbound();
     detachOutbound();
+    // P1-3：通话控制器必须**有界地收尾完**再关串口（CHUP/QPCMV=0/封 WAV/写库）。
+    await detachCall(reason, callTimeoutMs);
     const current = transport;
     transport = null;
     engine = null;
@@ -637,11 +787,15 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
 
   /* ---------- 失败路径 ---------- */
 
-  function enterError(code: Ec20ServiceErrorCode | string, message: string): void {
+  async function enterError(code: Ec20ServiceErrorCode | string, message: string): Promise<void> {
+    // stop() 正在收尾/已收尾时，错误路径不得把状态改成 error（最终应是 stopped）。
+    if (stopping || (!active && state === 'stopped')) return;
     cancelRefresh();
     cancelReinit();
     cancelAbsentPoll();
-    teardownConnection();
+    // 状态仍是 ready/discovering 时先做有界通话收尾；state 改成 error 之后
+    // 受 ready 守卫的 command 端口会拒绝 CHUP——所以顺序不能反。
+    await teardownConnection('error');
     state = 'error';
     lastErrorCode = code;
     lastError = message;
@@ -652,11 +806,12 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
    * 引擎失效/打开失败：close → 排一次有界退避的重新发现+重开+重放。
    * 同一 attempt 内只排一次（recoveryScheduled 闩），旧 attempt 的回调被 seq 拦掉。
    */
-  function failConnection(seq: number, code: string, message: string): void {
-    if (!active || closed || seq !== attemptSeq || recoveryScheduled) return;
+  async function failConnection(seq: number, code: string, message: string): Promise<void> {
+    if (!active || closed || stopping || seq !== attemptSeq || recoveryScheduled) return;
     recoveryScheduled = true;
     cancelRefresh();
-    teardownConnection();
+    // P1-3：断线/重连也必须先有界封存（不把 void dispose 丢在关串口后面）。
+    await teardownConnection('reinit');
     state = 'needs-reinit';
     lastErrorCode = code;
     lastError = message;
@@ -665,7 +820,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   }
 
   function scheduleReinit(): void {
-    if (!active || closed) return;
+    if (!active || closed || stopping) return;
     if (reinitAttempts >= maxReinitAttempts) {
       state = 'error';
       lastErrorCode = 'reinit-exhausted';
@@ -680,7 +835,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       reinitTimerId = null;
       // 定时器发起的尝试没有 await 方：补最后防线，避免未预期异常成为 unhandledRejection
       void runAttempt().catch((e) => {
-        enterError('init-command-error', `EC20 自动重连异常：${toMessage(e)}`);
+        void enterError('init-command-error', `EC20 自动重连异常：${toMessage(e)}`);
       });
     }, delay);
   }
@@ -789,12 +944,16 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   /* ---------- 连接尝试 ---------- */
 
   async function runAttempt(): Promise<Ec20Status> {
-    if (!active || closed) return getStatus();
-    const seq = ++attemptSeq;
+    if (!active || closed || stopping) return getStatus();
     recoveryScheduled = false;
     cancelAbsentPoll(); // 新尝试接管：旧的缺席轮询不能再叠加一次枚举
     detachInbound(); // 新连接不复用旧控制器的组装器/队列（残片留在设备侧，下次补收重新组装）
     detachOutbound(); // 新连接重新装配出站控制器（在途分片由 isAlive 拦截）
+    // P1-3：旧通话控制器先有界收尾。**必须在 attemptSeq 递增之前**——旧控制器的
+    // 命令守卫绑定旧 seq，先递增会让 CHUP/QPCMV=0 被 rejected。
+    await detachCall('reinit');
+    if (!active || closed || stopping) return getStatus();
+    const seq = ++attemptSeq;
     // P2-b：旧身份绝不带进新连接（模块互换时会把旧显示名/号码配到新 IMEI 上）
     resetIdentity();
     const alive = () => active && !closed && seq === attemptSeq;
@@ -827,12 +986,13 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
         return getStatus();
       }
       // 超时/枚举失败是故障，不是缺席：如实报错（io-timeout / discovery）
-      enterError(e instanceof Ec20ServiceError ? e.code : 'discovery', toMessage(e));
+      await enterError(e instanceof Ec20ServiceError ? e.code : 'discovery', toMessage(e));
       return getStatus();
     }
     if (!alive()) return getStatus();
 
     atPort = match.path;
+    atPnpId = typeof match.pnpId === 'string' && match.pnpId.trim() ? match.pnpId.trim() : null;
     state = 'connecting';
     emit();
 
@@ -843,7 +1003,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       if (!alive()) return getStatus();
       // 超时（io-timeout）与打开失败分开记账：前者是驱动挂起，后者是权限/占用/驱动错误
       const isTimeout = e instanceof Ec20ServiceError && e.code === 'io-timeout';
-      failConnection(
+      await failConnection(
         seq,
         isTimeout ? 'io-timeout' : 'open-failed',
         isTimeout ? toMessage(e) : `打开串口 ${match.path} 失败：${toMessage(e)}`,
@@ -864,19 +1024,33 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     const eng = createAtEngine({
       transport: opened,
       timer,
-      onNeedsReinit: (info) => failConnection(seq, info.reason, describeNeedsReinit(info)),
+      onNeedsReinit: (info) => {
+        // 引擎回调不 await；failConnection 内部会先等有界收尾再关串口。
+        void failConnection(seq, info.reason, describeNeedsReinit(info));
+      },
       // P1-S2a：+CMTI/+CDS 等 URC 派发给当前入站控制器。绝不让控制器异常穿进
       // atLines 解析循环（那会打断 modem 数据泵、让命令队列悬挂）。
       onUrc: (e) => {
         // 本引擎仍属于当前连接尝试才派发：reinit/stop 后旧串口队列里可能还有迟到
         // 字节，绝不能把它们交给新控制器（否则会按旧索引去新连接读/删消息）。
         if (seq !== attemptSeq || !active || closed || state !== 'ready') return;
-        const controller = inbound;
-        if (!controller) return;
-        try {
-          void Promise.resolve(controller.handleUrc(e)).catch(reportInboundError);
-        } catch (err) {
-          reportInboundError(err);
+        // 入站短信与通话控制器各自消费自己关心的 URC（+CMTI vs RING/+CLIP/+CLCC/终止）。
+        // 任一控制器异常都不得穿进 atLines 解析循环（会打断 modem 数据泵）。
+        const smsCtl = inbound;
+        if (smsCtl) {
+          try {
+            void Promise.resolve(smsCtl.handleUrc(e)).catch(reportInboundError);
+          } catch (err) {
+            reportInboundError(err);
+          }
+        }
+        const callCtl = callController;
+        if (callCtl) {
+          try {
+            void Promise.resolve(callCtl.handleUrc(e)).catch(reportCallError);
+          } catch (err) {
+            reportCallError(err);
+          }
         }
       },
     });
@@ -886,11 +1060,11 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     if (!alive()) return getStatus();
     if (outcome.kind === 'stopped') return getStatus();
     if (outcome.kind === 'needs-reinit') {
-      failConnection(seq, outcome.reason, outcome.message);
+      await failConnection(seq, outcome.reason, outcome.message);
       return getStatus();
     }
     if (outcome.kind === 'fatal') {
-      enterError(outcome.code, outcome.message);
+      await enterError(outcome.code, outcome.message);
       return getStatus();
     }
 
@@ -927,6 +1101,9 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     // P1-S2a/S2b：ready 才装配短信控制器（身份已落库；displayName 取 D1 行/尾号兜底）。
     attachInbound(eng, alive);
     attachOutbound(eng, alive);
+    await attachCall(eng, alive);
+    // 收尾 await 期间可能被 stop/reconnect 作废：绝不把旧尝试的状态再 emit 成 ready。
+    if (!alive() || stopping) return getStatus();
     emit();
     scheduleRefresh();
     return getStatus();
@@ -936,7 +1113,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
 
   function scheduleRefresh(): void {
     cancelRefresh();
-    if (!active || closed || state !== 'ready') return;
+    if (!active || closed || stopping || state !== 'ready') return;
     refreshTimerId = timer.setTimeout(() => {
       refreshTimerId = null;
       void refreshOnce().catch((e) => {
@@ -948,7 +1125,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   }
 
   async function refreshOnce(): Promise<void> {
-    if (!active || closed || state !== 'ready' || refreshInFlight) return;
+    if (!active || closed || stopping || state !== 'ready' || refreshInFlight) return;
     const eng = engine;
     if (!eng) return;
     const seq = attemptSeq;
@@ -1004,6 +1181,9 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
 
   async function start(): Promise<Ec20Status> {
     if (active) return getStatus();
+    // 新一轮生命周期：上一轮 stop 的单飞闩/停止标记不得遗留。
+    stopPromise = null;
+    stopping = false;
     active = true;
     closed = false;
     reinitAttempts = 0;
@@ -1012,20 +1192,38 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       return await runAttempt();
     } catch (e) {
       // 最后防线：任何未预期异常都收敛成 error 状态，绝不抛穿 app 启动
-      enterError('init-command-error', `EC20 服务启动异常：${toMessage(e)}`);
+      await enterError('init-command-error', `EC20 服务启动异常：${toMessage(e)}`);
       return getStatus();
     }
   }
 
-  function stop(): void {
-    if (!active && state === 'stopped') return;
-    active = false;
-    closed = true;
-    attemptSeq += 1; // 作废在途尝试
+  async function doStop(): Promise<void> {
+    // 先进入 stopping（阻止新 runAttempt），但保持 active/closed/state 不变，
+    // 让通话控制器在串口关闭前还能发出 CHUP/QPCMV=0。
+    stopping = true;
     cancelRefresh();
     cancelReinit();
     cancelAbsentPoll();
-    teardownConnection();
+    try {
+      // P1-3：停采→封 WAV→写库→CHUP→QPCMV=0→关串口，全程有界。
+      await teardownConnection('quit', EC20_SERVICE_STOP_TIMEOUT_MS);
+    } catch (e) {
+      reportCallError(e);
+    }
+    active = false;
+    closed = true;
+    attemptSeq += 1; // 作废在途尝试与旧引擎回调
+    // 收尾期间可能有迟到打开的串口（start 在途）：最后再清一次，绝不留下句柄。
+    const late = transport;
+    transport = null;
+    engine = null;
+    if (late) {
+      try {
+        late.close();
+      } catch {
+        /* 已被收尾关闭/失效：静默 */
+      }
+    }
     // P2-c：停止后快照不得再暴露已停止设备（IMEI/显示名/号码/端口…全清）
     resetIdentity();
     reinitAttempts = 0;
@@ -1034,24 +1232,45 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     state = 'stopped';
     lastError = null;
     lastErrorCode = null;
+    stopping = false;
     emit();
   }
 
+  /** 停止（幂等、可 await、有界；契约永不 reject）。 */
+  function stop(): Promise<void> {
+    if (stopPromise) return stopPromise;
+    if (!active && state === 'stopped') return Promise.resolve();
+    stopPromise = doStop().catch((e) => {
+      // 最后防线：退出收尾异常也要落到 stopped，绝不把 reject 抛给 before-quit。
+      reportCallError(e);
+      active = false;
+      closed = true;
+      stopping = false;
+      state = 'stopped';
+      emit();
+    });
+    return stopPromise;
+  }
+
   async function doReconnect(): Promise<Ec20Status> {
+    if (stopping) return getStatus();
+    stopPromise = null;
     active = true;
     closed = false;
-    attemptSeq += 1; // 作废在途尝试与旧引擎回调
     cancelRefresh();
     cancelReinit();
     cancelAbsentPoll();
-    teardownConnection();
+    // 旧连接先有界收尾（此时 state 仍可能是 ready，CHUP/QPCMV 才发得出去），
+    // 再作废旧 attempt 并重连——顺序反过来会让收尾命令被 ready 守卫拒绝。
+    await teardownConnection('reinit');
+    attemptSeq += 1; // 作废在途尝试与旧引擎回调
     reinitAttempts = 0;
     recoveryScheduled = false;
     refreshInFlight = false;
     try {
       return await runAttempt();
     } catch (e) {
-      enterError('init-command-error', `EC20 手动重连异常：${toMessage(e)}`);
+      await enterError('init-command-error', `EC20 手动重连异常：${toMessage(e)}`);
       return getStatus();
     }
   }
@@ -1071,7 +1290,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
    * 主动重枚举重连。永不 throw / 永不 reject；停止态 no-op。
    */
   async function wake(): Promise<Ec20Status> {
-    if (!active || closed) return getStatus();
+    if (!active || closed || stopping) return getStatus();
     try {
       return await reconnect();
     } catch {
@@ -1094,7 +1313,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       input && typeof input === 'object' && typeof input.outboxId === 'string'
         ? input.outboxId.trim()
         : '';
-    if (!active || closed || state !== 'ready' || !outbound) {
+    if (!active || closed || stopping || state !== 'ready' || !outbound) {
       return createSmsSendFailureResult(requestedId, 'EC20 未就绪，短信未发送');
     }
     const controller = outbound;
@@ -1108,9 +1327,85 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     }
   }
 
+  /* ---------- 通话动作面（P1-S3a） ---------- */
+
+  function getCallState(): Ec20CallStateView {
+    try {
+      return callController ? callController.getState() : ec20CallIdleState();
+    } catch {
+      return ec20CallIdleState();
+    }
+  }
+
+  function callUnavailable(error: string): Ec20CallActionResult {
+    return ec20CallFailure(error, getCallState());
+  }
+
+  async function answerCall(): Promise<Ec20CallActionResult> {
+    if (!active || closed || stopping || state !== 'ready' || !callController) {
+      return callUnavailable('EC20 通话未就绪，接听未执行');
+    }
+    const controller = callController;
+    try {
+      return await controller.answer();
+    } catch (e) {
+      return ec20CallFailure(e, getCallState());
+    }
+  }
+
+  async function rejectCall(): Promise<Ec20CallActionResult> {
+    if (!active || closed || stopping || state !== 'ready' || !callController) {
+      return callUnavailable('EC20 通话未就绪，拒接未执行');
+    }
+    const controller = callController;
+    try {
+      return await controller.reject();
+    } catch (e) {
+      return ec20CallFailure(e, getCallState());
+    }
+  }
+
+  async function hangupCall(): Promise<Ec20CallActionResult> {
+    if (!active || closed || stopping || state !== 'ready' || !callController) {
+      return callUnavailable('EC20 通话未就绪，挂断未执行');
+    }
+    const controller = callController;
+    try {
+      return await controller.hangup();
+    } catch (e) {
+      return ec20CallFailure(e, getCallState());
+    }
+  }
+
+  async function dialCall(input: Ec20CallDialInput): Promise<Ec20CallActionResult> {
+    if (!active || closed || stopping || state !== 'ready' || !callController) {
+      return callUnavailable('EC20 通话未就绪，拨号未执行');
+    }
+    const controller = callController;
+    try {
+      return await controller.dial(input);
+    } catch (e) {
+      return ec20CallFailure(e, getCallState());
+    }
+  }
+
   function listDevices(): Ec20DeviceView[] {
     return listPersistedEc20DeviceViews(store);
   }
 
-  return { start, stop, reconnect, wake, refreshNow, sendSms, getStatus, listDevices };
+  return {
+    start,
+    stop,
+    reconnect,
+    wake,
+    refreshNow,
+    sendSms,
+    getCallState,
+    answerCall,
+    rejectCall,
+    hangupCall,
+    dialCall,
+    getStatus,
+    listDevices,
+  };
 }

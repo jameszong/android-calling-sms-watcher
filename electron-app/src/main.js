@@ -44,6 +44,17 @@ import {
   createSmsSendFailureResult,
 } from './ec20/smsOutbound';
 import { ec20StoppedStatus } from './ec20/status';
+// P1-S3a：EC20 通话/四路音频/录音后端。SQL 只经 store 适配器，ATD/ATA/QPCMV 全在控制器；
+// 主进程只做「装配 + IPC 薄转发」，不写 UI、不拼 AT 命令。
+import {
+  createEc20CallController,
+  createEc20CallRecordingIo,
+  createEc20CallRecordingStoreAdapter,
+  createEc20CallStoreAdapter,
+} from './ec20/callController';
+import { ec20CallFailure, ec20CallIdleState } from './ec20/callTypes';
+// P1-4：EC20 崩溃对账（非终态 calls + capturing 录音自行认领；先于 callAudioService.boot）。
+import { reconcileEc20CrashState } from './ec20/reconcile';
 // 通话录音（2026-09-11）：业务逻辑全在 src/callAudio/*，本文件只做「注册 IPC + 转发生命周期」。
 // 设备身份归一（T4，M1）：registry 宿主（识别轮询/事件转发/选路）。
 // E1（2026-11-16，默认开监控）：D6「仅识别不自动监控」已废止——registry 只出事件，
@@ -631,6 +642,8 @@ const quitAdbCleanup = createQuitAdbCleanup({
 });
 
 let quitCleanupDone = false;
+/** EC20 退出收尾硬上限（技术方案 §5-11：≤5s；service.stop 内部预算 4.5s）。 */
+const EC20_SHUTDOWN_BUDGET_MS = 5_000;
 // E1：默认开监控的两份本进程态——
 //  · autoMonitorSuppressed：用户经 device:monitorStop 显式停止的 canonicalId 集；
 //    manualStart / device-offline 会移除（规则唯一出处 autoMonitorPolicy.nextSuppressed）。
@@ -658,9 +671,12 @@ app.on('before-quit', async (e) => {
   monitorManager.stopAll();
   // ⑤a：停开庭提醒轮询（与 whenReady 的 startHearingReminder 对称）
   stopHearingReminder();
-  // EC20 P1-S1：关串口 + 清 10s 刷新/退避定时器（进程内服务，无外部子进程）；
-  // 必须早于 adb 收尾/退出竞速，避免串口句柄悬挂到进程终止。
-  stopEc20Service();
+  // EC20 P1-S1/P1-3：关串口 + 清 10s 刷新/退避定时器（进程内服务，无外部子进程）。
+  // 有界收尾：停采→封 WAV→写库→CHUP→QPCMV=0→关串口；与下方 adb 收尾**并行**启动，
+  // 不拖慢 ADB 清理；退出前再以 5s 硬上限 await（绝不吊死 before-quit）。
+  const ec20Shutdown = stopEc20Service().catch((e) => {
+    console.warn('[EC20] shutdown failed:', (e && e.message) || e);
+  });
   // T4-quit-cleanup：fork-server 是孤儿进程、退出后 adb.exe 必然残留，但只杀
   // 「归属=本应用拉起」的 server 且 killAdbOnQuit 未关（默认 true）；归属未知
   // （无记录/旧版升级）不杀仅提示；失败/超时只 warn，整体预算 3s 不阻塞退出。
@@ -683,6 +699,22 @@ app.on('before-quit', async (e) => {
     console.log('[CallAudio] shutdown:', JSON.stringify(r));
   } catch (e) {
     console.error('[CallAudio] shutdown failed:', e && e.message);
+  }
+  // P1-3：等 EC20 有界收尾（已与上面各收尾并行启动）。5s 硬上限只保退出不被吊死；
+  // 超时说明串口/桥异常，service.stop 内部的 4.5s 预算与下次启动对账兜底。
+  try {
+    const result = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve('timeout'), EC20_SHUTDOWN_BUDGET_MS);
+      ec20Shutdown.then(() => {
+        clearTimeout(timer);
+        resolve('done');
+      });
+    });
+    if (result === 'timeout') {
+      console.warn(`[EC20] shutdown 超过 ${EC20_SHUTDOWN_BUDGET_MS}ms，放弃等待（不阻塞退出）`);
+    }
+  } catch (e) {
+    console.warn('[EC20] shutdown await failed:', (e && e.message) || e);
   }
   tray = null;
   // 等异步哈希队列落完再退：否则最后几份文书的 content_hash 为空，
@@ -1576,8 +1608,40 @@ let ec20Service = null;
 // 取应用会话启动时刻，稳定且不含设备标识。
 const ec20BootEpoch = new Date().toISOString();
 
+/**
+ * P1-S3a 宿主耳机端点：设置里存 decibri 稳定 id 或 WASAPI GUID（U2 设置页写入）。
+ * 未配置 ⇒ 控制器只接受「唯一的非默认、非 EC20 端点」；系统默认端点永不使用。
+ */
+function ec20HostAudioSelector(key) {
+  const value = String(getSetting(key, '') || '').trim();
+  if (!value) return null;
+  if (/^\{[0-9a-fA-F-]+\}$/.test(value)) return { kind: 'guid', guid: value };
+  return { kind: 'id', id: value };
+}
+
+/** EC20 录音根目录：沿用通话录音设置；未设置时落 userData（不写 scrcpy 目录）。 */
+function ec20RecordingRoot() {
+  const configured = String(callAudioReadSettings().dir || '').trim();
+  return configured || path.join(app.getPath('userData'), 'ec20-recordings');
+}
+
 function startEc20Service() {
   if (ec20Service) return;
+  // P1-4：启动对账必须在任何通话/录音事件之前完成（callAudioService.boot 在 4s 后）：
+  //  - 上次崩溃遗留的 ringing/active calls 行诚实收口；
+  //  - EC20 capturing 录音由 EC20 自行认领（aborted + 保留证据），
+  //    不交给手机录音链的 markAbortedOnBoot/listAbortedForRepair 语义。
+  // 失败不阻断服务启动（对账失败只是少收口一次，下次启动可重跑）。
+  try {
+    const reconciled = reconcileEc20CrashState();
+    if (reconciled.calls > 0 || reconciled.recordings > 0) {
+      console.log(
+        `[EC20] 启动对账：收口 ${reconciled.calls} 条非终态通话、认领 ${reconciled.recordings} 条未封存录音`,
+      );
+    }
+  } catch (e) {
+    console.error('[EC20] 启动对账失败:', (e && e.message) || e);
+  }
   try {
     ec20Service = createEc20Service({
       // P1-S2a：入站短信控制器。三连后处理动作与 ADB 手机链同源（smsPipeline 单源）；
@@ -1620,8 +1684,43 @@ function startEc20Service() {
         log: console,
         logSerial: ctx.displayName,
       }),
+      // P1-S3a：通话/四路音频/录音控制器。音频端点解析与 AT 命令全部在控制器内；
+      // 录音只经 insertCapturing/finalizeRecording 单口（不 import callAudioService）。
+      createCall: (ctx) => createEc20CallController({
+        imei: ctx.imei,
+        displayName: ctx.displayName,
+        atPnpId: ctx.atPnpId,
+        command: ctx.command,
+        isAlive: ctx.isAlive,
+        store: createEc20CallStoreAdapter(),
+        audio: {
+          hostMic: ec20HostAudioSelector('ec20_host_mic'),
+          hostSpeaker: ec20HostAudioSelector('ec20_host_speaker'),
+        },
+        recordings: {
+          rootDir: ec20RecordingRoot(),
+          store: createEc20CallRecordingStoreAdapter(),
+          io: createEc20CallRecordingIo(),
+        },
+        // P1-1：封存后走既有 callAudioTranscribe（与手机录音同一条 asrQueue 路径）。
+        // EC20 模块自身不 import callAudioService/asrQueue（守卫测试钉）；
+        // 控制器只在 frames>0 且 status=finalized 时回调，失败/空录音绝不入队。
+        onRecordingFinalized: (recordingId, callId) => {
+          const queued = callAudioTranscribe(recordingId);
+          if (queued.ok) {
+            console.log(`[EC20] 通话录音已封存并入 ASR 队列: recording=${recordingId} call=${callId}`);
+          } else {
+            console.warn(
+              `[EC20] 通话录音已封存，但 ASR 队列未启动（未入队）: recording=${recordingId} call=${callId}`,
+            );
+          }
+        },
+        onAudioError: (e) => console.error('[EC20] 通话音频失败:', (e && e.message) || e),
+        onError: (e) => console.error('[EC20] 通话控制器异常:', (e && e.message) || e),
+      }),
       onInboundError: (e) => console.error('[EC20] 入站短信控制器异常:', (e && e.message) || e),
       onOutboundError: (e) => console.error('[EC20] 出站短信控制器异常:', (e && e.message) || e),
+      onCallError: (e) => console.error('[EC20] 通话控制器异常:', (e && e.message) || e),
     });
   } catch (e) {
     // 构造期异常（例如原生依赖缺失）：记日志即可，ec20:status 仍返回 stopped 快照
@@ -1640,14 +1739,20 @@ function startEc20Service() {
     });
 }
 
-function stopEc20Service() {
-  if (!ec20Service) return;
+/**
+ * P1-3：EC20 有界退出（可 await）。先摘掉单例（IPC 立即看到 stopped 快照），
+ * 再等 service.stop() 完成「停采→封 WAV→写库→CHUP→QPCMV=0→关串口」。
+ * service.stop 自身有 4.5s 预算；before-quit 另有 5s 硬上限（见 EC20_SHUTDOWN_BUDGET_MS）。
+ */
+async function stopEc20Service() {
+  const service = ec20Service;
+  ec20Service = null;
+  if (!service) return;
   try {
-    ec20Service.stop();
+    await service.stop();
   } catch (e) {
     console.warn('[EC20] stop failed:', (e && e.message) || e);
   }
-  ec20Service = null;
 }
 
 /** ec20:status：始终返回 status 快照（absent/stopped 也是合法状态）。 */
@@ -1683,6 +1788,56 @@ ipcMain.handle('ec20:smsSend', async (_event, input) => {
     return await ec20Service.sendSms(input);
   } catch (e) {
     return createSmsSendFailureResult(outboxId, String((e && e.message) || e));
+  }
+});
+
+// ── EC20 通话 P1-S3a（2026-11-23）──────────────────────────────────────────
+// 信封形状唯一出处 = src/ec20/callTypes.ts；本文件只做服务委派 + 最后一道 try/catch。
+// 无 UI 组件；号码校验/ATD/ATA/QPCMV/音频/录音全在 src/ec20/callController.ts。
+function ec20CallStateEnvelope() {
+  try {
+    const state = ec20Service ? ec20Service.getCallState() : ec20CallIdleState();
+    return { ok: true, state };
+  } catch (e) {
+    return ec20CallFailure(e, ec20CallIdleState());
+  }
+}
+
+ipcMain.handle('ec20:callState', async () => ec20CallStateEnvelope());
+
+ipcMain.handle('ec20:callDial', async (_event, input) => {
+  if (!ec20Service) return ec20CallFailure('EC20 服务未启动，拨号未执行', ec20CallIdleState());
+  try {
+    return await ec20Service.dialCall(input);
+  } catch (e) {
+    return ec20CallFailure(e, ec20Service.getCallState());
+  }
+});
+
+ipcMain.handle('ec20:callAnswer', async () => {
+  if (!ec20Service) return ec20CallFailure('EC20 服务未启动，接听未执行', ec20CallIdleState());
+  try {
+    return await ec20Service.answerCall();
+  } catch (e) {
+    return ec20CallFailure(e, ec20Service.getCallState());
+  }
+});
+
+ipcMain.handle('ec20:callReject', async () => {
+  if (!ec20Service) return ec20CallFailure('EC20 服务未启动，拒接未执行', ec20CallIdleState());
+  try {
+    return await ec20Service.rejectCall();
+  } catch (e) {
+    return ec20CallFailure(e, ec20Service.getCallState());
+  }
+});
+
+ipcMain.handle('ec20:callHangup', async () => {
+  if (!ec20Service) return ec20CallFailure('EC20 服务未启动，挂断未执行', ec20CallIdleState());
+  try {
+    return await ec20Service.hangupCall();
+  } catch (e) {
+    return ec20CallFailure(e, ec20Service.getCallState());
   }
 });
 

@@ -244,6 +244,11 @@ export interface FinalizeInput {
   number?: string | null;
   direction?: string | null;
   contact_name?: string | null;
+  /**
+   * 明确清空 raw_path/master_path（P1-2「无帧且无证据」）。
+   * 其余字段仍走 COALESCE（已有值不被空值覆盖）；本标记只给「确认没有文件」的失败行用。
+   */
+  clear_paths?: boolean;
 }
 
 /** 合并写入 integrity_json（保留已有键，只覆盖传入的） */
@@ -274,10 +279,10 @@ export function finalizeRecording(id: number, patch: FinalizeInput, dbPath?: str
          call_end_ms = COALESCE(?, call_end_ms),
          bill_duration_sec = COALESCE(?, bill_duration_sec),
          captured_sec = COALESCE(?, captured_sec),
-         raw_path = COALESCE(?, raw_path),
+         raw_path = CASE WHEN ? THEN NULL ELSE COALESCE(?, raw_path) END,
          raw_size = COALESCE(?, raw_size),
          raw_sha256 = COALESCE(?, raw_sha256),
-         master_path = COALESCE(?, master_path),
+         master_path = CASE WHEN ? THEN NULL ELSE COALESCE(?, master_path) END,
          master_size = COALESCE(?, master_size),
          master_sha256 = COALESCE(?, master_sha256),
          raw_expires_ms = COALESCE(?, raw_expires_ms),
@@ -298,9 +303,11 @@ export function finalizeRecording(id: number, patch: FinalizeInput, dbPath?: str
       patch.call_end_ms ?? null,
       patch.bill_duration_sec ?? null,
       patch.captured_sec ?? null,
+      patch.clear_paths === true ? 1 : 0,
       patch.raw_path ?? null,
       patch.raw_size ?? null,
       patch.raw_sha256 ?? null,
+      patch.clear_paths === true ? 1 : 0,
       patch.master_path ?? null,
       patch.master_size ?? null,
       patch.master_sha256 ?? null,
@@ -1200,7 +1207,14 @@ export function promoteToFinalized(id: number, patch: FinalizeInput, dbPath?: st
   finalizeRecording(id, { ...patch, status: patch.status ?? 'finalized' }, dbPath);
 }
 
-/** 启动恢复需要：“被标为 aborted 且文件可能还在”的行 */
+/**
+ * 启动恢复需要：“被标为 aborted 且文件可能还在”的行。
+ *
+ * **EC20 行绝不进入此列表**（P1-4）：EC20 录音走四路 UAC 桥 + 自管 WAV 封口，
+ * `callAudioService.repairRow` 的 scrcpy 语义（.capturing.wav→.raw.wav、toMasterWav
+ * 升 16k mono 等）不适用。EC20 capturing 行由
+ * `reclaimEc20CapturingRecordings` 自行认领为 aborted 并保留原始路径。
+ */
 export function listAbortedForRepair(
   dbPath?: string,
 ): Array<{ id: number; raw_path: string | null; device_serial: string; call_start_ms: number }> {
@@ -1209,11 +1223,56 @@ export function listAbortedForRepair(
       db
         .prepare(
           `SELECT id, raw_path, device_serial, call_start_ms FROM call_recordings
-            WHERE status = 'aborted' ORDER BY call_start_ms ASC LIMIT 200`,
+            WHERE status = 'aborted'
+              AND (audio_source IS NULL OR audio_source <> 'ec20-uac')
+              AND (device_serial IS NULL OR device_serial NOT LIKE 'ec20:%')
+            ORDER BY call_start_ms ASC LIMIT 200`,
         )
         .all() as Array<{ id: number; raw_path: string | null; device_serial: string; call_start_ms: number }>,
     dbPath,
   );
+}
+
+export interface Ec20RecordingReclaimResult {
+  ids: number[];
+}
+
+/**
+ * EC20 崩溃/退出遗留录音的启动认领（P1-4）：
+ *  - 只取 EC20 的 `capturing`/`captured` 行（audio_source='ec20-uac' 或 device_serial='ec20:*'）；
+ *  - 标 `aborted` 并写 `ec20Reclaimed:true` + 诚实错误文案；
+ *  - raw_path 原样保留（证据可能还在盘上），**不删文件、不修复、不升级 finalized**；
+ *  - 由 main 启动时调用，先于 callAudioService.boot 的 markAbortedOnBoot。
+ * 幂等：第二次调用取不到 capturing 行。
+ */
+export function reclaimEc20CapturingRecordings(
+  dbPath?: string,
+): Ec20RecordingReclaimResult {
+  return withDb((db) => {
+    const rows = db
+      .prepare(
+        `SELECT id, integrity_json FROM call_recordings
+          WHERE status IN ('capturing','captured')
+            AND (audio_source = 'ec20-uac' OR device_serial LIKE 'ec20:%')
+          ORDER BY id ASC`,
+      )
+      .all() as Array<{ id: number; integrity_json: string | null }>;
+    const ids: number[] = [];
+    for (const row of rows) {
+      const integrity = mergeIntegrity(row.integrity_json, {
+        ec20Reclaimed: true,
+        error: '应用退出/崩溃时 EC20 录音未封存（由 EC20 启动对账认领，不交给手机录音修复链）',
+      });
+      const res = db
+        .prepare(
+          `UPDATE call_recordings SET status = 'aborted', integrity_json = ?, updated_at = ?
+            WHERE id = ? AND status IN ('capturing','captured')`,
+        )
+        .run(integrity, NOW(), row.id);
+      if (res.changes > 0) ids.push(row.id);
+    }
+    return { ids };
+  }, dbPath);
 }
 
 /**

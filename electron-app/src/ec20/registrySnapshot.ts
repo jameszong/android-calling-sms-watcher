@@ -1,0 +1,181 @@
+/**
+ * EC20 Windows 音频注册表快照（P1-S3a）。
+ *
+ * endpointResolver（P0 纯函数）需要三张表才能把 AT 口解析成 UAC 端点 GUID：
+ *  1. `Enum\USB\VID_2C7C&PID_0125&MI_05\<instance>` 的 ContainerID；
+ *  2. `Enum\SWD\MMDEVAPI` 各子键的 ContainerID；
+ *  3. decibri 枚举出的 WASAPI 端点（id 形如 `wasapi:{0.0.1.00000000}.{GUID}`）。
+ *
+ * 本模块只做「reg query /s 文本 → 结构化表 → RegistrySnapshot」与注入式 exec；
+ * 默认实现调用系统 `reg.exe`（只读查询），单测一律注入假 exec、绝不碰真实注册表。
+ *
+ * 失败语义：任何查询失败抛 typed `Ec20AudioRegistryError`，上层据此 fail closed
+ * （宁可拨不出去，也不能把声音接到错端点）。
+ */
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import type { AudioDevice } from './audioBridge.js';
+import type { RegistrySnapshot } from './endpointResolver.js';
+
+/** EC20 的 UAC 音频接口键（Quectel 复合设备固定 MI_05）。 */
+export const WINDOWS_USB_MI05_KEY =
+  'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_2C7C&PID_0125&MI_05';
+/** WASAPI 端点注册表根（子键 = `{0.0.1.00000000}.{GUID}`）。 */
+export const WINDOWS_SWD_MMDEVAPI_KEY =
+  'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\SWD\\MMDEVAPI';
+
+export class Ec20AudioRegistryError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'Ec20AudioRegistryError';
+  }
+}
+
+/** `reg query /s` 的一个键块。 */
+export interface RegKeyBlock {
+  key: string;
+  values: Record<string, string>;
+}
+
+/** 注册表原始两表（后续与 decibri 端点合成 RegistrySnapshot）。 */
+export interface WindowsAudioRegistryRaw {
+  /** 键（大写规范化）→ ContainerID */
+  usbContainers: Record<string, string>;
+  /** SWD 子键（大写规范化）→ ContainerID */
+  swdContainers: Record<string, string>;
+}
+
+/** 解析 `reg query <key> /s` 的块式输出（大小写/空白宽容）。 */
+export function parseRegQueryBlocks(stdout: string): RegKeyBlock[] {
+  const blocks: RegKeyBlock[] = [];
+  let current: RegKeyBlock | null = null;
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const line = rawLine.replace(/\s+$/, '');
+    if (!line) continue;
+    const keyMatch = /^\s*(HKEY_[A-Z_]+\\[^\r\n]*)$/i.exec(line);
+    if (keyMatch) {
+      current = { key: keyMatch[1].trim(), values: {} };
+      blocks.push(current);
+      continue;
+    }
+    if (!current) continue;
+    const valueMatch = /^\s+([A-Za-z0-9_]+)\s+REG_[A-Z_]+\s+(.*)$/.exec(line);
+    if (valueMatch) {
+      current.values[valueMatch[1]] = valueMatch[2].trim();
+    }
+  }
+  return blocks;
+}
+
+function normalizeRegKey(key: string): string {
+  return key.replaceAll('/', '\\').toUpperCase();
+}
+
+/**
+ * USB/SWD 两份输出 → 原始两表。只接受带 ContainerID 的键；
+ * 键统一规范化（endpointResolver 内部也按大写/反斜杠比对）。
+ */
+export function buildWindowsAudioRegistryRaw(
+  usbStdout: string,
+  swdStdout: string,
+): WindowsAudioRegistryRaw {
+  const collect = (stdout: string): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const block of parseRegQueryBlocks(stdout)) {
+      const container = block.values.ContainerID?.trim();
+      if (!container) continue;
+      out[normalizeRegKey(block.key)] = container;
+    }
+    return out;
+  };
+  return { usbContainers: collect(usbStdout), swdContainers: collect(swdStdout) };
+}
+
+/** 从 SWD 表里按 `{0.0.1.00000000}.{GUID}` 后缀找 ContainerID。 */
+function containerForGuid(
+  swdContainers: Record<string, string>,
+  guid: string,
+): string {
+  const suffix = `.${guid.replace(/[{}]/g, '').toUpperCase()}`;
+  for (const [key, container] of Object.entries(swdContainers)) {
+    const upper = key.toUpperCase();
+    if (upper.endsWith(suffix) || upper.endsWith(`.${guid.toUpperCase()}`)) {
+      return (container ?? '').trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * 注入的设备枚举 + 注册表两表 → endpointResolver 消费的完整快照。
+ * 非 WASAPI（guid=null）的端点不进入快照（不会参与 EC20 容器匹配）。
+ */
+export function buildRegistrySnapshot(
+  raw: WindowsAudioRegistryRaw,
+  inputs: readonly AudioDevice[],
+  outputs: readonly AudioDevice[],
+): RegistrySnapshot {
+  const wasapiEndpoints: RegistrySnapshot['wasapiEndpoints'] = [];
+  const seen = new Set<string>();
+  for (const device of [...inputs, ...outputs]) {
+    const guid = typeof device.guid === 'string' ? device.guid.trim() : '';
+    if (!guid) continue;
+    const key = `${device.kind}:${guid.toUpperCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    wasapiEndpoints.push({
+      guid,
+      containerId: containerForGuid(raw.swdContainers, guid),
+      friendlyName: device.name,
+      state: 'active',
+      flow: device.kind === 'input' ? 'capture' : 'render',
+    });
+  }
+  return {
+    usbContainers: { ...raw.usbContainers },
+    swdContainers: { ...raw.swdContainers },
+    wasapiEndpoints,
+  };
+}
+
+/** 注入的 reg 执行器：key + args → stdout。 */
+export type ExecRegFn = (key: string, args: string[]) => Promise<string>;
+
+const execFileAsync = promisify(execFile);
+
+const defaultExecReg: ExecRegFn = async (key, args) => {
+  const { stdout } = await execFileAsync('reg', ['query', key, ...args], {
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+    encoding: 'utf8',
+  });
+  return stdout;
+};
+
+/**
+ * 只读查询 USB MI_05 与 SWD\MMDEVAPI 两个根键（`/s` 递归）。
+ * 任一查询失败 ⇒ typed Ec20AudioRegistryError（不吞、不返回半份快照）。
+ */
+export async function readWindowsAudioRegistryRaw(
+  exec: ExecRegFn = defaultExecReg,
+): Promise<WindowsAudioRegistryRaw> {
+  let usbStdout: string;
+  let swdStdout: string;
+  try {
+    usbStdout = await exec(WINDOWS_USB_MI05_KEY, ['/s']);
+  } catch (e) {
+    throw new Ec20AudioRegistryError(
+      `读取 EC20 UAC 注册表失败（${WINDOWS_USB_MI05_KEY}）：${e instanceof Error ? e.message : String(e)}`,
+      { cause: e },
+    );
+  }
+  try {
+    swdStdout = await exec(WINDOWS_SWD_MMDEVAPI_KEY, ['/s']);
+  } catch (e) {
+    throw new Ec20AudioRegistryError(
+      `读取 WASAPI 注册表失败（${WINDOWS_SWD_MMDEVAPI_KEY}）：${e instanceof Error ? e.message : String(e)}`,
+      { cause: e },
+    );
+  }
+  return buildWindowsAudioRegistryRaw(usbStdout, swdStdout);
+}

@@ -33,6 +33,14 @@ import type {
 } from '../../src/ec20/service';
 import type { Ec20SmsSendInput, Ec20SmsSendResult } from '../../src/ec20/smsOutbound';
 import type { UrcEvent } from '../../src/ec20/atEngine.js';
+import {
+  type Ec20CallActionResult,
+  type Ec20CallContext,
+  type Ec20CallController,
+  type Ec20CallDialInput,
+  type Ec20CallShutdownOptions,
+  type Ec20CallStateView,
+} from '../../src/ec20/callTypes';
 import { CREATE_EC20_DEVICES_TABLE } from '../../src/ec20/schema';
 import {
   ec20DisplayName,
@@ -292,6 +300,10 @@ interface HarnessOverrides {
   createOutboundSms?: (ctx: Ec20OutboundSmsContext) => Ec20OutboundSmsController | null;
   /** P1-S2b：出站控制器构造/start 异常出口 */
   onOutboundError?: (e: Error) => void;
+  /** P1-S3a：通话控制器工厂（缺省不装配；测试注入假件） */
+  createCall?: (ctx: Ec20CallContext) => Ec20CallController | null;
+  /** P1-S3a：通话控制器构造/start/动作异常出口 */
+  onCallError?: (e: Error) => void;
 }
 
 function createHarness(over: HarnessOverrides = {}) {
@@ -336,6 +348,8 @@ function createHarness(over: HarnessOverrides = {}) {
     onInboundError: over.onInboundError,
     createOutboundSms: over.createOutboundSms,
     onOutboundError: over.onOutboundError,
+    createCall: over.createCall,
+    onCallError: over.onCallError,
     listPorts: async () => {
       if (listErrors > 0) {
         listErrors--;
@@ -715,7 +729,7 @@ describe('生命周期：stop 幂等、无独立进程', () => {
     const h = createHarness();
     await h.service.start();
     const t = h.lastTransport();
-    h.service.stop();
+    await h.service.stop();
     expect(h.service.getStatus().state).toBe('stopped');
     expect(t.closeCalls).toBe(1);
     expect(h.timer.pendingCount()).toBe(0);
@@ -768,7 +782,7 @@ describe('入站短信控制器：ready 装配 / URC 派发 / stop 卸下', () =
     expect(c.events[0].urc).toBe('CMTI');
     expect(c.events[0].text).toBe('+CMTI: "ME",4');
 
-    h.service.stop();
+    await h.service.stop();
     expect(c.disposed).toBe(1);
     expect(c.ctx.isAlive()).toBe(false);
     expect(() => h.service.stop()).not.toThrow();
@@ -787,7 +801,7 @@ describe('入站短信控制器：ready 装配 / URC 派发 / stop 卸下', () =
     await h.service.start();
     await flush();
     const ctx = created[0].ctx;
-    h.service.stop();
+    await h.service.stop();
     const before = h.transports[0].commands.length;
     const res = await ctx.command('AT+CMGR=1');
     expect(res.status).toBe('rejected');
@@ -861,7 +875,7 @@ describe('入站短信控制器：ready 装配 / URC 派发 / stop 卸下', () =
     await flush();
     expect(status.state).toBe('ready');
     expect(errors).toContain('wire boom');
-    h.service.stop();
+    await h.service.stop();
   });
 
   it('控制器 start reject 同样被隔离（ready 不被拖垮）', async () => {
@@ -875,7 +889,7 @@ describe('入站短信控制器：ready 装配 / URC 派发 / stop 卸下', () =
     await flush();
     expect(status.state).toBe('ready');
     expect(errors).toContain('start boom');
-    h.service.stop();
+    await h.service.stop();
   });
 
   it('初始化失败（QURCCFG 非 usbat）不装配控制器', async () => {
@@ -1012,7 +1026,7 @@ describe('设备列表：缺席/离线设备可列，视图只带脱敏 IMEI', (
   it('运行/停止后列表保持可读（stop 不影响已登记设备）', async () => {
     const h = createHarness();
     await h.service.start();
-    h.service.stop();
+    await h.service.stop();
     expect(h.service.listDevices().map((v) => v.imeiMasked)).toEqual(['***********0123']);
   });
 
@@ -1067,7 +1081,7 @@ describe('absent 低成本重新发现（模块后插入可自动连上）', () 
     expect(status.state).toBe('absent');
     expect(h.timer.pendingCount()).toBe(1);
 
-    h.service.stop();
+    await h.service.stop();
     expect(h.timer.pendingCount()).toBe(0);
     const listed = h.listCalls.length;
     h.timer.advance(60_000);
@@ -1123,7 +1137,7 @@ describe('absent 低成本重新发现（模块后插入可自动连上）', () 
     expect(h.states).toEqual(['connecting', 'ready']);
 
     // stop 取消：不再枚举、无残留定时器
-    h.service.stop();
+    await h.service.stop();
     const listed = h.listCalls.length;
     h.timer.advance(60_000);
     await flush();
@@ -1242,7 +1256,7 @@ describe('P2-c：stop() 后状态快照不暴露已停止设备', () => {
     await h.service.start();
     expect(h.service.getStatus().displayName).toBe('EC20 尾号0123');
 
-    h.service.stop();
+    await h.service.stop();
     const status = h.service.getStatus();
     expect(status.state).toBe('stopped');
     for (const key of [
@@ -1538,7 +1552,7 @@ describe('出站短信控制器：ready 装配 / sendSms 委派 / 未就绪信�
     await expect(h.service.sendSms(input)).resolves.toEqual(c.result);
     expect(c.calls).toEqual([input]);
 
-    h.service.stop();
+    await h.service.stop();
     expect(c.disposed).toBe(1);
     expect(c.ctx.isAlive()).toBe(false);
   });
@@ -1552,7 +1566,7 @@ describe('出站短信控制器：ready 装配 / sendSms 委派 / 未就绪信�
     expect(before.error).toMatch(/未就绪/);
 
     await h.service.start();
-    h.service.stop();
+    await h.service.stop();
     const after = await h.service.sendSms({ destination: '+8613900000000', text: 'Hi', outboxId: 'svc-3' });
     expect(after.ok).toBe(false);
     expect(after.outboxId).toBe('svc-3');
@@ -1569,7 +1583,7 @@ describe('出站短信控制器：ready 装配 / sendSms 委派 / 未就绪信�
     expect(res.ok).toBe(false);
     expect(res.outboxId).toBe('svc-4');
     expect(res.error).toContain('send boom');
-    h.service.stop();
+    await h.service.stop();
   });
 
   it('工厂抛错 / start reject：ready 不被拖垮，错误经 onOutboundError 可见', async () => {
@@ -1583,7 +1597,7 @@ describe('出站短信控制器：ready 装配 / sendSms 委派 / 未就绪信�
     expect((await h.service.start()).state).toBe('ready');
     await flush();
     expect(errors).toContain('outbound wire boom');
-    h.service.stop();
+    await h.service.stop();
 
     const errors2: string[] = [];
     const h2 = createHarness({
@@ -1594,7 +1608,7 @@ describe('出站短信控制器：ready 装配 / sendSms 委派 / 未就绪信�
     expect((await h2.service.start()).state).toBe('ready');
     await flush();
     expect(errors2).toContain('outbound start boom');
-    h2.service.stop();
+    await h2.service.stop();
   });
 
   it('初始化失败（QURCCFG 非 usbat）不装配出站控制器', async () => {
@@ -1630,6 +1644,282 @@ describe('出站短信控制器：ready 装配 / sendSms 委派 / 未就绪信�
     await flush();
     expect(created).toHaveLength(2);
     expect(created[1].starts).toBe(1);
-    h.service.stop();
+    await h.service.stop();
+  });
+});
+
+/* ============================== P1-S3a：通话控制器生命周期 ============================== */
+
+function fakeCallState(): Ec20CallStateView {
+  return {
+    phase: 'idle',
+    callId: null,
+    callStatus: null,
+    direction: null,
+    number: null,
+    startedAtMs: null,
+    audio: 'off',
+    recording: false,
+    lastError: null,
+  };
+}
+
+class FakeCallController implements Ec20CallController {
+  starts = 0;
+  disposed = 0;
+  shutdownCalls = 0;
+  shutdownLog: Array<{ reason?: string; timeoutMs?: number }> = [];
+  events: UrcEvent[] = [];
+  dials: Ec20CallDialInput[] = [];
+  actions: string[] = [];
+  state: Ec20CallStateView = fakeCallState();
+  constructor(
+    readonly ctx: Ec20CallContext,
+    private readonly startResult: () => Promise<void> = () => Promise.resolve(),
+    private readonly shutdownHook: {
+      onShutdown?: () => Promise<void> | void;
+    } = {},
+  ) {}
+  start(): Promise<void> {
+    this.starts += 1;
+    return this.startResult();
+  }
+  handleUrc(e: UrcEvent): Promise<void> {
+    this.events.push(e);
+    return Promise.resolve();
+  }
+  dial(input: Ec20CallDialInput): Promise<Ec20CallActionResult> {
+    this.dials.push(input);
+    this.actions.push('dial');
+    return Promise.resolve({ ok: true, state: this.state });
+  }
+  answer(): Promise<Ec20CallActionResult> {
+    this.actions.push('answer');
+    return Promise.resolve({ ok: true, state: this.state });
+  }
+  reject(): Promise<Ec20CallActionResult> {
+    this.actions.push('reject');
+    return Promise.resolve({ ok: true, state: this.state });
+  }
+  hangup(): Promise<Ec20CallActionResult> {
+    this.actions.push('hangup');
+    return Promise.resolve({ ok: true, state: this.state });
+  }
+  getState(): Ec20CallStateView {
+    return this.state;
+  }
+  async shutdown(options?: Ec20CallShutdownOptions): Promise<void> {
+    this.disposed += 1;
+    this.shutdownCalls += 1;
+    this.shutdownLog.push({ reason: options?.reason, timeoutMs: options?.timeoutMs });
+    await this.shutdownHook.onShutdown?.();
+  }
+  dispose(): Promise<void> {
+    return this.shutdown({ reason: 'reinit' });
+  }
+}
+
+describe('通话控制器：ready 装配 / URC 派发 / 动作委派 / stop 卸下', () => {
+  it('ready 后按 D1 身份 + AT 口 pnpId 装配并 start；URC 派发；stop dispose 且不再派发', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    const status = await h.service.start();
+    await flush();
+
+    expect(status.state).toBe('ready');
+    expect(created).toHaveLength(1);
+    const c = created[0];
+    expect(c.ctx.imei).toBe(IMEI);
+    expect(c.ctx.displayName).toBe('EC20 尾号0123');
+    expect(c.ctx.atPnpId).toBe(AT_PNP);
+    expect(c.ctx.isAlive()).toBe(true);
+    expect(c.starts).toBe(1);
+
+    h.transports[0].emit('RING\r\n');
+    await flush();
+    expect(c.events.some((e) => e.urc === 'RING')).toBe(true);
+
+    expect(h.service.getCallState()).toEqual(fakeCallState());
+    await expect(h.service.dialCall({ number: '+8613900000000' })).resolves.toEqual({
+      ok: true,
+      state: fakeCallState(),
+    });
+    expect(c.dials).toEqual([{ number: '+8613900000000' }]);
+    await h.service.answerCall();
+    await h.service.rejectCall();
+    await h.service.hangupCall();
+    expect(c.actions).toEqual(['dial', 'answer', 'reject', 'hangup']);
+
+    await h.service.stop();
+    await flush();
+    expect(c.disposed).toBe(1);
+    expect(c.ctx.isAlive()).toBe(false);
+
+    h.transports[0].emit('RING\r\n');
+    await flush();
+    expect(c.events.filter((e) => e.urc === 'RING')).toHaveLength(1);
+  });
+
+  it('未 ready / 已停止：通话动作返回失败信封，绝不 reject', async () => {
+    const h = createHarness();
+    const before = await h.service.answerCall();
+    if (before.ok) throw new Error('期望失败信封，实际 ok:true');
+    expect(before.error).toMatch(/未就绪|未启动|不可用/);
+    expect(h.service.getCallState().phase).toBe('idle');
+
+    await h.service.start();
+    await h.service.stop();
+    const after = await h.service.dialCall({ number: '+8613900000000' });
+    expect(after.ok).toBe(false);
+  });
+
+  it('工厂抛错 / start reject：ready 不被拖垮，错误经 onCallError 可见', async () => {
+    const errors: string[] = [];
+    const h = createHarness({
+      createCall: () => {
+        throw new Error('call wire boom');
+      },
+      onCallError: (e) => errors.push(e.message),
+    });
+    expect((await h.service.start()).state).toBe('ready');
+    await flush();
+    expect(errors).toContain('call wire boom');
+    const res = await h.service.answerCall();
+    expect(res.ok).toBe(false);
+    await h.service.stop();
+
+    const errors2: string[] = [];
+    const h2 = createHarness({
+      createCall: (ctx) =>
+        new FakeCallController(ctx, () => Promise.reject(new Error('call start boom'))),
+      onCallError: (e) => errors2.push(e.message),
+    });
+    expect((await h2.service.start()).state).toBe('ready');
+    await flush();
+    expect(errors2).toContain('call start boom');
+    await h2.service.stop();
+  });
+
+  it('初始化失败（非 usbat）不装配通话控制器', async () => {
+    let calls = 0;
+    const h = createHarness({
+      qurccfg: '+QURCCFG: "urcport",usbmodem',
+      createCall: (ctx) => {
+        calls++;
+        return new FakeCallController(ctx);
+      },
+    });
+    expect((await h.service.start()).state).toBe('error');
+    expect(calls).toBe(0);
+  });
+
+  it('needs-reinit：旧通话控制器 dispose，新连接装配新控制器', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+    expect(created).toHaveLength(1);
+
+    h.transports[0].emitError(new Error('usb unplugged'));
+    await flush();
+    expect(created[0].disposed).toBe(1);
+    h.timer.advance(1_000);
+    await flush();
+    expect(created).toHaveLength(2);
+    expect(created[1].starts).toBe(1);
+    await h.service.stop();
+  });
+
+  it('service.stop 先 await 通话控制器 shutdown（quit 预算），再关串口', async () => {
+    let closeAtShutdown = -1;
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx, undefined, {
+          onShutdown: () => {
+            closeAtShutdown = h.transports[0].closeCalls;
+          },
+        });
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+    expect(created).toHaveLength(1);
+    expect(h.transports[0].closeCalls).toBe(0);
+
+    await h.service.stop();
+
+    expect(closeAtShutdown).toBe(0); // shutdown 时串口仍开着（CHUP/QPCMV 才发得出去）
+    expect(h.transports[0].closeCalls).toBe(1);
+    expect(created[0].shutdownCalls).toBe(1);
+    expect(created[0].shutdownLog[0].reason).toBe('quit');
+    expect(h.service.getStatus().state).toBe('stopped');
+  });
+
+  it('service.stop 在控制器 shutdown 永不返回时仍有界返回并关串口', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx, undefined, {
+          onShutdown: () => new Promise<void>(() => {}),
+        });
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+    expect(created).toHaveLength(1);
+
+    const p = h.service.stop();
+    await flush();
+    expect(h.transports[0].closeCalls).toBe(0);
+    h.timer.advance(5_000);
+    await p;
+
+    expect(h.transports[0].closeCalls).toBe(1);
+    expect(h.service.getStatus().state).toBe('stopped');
+  });
+
+  it('needs-reinit 断线：先有界收尾通话控制器，再关串口', async () => {
+    let closeAtShutdown = -1;
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx, undefined, {
+          onShutdown: () => {
+            closeAtShutdown = h.transports[0].closeCalls;
+          },
+        });
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+    expect(created).toHaveLength(1);
+
+    h.transports[0].emitError(new Error('usb gone'));
+    await flush(20);
+
+    expect(created[0].shutdownCalls).toBe(1);
+    expect(created[0].shutdownLog[0].reason).toBe('reinit');
+    expect(closeAtShutdown).toBe(0);
+    expect(h.transports[0].closeCalls).toBe(1);
+    await h.service.stop();
   });
 });

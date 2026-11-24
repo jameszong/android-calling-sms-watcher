@@ -93,6 +93,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 返回 {ok,outboxId,smsId?,status,error?}（形状唯一出处 src/ec20/smsOutbound.ts）；
   // 永不 throw/reject——IPC 处理器把一切失败收敛进信封。本卡无 UI 组件。
   ec20SmsSend: (input) => ipcRenderer.invoke('ec20:smsSend', input),
+  // ec20:callState / callDial / callAnswer / callReject / callHangup（P1-S3a）：
+  // 通话实时视图与四个动作。信封形状唯一出处 src/ec20/callTypes.ts；
+  // 永不 throw/reject——主进程把一切失败收敛进信封。本卡无 UI 组件。
+  ec20CallState: () => ipcRenderer.invoke('ec20:callState'),
+  ec20CallDial: (input) => ipcRenderer.invoke('ec20:callDial', input),
+  ec20CallAnswer: () => ipcRenderer.invoke('ec20:callAnswer'),
+  ec20CallReject: () => ipcRenderer.invoke('ec20:callReject'),
+  ec20CallHangup: () => ipcRenderer.invoke('ec20:callHangup'),
   // ⑤a 转发规则域（array⇄JSON 转换唯一出处 = src/ruleService.ts，store 边界只做逗号串⇄array）
   ruleList: () => ipcRenderer.invoke('rule:list'),
   ruleAdd: (rule) => ipcRenderer.invoke('rule:add', rule),

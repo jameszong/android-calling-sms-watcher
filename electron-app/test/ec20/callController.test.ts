@@ -1,0 +1,1071 @@
+/**
+ * EC20 P1-S3a 通话控制器（严格 TDD：本文件先于实现编写并跑红）。
+ *
+ * 覆盖任务书 §3 S3 的可测后端：
+ *  - RING/+CLIP → 恰好一行 calls（direction=呼入 / ringing），绝不自动接听；
+ *  - 拨号白名单 + 拨号开始即落 calls 行；ATD 带 `;`；
+ *  - answer：音频四路就绪 → QPCMV=1,2 → ATA；QPCMV/音频失败绝不 ATA；
+ *  - CLCC 只认 mode=0，stat=0/1 才 promote active（不伪造接通）；
+ *  - NO CARRIER/BUSY/NO ANSWER → 诚实 call_status + call_end_ms；
+ *  - 录音：active 才 insertCapturing（ec20-uac），结束时 finalizeRecording；
+ *    失败/未接/忙/无应答不产录音行；无音频帧不得伪造 finalized；
+ *  - dispose 后不再接听/拨号；进行中的录音以 aborted 收尾。
+ *
+ * 隔离：临时 SQLite（真 initDb）+ 假音频端口/假 WAV 文件/假 AT 命令/假计时器。
+ * 零真实串口、零真实音频设备、零生产库。
+ */
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3-multiple-ciphers';
+import type { AtCommandResult, AtTimer } from '../../src/ec20/atEngine.js';
+import type { AudioDevice, AudioPort } from '../../src/ec20/audioBridge';
+import type { WavFileOpener } from '../../src/ec20/wavSink';
+import {
+  createEc20CallController,
+  createEc20CallRecordingStoreAdapter,
+  createEc20CallStoreAdapter,
+  type Ec20CallRecordingIo,
+} from '../../src/ec20/callController';
+import type { Ec20CallActionResult, Ec20CallController } from '../../src/ec20/callTypes';
+import type { WindowsAudioRegistryRaw } from '../../src/ec20/registrySnapshot';
+import { FakeAudioPort, MemoryWavFile } from './fakes';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apm-ec20-calls-'));
+vi.mock('electron', () => ({ app: { getPath: () => tmpDir } }));
+
+const dbFile = path.join(tmpDir, 'android_monitor.db');
+// @ts-expect-error TS7016 database.js 无类型声明
+const dbMod: { initDb: () => void } = await import('../../src/database.js');
+
+type SqliteDb = InstanceType<typeof Database>;
+
+const IMEI = '861234567890123';
+const DISPLAY = 'EC20 尾号0123';
+const AT_PNP = 'USB\\VID_2C7C&PID_0125&MI_02\\6&ABC&0&2';
+const CONTAINER = '{CONTAINER-EC20}';
+const EC20_RENDER = '{EC20-RENDER-GUID}';
+const EC20_CAPTURE = '{EC20-CAPTURE-GUID}';
+const HOST_MIC = '{HOST-MIC-GUID}';
+const HOST_SPEAKER = '{HOST-SPEAKER-GUID}';
+const START_MS = 1_700_000_000_000;
+const CALL_NUMBER = '+8613800138000';
+const NORMALIZED_NUMBER = '13800138000';
+
+function wasapiDevice(
+  guid: string,
+  kind: 'input' | 'output',
+  isDefault = false,
+): AudioDevice {
+  return {
+    id: `wasapi:{0.0.1.00000000}.${guid}`,
+    guid,
+    name: `${kind}:${guid}`,
+    index: Math.abs(guid.length * 7 + kind.length),
+    kind,
+    isDefault,
+  };
+}
+
+const ec20Render = wasapiDevice(EC20_RENDER, 'output', true);
+const ec20Capture = wasapiDevice(EC20_CAPTURE, 'input', true);
+const hostMic = wasapiDevice(HOST_MIC, 'input');
+const hostSpeaker = wasapiDevice(HOST_SPEAKER, 'output');
+
+const RAW_REGISTRY: WindowsAudioRegistryRaw = {
+  usbContainers: { 'USB\\VID_2C7C&PID_0125&MI_05\\6&ABC&0&5': CONTAINER },
+  swdContainers: {
+    [`{0.0.1.00000000}.${EC20_RENDER}`]: CONTAINER,
+    [`{0.0.1.00000000}.${EC20_CAPTURE}`]: CONTAINER,
+  },
+};
+
+/* ============================== 假计时器 ============================== */
+
+function fakeTimer(start = START_MS) {
+  let now = start;
+  const pending: Array<{ at: number; fn: () => void; id: number }> = [];
+  let seq = 1;
+  const timer: AtTimer = {
+    now: () => now,
+    setTimeout(fn, ms) {
+      const id = seq++;
+      pending.push({ at: now + ms, fn, id });
+      return id;
+    },
+    clearTimeout(id) {
+      const i = pending.findIndex((p) => p.id === id);
+      if (i >= 0) pending.splice(i, 1);
+    },
+  };
+  return {
+    timer,
+    now: () => now,
+    advance(ms: number) {
+      const target = now + ms;
+      for (;;) {
+        const due = pending.filter((p) => p.at <= target).sort((a, b) => a.at - b.at);
+        if (!due.length) break;
+        const p = due[0];
+        pending.splice(pending.indexOf(p), 1);
+        now = p.at;
+        p.fn();
+      }
+      now = target;
+    },
+    pendingCount: () => pending.length,
+  };
+}
+
+async function flush(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
+}
+
+/* ============================== 假 AT 命令 ============================== */
+
+class FakeCommands {
+  readonly log: string[] = [];
+  readonly events: string[];
+  clccLines: string[] = [];
+  readonly overrides = new Map<
+    string,
+    AtCommandResult | (() => AtCommandResult | Promise<AtCommandResult>)
+  >();
+  constructor(events: string[]) {
+    this.events = events;
+  }
+
+  set(cmd: string, result: AtCommandResult | (() => AtCommandResult | Promise<AtCommandResult>)): void {
+    this.overrides.set(cmd, result);
+  }
+
+  command = async (cmd: string): Promise<AtCommandResult> => {
+    this.log.push(cmd);
+    this.events.push(`cmd:${cmd}`);
+    if (cmd === 'AT+CLCC') {
+      return { status: 'ok', lines: [...this.clccLines] };
+    }
+    const override = this.overrides.get(cmd);
+    if (typeof override === 'function') return await override();
+    if (override) return override;
+    return { status: 'ok', lines: [] };
+  };
+}
+
+/* ============================== 假录音 IO ============================== */
+
+type FinalizeFailure = 'none' | 'before-rename' | 'after-rename';
+
+class FakeRecordingIo implements Ec20CallRecordingIo {
+  readonly dirs: string[] = [];
+  readonly files = new Map<string, MemoryWavFile>();
+  readonly finalizeCalls: Array<{ tmp: string; final: string; size: number | null }> = [];
+  readonly removed: string[] = [];
+  /** 注入封存失败：before-rename = rename 前抛；after-rename = rename 成功、stat 抛（P1-2） */
+  failFinalize: FinalizeFailure = 'none';
+  private readonly events: string[];
+
+  constructor(events: string[] = []) {
+    this.events = events;
+  }
+
+  ensureDir(dir: string): void {
+    this.dirs.push(dir);
+    this.events.push('io:ensureDir');
+  }
+
+  openWavFile(tmpPath: string): WavFileOpener {
+    const file = new MemoryWavFile();
+    this.files.set(tmpPath, file);
+    return async () => file;
+  }
+
+  existsFile = (p: string): boolean => this.files.has(p);
+
+  async finalizeFile(tmpPath: string, finalPath: string): Promise<{ size: number | null }> {
+    this.events.push('io:finalize');
+    if (this.failFinalize === 'before-rename') {
+      throw new Error('rename failed (fake)');
+    }
+    const file = this.files.get(tmpPath);
+    const size = file ? file.data.length : null;
+    this.finalizeCalls.push({ tmp: tmpPath, final: finalPath, size });
+    if (file) {
+      this.files.delete(tmpPath);
+      this.files.set(finalPath, file);
+    }
+    if (this.failFinalize === 'after-rename') {
+      throw new Error('stat failed after rename (fake)');
+    }
+    return { size };
+  }
+
+  async removeFile(p: string): Promise<void> {
+    this.events.push(`io:remove:${p}`);
+    this.removed.push(p);
+    this.files.delete(p);
+  }
+}
+
+/* ============================== 带事件的音频端口 ============================== */
+
+class LoggedAudioPort extends FakeAudioPort {
+  constructor(private readonly events: string[]) {
+    super();
+  }
+
+  override async startInput(opts: Parameters<AudioPort['startInput']>[0]) {
+    this.events.push(`audio:startInput:${opts.deviceId ?? 'default'}`);
+    return super.startInput(opts);
+  }
+
+  override async startOutput(opts: Parameters<AudioPort['startOutput']>[0]) {
+    this.events.push(`audio:startOutput:${opts.deviceId ?? 'default'}`);
+    return super.startOutput(opts);
+  }
+}
+
+/* ============================== 装配 ============================== */
+
+interface HarnessOverrides {
+  inputs?: AudioDevice[];
+  outputs?: AudioDevice[];
+  failInsertCapturing?: boolean;
+  /** 让控制器走「音频端点不可用」路径（无任何宿主端点） */
+  ec20OnlyEndpoints?: boolean;
+  clccMaxPolls?: number;
+}
+
+function makeHarness(over: HarnessOverrides = {}) {
+  const timer = fakeTimer();
+  const events: string[] = [];
+  const commands = new FakeCommands(events);
+  const port = new LoggedAudioPort(events);
+  port.inputs = over.ec20OnlyEndpoints
+    ? [ec20Capture]
+    : (over.inputs ?? [ec20Capture, hostMic]);
+  port.outputs = over.ec20OnlyEndpoints
+    ? [ec20Render]
+    : (over.outputs ?? [ec20Render, hostSpeaker]);
+  const io = new FakeRecordingIo(events);
+  const finalizedIds: number[] = [];
+  const errors: Error[] = [];
+
+  const recordingStore = createEc20CallRecordingStoreAdapter(dbFile);
+  const store = over.failInsertCapturing
+    ? {
+        insertCapturing: () => {
+          throw new Error('SQLITE_BUSY: database is locked');
+        },
+        finalizeRecording: recordingStore.finalizeRecording,
+      }
+    : recordingStore;
+
+  const controller = createEc20CallController({
+    imei: IMEI,
+    displayName: DISPLAY,
+    atPnpId: AT_PNP,
+    command: commands.command,
+    store: createEc20CallStoreAdapter(dbFile),
+    audio: {
+      createPort: async () => port,
+      readRegistry: async () => RAW_REGISTRY,
+      hostMic: null,
+      hostSpeaker: null,
+      frameMs: 40,
+    },
+    recordings: {
+      rootDir: path.join(tmpDir, 'recordings'),
+      store,
+      io,
+    },
+    timer: timer.timer,
+    now: timer.now,
+    clccPollMs: 1000,
+    clccMaxPolls: over.clccMaxPolls ?? 4,
+    onRecordingFinalized: (id) => finalizedIds.push(id),
+    onError: (e) => errors.push(e),
+  });
+
+  return { controller, timer, commands, port, io, events, finalizedIds, errors };
+}
+
+/* ============================== DB 读数 ============================== */
+
+function withDb<T>(fn: (db: SqliteDb) => T): T {
+  const db = new Database(dbFile);
+  try {
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+
+interface CallRow {
+  id: number;
+  time: string;
+  direction: string;
+  number: string;
+  device_id: string;
+  android_id: string;
+  duration: string | null;
+  call_status: string | null;
+  call_end_ms: number | null;
+  joined_mid_call: number;
+}
+
+interface RecordingRow {
+  id: number;
+  device_serial: string;
+  device_name: string | null;
+  number: string | null;
+  direction: string | null;
+  call_start_ms: number;
+  call_end_ms: number | null;
+  captured_sec: number | null;
+  raw_path: string | null;
+  master_path: string | null;
+  sample_rate: number | null;
+  channels: number | null;
+  audio_source: string | null;
+  status: string;
+  truncated: number | null;
+  integrity_json: string | null;
+  call_id: number | null;
+}
+
+function calls(): CallRow[] {
+  return withDb((db) => db.prepare('SELECT * FROM calls ORDER BY id').all() as CallRow[]);
+}
+
+function recordings(): RecordingRow[] {
+  return withDb(
+    (db) => db.prepare('SELECT * FROM call_recordings ORDER BY id').all() as RecordingRow[],
+  );
+}
+
+function callCount(): number {
+  return withDb((db) => (db.prepare('SELECT COUNT(*) AS c FROM calls').get() as { c: number }).c);
+}
+
+function recordingCount(): number {
+  return withDb(
+    (db) => (db.prepare('SELECT COUNT(*) AS c FROM call_recordings').get() as { c: number }).c,
+  );
+}
+
+/** 8000Hz/40ms = 320 样本/帧；1280 字节 = 640 样本 = 2 帧。 */
+/** 失败信封断言（TS 判别联合；失败时必须带 error 字符串）。 */
+function failed(res: Ec20CallActionResult, pattern?: RegExp): string {
+  if (res.ok) throw new Error('期望失败信封，实际 ok:true');
+  if (pattern) expect(res.error).toMatch(pattern);
+  return res.error;
+}
+
+function emitFrames(port: LoggedAudioPort): void {
+  port.emitInput(hostMic.id, Buffer.alloc(1280, 7));
+  port.emitInput(ec20Capture.id, Buffer.alloc(1280, 9));
+}
+
+/** 走到「已接通 + 有录音行」的来电（CLCC stat=0 已轮询一次）。 */
+async function answerActiveCall(h: ReturnType<typeof makeHarness>): Promise<void> {
+  h.commands.clccLines = [`+CLCC: 1,1,0,0,0,"${CALL_NUMBER}",145`];
+  await h.controller.start();
+  await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+  await h.controller.handleUrc({
+    urc: 'CLIP',
+    text: '+CLIP: "+8613800138000",145',
+    fields: { number: CALL_NUMBER },
+  });
+  await h.controller.answer();
+  h.timer.advance(1000);
+  await flush();
+}
+
+/* ============================== 生命周期 ============================== */
+
+beforeAll(() => {
+  dbMod.initDb();
+});
+
+beforeEach(() => {
+  withDb((db) => {
+    db.exec('DELETE FROM calls; DELETE FROM call_recordings;');
+  });
+});
+
+afterAll(() => {
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } catch {
+    /* Windows 偶发句柄未放 */
+  }
+});
+
+/* ============================== 来电 ============================== */
+
+describe('来电：RING → 恰好一行 ringing，不自动接听', () => {
+  it('RING 建一行呼入 ringing；重复 RING 不重复建行；+CLIP 回填号码', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    expect(h.commands.log).toContain('AT+CLIP=1');
+
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    expect(callCount()).toBe(1);
+    let [row] = calls();
+    expect(row.direction).toBe('呼入');
+    expect(row.call_status).toBe('ringing');
+    expect(row.device_id).toBe(`ec20:${IMEI}`);
+    expect(row.number).toBe('未知');
+
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+    [row] = calls();
+    expect(callCount()).toBe(1);
+    expect(row.number).toBe(NORMALIZED_NUMBER);
+
+    // 绝不自动接听、绝不自动开音频
+    expect(h.commands.log).not.toContain('ATA');
+    expect(h.commands.log).not.toContain('AT+QPCMV=1,2');
+    expect(h.port.starts).toEqual([]);
+  });
+
+  it('未接（NO CARRIER）→ missed + call_end_ms；不产录音行', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const [row] = calls();
+    expect(row.call_status).toBe('missed');
+    expect(row.call_end_ms).not.toBeNull();
+    expect(recordingCount()).toBe(0);
+    expect(h.commands.log).not.toContain('AT+QPCMV=1,2');
+    expect(h.controller.getState().phase).toBe('idle');
+  });
+
+  it('拒接 → rejected + CHUP；不产录音行', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    const res = await h.controller.reject();
+    expect(res.ok).toBe(true);
+    const [row] = calls();
+    expect(row.call_status).toBe('rejected');
+    expect(row.call_end_ms).not.toBeNull();
+    expect(h.commands.log).toContain('AT+CHUP');
+    expect(recordingCount()).toBe(0);
+    expect(h.controller.getState().phase).toBe('idle');
+  });
+});
+
+/* ============================== 接听：音频闸门 ============================== */
+
+describe('接听：音频四路先就绪，QPCMV 成功后才 ATA', () => {
+  it('宿主端点不可用 ⇒ fail closed：不 QPCMV、不 ATA、仍在响铃', async () => {
+    const h = makeHarness({ ec20OnlyEndpoints: true });
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    const res = await h.controller.answer();
+    failed(res, /宿主|音频|端点/);
+    expect(h.commands.log).not.toContain('AT+QPCMV=1,2');
+    expect(h.commands.log).not.toContain('ATA');
+    expect(h.port.starts).toEqual([]);
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(recordingCount()).toBe(0);
+  });
+
+  it('QPCMV 失败 ⇒ 不 ATA；桥已回滚；仍在响铃', async () => {
+    const h = makeHarness();
+    h.commands.set('AT+QPCMV=1,2', { status: 'error', lines: [], errorCode: 'CME:3' });
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    const res = await h.controller.answer();
+    failed(res, /CME:3/);
+    expect(h.commands.log).not.toContain('ATA');
+    expect(h.port.starts).toHaveLength(4);
+    expect(h.port.stopLog).toHaveLength(4);
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(recordingCount()).toBe(0);
+  });
+
+  it('ATA 命令失败（+CME）⇒ 仍在响铃、无录音行；QPCMV 已回零', async () => {
+    const h = makeHarness();
+    h.commands.set('ATA', { status: 'error', lines: [], errorCode: 'CME:3' });
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    const res = await h.controller.answer();
+    failed(res, /CME:3/);
+    expect(h.commands.log).toContain('ATA');
+    expect(h.commands.log).toContain('AT+QPCMV=0');
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(recordingCount()).toBe(0);
+    expect(h.port.stopLog).toHaveLength(4);
+    expect(h.controller.getState().phase).toBe('incoming');
+  });
+
+  it('成功路径：音频启动 → QPCMV → ATA → CLCC stat=0 才 active + 建录音行', async () => {
+    const h = makeHarness();
+    h.commands.clccLines = [`+CLCC: 1,1,0,0,0,"${CALL_NUMBER}",145`];
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+
+    const res = await h.controller.answer();
+    expect(res.ok).toBe(true);
+
+    // 音频四路（2 输出 + 2 输入）必须先于 QPCMV，QPCMV 先于 ATA
+    const qpcmvAt = h.events.indexOf('cmd:AT+QPCMV=1,2');
+    const audioStarts = h.events
+      .map((e, i) => ({ e, i }))
+      .filter((x) => x.e.startsWith('audio:start'));
+    expect(qpcmvAt).toBeGreaterThanOrEqual(0);
+    expect(audioStarts).toHaveLength(4);
+    expect(audioStarts.every((x) => x.i < qpcmvAt)).toBe(true);
+    expect(h.commands.log.indexOf('AT+QPCMV=1,2')).toBeGreaterThanOrEqual(0);
+    expect(h.commands.log.indexOf('AT+QPCMV=1,2')).toBeLessThan(h.commands.log.indexOf('ATA'));
+
+    // ATA 成功还不是 active（绝不伪造接通）；等 CLCC stat=0
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(recordingCount()).toBe(0);
+
+    h.timer.advance(1000);
+    await flush();
+
+    expect(calls()[0].call_status).toBe('active');
+    expect(recordingCount()).toBe(1);
+    const [rec] = recordings();
+    expect(rec.device_serial).toBe(`ec20:${IMEI}`);
+    expect(rec.device_name).toBe(DISPLAY);
+    expect(rec.audio_source).toBe('ec20-uac');
+    expect(rec.direction).toBe('in');
+    expect(rec.number).toBe(NORMALIZED_NUMBER);
+    expect(rec.status).toBe('capturing');
+    expect(rec.call_start_ms).toBe(START_MS);
+    expect(rec.raw_path).toContain('capturing.wav');
+  });
+
+  it('CLCC 方向/号码不属于当前通话 ⇒ 不 promote active（No false active）', async () => {
+    const h = makeHarness();
+    h.commands.clccLines = ['+CLCC: 9,0,0,0,0,"+8613900000000",145'];
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+    expect((await h.controller.answer()).ok).toBe(true);
+
+    h.timer.advance(1000);
+    await flush();
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(recordingCount()).toBe(0);
+
+    h.commands.clccLines = [`+CLCC: 1,1,0,0,0,"${CALL_NUMBER}",145`];
+    h.timer.advance(1000);
+    await flush();
+    expect(calls()[0].call_status).toBe('active');
+  });
+
+  it('CLCC 幽灵行（mode=1）不 promote active', async () => {
+    const h = makeHarness();
+    h.commands.clccLines = ['+CLCC: 2,1,0,1,0,"",128'];
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    expect((await h.controller.answer()).ok).toBe(true);
+
+    h.timer.advance(1000);
+    await flush();
+    expect(calls()[0].call_status).toBe('ringing');
+    expect(recordingCount()).toBe(0);
+
+    h.commands.clccLines = [`+CLCC: 1,1,0,0,0,"${CALL_NUMBER}",145`];
+    h.timer.advance(1000);
+    await flush();
+    expect(calls()[0].call_status).toBe('active');
+  });
+});
+
+/* ============================== 接听：录音封存 ============================== */
+
+describe('接听成功后的录音封存', () => {
+  it('NO CARRIER 收尾：finalized、raw/master 路径、时长/声道/采样率/integrity/call_id', async () => {
+    const h = makeHarness();
+    h.commands.clccLines = [`+CLCC: 1,1,0,0,0,"${CALL_NUMBER}",145`];
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+    await h.controller.answer();
+    h.timer.advance(1000);
+    await flush();
+
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const [call] = calls();
+    expect(call.call_status).toBe('ended');
+    expect(call.call_end_ms).not.toBeNull();
+
+    const [rec] = recordings();
+    expect(rec.status).toBe('finalized');
+    expect(rec.call_end_ms).not.toBeNull();
+    expect(rec.master_path).toBeTruthy();
+    expect(rec.raw_path).toBe(rec.master_path);
+    expect(rec.sample_rate).toBe(8000);
+    expect(rec.channels).toBe(2);
+    expect(rec.captured_sec).toBeGreaterThan(0);
+    expect(rec.call_id).toBe(call.id);
+    expect(rec.direction).toBe('in');
+    expect(rec.number).toBe(NORMALIZED_NUMBER);
+
+    const integrity = JSON.parse(rec.integrity_json ?? '{}') as {
+      coverage?: string;
+      streamMode?: string;
+      ec20?: { frames?: number; droppedFrames?: number; inputOverruns?: number };
+    };
+    expect(integrity.coverage).toBe('stereo-self-peer');
+    expect(integrity.streamMode).toBe('stereo-self-peer');
+    expect(integrity.ec20?.frames).toBeGreaterThan(0);
+
+    expect(h.io.finalizeCalls).toHaveLength(1);
+    expect(h.io.finalizeCalls[0].final).toBe(rec.master_path);
+    expect(h.finalizedIds).toEqual([rec.id]);
+    expect(h.commands.log).toContain('AT+QPCMV=0');
+    // 四路都停了
+    expect(h.port.stopLog).toHaveLength(4);
+  });
+
+  it('无音频帧 ⇒ status=failed（绝不伪造 finalized），无 ASR 回调', async () => {
+    const h = makeHarness();
+    h.commands.clccLines = [`+CLCC: 1,1,0,0,0,"${CALL_NUMBER}",145`];
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.answer();
+    h.timer.advance(1000);
+    await flush();
+
+    await h.controller.hangup();
+
+    const [rec] = recordings();
+    expect(rec.status).toBe('failed');
+    expect(rec.master_path).toBeNull();
+    expect(rec.captured_sec).toBe(0);
+    const integrity = JSON.parse(rec.integrity_json ?? '{}') as { error?: string };
+    expect(integrity.error).toMatch(/音频帧|音频/);
+    expect(h.finalizedIds).toEqual([]);
+  });
+
+  it('insertCapturing 失败 ⇒ 不伪造录音行/成功回调；通话照常收尾', async () => {
+    const h = makeHarness({ failInsertCapturing: true });
+    h.commands.clccLines = [`+CLCC: 1,1,0,0,0,"${CALL_NUMBER}",145`];
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.answer();
+    h.timer.advance(1000);
+    await flush();
+    emitFrames(h.port);
+    await flush();
+
+    expect(recordingCount()).toBe(0);
+    expect(h.controller.getState().recording).toBe(false);
+    expect(h.controller.getState().lastError).toMatch(/SQLITE_BUSY|录音/);
+
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+    expect(calls()[0].call_status).toBe('ended');
+    expect(recordingCount()).toBe(0);
+    expect(h.finalizedIds).toEqual([]);
+  });
+});
+
+/* ============================== 外呼 ============================== */
+
+describe('外呼：白名单 + 落行 + ATD 分号', () => {
+  it('非法号码（注入）⇒ 不落行、不发任何 ATD/QPCMV', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+
+    const res = await h.controller.dial({ number: '1;AT+CFUN=1,1' });
+    expect(res.ok).toBe(false);
+    expect(callCount()).toBe(0);
+    expect(h.commands.log.some((c) => c.startsWith('ATD'))).toBe(false);
+    expect(h.commands.log).not.toContain('AT+QPCMV=1,2');
+  });
+
+  it('拨号开始即落一行呼出 ringing；音频先起、QPCMV 后 ATD<号码>;', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+
+    const res = await h.controller.dial({ number: CALL_NUMBER });
+    expect(res.ok).toBe(true);
+
+    const [row] = calls();
+    expect(row.direction).toBe('呼出');
+    expect(row.call_status).toBe('ringing');
+    expect(row.number).toBe(NORMALIZED_NUMBER);
+
+    expect(h.commands.log).toContain(`ATD${CALL_NUMBER};`);
+    const atd = h.commands.log.findIndex((c) => c.startsWith('ATD'));
+    expect(h.commands.log.indexOf('AT+QPCMV=1,2')).toBeLessThan(atd);
+    const qpcmvAt = h.events.indexOf('cmd:AT+QPCMV=1,2');
+    const audioStarts = h.events
+      .map((e, i) => ({ e, i }))
+      .filter((x) => x.e.startsWith('audio:start'));
+    expect(audioStarts).toHaveLength(4);
+    expect(audioStarts.every((x) => x.i < qpcmvAt)).toBe(true);
+
+    // 尚未 CLCC active ⇒ 无录音行（绝不在拨号瞬间伪造通话成功）
+    expect(recordingCount()).toBe(0);
+    expect(h.controller.getState().phase).toBe('dialing');
+  });
+
+  it('CLCC stat=0 → active + 录音行；挂断 → ended + 录音 finalized', async () => {
+    const h = makeHarness();
+    h.commands.clccLines = [`+CLCC: 1,0,0,0,0,"${CALL_NUMBER}",145`];
+    await h.controller.start();
+    await h.controller.dial({ number: CALL_NUMBER });
+    h.timer.advance(1000);
+    await flush();
+
+    expect(calls()[0].call_status).toBe('active');
+    expect(recordingCount()).toBe(1);
+    emitFrames(h.port);
+    await flush();
+
+    const res = await h.controller.hangup();
+    expect(res.ok).toBe(true);
+    expect(h.commands.log).toContain('AT+CHUP');
+    expect(h.commands.log).toContain('AT+QPCMV=0');
+    expect(calls()[0].call_status).toBe('ended');
+    expect(recordings()[0].status).toBe('finalized');
+    expect(h.finalizedIds).toHaveLength(1);
+  });
+
+  it('BUSY ⇒ busy；不产录音行；后续 NO CARRIER 不覆盖 busy', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.dial({ number: CALL_NUMBER });
+
+    await h.controller.handleUrc({ urc: 'BUSY', text: 'BUSY' });
+    expect(calls()[0].call_status).toBe('busy');
+    expect(calls()[0].call_end_ms).not.toBeNull();
+    expect(recordingCount()).toBe(0);
+    expect(h.commands.log).toContain('AT+QPCMV=0');
+    expect(h.io.removed.length).toBeGreaterThan(0);
+
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+    expect(calls()[0].call_status).toBe('busy');
+  });
+
+  it('NO ANSWER ⇒ no_answer；不产录音行', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.dial({ number: CALL_NUMBER });
+    await h.controller.handleUrc({ urc: 'NO_ANSWER', text: 'NO ANSWER' });
+    expect(calls()[0].call_status).toBe('no_answer');
+    expect(recordingCount()).toBe(0);
+  });
+
+  it('ATD 命令失败 ⇒ failed + call_end_ms；不产录音行', async () => {
+    const h = makeHarness();
+    h.commands.set(`ATD${CALL_NUMBER};`, { status: 'error', lines: [], errorCode: 'CME:11' });
+    await h.controller.start();
+    const res = await h.controller.dial({ number: CALL_NUMBER });
+    failed(res, /CME:11/);
+    expect(calls()[0].call_status).toBe('failed');
+    expect(calls()[0].call_end_ms).not.toBeNull();
+    expect(recordingCount()).toBe(0);
+  });
+
+  it('响铃中再拨号 ⇒ 拒绝（单通话控制器）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    const res = await h.controller.dial({ number: CALL_NUMBER });
+    expect(res.ok).toBe(false);
+    expect(callCount()).toBe(1);
+  });
+});
+
+/* ============================== 轮询边界 / 生命周期 ============================== */
+
+describe('CLCC 轮询有界 + dispose', () => {
+  it('clccMaxPolls 到顶后不再发 AT+CLCC（仍有 URC 通道）', async () => {
+    const h = makeHarness({ clccMaxPolls: 1 });
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+
+    h.timer.advance(1000);
+    await flush();
+    const first = h.commands.log.filter((c) => c === 'AT+CLCC').length;
+    expect(first).toBe(1);
+
+    h.timer.advance(5000);
+    await flush();
+    expect(h.commands.log.filter((c) => c === 'AT+CLCC').length).toBe(1);
+  });
+
+  it('dispose 后 RING 不再建行、dial/answer 一律失败', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.dispose();
+
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    expect(callCount()).toBe(0);
+    const dial = await h.controller.dial({ number: CALL_NUMBER });
+    const answer = await h.controller.answer();
+    expect(dial.ok).toBe(false);
+    expect(answer.ok).toBe(false);
+    expect(h.commands.log.some((c) => c.startsWith('ATD'))).toBe(false);
+    expect(h.commands.log).not.toContain('ATA');
+    expect(h.timer.pendingCount()).toBe(0);
+  });
+
+  it('进行中的通话 dispose ⇒ 录音 aborted（非伪造 finalized）+ calls ended', async () => {
+    const h = makeHarness();
+    h.commands.clccLines = [`+CLCC: 1,1,0,0,0,"${CALL_NUMBER}",145`];
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.answer();
+    h.timer.advance(1000);
+    await flush();
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.dispose();
+
+    expect(calls()[0].call_status).toBe('ended');
+    expect(recordings()[0].status).toBe('aborted');
+    expect(h.finalizedIds).toEqual([]);
+    expect(h.port.stopLog).toHaveLength(4);
+  });
+});
+
+/* ============================== P1-2 证据保留 ============================== */
+
+describe('P1-2 失败/中断录音：frames>0 保留证据，仅无帧/无行才删', () => {
+  it('aborted 且 frames>0 ⇒ 封 WAV 并落 raw/master（状态仍 aborted）', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.shutdown({ timeoutMs: 1000 });
+
+    const [rec] = recordings();
+    expect(rec.status).toBe('aborted');
+    expect(rec.raw_path).toBeTruthy();
+    expect(rec.master_path).toBe(rec.raw_path);
+    expect(h.io.finalizeCalls).toHaveLength(1);
+    expect(h.io.files.has(rec.master_path!)).toBe(true);
+    expect(h.io.removed).not.toContain(rec.master_path);
+    expect(h.finalizedIds).toEqual([]);
+  });
+
+  it('输入流运行中失败 ⇒ calls failed + 录音 failed 但证据保留、不入 ASR', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    h.port.emitInputError(hostMic.id, new Error('mic unplugged'));
+    await flush(20);
+
+    expect(calls()[0].call_status).toBe('failed');
+    const [rec] = recordings();
+    expect(rec.status).toBe('failed');
+    expect(rec.raw_path).toBeTruthy();
+    expect(rec.master_path).toBe(rec.raw_path);
+    expect(h.io.files.has(rec.master_path!)).toBe(true);
+    expect(h.io.removed).not.toContain(rec.master_path);
+    expect(h.finalizedIds).toEqual([]);
+  });
+
+  it('输出流运行中失败 ⇒ calls failed + 录音 failed 但证据保留、不入 ASR', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    h.port.emitOutputError(hostSpeaker.id, new Error('speaker unplugged'));
+    await flush(20);
+
+    expect(calls()[0].call_status).toBe('failed');
+    const [rec] = recordings();
+    expect(rec.status).toBe('failed');
+    expect(rec.master_path).toBeTruthy();
+    expect(h.io.files.has(rec.master_path!)).toBe(true);
+    expect(h.io.removed).not.toContain(rec.master_path);
+    expect(h.finalizedIds).toEqual([]);
+  });
+
+  it('封存时 rename 成功但 stat 失败 ⇒ 不丢 master、不删 tmp（无孤儿）', async () => {
+    const h = makeHarness();
+    h.io.failFinalize = 'after-rename';
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const [rec] = recordings();
+    expect(rec.status).toBe('finalized');
+    expect(rec.master_path).toBeTruthy();
+    expect(h.io.files.has(rec.master_path!)).toBe(true);
+    expect(h.io.removed).not.toContain(rec.master_path);
+  });
+
+  it('封存 rename 前失败 ⇒ 保留 tmp 证据并落路径（状态 failed）', async () => {
+    const h = makeHarness();
+    h.io.failFinalize = 'before-rename';
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const [rec] = recordings();
+    expect(rec.status).toBe('failed');
+    expect(rec.raw_path).toContain('capturing.wav');
+    expect(rec.master_path).toBe(rec.raw_path);
+    expect(h.io.files.has(rec.raw_path!)).toBe(true);
+    expect(h.io.removed).not.toContain(rec.raw_path);
+    expect(h.finalizedIds).toEqual([]);
+  });
+
+  it('无帧但有录音行 ⇒ failed + 删 tmp、路径为空（不伪造证据）', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const [rec] = recordings();
+    expect(rec.status).toBe('failed');
+    expect(rec.raw_path).toBeNull();
+    expect(rec.master_path).toBeNull();
+    expect(h.io.finalizeCalls).toHaveLength(0);
+  });
+});
+
+/* ============================== P1-3 有界退出 ============================== */
+
+describe('P1-3 shutdown：停采→封 WAV→写库→CHUP→QPCMV=0，且有界', () => {
+  it('命令顺序：封存先于 AT+CHUP，CHUP 先于 AT+QPCMV=0', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    await h.controller.shutdown({ timeoutMs: 1000 });
+
+    expect(calls()[0].call_status).toBe('ended');
+    expect(calls()[0].call_end_ms).not.toBeNull();
+    const [rec] = recordings();
+    expect(rec.status).toBe('aborted');
+    expect(rec.master_path).toBeTruthy();
+
+    const finalizeAt = h.events.indexOf('io:finalize');
+    // 启动时已补发过一次 QPCMV=0；这里要看收尾那一次（最后一条）。
+    const chupAt = h.events.lastIndexOf('cmd:AT+CHUP');
+    const qpcmvOffAt = h.events.lastIndexOf('cmd:AT+QPCMV=0');
+    expect(finalizeAt).toBeGreaterThanOrEqual(0);
+    expect(chupAt).toBeGreaterThan(finalizeAt);
+    expect(qpcmvOffAt).toBeGreaterThan(chupAt);
+    expect(h.io.removed).not.toContain(rec.master_path);
+  });
+
+  it('CHUP 挂死 ⇒ shutdown 在预算内返回且 DB/录音已落库', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+
+    h.commands.set('AT+CHUP', () => new Promise<AtCommandResult>(() => {}));
+    const p = h.controller.shutdown({ timeoutMs: 400 });
+    await flush();
+    h.timer.advance(400);
+    await p;
+
+    expect(calls()[0].call_status).toBe('ended');
+    const [rec] = recordings();
+    expect(rec.status).toBe('aborted');
+    expect(rec.master_path).toBeTruthy();
+  });
+
+  it('启动先补发 QPCMV=0（best-effort），随后配置 CLIP', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    const offAt = h.commands.log.indexOf('AT+QPCMV=0');
+    const clipAt = h.commands.log.indexOf('AT+CLIP=1');
+    expect(offAt).toBeGreaterThanOrEqual(0);
+    expect(clipAt).toBeGreaterThan(offAt);
+  });
+});
+
+/* ============================== P2 ============================== */
+
+describe('P2：拒绝竞态、时长、尾帧', () => {
+  it('拒接时 NO CARRIER 先到 ⇒ 仍记 rejected（不误记 missed）', async () => {
+    const h = makeHarness();
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    h.commands.set('AT+CHUP', async () => {
+      await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+      return { status: 'ok', lines: [] };
+    });
+
+    const res = await h.controller.reject();
+    await flush(20);
+
+    expect(res.ok).toBe(true);
+    expect(calls()[0].call_status).toBe('rejected');
+    expect(calls()[0].call_end_ms).not.toBeNull();
+  });
+
+  it('calls.duration 由 call_end_ms - 起始时刻计算（H:MM:SS）', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    h.timer.advance(64_000);
+    await flush();
+
+    await h.controller.shutdown({ timeoutMs: 1000 });
+
+    expect(calls()[0].duration).toBe('0:01:05');
+  });
+
+  it('尾帧在 bridge.stop 时补出 ⇒ 短通话不误判无帧', async () => {
+    const h = makeHarness();
+    await answerActiveCall(h);
+    // 160 字节 = 80 样本/侧（不足 40ms 一帧）：旧实现停桥前读 frames=0 会误 failed
+    h.port.emitInput(hostMic.id, Buffer.alloc(160, 7));
+    h.port.emitInput(ec20Capture.id, Buffer.alloc(160, 9));
+    await flush();
+
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const [rec] = recordings();
+    expect(rec.status).toBe('finalized');
+    expect(rec.captured_sec).toBeGreaterThan(0);
+    expect(h.finalizedIds).toHaveLength(1);
+  });
+});

@@ -31,6 +31,7 @@ import {
   getEc20Device,
   getOutbox,
   listEc20Devices,
+  listNonTerminalEc20Calls,
   listPendingOutbox,
   markEc20Seen,
   markOutboxDelivered,
@@ -659,6 +660,68 @@ describe('calls：EC20 通话行、状态单口、旧 NULL 兼容', () => {
     } finally {
       db2.close();
     }
+  });
+
+  it('updateCallOutcome 可写 duration（结束时刻按 H:MM:SS 落库）', () => {
+    const imei = testImei(28);
+    const row = createEc20Call(
+      { imei, seed: 'dur-1', direction: '呼出', number: '13800138000', callStatus: 'ringing' },
+      dbFile,
+    );
+    expect(row.duration).toBe('0:00:00');
+    const ended = updateCallOutcome(
+      row.id,
+      { callStatus: 'ended', callEndMs: 1_700_000_065_000, duration: '0:01:05' },
+      dbFile,
+    );
+    expect(ended.duration).toBe('0:01:05');
+  });
+
+  it('listNonTerminalEc20Calls 只取 EC20 的 ringing/active（跨设备、旧行不命中）', () => {
+    const imeiA = testImei(29);
+    const imeiB = testImei(30);
+    const ringing = createEc20Call(
+      { imei: imeiA, seed: 'recon-ring', direction: '呼入', number: '13800138000', callStatus: 'ringing' },
+      dbFile,
+    );
+    const active = createEc20Call(
+      { imei: imeiB, seed: 'recon-active', direction: '呼出', number: '13900139000', callStatus: 'ringing' },
+      dbFile,
+    );
+    updateCallOutcome(active.id, { callStatus: 'active' }, dbFile);
+    const ended = createEc20Call(
+      { imei: imeiA, seed: 'recon-ended', direction: '呼入', number: '13700137000', callStatus: 'ringing' },
+      dbFile,
+    );
+    updateCallOutcome(ended.id, { callStatus: 'ended', callEndMs: 1 }, dbFile);
+
+    const db = openDb();
+    let legacyId = 0;
+    try {
+      legacyId = Number(
+        db
+          .prepare(
+            `INSERT INTO calls (time, direction, number, duration, device_id)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run('2026-01-02T03:04:05.000Z', '呼入', '13800138000', '0:00:00', 'LEGACY-SERIAL')
+          .lastInsertRowid,
+      );
+      db.prepare('UPDATE calls SET call_status = ? WHERE id = ?').run('ringing', legacyId);
+    } finally {
+      db.close();
+    }
+
+    const all = listNonTerminalEc20Calls(dbFile);
+    // 本测试文件的其他用例也会留下非终态 EC20 行（各用独立 IMEI），
+    // 本断言只关心本用例的两台设备；同时确认非 EC20 旧行绝不入列。
+    const rows = all.filter(
+      (r) => r.device_id === `ec20:${imeiA}` || r.device_id === `ec20:${imeiB}`,
+    );
+    expect(rows.map((r) => r.id)).toEqual([ringing.id, active.id]);
+    expect(rows.map((r) => r.call_status)).toEqual(['ringing', 'active']);
+    expect(all.some((r) => r.id === legacyId)).toBe(false);
+    expect(all.some((r) => r.device_id === 'LEGACY-SERIAL')).toBe(false);
   });
 });
 

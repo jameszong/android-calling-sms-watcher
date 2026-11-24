@@ -45,6 +45,26 @@ export type ClccStatName = (typeof CLCC_STAT_NAMES)[number];
  */
 export const AT_CNMI_PDU_NO_CDS = 'AT+CNMI=2,1,0,0,0';
 
+/* ============================== 通话命令（P1-S3a 单一出处） ============================== */
+
+/** 来电显示（号码）开关；ready 时由通话控制器配置一次。 */
+export const AT_CALL_CLIP_ON = 'AT+CLIP=1';
+/** Quectel UAC 语音通路开启（mode=2）；必须先于 ATA/ATD。 */
+export const AT_CALL_QPCMV_ON = 'AT+QPCMV=1,2';
+/** Quectel UAC 语音通路关闭；挂断/收尾时必须显式发。 */
+export const AT_CALL_QPCMV_OFF = 'AT+QPCMV=0';
+export const AT_CALL_ANSWER = 'ATA';
+export const AT_CALL_HANGUP = 'AT+CHUP';
+export const AT_CALL_CLCC = 'AT+CLCC';
+
+/**
+ * 拨号命令。**调用方必须先过 validateDialNumber**（只允许加号、数字、星号、井号）；
+ * 结尾分号是 3GPP 的语音呼叫修饰符，缺失会变成数据呼叫。
+ */
+export function atDialCommand(number: string): string {
+  return `ATD${number};`;
+}
+
 /** 命令终结符（atEngine 默认）：成功与失败两侧 */
 export const AT_FINAL_OK = 'OK';
 export const AT_FINAL_ERROR = 'ERROR';
