@@ -127,6 +127,8 @@ describe('showLocalNotification：交互 options', () => {
     expect(options.actions).toEqual(actions);
     expect(options.hasReply).toBe(true);
     expect(options.replyPlaceholder).toBe('回复短信…');
+    // 交互通知不能被默认 5s 超时吞掉：用户需要时间点「接听/拒接」或输入回复。
+    expect(options.timeoutType).toBe('never');
   });
 
   it('onAction：新 details 形态取 details.actionIndex', () => {
@@ -164,6 +166,11 @@ describe('showLocalNotification：交互 options', () => {
     showLocalNotification('新短信', 'x', () => {}, { hasReply: true, onReply });
     hoisted.instances[0].emit('reply', undefined, '旧形态回复');
     expect(onReply).toHaveBeenCalledWith('旧形态回复');
+  });
+
+  it('纯普通通知不强制常驻（不注入 timeoutType）', () => {
+    showLocalNotification('新短信', 'x');
+    expect(hoisted.instances[0].options).not.toHaveProperty('timeoutType');
   });
 
   it('未提供 onAction/onReply 时不绑定对应事件', () => {

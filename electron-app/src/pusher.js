@@ -371,6 +371,14 @@ function showLocalNotification(title, body, onClick, options = {}) {
     if (typeof opts.replyPlaceholder === 'string' && opts.replyPlaceholder) {
       notifOptions.replyPlaceholder = opts.replyPlaceholder;
     }
+    // 交互通知（接听/拒接/短信内联回复）不能用系统默认几秒超时：用户还没看清
+    // 就消失，等于按钮不存在。仅交互形态常驻；普通通知保持系统默认行为。
+    if (
+      (Array.isArray(opts.actions) && opts.actions.length > 0) ||
+      opts.hasReply
+    ) {
+      notifOptions.timeoutType = 'never';
+    }
     const notif = new Notification(notifOptions);
     if (typeof onClick === 'function') {
       notif.on('click', onClick);

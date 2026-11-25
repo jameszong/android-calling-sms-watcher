@@ -52,6 +52,15 @@ export interface DecodedSms {
 const HEX_RE = /^[0-9A-Fa-f]+$/;
 
 /**
+ * 剥掉用户数据区尾部的 NUL 填充（真机电信 10000 自动回复实测：UCS2 正文后
+ * 跟 2 个以上 `\u0000`）。只剥尾部：正文内部若出现 NUL 仍按原样保留，
+ * 避免把真实内容静默改写。多段拼接后也要再剥一次（各段填充会落在拼接串中间）。
+ */
+function stripTrailingNul(text: unknown): string {
+  return typeof text === 'string' ? text.replace(/\u0000+$/u, '') : '';
+}
+
+/**
  * 解码一条 PDU。畸形输入抛 `SmsPduDecodeError(code='malformed')`，
  * 不抛库的原生异常（库的报错文案不稳定，不该透出给上层）。
  */
@@ -71,8 +80,10 @@ export function decodeSmsPdu(pdu: string): DecodedSms {
   }
   const parts = parsed.getParts();
   const part0 = parts[0];
-  // text：getText() 对带 UDH 的单条返回本段文本；多段各自解码由 assembler 拼
-  const text = parsed.data?.getText?.() ?? part0?.text ?? '';
+  // text：getText() 对带 UDH 的单条返回本段文本；多段各自解码由 assembler 拼。
+  // node-pdu 对 UCS2 末尾 NUL 填充原样返回（真机电信 10000 回复实测），必须剥掉，
+  // 否则正文/法院链接会带着不可见 NUL 入库。
+  const text = stripTrailingNul(parsed.data?.getText?.() ?? part0?.text ?? '');
   const hdr = part0?.header ?? null;
   let concat: ConcatInfo | null = null;
   if (hdr) {
@@ -242,6 +253,8 @@ export function createMultipartAssembler(): MultipartAssembler {
     // 拼齐：按 seq 1..total 顺序拼接（seq 合法性已在 decode 侧校验）
     let text = '';
     for (let i = 1; i <= g.total; i++) text += g.parts.get(i) ?? '';
+    // 分片级已剥尾部 NUL；拼接后再剥一次，防末片填充以外的多段脏数据。
+    text = stripTrailingNul(text);
     groups.delete(k);
     completed.add(k);
     if (completed.size > COMPLETED_CAP) {

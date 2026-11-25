@@ -34,6 +34,9 @@ const MPU = [
 ];
 // 短号 "1069"，SCTS tz=-1（负时区）
 const TZ_NEG = '00000481019600006211329003004804D0B4FB0C';
+// UCS2 "小知还在成长中。。" + 两个尾部 NUL。真机电信 10000 自动回复实测带这种
+// 用户数据区 NUL 填充（2026-11-25 E2E）：解码后不得把填充当正文。
+const UCS2_TRAILING_NUL = '00000D91683109000000F0000862215001600223165C0F77E58FD857286210957F4E2D3002300200000000';
 
 /**
  * 把 PDU 的 SCTS 字段换成给定 7 字节 hex（14 个 hex 字符）。
@@ -67,6 +70,13 @@ describe('decodeSmsPdu 单段', () => {
     const m = decodeSmsPdu(UCS2_PDU);
     expect(m.from).toBe('13900000000');
     expect(m.text).toBe('你好，开庭时间');
+    expect(m.encoding).toBe('ucs2');
+  });
+
+  it('UCS2 尾部 NUL 填充不进入正文（真机电信 10000 回复形态）', () => {
+    const m = decodeSmsPdu(UCS2_TRAILING_NUL);
+    expect(m.text).toBe('小知还在成长中。。');
+    expect(m.text.includes('\u0000')).toBe(false);
     expect(m.encoding).toBe('ucs2');
   });
 
