@@ -50,12 +50,83 @@
         </el-tooltip>
       </div>
       <!-- EC20-U2：设备身份 ≠ SIM 号码。头区设备槽改述「EC20 设备 <tail>」
-           （唯一出处 ec20DockDeviceIdentityLabel），手机号槽 CNUM 优先 + 手动兜底
-           （ec20DockPhoneDisplay）——防把模块 IMEI 尾号误读为手机号尾号。 -->
+           （唯一出处 ec20DockDeviceIdentityLabel），手机号槽 = status.phone 单一有效源
+           （ec20DockPhoneLabel；后端 resolveEffectivePhone 已合并 CNUM+SIM 手工档案）
+           ——防把模块 IMEI 尾号误读为手机号尾号。 -->
       <div class="dock-signal">
-        <span>信号 {{ ec20SignalText(status?.signal ?? null, status?.signalDbm ?? null) }}</span>
-        <span>{{ ec20RegistrationLabel(status?.registration ?? null) }}</span>
-        <span>{{ status?.operator ?? '' }}</span>
+        <!-- 信号格条（4 级 + 未知灰），tooltip 保留原始值 -->
+        <el-tooltip :content="signalView.tooltip" placement="top">
+          <span class="dock-signal-icon" role="img" :aria-label="signalView.tooltip">
+            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+              <rect
+                v-for="i in 4"
+                :key="i"
+                :x="(i - 1) * 4 + 1"
+                :y="14 - i * 3"
+                width="3"
+                :height="i * 3"
+                rx="0.5"
+                :fill="i <= signalView.filled ? signalColor : '#dcdfe6'"
+              />
+            </svg>
+            <span class="dock-signal-label">{{ signalView.label }}</span>
+          </span>
+        </el-tooltip>
+        <!-- 注册态指示点（实心=已注册可视）+ 标签 -->
+        <el-tooltip :content="regDot.label" placement="top">
+          <span class="dock-reg-dot" role="img" :aria-label="`注册状态：${regDot.label}`">
+            <svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true">
+              <circle
+                cx="4"
+                cy="4"
+                r="3"
+                :fill="regDot.filled ? regColor : 'none'"
+                :stroke="regColor"
+                stroke-width="1.5"
+              />
+            </svg>
+            <span class="dock-reg-label">{{ regDot.label }}</span>
+          </span>
+        </el-tooltip>
+        <!-- 运营商徽标（中性 SVG，无商标） -->
+        <el-tooltip :content="opBadge.tooltip" placement="top">
+          <span class="dock-op-badge" role="img" :aria-label="`运营商：${opBadge.label}`">
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+              <rect x="1" y="1" width="12" height="12" rx="2" fill="none" :stroke="opBadgeColor" stroke-width="1.5" />
+              <text
+                x="7"
+                y="9.5"
+                text-anchor="middle"
+                font-size="7"
+                font-weight="700"
+                :fill="opBadgeColor"
+              >{{ opBadgeMonogram }}</text>
+            </svg>
+            <span class="dock-op-label">{{ opBadge.label }}</span>
+          </span>
+        </el-tooltip>
+      </div>
+      <!-- SIM 手工号（绑当前 SIM，非模块 IMEI）：编辑器在头区手机号旁 -->
+      <div v-if="simEditor.enabled" class="dock-sim-phone">
+        <span class="dock-sim-label">本机号码</span>
+        <span class="dock-sim-identity mono">{{ simEditor.maskedIdentity }}</span>
+        <el-tag v-if="simEditor.phoneSource === 'cnum'" size="small" type="success" class="dock-sim-src">CNUM</el-tag>
+        <el-tag v-else-if="simEditor.phoneSource === 'sim-manual'" size="small" type="info" class="dock-sim-src">手动</el-tag>
+        <el-input
+          v-model="simPhoneDraft"
+          size="small"
+          class="dock-sim-input"
+          placeholder="SIM 未提供时手动填写"
+          aria-label="本机号码（绑定当前 SIM）"
+          clearable
+          :disabled="!simEditor.enabled"
+          @keyup.enter="onSimPhoneSave"
+        />
+        <el-button size="small" text :loading="simPhoneSaving" @click="onSimPhoneSave">保存</el-button>
+      </div>
+      <div v-else-if="simEditor.disableReason" class="dock-sim-phone dock-sim-disabled">
+        <span class="dock-sim-label">本机号码</span>
+        <span class="dock-sim-disabled-reason">{{ simEditor.disableReason }}</span>
       </div>
 
       <!-- 诊断面板：并入头区折叠（不再占底部独立 section） -->
@@ -64,6 +135,9 @@
           <span class="dock-diag-k">SIM</span><span>{{ status?.sim ?? '未读取' }}</span>
           <span class="dock-diag-k">模块标识（尾号）</span><span class="mono">{{ status?.imeiMasked ?? '—' }}</span>
           <span class="dock-diag-k">本机号码</span><span>{{ status?.phone ?? '—' }}</span>
+          <span class="dock-diag-k">信号 CSQ</span><span>{{ status?.signal ?? '—' }}{{ status?.signalDbm != null ? ` (${status.signalDbm} dBm)` : '' }}</span>
+          <span class="dock-diag-k">运营商</span><span>{{ status?.operator ?? '—' }}</span>
+          <span class="dock-diag-k">注册态</span><span>{{ status?.registration ?? '—' }}（stat={{ status?.registrationStat ?? '—' }}）</span>
           <span class="dock-diag-k">AT 口</span><span>{{ status?.atPort ?? '—' }}</span>
           <span class="dock-diag-k">固件</span><span>{{ status?.firmware ?? '—' }}</span>
         </div>
@@ -117,24 +191,9 @@
           </el-button>
         </div>
 
-        <!-- EC20-U2：本机号码手动填写（SIM 不提供 CNUM 时的兜底显示）。
-             AT+CNUM 有值时本框只作备份——显示仍以 CNUM 为准（唯一出处
-             ec20DockPhoneDisplay）。 -->
-        <div class="dock-manual-phone">
-          <el-input
-            v-model="store.manualPhone"
-            size="small"
-            placeholder="本机号码（SIM 未提供时手动填写）"
-            clearable
-            @blur="onManualPhoneBlur"
-          />
-          <div v-if="manualPhoneMsg" class="dock-validation" aria-live="polite" role="status">
-            {{ manualPhoneMsg }}
-          </div>
-        </div>
         <div class="dock-prefs-actions">
           <el-button size="small" type="primary" :loading="savingPrefs" @click="savePrefs">
-            保存端点/号码
+            保存端点
           </el-button>
           <span v-if="prefsSaveMsg" class="dock-prefs-msg">{{ prefsSaveMsg }}</span>
         </div>
@@ -353,14 +412,15 @@ import { useEc20Store } from '../stores/ec20';
 import {
   ec20CapabilityTags,
   ec20DockDeviceIdentityLabel,
-  ec20DockPhoneDisplay,
+  ec20DockPhoneLabel,
   ec20HostAudioOptions,
   ec20HostAudioSelectionLabel,
-  ec20ManualPhoneValidationMessage,
   ec20NotificationTarget,
   ec20OpenPanelGate,
-  ec20RegistrationLabel,
-  ec20SignalText,
+  ec20OperatorBadge,
+  ec20RegistrationDot,
+  ec20SignalView,
+  ec20SimPhoneEditorState,
   ec20SmsHistoryLabel,
   ec20SmsSendResultText,
   ec20SmsValidationMessage,
@@ -397,8 +457,11 @@ const stateType = computed(() => (status.value ? ec20StateTagType(status.value.s
 // EC20-U2：设备身份槽改述「EC20 设备 <tail>」（唯一出处 ec20DockDeviceIdentityLabel），
 // 默认 IMEI 尾号名不再用「尾号」字样——防与 SIM 号码混淆。
 const deviceLabel = computed(() => ec20DockDeviceIdentityLabel(status.value, store.devices));
-// 本机号码槽：AT+CNUM 优先，手动填写兜底（唯一出处 ec20DockPhoneDisplay）。
-const phoneLabel = computed(() => ec20DockPhoneDisplay(status.value?.phone, store.manualPhone));
+// 本机号码槽：单一有效源 = status.phone（后端 resolveEffectivePhone 已合并
+// CNUM 权威 + SIM 手工档案兜底），渲染层不持本地副本（评审修复 2026-11-25：
+// 原 store.manualPhone 为死字段——loadEc20Prefs 不再读、saveEc20Prefs 不再写，
+// 已随本卡一并移除）。唯一出处 = ec20DockPhoneLabel。
+const phoneLabel = computed(() => ec20DockPhoneLabel(status.value?.phone));
 const gate = computed(() => ec20OpenPanelGate(status.value));
 
 // EC20-U2/A3：设备改名（唯一名称源=ec20_devices.display_name）。草稿取当前展示名；
@@ -553,6 +616,34 @@ async function send(): Promise<void> {
   }
 }
 
+// ---------------- 信号/运营商/注册态 视图投影（唯一出处 rendererUtil） ----------------
+const signalView = computed(() => ec20SignalView(status.value?.signal ?? null, status.value?.signalDbm ?? null));
+const signalColor = computed(() => {
+  const t = signalView.value.tone;
+  if (t === 'success') return 'var(--el-color-success)';
+  if (t === 'primary') return 'var(--el-color-primary)';
+  if (t === 'warning') return 'var(--el-color-warning)';
+  return 'var(--el-color-info)';
+});
+const regDot = computed(() => ec20RegistrationDot(status.value?.registration ?? null));
+const regColor = computed(() => {
+  const t = regDot.value.tone;
+  if (t === 'success') return 'var(--el-color-success)';
+  if (t === 'warning') return 'var(--el-color-warning)';
+  if (t === 'danger') return 'var(--el-color-danger)';
+  return 'var(--el-color-info)';
+});
+const opBadge = computed(() => ec20OperatorBadge(status.value?.operator ?? null));
+const opBadgeMonogram = computed(() => {
+  const k = opBadge.value.iconKey;
+  if (k === 'ct') return 'CT';
+  if (k === 'cu') return 'CU';
+  if (k === 'cm') return 'CM';
+  if (k === 'cbtn') return '广';
+  return '?';
+});
+const opBadgeColor = computed(() => 'var(--el-color-primary)');
+
 // ---------------- 诊断（折叠） ----------------
 const diagOpen = ref(false);
 const reconnecting = ref(false);
@@ -593,33 +684,56 @@ async function refreshAudio(): Promise<void> {
   }
 }
 
-// ---------------- EC20-U2：手动本机号码 ----------------
-const manualPhoneMsg = computed(() => ec20ManualPhoneValidationMessage(store.manualPhone));
-function onManualPhoneBlur(): void {
-  // 失焦时只做预检提示（保存归「保存端点/号码」按钮整批写——settings:save 整批语义，
-  // 不做部分写）。非法值不落库前的最后一道拦在 savePrefs。
+// ---------------- SIM 手工本机号码（绑当前 SIM，唯一出口 ec20:simPhoneSet） ----------------
+const simEditor = computed(() => ec20SimPhoneEditorState(status.value));
+const simPhoneDraft = ref('');
+const simPhoneSaving = ref(false);
+
+// 初始化草稿：SIM 手工档案号（非 CNUM 权威）→ 预填输入框
+watch(
+  () => simEditor.value.effectivePhone,
+  (phone) => {
+    // 只在 phoneSource='sim-manual' 或 null 时把值抄进草稿；
+    // cnum 权威时草稿清空（显示 CNUM 不可编辑，只作参考）
+    if (simEditor.value.phoneSource === 'sim-manual' && phone) {
+      simPhoneDraft.value = phone;
+    } else if (simEditor.value.phoneSource !== 'sim-manual') {
+      simPhoneDraft.value = '';
+    }
+  },
+  { immediate: true },
+);
+
+async function onSimPhoneSave(): Promise<void> {
+  if (simPhoneSaving.value) return;
+  simPhoneSaving.value = true;
+  try {
+    const r = await store.setSimPhone(simPhoneDraft.value.trim());
+    if (r.ok) {
+      ElMessage.success('本机号码已绑定当前 SIM');
+    } else {
+      ElMessage.warning(r.error || '保存失败');
+    }
+  } finally {
+    simPhoneSaving.value = false;
+  }
 }
 
-// ---------------- EC20-U2：保存端点/号码（settings:save 整批三键） ----------------
+// ---------------- EC20-U2：保存端点（settings:save 整批两键） ----------------
 const savingPrefs = ref(false);
 const prefsSaveMsg = ref('');
 function onAudioPrefChange(): void {
-  // 选择变化只更新本地 ref——持久化统一走「保存端点/号码」按钮（整批写，不半持久）。
+  // 选择变化只更新本地 ref——持久化统一走「保存端点」按钮（整批写，不半持久）。
   prefsSaveMsg.value = '';
 }
 async function savePrefs(): Promise<void> {
-  const msg = manualPhoneMsg.value;
-  if (msg) {
-    ElMessage.warning(msg);
-    return;
-  }
   savingPrefs.value = true;
   prefsSaveMsg.value = '';
   try {
     const r = await store.saveEc20Prefs();
     if (r.ok) {
       prefsSaveMsg.value = '已保存';
-      ElMessage.success('EC20 端点/号码已保存');
+      ElMessage.success('EC20 端点已保存');
     } else {
       prefsSaveMsg.value = r.error || '保存失败';
       ElMessage.warning(r.error || '保存失败');
@@ -709,6 +823,61 @@ onBeforeUnmount(() => {
   color: var(--el-text-color-secondary);
   font-size: 12px;
   flex-wrap: wrap;
+  align-items: center;
+}
+.dock-signal-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.dock-signal-label {
+  font-size: 12px;
+}
+.dock-reg-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.dock-reg-label {
+  font-size: 12px;
+}
+.dock-op-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.dock-op-label {
+  font-size: 12px;
+}
+.dock-sim-phone {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.dock-sim-disabled {
+  color: var(--el-text-color-secondary);
+}
+.dock-sim-disabled-reason {
+  font-size: 12px;
+}
+.dock-sim-label {
+  color: var(--el-text-color-secondary);
+  flex-shrink: 0;
+}
+.dock-sim-identity {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+.dock-sim-src {
+  flex-shrink: 0;
+}
+.dock-sim-input {
+  flex: 1;
+  min-width: 120px;
+  max-width: 160px;
 }
 .dock-section {
   border-bottom: 1px solid var(--el-border-color-lighter);

@@ -66,7 +66,12 @@ import type {
   Ec20DeviceListEnvelope as _Ec20DeviceListEnvelope,
 } from './ec20/status';
 // EC20-U2/A3（2026-11-25）：设备改名信封唯一事实源＝src/ec20/service.ts。
-import type { Ec20RenameResult as _Ec20RenameResult } from './ec20/service';
+// SIM 身份/手工本机号码（2026-11-25）：ec20:simPhoneSet 入参/信封同源。
+import type {
+  Ec20RenameResult as _Ec20RenameResult,
+  Ec20SimPhoneSetInput as _Ec20SimPhoneSetInput,
+  Ec20SimPhoneSetResult as _Ec20SimPhoneSetResult,
+} from './ec20/service';
 // EC20 P1-U2（2026-11-25）：宿主音频端点只读枚举与 Windows 通知点击兜底载荷。
 // 形状唯一事实源＝src/ec20/audioDevices.ts / src/ec20/notificationClick.ts
 // （type-only 转发，不手抄字段，防漂移）。
@@ -218,7 +223,7 @@ interface ElectronAPI {
   /**
    * T10 新通道（domain:action + envelope）：masked 设置快照。
    * 非白名单键一律掩码（`••••`+后4位，格式同 callAudio 链路 maskKey）；
-   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 15 键，⑤a F-1 读写同集；定义与逐键来源见
+   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 14 键，⑤a F-1 读写同集；定义与逐键来源见
    * src/settingsService.ts）保留原值。失败时 ok=false + error，settings 为 {}。
    */
   settingsGet: () => Promise<{ ok: boolean; settings: Record<string, string>; error?: string }>;
@@ -254,6 +259,14 @@ interface ElectronAPI {
    * 未连接/持久化失败 → {ok:false,error}，永不 reject。完整 IMEI 不跨 IPC。
    */
   ec20Rename: (displayName: string) => Promise<_Ec20RenameResult>;
+  /**
+   * EC20 SIM 身份/手工本机号码（2026-11-25）：号码绑定**当前 SIM**（ICCID 优先、
+   * IMSI 兜底），绝不绑 IMEI/device_id，也绝不写 settings.ec20_phone_number。
+   * 入参 {phone}：空串 = 清空；无 SIM 身份/号码形态非法 → fail closed。
+   * 返回 {ok:true,status}|{ok:false,error}（形状唯一事实源＝src/ec20/service.ts），
+   * status 的 phone/phoneSource/simIdentity 立即反映（完整 SIM 身份不跨 IPC）。
+   */
+  ec20SimPhoneSet: (input: _Ec20SimPhoneSetInput) => Promise<_Ec20SimPhoneSetResult>;
   /**
    * EC20 宿主音频端点只读枚举（P1-U2）：decibri 惰性适配器，只列输入/输出端点
    * （**不开任何流**）。形状唯一事实源＝src/ec20/audioDevices.ts（type-only 转发）：
@@ -993,7 +1006,7 @@ interface ElectronAPI {
    *  授权仍由用户亲手点（不做 appops/写设置代开＝不越权） */
   helperOpenSettings: (input: { target: string }) => Promise<_HelperOpenSettingsResult>;
 
-  // —— 设置域（P 裁决：键白名单 15 键 + 值必须 string，整批拒绝不部分写）——
+  // —— 设置域（P 裁决：键白名单 14 键 + 值必须 string，整批拒绝不部分写）——
   /** 返回键 = 实际写入键序；非白名单键/非 string 值 ⇒ {ok:false,error}（零写入） */
   settingsSave: (input: { kv: Record<string, string> }) => Promise<
     { ok: true; saved: string[] } | { ok: false; error: string }

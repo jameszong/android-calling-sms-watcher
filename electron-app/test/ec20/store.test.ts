@@ -755,7 +755,7 @@ describe('SQL 出处守卫：ec20_* 表只许 store/schema 触碰', () => {
 
   it('src 内没有 store/schema 之外的 ec20 表 SQL', () => {
     const offenders: string[] = [];
-    const re = /\b(?:FROM|INTO|UPDATE|JOIN|TABLE|INDEX\s+ON)\s+(ec20_devices|ec20_sms_outbox)\b/gi;
+    const re = /\b(?:FROM|INTO|UPDATE|JOIN|TABLE|INDEX\s+ON)\s+(ec20_devices|ec20_sms_outbox|ec20_sim_profiles)\b/gi;
     for (const file of walk(SRC_ROOT)) {
       const rel = path.relative(SRC_ROOT, file).split(path.sep).join('/');
       if (ALLOWED.has(rel)) continue;

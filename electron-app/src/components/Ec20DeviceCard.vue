@@ -43,9 +43,60 @@
       </el-descriptions-item>
       <el-descriptions-item label="本机号码">{{ status?.phone ?? '—' }}</el-descriptions-item>
       <el-descriptions-item label="SIM">{{ status?.sim ?? '未读取' }}</el-descriptions-item>
-      <el-descriptions-item label="运营商">{{ status?.operator ?? '—' }}</el-descriptions-item>
-      <el-descriptions-item label="信号">{{ ec20SignalText(status?.signal ?? null, status?.signalDbm ?? null) }}</el-descriptions-item>
-      <el-descriptions-item label="网络注册">{{ ec20RegistrationLabel(status?.registration ?? null) }}</el-descriptions-item>
+      <el-descriptions-item label="运营商">
+        <el-tooltip :content="opBadge.tooltip" placement="top">
+          <span class="ec20-op-badge" role="img" :aria-label="`运营商：${opBadge.label}`">
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+              <rect x="1" y="1" width="12" height="12" rx="2" fill="none" :stroke="opBadgeColor" stroke-width="1.5" />
+              <text
+                x="7"
+                y="9.5"
+                text-anchor="middle"
+                font-size="7"
+                font-weight="700"
+                :fill="opBadgeColor"
+              >{{ opBadgeMonogram }}</text>
+            </svg>
+            <span class="ec20-op-label">{{ opBadge.label }}</span>
+          </span>
+        </el-tooltip>
+      </el-descriptions-item>
+      <el-descriptions-item label="信号">
+        <el-tooltip :content="signalView.tooltip" placement="top">
+          <span class="ec20-signal-icon" role="img" :aria-label="signalView.tooltip">
+            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+              <rect
+                v-for="i in 4"
+                :key="i"
+                :x="(i - 1) * 4 + 1"
+                :y="14 - i * 3"
+                width="3"
+                :height="i * 3"
+                rx="0.5"
+                :fill="i <= signalView.filled ? signalColor : '#dcdfe6'"
+              />
+            </svg>
+            <span class="ec20-signal-label">{{ signalView.label }}</span>
+          </span>
+        </el-tooltip>
+      </el-descriptions-item>
+      <el-descriptions-item label="网络注册">
+        <el-tooltip :content="regTooltip" placement="top">
+          <span class="ec20-reg-dot" role="img" :aria-label="`注册状态：${regDot.label}`">
+            <svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true">
+              <circle
+                cx="4"
+                cy="4"
+                r="3"
+                :fill="regDot.filled ? regColor : 'none'"
+                :stroke="regColor"
+                stroke-width="1.5"
+              />
+            </svg>
+            <span class="ec20-reg-label">{{ regDot.label }}</span>
+          </span>
+        </el-tooltip>
+      </el-descriptions-item>
       <el-descriptions-item label="AT 口">{{ status?.atPort ?? '—' }}</el-descriptions-item>
     </el-descriptions>
 
@@ -65,8 +116,9 @@ import {
   ec20ActiveDeviceLabel,
   ec20CapabilityTags,
   ec20OpenPanelGate,
-  ec20RegistrationLabel,
-  ec20SignalText,
+  ec20OperatorBadge,
+  ec20RegistrationDot,
+  ec20SignalView,
   ec20StateLabel,
   ec20StateTagType,
 } from '../rendererUtil/ec20Display';
@@ -89,6 +141,41 @@ const stateType = computed(() => (status.value ? ec20StateTagType(status.value.s
 
 // 设备列标签：唯一出处 ec20ActiveDeviceLabel（status 优先，不拿 devices[0] 顶包）
 const deviceLabel = computed(() => ec20ActiveDeviceLabel(status.value, store.devices));
+
+// 信号/运营商/注册态 视图投影（与 dock 同口径，唯一出处 rendererUtil/ec20Display；
+// 原始数值保留在 tooltip——signalView.tooltip/opBadge.tooltip/regDot.label 均含 raw）。
+const signalView = computed(() => ec20SignalView(status.value?.signal ?? null, status.value?.signalDbm ?? null));
+const signalColor = computed(() => {
+  const t = signalView.value.tone;
+  if (t === 'success') return 'var(--el-color-success)';
+  if (t === 'primary') return 'var(--el-color-primary)';
+  if (t === 'warning') return 'var(--el-color-warning)';
+  return 'var(--el-color-info)';
+});
+const regDot = computed(() => ec20RegistrationDot(status.value?.registration ?? null));
+// 注册态 tooltip 保留原始枚举 + stat（调试可见，与 dock 诊断区同口径）
+const regTooltip = computed(() => {
+  const raw = status.value?.registration ?? '—';
+  const stat = status.value?.registrationStat;
+  return `${regDot.value.label}（raw=${raw}${stat != null ? `, stat=${stat}` : ''}）`;
+});
+const regColor = computed(() => {
+  const t = regDot.value.tone;
+  if (t === 'success') return 'var(--el-color-success)';
+  if (t === 'warning') return 'var(--el-color-warning)';
+  if (t === 'danger') return 'var(--el-color-danger)';
+  return 'var(--el-color-info)';
+});
+const opBadge = computed(() => ec20OperatorBadge(status.value?.operator ?? null));
+const opBadgeMonogram = computed(() => {
+  const k = opBadge.value.iconKey;
+  if (k === 'ct') return 'CT';
+  if (k === 'cu') return 'CU';
+  if (k === 'cm') return 'CM';
+  if (k === 'cbtn') return '广';
+  return '?';
+});
+const opBadgeColor = computed(() => 'var(--el-color-primary)');
 
 const reconnecting = ref(false);
 async function reconnect(): Promise<void> {
@@ -130,6 +217,18 @@ onBeforeUnmount(() => store.stop());
 }
 .ec20-cap-tag {
   margin: 0 6px 2px 0;
+}
+.ec20-signal-icon,
+.ec20-reg-dot,
+.ec20-op-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.ec20-signal-label,
+.ec20-reg-label,
+.ec20-op-label {
+  font-size: 12px;
 }
 .mono {
   font-family: var(--el-font-family-monospace, monospace);

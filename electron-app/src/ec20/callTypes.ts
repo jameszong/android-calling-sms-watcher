@@ -158,6 +158,12 @@ export interface Ec20CallContext {
   command: (cmd: string, opts?: CommandOptions) => Promise<AtCommandResult>;
   /** 本连接尝试是否仍有效 */
   isAlive: () => boolean;
+  /**
+   * 2026-11-25：实时有效本机号码（CNUM 优先 / SIM 手工档案兜底）。
+   * 控制器在**起录时**与**封存时**各取一次：起录值写入 phone_number_owner，
+   * 封存只补 NULL（绝不覆盖已有归属）。未配置/未识别 SIM = null。
+   */
+  getPhoneNumberOwner?: () => string | null;
 }
 
 /** 有界退出/断线收尾的原因（决定超时预算与日志语义）。 */

@@ -85,6 +85,54 @@ describe('EC20 转发默认关闭（lcm.npaicu.cn 代理待用户裁决）', () 
   });
 });
 
+/* ============================== 2026-11-25 SIM 身份 / 手工本机号码 IPC ============================== */
+
+describe('EC20 SIM 身份 IPC（ec20:simPhoneSet）与脱敏形状守卫', () => {
+  it('Ec20Status / Ec20DeviceView 只带 masked 身份 + phoneSource，不含完整 iccid/imsi/simKey', () => {
+    const src = readSrc('src/ec20/status.ts');
+    const statusBlock =
+      /export\s+interface\s+Ec20Status\b[^{]*\{([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
+    expect(statusBlock, 'Ec20Status 缺失').not.toBe('');
+    expect(statusBlock).toContain('phoneSource');
+    expect(statusBlock).toContain('simIdentity');
+    expect(statusBlock).not.toMatch(/\b(?:iccid|imsi|simKey|sim_key)\s*:/);
+
+    const viewBlock =
+      /export\s+interface\s+Ec20DeviceView\b[^{]*\{([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
+    expect(viewBlock, 'Ec20DeviceView 缺失').not.toBe('');
+    expect(viewBlock).toContain('phoneSource');
+    expect(viewBlock).toContain('simIdentity');
+    expect(viewBlock).not.toMatch(/\b(?:iccid|imsi|simKey|sim_key)\s*:/);
+  });
+
+  it('main.js 注册 ec20:simPhoneSet（服务委派 + 信封兜底；不写 settings.ec20_phone_number）', () => {
+    const main = readSrc('src/main.js');
+    expect(main).toContain("ipcMain.handle('ec20:simPhoneSet'");
+    const code = main
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/(^|[^:'"])\/\/[^\n]*/g, '$1');
+    // 注释里可以提到该键（解释“不写”），但可执行代码绝不许出现
+    expect(code).not.toContain('ec20_phone_number');
+  });
+
+  it('preload.js 暴露 ec20SimPhoneSet 桥并指向 ec20:simPhoneSet', () => {
+    const preload = readSrc('src/preload.js');
+    expect(preload).toMatch(
+      /ec20SimPhoneSet\s*:\s*\(input\)\s*=>\s*ipcRenderer\.invoke\('ec20:simPhoneSet',\s*input\)/,
+    );
+  });
+
+  it('types.d.ts 声明 ec20SimPhoneSet 且信封 type-only 转发自 service.ts', () => {
+    const types = readSrc('src/types.d.ts');
+    expect(types).toMatch(
+      /import\s+type\s*\{[\s\S]*?Ec20SimPhoneSetResult\s+as\s+_Ec20SimPhoneSetResult[\s\S]*?\}\s*from\s*'\.\/ec20\/service'/,
+    );
+    expect(types).toMatch(
+      /ec20SimPhoneSet\s*:\s*\(input:\s*_Ec20SimPhoneSetInput\)\s*=>\s*Promise<_Ec20SimPhoneSetResult>/,
+    );
+  });
+});
+
 /* ============================== P1-S1 polish：服务缺席仍可列设备 ============================== */
 
 const OFFLINE_IMEI = '861234567890123';
@@ -106,6 +154,8 @@ const offlineView = {
   imeiMasked: '***********0123',
   displayName: 'EC20 尾号0123',
   phoneNumber: null,
+  phoneSource: null,
+  simIdentity: null,
   firmware: null,
   lastAtPort: 'COM17',
   lastSeenMs: 111,

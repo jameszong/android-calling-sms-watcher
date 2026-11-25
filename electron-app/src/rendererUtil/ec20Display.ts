@@ -14,7 +14,8 @@
  *  - 「屏幕投影」恒为不支持（EC20 无屏幕）；通话能力自 S3b 起已接入（真实
  *    ec20:call* IPC）；
  *  - 短信发送状态诚实——submitted 只写「已提交」，绝不伪造「已送达」；
- *  - 信号 99/未读 = 「未知」，绝不谎报 0 格。
+ *  - 信号 99/未读 = 「未知」，绝不谎报 0 格；
+ *  - 完整 ICCID/IMSI 绝不跨 IPC（只消费后端已脱敏的 kind+masked 视图）。
  */
 
 /* ============================== 形状（types.d.ts 全局别名） ============================== */
@@ -588,7 +589,200 @@ export function ec20NotificationTarget(
   return { openDock: true, prefillSmsNumber: null, focusCallBanner: false };
 }
 
-/* ============================== ⑧ 全局新短信横幅投影（P1-S2c 载荷消费面） ============================== */
+/* ============================== ⑧ 信号格条图标投影（唯一出处） ============================== */
+
+export interface Ec20SignalView {
+  /** 信号强度等级：1（弱）/ 2（中）/ 3（强）/ 4（很强）；未知 = 'unknown'。 */
+  level: 1 | 2 | 3 | 4 | 'unknown';
+  /** 格条填充数（0..4）；未知 = 0。 */
+  filled: number;
+  /** 中文强度标签；未知 = 「未知」。 */
+  label: string;
+  /** tooltip 文案：原始数值 + 标签 + 格数。 */
+  tooltip: string;
+  /** el-tag/颜色语义：success/primary/warning/info。 */
+  tone: 'success' | 'primary' | 'warning' | 'info';
+}
+
+/**
+ * CSQ rssi → 4 格信号视图投影（唯一出处）。
+ * 有效区间 0..31；null/越界/非整数 → unknown 灰（绝不谎报 0 格）。
+ * dbm 缺失时 tooltip 只给格数不编造 dBm。
+ */
+export function ec20SignalView(
+  signal: number | null | undefined,
+  signalDbm: number | null | undefined,
+): Ec20SignalView {
+  if (
+    signal === null ||
+    signal === undefined ||
+    !Number.isInteger(signal) ||
+    signal < 0 ||
+    signal > 31
+  ) {
+    return {
+      level: 'unknown',
+      filled: 0,
+      label: '未知',
+      tooltip: '信号未知（未读取/越界）',
+      tone: 'info',
+    };
+  }
+  const dbm = signalDbm !== null && signalDbm !== undefined && Number.isFinite(signalDbm)
+    ? signalDbm
+    : null;
+  let level: 1 | 2 | 3 | 4;
+  let label: string;
+  let tone: 'success' | 'primary' | 'warning' | 'info';
+  if (signal <= 9) {
+    level = 1;
+    label = '弱';
+    tone = 'warning';
+  } else if (signal <= 19) {
+    level = 2;
+    label = '中';
+    tone = 'primary';
+  } else if (signal <= 25) {
+    level = 3;
+    label = '强';
+    tone = 'success';
+  } else {
+    level = 4;
+    label = '很强';
+    tone = 'success';
+  }
+  const dbmPart = dbm !== null ? ` · ${dbm} dBm` : '';
+  return {
+    level,
+    filled: level,
+    label,
+    tooltip: `信号 ${signal}/31${dbmPart} · ${label}`,
+    tone,
+  };
+}
+
+/* ============================== ⑨ 运营商徽标投影（唯一出处） ============================== */
+
+export interface Ec20OperatorBadge {
+  /** 中性图标键（非商标）：ct / cu / cm / cbtn / generic。 */
+  iconKey: 'ct' | 'cu' | 'cm' | 'cbtn' | 'generic';
+  /** 中文短标签：电信/联通/移动/广电/未知。 */
+  label: string;
+  /** tooltip：中文名 + 原始值（未识别时原样透出）。 */
+  tooltip: string;
+}
+
+const OPERATOR_MAP: ReadonlyArray<[RegExp, Ec20OperatorBadge['iconKey'], string]> = [
+  [/^(CHN[-_]?CT|CT|中国电信)$/, 'ct', '电信'],
+  [/^(CHN[-_]?CU|CU|中国联通)$/, 'cu', '联通'],
+  [/^(CHN[-_]?CM|CM|CMCC|中国移动)$/, 'cm', '移动'],
+  [/^(CBTN|中国广电)$/, 'cbtn', '广电'],
+];
+
+/**
+ * 运营商名 → 中性徽标投影（唯一出处）。
+ * 已知名称/别名映射到 电信/联通/移动/广电；未知/null → generic 图标 + 原值。
+ * 不用官方商标，只用几何形状/首字母缩写。
+ */
+export function ec20OperatorBadge(operator: string | null | undefined): Ec20OperatorBadge {
+  const raw = (operator ?? '').trim();
+  if (!raw) {
+    return { iconKey: 'generic', label: '未知', tooltip: '运营商未读取' };
+  }
+  for (const [re, iconKey, label] of OPERATOR_MAP) {
+    if (re.test(raw)) {
+      return { iconKey, label, tooltip: `${label}（${raw}）` };
+    }
+  }
+  return { iconKey: 'generic', label: '未知', tooltip: `运营商：${raw}` };
+}
+
+/* ============================== ⑩ 注册态指示点投影（唯一出处） ============================== */
+
+export interface Ec20RegistrationDot {
+  /** 实心/空心指示点；registered/roaming = 实心（已注册可视）。 */
+  filled: boolean;
+  /** 颜色语义（与 el-tag type 同口径）。 */
+  tone: 'success' | 'warning' | 'danger' | 'info';
+  /** 中文标签（与 ec20RegistrationLabel 同口径）。 */
+  label: string;
+}
+
+/**
+ * +CEREG 注册态 → 视觉指示点（唯一出处）。
+ * registered/roaming = 实心绿点；searching = 空心黄；denied/not-registered = 空心红；
+ * unknown/null = 空心灰（未读 ≠ 未注册）。
+ */
+export function ec20RegistrationDot(reg: Ec20Status['registration']): Ec20RegistrationDot {
+  switch (reg) {
+    case 'registered':
+    case 'roaming':
+      return { filled: true, tone: 'success', label: ec20RegistrationLabel(reg) };
+    case 'searching':
+      return { filled: false, tone: 'warning', label: ec20RegistrationLabel(reg) };
+    case 'denied':
+    case 'not-registered':
+      return { filled: false, tone: 'danger', label: ec20RegistrationLabel(reg) };
+    default:
+      return { filled: false, tone: 'info', label: ec20RegistrationLabel(reg ?? null) };
+  }
+}
+
+/* ============================== ⑪ SIM 手工号编辑器投影（唯一出处） ============================== */
+
+export interface Ec20SimPhoneEditorState {
+  /** 可否编辑（有 SIM 身份才可写，否则绑定无处安放）。 */
+  enabled: boolean;
+  /** 禁用原因（enabled=true 时为空串）。 */
+  disableReason: string;
+  /** 当前 SIM 身份脱敏串（`ICCID ••••1234` / `IMSI ••••7890`）；未读到 = null。 */
+  maskedIdentity: string | null;
+  /** 有效号码来源（cnum 权威 / sim-manual 兜底 / null 无号）。 */
+  phoneSource: 'cnum' | 'sim-manual' | null;
+  /** 当前有效号码（完整，不脱敏）；无 = null。 */
+  effectivePhone: string | null;
+}
+
+/**
+ * SIM 手工号编辑器可编辑性投影（唯一出处）：
+ *  - status.simIdentity 非空 → enabled（可绑定当前 SIM）；
+ *  - simIdentity=null（QCCID/CIMI 都不可读）→ disabled + 如实原因；
+ *  - status=null → disabled + 「检测中」；
+ *  - phoneSource/effectivePhone 原样透出（cnum 权威标注在 UI 层）。
+ */
+export function ec20SimPhoneEditorState(
+  status: Pick<Ec20Status, 'simIdentity' | 'phoneSource' | 'phone'> | null | undefined,
+): Ec20SimPhoneEditorState {
+  if (status === null || status === undefined) {
+    return {
+      enabled: false,
+      disableReason: '正在检测模块状态',
+      maskedIdentity: null,
+      phoneSource: null,
+      effectivePhone: null,
+    };
+  }
+  const identity = status.simIdentity ?? null;
+  const masked = identity?.masked ?? null;
+  if (!masked) {
+    return {
+      enabled: false,
+      disableReason: '无法识别当前 SIM 身份（ICCID/IMSI 均未读到），号码无处绑定',
+      maskedIdentity: null,
+      phoneSource: status.phoneSource ?? null,
+      effectivePhone: status.phone ?? null,
+    };
+  }
+  return {
+    enabled: true,
+    disableReason: '',
+    maskedIdentity: masked,
+    phoneSource: status.phoneSource ?? null,
+    effectivePhone: status.phone ?? null,
+  };
+}
+
+/* ============================== ⑫ 全局新短信横幅投影（P1-S2c 载荷消费面） ============================== */
 
 /**
  * `ec20:sms-arrived` 载荷的最小消费面（形状唯一事实源 = src/ec20/smsInbound.ts

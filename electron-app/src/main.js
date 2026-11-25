@@ -1781,6 +1781,8 @@ function startEc20Service() {
         atPnpId: ctx.atPnpId,
         command: ctx.command,
         isAlive: ctx.isAlive,
+        // 2026-11-25：录音 owner 取服务实时有效本机号码（CNUM 优先 / SIM 手工档案兜底）。
+        getPhoneNumberOwner: ctx.getPhoneNumberOwner,
         store: createEc20CallStoreAdapter(),
         // EC20 来电 Windows 本地通知（用户要求）：控制器保证每个新来电只回调一次
         //（重复 RING/呼叫等待/接听不再触发）。标题「来电」+ 设备别名 + 号码；
@@ -1913,6 +1915,19 @@ ipcMain.handle('ec20:rename', async (_event, displayName) => {
   if (!ec20Service) return { ok: false, error: 'EC20 服务未启动，无法改名' };
   try {
     return await ec20Service.renameDevice(displayName);
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+// ec20:simPhoneSet（2026-11-25）：手工本机号码绑定当前 SIM（ICCID 优先/IMSI 兜底）。
+// 唯一落点 = ec20_sim_profiles（service.setSimPhone）；绝不写 ec20_devices.phone_number
+// 或全局 settings.ec20_phone_number。空串 = 清空；无 SIM 身份 fail closed。
+// 信封 {ok:true,status}|{ok:false,error}，永不 reject。
+ipcMain.handle('ec20:simPhoneSet', async (_event, input) => {
+  if (!ec20Service) return { ok: false, error: 'EC20 服务未启动，无法设置本机号码' };
+  try {
+    return await ec20Service.setSimPhone(input);
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };
   }

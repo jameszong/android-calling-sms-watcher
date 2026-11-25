@@ -94,8 +94,12 @@ describe('EC20 三栏化 ②：dock 接线与可见性单一出处', () => {
     expect(dock).toMatch(/audioEndpointNote/);
     expect(dock).not.toMatch(/Realtek|Speaker|Headset \d/i);
   });
-  it('dock 头显示完整手机号（不脱敏；唯一出处 ec20DockPhoneDisplay，CNUM 优先+手动兜底）', () => {
-    expect(dock).toMatch(/ec20DockPhoneDisplay\(/);
+  it('dock 头显示完整手机号（不脱敏；唯一出处 ec20DockPhoneLabel——status.phone 单一有效源）', () => {
+    // 2026-11-25 评审修复：status.phone 已是后端合并后的有效号（CNUM 优先+SIM 手工
+    // 兜底经 resolveEffectivePhone 完成），渲染层不再吃死字段 store.manualPhone。
+    expect(dock).toMatch(/ec20DockPhoneLabel\(/);
+    // 死字段 manualPhone 已移除——不得再出现
+    expect(dock).not.toMatch(/manualPhone/);
     // 头区不得直写 imeiMasked（IMEI 只在诊断区）
     const headerBlock = dock.match(/dock-sub[\s\S]*?<\/div>/)?.[0] ?? '';
     expect(headerBlock).not.toMatch(/imeiMasked/);
@@ -134,6 +138,78 @@ describe('EC20 三栏化 ②：dock 接线与可见性单一出处', () => {
     // 不得残留独立的「状态/诊断」 dock-section（诊断区已并入头区）
     const diagSection = dock.match(/dock-section-head[^>]*>[\s\S]*?状态\/诊断[\s\S]*?<\/div>/)?.[0] ?? '';
     expect(diagSection).toBe('');
+  });
+});
+
+/* ==================== ⑥ SIM 手工号码 + 信号/运营商图标 ==================== */
+
+describe('EC20 SIM 手工号码与信号/运营商图标（2026-11-25）', () => {
+  it('信号行用 SVG 格条图标（唯一出处 ec20SignalView），不再纯文本', () => {
+    expect(dock).toMatch(/ec20SignalView\(/);
+    // 头区信号段含 svg 元素（4 格条）
+    const signalBlock = dock.match(/dock-signal[\s\S]*?<\/div>/)?.[0] ?? '';
+    expect(signalBlock).toMatch(/<svg/);
+    // 保留 tooltip 原始数值
+    expect(signalBlock).toMatch(/aria-label|title/);
+    // 不再用旧的纯文本 ec20SignalText
+    expect(signalBlock).not.toMatch(/ec20SignalText\(/);
+  });
+
+  it('运营商徽标（唯一出处 ec20OperatorBadge），中性 SVG 无商标', () => {
+    expect(dock).toMatch(/ec20OperatorBadge\(/);
+    const signalBlock = dock.match(/dock-signal[\s\S]*?<\/div>/)?.[0] ?? '';
+    expect(signalBlock).toMatch(/<svg/);
+  });
+
+  it('注册态指示点（唯一出处 ec20RegistrationDot）', () => {
+    expect(dock).toMatch(/ec20RegistrationDot\(/);
+  });
+
+  it('SIM 手工号编辑器迁出头区/诊断区，绑定当前 SIM（唯一出处 ec20SimPhoneEditorState）', () => {
+    expect(dock).toMatch(/ec20SimPhoneEditorState\(/);
+    // 编辑器不再在诊断面板内（诊断 grid 不含 manual-phone input）
+    const diagBlock = dock.match(/dock-diag-grid[\s\S]*?<\/div>\s*<\/div>/)?.[0] ?? '';
+    expect(diagBlock).not.toMatch(/dock-manual-phone/);
+  });
+
+  it('本机号码走 ec20SimPhoneSet IPC，不再经 settings:save', () => {
+    // store 侧：setSimPhone 存在
+    const storeSrc = stripComments(readSrc(path.join('stores', 'ec20.ts')));
+    expect(storeSrc).toMatch(/ec20SimPhoneSet\(/);
+    // dock 侧：不再把 manualPhone 写进 settings:save 的 kv
+    expect(dock).not.toMatch(/ec20_phone_number/);
+    // 死字段 manualPhone 已彻底移出 store（评审修复 2026-11-25：单一有效源=status.phone）
+    expect(storeSrc).not.toMatch(/manualPhone/);
+  });
+
+  it('SIM 手工号输入框无死绑定（评审修复：Enter 走 onSimPhoneSave，blur 不自动保存）', () => {
+    // SIM input 块内不得绑定 @blur/@keyup.enter 到空 handler 或自动保存
+    const simInput = dock.match(/<el-input[^>]*dock-sim-input[^>]*>/)?.[0] ?? '';
+    expect(simInput).not.toMatch(/@blur=/);
+    // Enter 应绑到真正的保存（onSimPhoneSave），不是空 blur handler
+    if (/@keyup\.enter/.test(simInput)) {
+      expect(simInput).toMatch(/@keyup\.enter="onSimPhoneSave"/);
+    }
+    // 空 handler onSimPhoneBlur 已删
+    expect(dock).not.toMatch(/function onSimPhoneBlur\(\)/);
+  });
+
+  it('SIM 手工号输入框有可访问名（aria-label），号码原样可见不脱敏', () => {
+    const simInput = dock.match(/<el-input[^>]*dock-sim-input[^>]*>/)?.[0] ?? '';
+    expect(simInput).toMatch(/aria-label|placeholder/);
+    // 号码不脱敏：输入值走 simPhoneDraft 原值（不是 masked）
+    expect(simInput).toMatch(/v-model="simPhoneDraft"/);
+  });
+
+  it('SIM 身份未知时编辑器禁用并如实给原因（ec20SimPhoneEditorState 投影响应）', () => {
+    // enabled=false 分支必须渲染 disableReason 而非输入框
+    expect(dock).toMatch(/v-else-if="simEditor\.disableReason"/);
+    expect(dock).toMatch(/dock-sim-disabled-reason/);
+  });
+
+  it('诊断面板保留原始 signal/operator/registration 数值（调试可见）', () => {
+    const diagBlock = dock.match(/dock-diag-grid[\s\S]*?<\/div>/)?.[0] ?? '';
+    expect(diagBlock).toMatch(/signal|operator|registration/i);
   });
 });
 

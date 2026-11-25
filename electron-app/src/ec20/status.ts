@@ -13,6 +13,13 @@
  */
 import { ec20DisplayName, maskImei, type Ec20DeviceRow } from './store';
 import { normalizePhoneNumber } from '../db/partyContact';
+import {
+  deriveSimIdentity,
+  projectSimIdentity,
+  resolveEffectivePhone,
+  type Ec20PhoneSource,
+  type Ec20SimIdentityView,
+} from './simIdentity';
 
 /* ============================== 状态闭集 ============================== */
 
@@ -49,7 +56,18 @@ export interface Ec20Status {
   displayName: string | null;
   /** 脱敏 IMEI（只留尾 4 位）；完整 IMEI 绝不进入状态面 */
   imeiMasked: string | null;
+  /**
+   * 有效本机号码（完整号码，不脱敏）：CNUM 非空时取 CNUM；
+   * 否则取当前 SIM 手工档案；都无 = null。绝不回退到其它设备的号码。
+   */
   phone: string | null;
+  /** 有效号码来源（cnum 权威 / sim-manual 兜底）；无号码 = null */
+  phoneSource: Ec20PhoneSource | null;
+  /**
+   * 当前 SIM 身份安全视图（`ICCID ••••1234` / `IMSI ••••7890`）。
+   * **只含 kind + 尾 4 位**；完整 ICCID/IMSI 绝不跨 IPC。未读到 = null。
+   */
+  simIdentity: Ec20SimIdentityView | null;
   operator: string | null;
   /** CSQ rssi 0..31；99/未读 = null（绝不落 0） */
   signal: number | null;
@@ -197,6 +215,44 @@ export function parseCnum(lines: readonly string[]): string | null {
   return null;
 }
 
+/**
+ * AT+QCCID（Quectel ICCID）响应：`+QCCID: <digits>`（部分固件带引号）。
+ * 只认明确前缀 + 18–22 位纯数字；ERROR/空值/长度不符/杂串一律 null（不猜）。
+ * 完整 ICCID 只留在进程内（选 SIM key / 写库），绝不跨 IPC。
+ */
+export function parseQccid(lines: readonly string[]): string | null {
+  for (const raw of lines) {
+    const line = typeof raw === 'string' ? raw.trim() : '';
+    if (!line.startsWith('+QCCID:')) continue;
+    const body = line.slice('+QCCID:'.length).trim();
+    const value = body.length >= 2 && body.startsWith('"') && body.endsWith('"')
+      ? body.slice(1, -1).trim()
+      : body;
+    return /^\d{18,22}$/.test(value) ? value : null;
+  }
+  return null;
+}
+
+/**
+ * AT+CIMI 响应：EC20 实测为**裸 IMSI 数字行**（无前缀）；少数固件回 `+CIMI: <digits>`。
+ * 只认 14–16 位纯数字；ERROR/空值/长度不符/含字母一律 null（不猜）。
+ */
+export function parseCimi(lines: readonly string[]): string | null {
+  for (const raw of lines) {
+    const line = typeof raw === 'string' ? raw.trim() : '';
+    if (!line) continue;
+    if (line.startsWith('+CIMI:')) {
+      const value = line.slice('+CIMI:'.length).trim();
+      return /^\d{14,16}$/.test(value) ? value : null;
+    }
+    // 裸数字行是 EC20 的实际形态；长度不符同样 fail closed（不是“继续找下一行”）
+    if (/^\d+$/.test(line)) {
+      return /^\d{14,16}$/.test(line) ? line : null;
+    }
+  }
+  return null;
+}
+
 /** ATI 的 `Revision: xxx` 行 → 固件串；没有 Revision 就不编造（返回 null）。 */
 export function parseAtiFirmware(lines: readonly string[]): string | null {
   for (const raw of lines) {
@@ -264,6 +320,15 @@ export interface Ec20StatusInput {
   imei: string | null;
   /** D1 设备行（显示名/号码/最后 seen 的唯一来源） */
   device?: Ec20DeviceRow | null;
+  /**
+   * 有效本机号码（服务层用 resolveEffectivePhone 计算后传入）。
+   * 未提供（undefined）时兼容旧调用：退回 device.phone_number 并视为 CNUM。
+   * 显式 null = 当前无有效号码（不触发 device 回退）。
+   */
+  phone?: string | null;
+  phoneSource?: Ec20PhoneSource | null;
+  /** 当前 SIM 身份安全视图（只含 kind+尾 4 位）；服务层投影后传入。 */
+  simIdentity?: Ec20SimIdentityView | null;
   operator?: string | null;
   signal?: number | null;
   registrationStat?: number | null;
@@ -280,11 +345,20 @@ export function projectEc20Status(input: Ec20StatusInput): Ec20Status {
   const device = input.device ?? null;
   const signal = input.signal ?? null;
   const registrationStat = input.registrationStat ?? null;
+  const phoneProvided = input.phone !== undefined || input.phoneSource !== undefined;
+  const phone = phoneProvided ? (input.phone ?? null) : (device?.phone_number ?? null);
+  const phoneSource = input.phoneSource !== undefined
+    ? input.phoneSource
+    : phone
+      ? 'cnum'
+      : null;
   return {
     state: input.state,
     displayName: device?.display_name ?? (imei ? ec20DisplayName(imei) : null),
     imeiMasked: imei ? maskImei(imei) : null,
-    phone: device?.phone_number ?? null,
+    phone,
+    phoneSource,
+    simIdentity: input.simIdentity ?? null,
     operator: input.operator ?? null,
     signal,
     signalDbm: csqToDbm(signal),
@@ -314,19 +388,48 @@ export function ec20StoppedStatus(): Ec20Status {
 export interface Ec20DeviceView {
   imeiMasked: string;
   displayName: string;
+  /** 有效本机号码（CNUM 优先，SIM 手工档案兜底；完整号码不脱敏） */
   phoneNumber: string | null;
+  /** 有效号码来源；无号码 = null */
+  phoneSource: Ec20PhoneSource | null;
+  /** SIM 身份安全视图（只含 kind+尾 4 位）；未登记/未读到 = null */
+  simIdentity: Ec20SimIdentityView | null;
   firmware: string | null;
   lastAtPort: string | null;
   lastSeenMs: number;
   enabled: boolean;
 }
 
+/**
+ * SIM 投影输入（服务/离线列表共用）：
+ *  - `profilePhone`：该设备最近使用的 SIM（ec20_devices.iccid）对应档案里的手工号码；
+ *  - `identity`：当前活动设备的进程内身份视图（可覆盖行里持久化的 ICCID 诊断值）。
+ * 两者都缺省时退化为「只看设备行」：号码来源按 CNUM、身份从 row.iccid 推导（脱敏）。
+ */
+export interface Ec20DeviceSimProjection {
+  profilePhone?: string | null;
+  identity?: Ec20SimIdentityView | null;
+}
+
 /** D1 设备行 → IPC 视图（脱敏唯一出处 = maskImei；enabled 0/1 → boolean）。 */
-export function projectEc20DeviceView(row: Ec20DeviceRow): Ec20DeviceView {
+export function projectEc20DeviceView(
+  row: Ec20DeviceRow,
+  sim?: Ec20DeviceSimProjection | null,
+): Ec20DeviceView {
+  const identity =
+    sim && sim.identity !== undefined
+      ? sim.identity
+      : projectSimIdentity(deriveSimIdentity(row.iccid, null));
+  const effective = resolveEffectivePhone({
+    cnumPhone: row.phone_number,
+    simPhone: sim?.profilePhone ?? null,
+  });
   return {
     imeiMasked: maskImei(row.imei),
     displayName: row.display_name,
-    phoneNumber: row.phone_number ?? null,
+    phoneNumber: effective.phone,
+    phoneSource: effective.source,
+    simIdentity: identity,
     firmware: row.firmware ?? null,
     lastAtPort: row.last_at_port ?? null,
     lastSeenMs: row.last_seen_ms,

@@ -28,6 +28,8 @@ const STOPPED_STATUS = {
   displayName: null,
   imeiMasked: null,
   phone: null,
+  phoneSource: null,
+  simIdentity: null,
   operator: null,
   signal: null,
   signalDbm: null,
@@ -58,6 +60,8 @@ const DEVICE_ROW = {
   imeiMasked: '***********1234',
   displayName: 'EC20 尾号1234',
   phoneNumber: '13800001234',
+  phoneSource: 'cnum' as const,
+  simIdentity: null,
   firmware: 'FW1',
   lastAtPort: 'COM5',
   lastSeenMs: 1700000000000,
@@ -637,20 +641,7 @@ describe('ec20 store 音频端点与本机号码（EC20-U2）', () => {
     expect(store2.audioInputs).toEqual([]);
   });
 
-  it('loadEc20Prefs：settings:get 快照落 hostMicId/hostSpeakerId/manualPhone（缺失键→空串）', async () => {
-    mockElectronAPI(
-      bridges({
-        settingsGet: async () => ({ ok: true, settings: SETTINGS_OK }),
-      }),
-    );
-    const store = useEc20Store();
-    await store.loadEc20Prefs();
-    expect(store.hostMicId).toBe('mic-a');
-    expect(store.hostSpkId).toBe('spk-a');
-    expect(store.manualPhone).toBe('13911112222');
-  });
-
-  it('saveEc20Prefs：整批写 settings:save 只提交三键；失败信封/rejection 归并 {ok:false,error}', async () => {
+  it('saveEc20Prefs：只写宿主端点两键（本机号码已迁 ec20:simPhoneSet）', async () => {
     let savedKv: Record<string, string> | null = null;
     mockElectronAPI(
       bridges({
@@ -663,19 +654,107 @@ describe('ec20 store 音频端点与本机号码（EC20-U2）', () => {
     const store = useEc20Store();
     store.hostMicId = 'mic-a';
     store.hostSpkId = 'spk-a';
-    store.manualPhone = '13911112222';
     const r = await store.saveEc20Prefs();
     expect(r.ok).toBe(true);
     expect(savedKv).toEqual({
       ec20_host_mic: 'mic-a',
       ec20_host_speaker: 'spk-a',
-      ec20_phone_number: '13911112222',
     });
+    // 本机号码绝不随 settings:save 落库（已迁 SIM 档案）
+    expect(savedKv).not.toHaveProperty('ec20_phone_number');
     // 清空选择 = 写 ''（「未选择」可持久）
     store.hostMicId = '';
     const r2 = await store.saveEc20Prefs();
     expect(r2.ok).toBe(true);
     expect((savedKv as Record<string, string> | null)?.ec20_host_mic).toBe('');
+  });
+
+  it('loadEc20Prefs：不再读 ec20_phone_number（本机号码已迁 SIM 档案）', async () => {
+    mockElectronAPI(
+      bridges({
+        settingsGet: async () => ({ ok: true, settings: SETTINGS_OK }),
+      }),
+    );
+    const store = useEc20Store();
+    await store.loadEc20Prefs();
+    expect(store.hostMicId).toBe('mic-a');
+    expect(store.hostSpkId).toBe('spk-a');
+    // 本机号码不再从 settings 读，也不再以任何形式暴露 manualPhone 字段
+    // （评审修复 2026-11-25：单一有效源 = status.phone，后端 resolveEffectivePhone 已合并）
+    expect('manualPhone' in store).toBe(false);
+  });
+
+  it('setSimPhone：成功信封落 status（phone/phoneSource/simIdentity 即时反映）', async () => {
+    const UPDATED_STATUS = {
+      ...READY_STATUS,
+      phone: '13900001111',
+      phoneSource: 'sim-manual' as const,
+      simIdentity: { kind: 'iccid' as const, masked: 'ICCID ••••1234' },
+    };
+    let calledWith: { phone: string } | null = null;
+    mockElectronAPI(
+      bridges({
+        ec20SimPhoneSet: async (input: { phone: string }) => {
+          calledWith = input;
+          return { ok: true, status: UPDATED_STATUS };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    const r = await store.setSimPhone('13900001111');
+    expect(r.ok).toBe(true);
+    expect(calledWith).toEqual({ phone: '13900001111' });
+    // status 立即刷新（不等到下个轮询）
+    expect(store.status?.phone).toBe('13900001111');
+    expect(store.status?.phoneSource).toBe('sim-manual');
+    expect(store.status?.simIdentity?.masked).toBe('ICCID ••••1234');
+  });
+
+  it('setSimPhone：空串 = 清空（透传不拦截）', async () => {
+    let calledWith: { phone: string } | null = null;
+    mockElectronAPI(
+      bridges({
+        ec20SimPhoneSet: async (input: { phone: string }) => {
+          calledWith = input;
+          return { ok: true, status: { ...READY_STATUS, phone: null, phoneSource: null } };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    const r = await store.setSimPhone('   ');
+    expect(r.ok).toBe(true);
+    expect(calledWith).toEqual({ phone: '   ' });
+  });
+
+  it('setSimPhone：失败信封/rejection 归并 {ok:false,error} 不冒异常', async () => {
+    mockElectronAPI(
+      bridges({
+        ec20SimPhoneSet: async () => ({ ok: false, error: '无法识别当前 SIM 身份' }),
+      }),
+    );
+    const store = useEc20Store();
+    const r = await store.setSimPhone('139');
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toBe('无法识别当前 SIM 身份');
+
+    mockElectronAPI(
+      bridges({
+        ec20SimPhoneSet: async () => {
+          throw new Error('ipc gone');
+        },
+      }),
+    );
+    const r2 = await store.setSimPhone('139');
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) expect(r2.error).toBe('ipc gone');
+  });
+
+  it('setSimPhone：无桥 → {ok:false,Electron 桥不可用}', async () => {
+    (globalThis as Record<string, unknown>).window = {};
+    const store = useEc20Store();
+    const r = await store.setSimPhone('139');
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toBe('Electron 桥不可用');
   });
 
   it('attachNotificationClick/detachNotificationClick 配对；载荷原样落 notificationClick', () => {

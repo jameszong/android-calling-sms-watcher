@@ -48,6 +48,9 @@ import {
   maskImei,
   type Ec20DeviceRow,
   type Ec20SeenPatch,
+  type Ec20SimProfileRow,
+  type MigrateEc20SimProfileInput,
+  type SetEc20SimPhoneInput,
   type UpsertEc20DeviceInput,
 } from '../../src/ec20/store';
 
@@ -202,6 +205,10 @@ class FakeStore implements Ec20DeviceStorePort {
   failUpsert: Error | null = null;
   /** 注入列表读取失败（ec20:list 的 {ok:false,devices:[],error} 路径） */
   failList: Error | null = null;
+  /** 注入 SIM 档案读写失败（信息类：服务仍 ready，仅无手工号码兜底） */
+  failSimProfile: Error | null = null;
+  /** SIM key → 档案行（与生产 store 同形；服务层不得触碰 SQL） */
+  profiles = new Map<string, Ec20SimProfileRow>();
   private rows = new Map<string, Ec20DeviceRow>();
 
   constructor(seed?: Partial<Ec20DeviceRow>) {
@@ -235,6 +242,7 @@ class FakeStore implements Ec20DeviceStorePort {
       display_name: input.displayName ?? base?.display_name ?? ec20DisplayName(input.imei),
       phone_number:
         input.phoneNumber === undefined ? (base?.phone_number ?? null) : input.phoneNumber,
+      iccid: input.iccid === undefined ? (base?.iccid ?? null) : input.iccid,
       firmware: input.firmware === undefined ? (base?.firmware ?? null) : input.firmware,
       last_at_port: input.lastAtPort ?? base?.last_at_port ?? null,
       last_seen_ms: input.lastSeenMs ?? base?.last_seen_ms ?? 0,
@@ -257,6 +265,58 @@ class FakeStore implements Ec20DeviceStorePort {
     this.rows.set(imei, next);
     return next;
   }
+
+  getSimProfile(simKey: string): Ec20SimProfileRow | null {
+    if (this.failSimProfile) throw this.failSimProfile;
+    return this.profiles.get(simKey) ?? null;
+  }
+
+  getSimProfileByIccid(iccid: string): Ec20SimProfileRow | null {
+    if (this.failSimProfile) throw this.failSimProfile;
+    for (const row of this.profiles.values()) {
+      if (row.iccid === iccid) return row;
+    }
+    return null;
+  }
+
+  setSimPhone(input: SetEc20SimPhoneInput): Ec20SimProfileRow {
+    if (this.failSimProfile) throw this.failSimProfile;
+    const now = 1_700_000_000_500;
+    const base = this.profiles.get(input.simKey);
+    const row: Ec20SimProfileRow = {
+      sim_key: input.simKey,
+      sim_kind: input.kind,
+      iccid: input.iccid ?? base?.iccid ?? null,
+      imsi: input.imsi ?? base?.imsi ?? null,
+      phone_number: input.phoneNumber,
+      created_ms: base?.created_ms ?? now,
+      updated_ms: now + 1,
+    };
+    this.profiles.set(input.simKey, row);
+    return row;
+  }
+
+  migrateSimProfile(input: MigrateEc20SimProfileInput): Ec20SimProfileRow | null {
+    if (this.failSimProfile) throw this.failSimProfile;
+    if (input.fromSimKey === input.simKey) return this.profiles.get(input.simKey) ?? null;
+    const from = this.profiles.get(input.fromSimKey);
+    if (!from) return this.profiles.get(input.simKey) ?? null;
+    const base = this.profiles.get(input.simKey);
+    const now = 1_700_000_000_600;
+    const row: Ec20SimProfileRow = {
+      sim_key: input.simKey,
+      sim_kind: input.kind,
+      iccid: input.iccid ?? base?.iccid ?? null,
+      imsi: input.imsi ?? base?.imsi ?? null,
+      // 目标（ICCID key）优先；目标无号才继承源（IMSI 兜底）号码。
+      phone_number: base?.phone_number ?? from.phone_number,
+      created_ms: base?.created_ms ?? from.created_ms,
+      updated_ms: now,
+    };
+    this.profiles.set(input.simKey, row);
+    this.profiles.delete(input.fromSimKey);
+    return row;
+  }
 }
 
 /* ============================== 装配 ============================== */
@@ -267,6 +327,10 @@ const INIT_COMMANDS = [
   'ATI',
   'AT+GSN',
   'AT+CPIN?',
+  // 2026-11-25 SIM 身份：CPIN 之后读 QCCID（ICCID 优先）/CIMI（IMSI 兜底），
+  // 都是信息类查询——ERROR/空值只落 null，绝不让服务失败。
+  'AT+QCCID',
+  'AT+CIMI',
   'AT+CNUM',
   'AT+CSQ',
   'AT+CEREG?',
@@ -274,9 +338,18 @@ const INIT_COMMANDS = [
   'AT+QURCCFG="urcport"',
 ];
 
+const SIM_ICCID_A = '89860012345678901234';
+const SIM_ICCID_B = '89860012345678909999';
+const SIM_IMSI_A = '460001234567890';
+const SIM_IMSI_B = '460009876543210';
+
 interface HarnessOverrides {
   imei?: string;
   cpin?: string;
+  /** AT+QCCID 应答（缺省有效 ICCID；ERROR 表示模组不提供） */
+  qccid?: Resp;
+  /** AT+CIMI 应答（缺省有效 IMSI；ERROR 表示 SIM 不提供） */
+  cimi?: Resp;
   /** AT+CNUM 应答（缺省 ERROR：模组/SIM 不提供本机号码，初始化必须照常 ready） */
   cnum?: Resp;
   csq?: string;
@@ -322,6 +395,8 @@ function createHarness(over: HarnessOverrides = {}) {
     ['ATI', ['Quectel', 'EC20F', 'Revision: EC20CEFAGR08A03M4G', 'OK']],
     ['AT+GSN', [over.imei ?? IMEI, 'OK']],
     ['AT+CPIN?', [`+CPIN: ${over.cpin ?? 'READY'}`, 'OK']],
+    ['AT+QCCID', over.qccid ?? [`+QCCID: ${SIM_ICCID_A}`, 'OK']],
+    ['AT+CIMI', over.cimi ?? [SIM_IMSI_A, 'OK']],
     ['AT+CNUM', over.cnum ?? ['ERROR']],
     ['AT+CSQ', [over.csq ?? '+CSQ: 28,99', 'OK']],
     ['AT+CEREG?', [over.cereg ?? '+CEREG: 0,1', 'OK']],
@@ -613,6 +688,8 @@ describe('10s 状态刷新（单飞）', () => {
 
     expect(h.lastTransport().commands.slice(before)).toEqual([
       'AT+CPIN?',
+      'AT+QCCID',
+      'AT+CIMI',
       'AT+CNUM',
       'AT+CSQ',
       'AT+CEREG?',
@@ -1045,6 +1122,8 @@ describe('持久化接线：默认 D1 store adapter（临时库）', () => {
         ATI: ['Quectel', 'EC20F', 'Revision: EC20CEFAGR08A03M4G', 'OK'],
         'AT+GSN': [IMEI, 'OK'],
         'AT+CPIN?': ['+CPIN: READY', 'OK'],
+        'AT+QCCID': [`+QCCID: ${SIM_ICCID_A}`, 'OK'],
+        'AT+CIMI': [SIM_IMSI_A, 'OK'],
         'AT+CNUM': ['+CNUM: "","+8613800138000",145', 'OK'],
         'AT+CSQ': ['+CSQ: 28,99', 'OK'],
         'AT+CEREG?': ['+CEREG: 0,1', 'OK'],
@@ -1112,6 +1191,8 @@ describe('设备列表：缺席/离线设备可列，视图只带脱敏 IMEI', (
         imeiMasked: '***********0123',
         displayName: '办公室 EC20',
         phoneNumber: '13800138000',
+        phoneSource: 'cnum',
+        simIdentity: null,
         firmware: 'EC20CEFAGR08A03M4G',
         lastAtPort: 'COM17',
         lastSeenMs: 111,
@@ -1121,6 +1202,8 @@ describe('设备列表：缺席/离线设备可列，视图只带脱敏 IMEI', (
         imeiMasked: maskImei(IMEI_B),
         displayName: 'EC20 尾号9999',
         phoneNumber: null,
+        phoneSource: null,
+        simIdentity: null,
         firmware: null,
         lastAtPort: null,
         lastSeenMs: 0,
@@ -2252,5 +2335,328 @@ describe('通话控制器：ready 装配 / URC 派发 / 动作委派 / stop 卸�
     expect(closeAtShutdown).toBe(0);
     expect(h.transports[0].closeCalls).toBe(1);
     await h.service.stop();
+  });
+});
+
+/* ============================== 2026-11-25 SIM 身份 / 本机号码 ============================== */
+
+describe('SIM 身份读取（QCCID/CIMI）与手工本机号码绑定', () => {
+  it('初始化在 CPIN 后读 QCCID/CIMI；status 只暴露 kind+尾 4 位，完整值不跨 IPC', async () => {
+    const h = createHarness();
+    const status = await h.service.start();
+
+    expect(status.state).toBe('ready');
+    expect(h.transports[0].commands).toEqual(INIT_COMMANDS);
+    expect(status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+    expect(status.phoneSource).toBeNull();
+    expect(status.lastErrorCode).toBeNull();
+
+    const wire = JSON.stringify(status);
+    expect(wire).not.toContain(SIM_ICCID_A);
+    expect(wire).not.toContain(SIM_IMSI_A);
+  });
+
+  it('QCCID 不支持时 CIMI 兜底（kind=imsi）；两者都不可读 → simIdentity=null 且 setSimPhone fail closed', async () => {
+    const withImsi = createHarness({ qccid: ['ERROR'] });
+    const imsiStatus = await withImsi.service.start();
+    expect(imsiStatus.state).toBe('ready');
+    expect(imsiStatus.simIdentity).toEqual({ kind: 'imsi', masked: 'IMSI ••••7890' });
+
+    const none = createHarness({ qccid: ['ERROR'], cimi: ['ERROR'] });
+    const status = await none.service.start();
+    expect(status.state).toBe('ready');
+    expect(status.simIdentity).toBeNull();
+    expect(status.lastErrorCode).toBeNull(); // 信息类查询失败不是服务故障
+
+    const res = await none.service.setSimPhone({ phone: '13800138000' });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toMatch(/SIM/);
+    expect(none.store.profiles.size).toBe(0);
+  });
+
+  it('设置/清空手工号码：绑定当前 SIM、归一号码、status 投影 sim-manual；不写设备号码', async () => {
+    const h = createHarness();
+    await h.service.start();
+
+    const set = await h.service.setSimPhone({ phone: '+86 138-0013-8000' });
+    expect(set.ok).toBe(true);
+    if (set.ok) {
+      expect(set.status.phone).toBe('13800138000');
+      expect(set.status.phoneSource).toBe('sim-manual');
+      expect(set.status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+    }
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBe('13800138000');
+    // 手工号码绝不写 ec20_devices.phone_number（CNUM 缺失时 upsert 不带该字段）
+    expect(h.store.upserts.every((u) => u.phoneNumber === undefined)).toBe(true);
+
+    const clear = await h.service.setSimPhone({ phone: '   ' });
+    expect(clear.ok).toBe(true);
+    if (clear.ok) {
+      expect(clear.status.phone).toBeNull();
+      expect(clear.status.phoneSource).toBeNull();
+    }
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBeNull();
+    // 清空只清号码，不删 SIM 身份行（下次同卡仍认得）
+    expect(h.store.profiles.get(SIM_ICCID_A)?.iccid).toBe(SIM_ICCID_A);
+  });
+
+  it('非法手工号码 fail loud 且不改动既有档案', async () => {
+    const h = createHarness();
+    await h.service.start();
+    await h.service.setSimPhone({ phone: '13800138000' });
+
+    for (const bad of ['abc', '13800138000;', '12', '123456789012345678901']) {
+      const res = await h.service.setSimPhone({ phone: bad });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error).toMatch(/格式/);
+    }
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBe('13800138000');
+  });
+
+  it('CNUM 后到覆盖显示（source=cnum），但不擦除已存的 SIM 档案', async () => {
+    const h = createHarness();
+    await h.service.start();
+    await h.service.setSimPhone({ phone: '13900139000' });
+
+    h.responses.set('AT+CNUM', ['+CNUM: "","+8613800138000",145', 'OK']);
+    h.timer.advance(10_000);
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.phone).toBe('13800138000');
+    expect(status.phoneSource).toBe('cnum');
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBe('13900139000');
+  });
+
+  it('换卡：新 SIM 用新档案（旧档案保留）；换回后恢复旧号', async () => {
+    const h = createHarness();
+    await h.service.start();
+    await h.service.setSimPhone({ phone: '13900139000' });
+
+    h.responses.set('AT+QCCID', [`+QCCID: ${SIM_ICCID_B}`, 'OK']);
+    h.responses.set('AT+CIMI', [SIM_IMSI_B, 'OK']);
+    h.timer.advance(10_000);
+    await flush();
+
+    let status = h.service.getStatus();
+    expect(status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••9999' });
+    expect(status.phone).toBeNull();
+    expect(status.phoneSource).toBeNull();
+    // 旧 SIM 档案原样保留，新 SIM 不继承
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBe('13900139000');
+
+    await h.service.setSimPhone({ phone: '13700137000' });
+    expect(h.service.getStatus().phone).toBe('13700137000');
+    expect(h.service.getStatus().phoneSource).toBe('sim-manual');
+
+    h.responses.set('AT+QCCID', [`+QCCID: ${SIM_ICCID_A}`, 'OK']);
+    h.responses.set('AT+CIMI', [SIM_IMSI_A, 'OK']);
+    h.timer.advance(10_000);
+    await flush();
+    status = h.service.getStatus();
+    expect(status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+    expect(status.phone).toBe('13900139000');
+    expect(status.phoneSource).toBe('sim-manual');
+  });
+
+  it('CNUM 可用时初始化先用 CNUM；手工档案仍可后设但显示仍归 CNUM', async () => {
+    const h = createHarness({ cnum: ['+CNUM: "","+8613800138000",145', 'OK'] });
+    const status = await h.service.start();
+    expect(status.phone).toBe('13800138000');
+    expect(status.phoneSource).toBe('cnum');
+
+    const set = await h.service.setSimPhone({ phone: '13900139000' });
+    expect(set.ok).toBe(true);
+    if (set.ok) {
+      expect(set.status.phone).toBe('13800138000');
+      expect(set.status.phoneSource).toBe('cnum');
+    }
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBe('13900139000');
+  });
+
+  it('ec20:list：在线设备投影有效号码/来源/脱敏身份；离线设备按 ICCID 档案兜底', async () => {
+    const h = createHarness();
+    await h.service.start();
+    await h.service.setSimPhone({ phone: '13900139000' });
+
+    h.store.addDevice({ imei: IMEI_B, iccid: SIM_ICCID_B, created_ms: 2 });
+    h.store.setSimPhone({
+      simKey: SIM_ICCID_B,
+      kind: 'iccid',
+      iccid: SIM_ICCID_B,
+      imsi: SIM_IMSI_B,
+      phoneNumber: '13700137000',
+    });
+
+    const views = h.service.listDevices();
+    const online = views.find((v) => v.imeiMasked.endsWith('0123'))!;
+    expect(online.phoneNumber).toBe('13900139000');
+    expect(online.phoneSource).toBe('sim-manual');
+    expect(online.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+
+    const offline = views.find((v) => v.imeiMasked.endsWith('9999'))!;
+    expect(offline.phoneNumber).toBe('13700137000');
+    expect(offline.phoneSource).toBe('sim-manual');
+    expect(offline.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••9999' });
+
+    const wire = JSON.stringify(views);
+    expect(wire).not.toContain(SIM_ICCID_A);
+    expect(wire).not.toContain(SIM_ICCID_B);
+    expect(wire).not.toContain(SIM_IMSI_A);
+    expect(wire).not.toContain(SIM_IMSI_B);
+  });
+
+  it('通话控制器上下文拿到实时有效号码 getter（录音 owner 的唯一来源）', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await h.service.setSimPhone({ phone: '13900139000' });
+    expect(created).toHaveLength(1);
+    expect(created[0].ctx.getPhoneNumberOwner?.()).toBe('13900139000');
+  });
+
+  it('瞬态 QCCID ERROR（健康 SIM、IMSI 匹配）：身份不翻转，CNUM/设备号码/档案都不被清空', async () => {
+    const h = createHarness({ cnum: ['+CNUM: "","+8613800138000",145', 'OK'] });
+    await h.service.start();
+    await h.service.setSimPhone({ phone: '13900139000' });
+    expect(h.store.getDevice(IMEI)?.phone_number).toBe('13800138000');
+
+    // 下一轮 QCCID 与 CNUM 都 ERROR（健康 SIM 的瞬态读失败），CIMI 仍读到同一 IMSI。
+    h.responses.set('AT+QCCID', ['ERROR']);
+    h.responses.set('AT+CNUM', ['ERROR']);
+    h.timer.advance(10_000);
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+    expect(status.phone).toBe('13800138000'); // 上次 CNUM 保留（未读取 ≠ 换号）
+    expect(status.phoneSource).toBe('cnum');
+    expect(h.store.getDevice(IMEI)?.phone_number).toBe('13800138000'); // 设备行不被清空
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBe('13900139000');
+    expect(h.store.profiles.has(SIM_IMSI_A)).toBe(false); // 不派生 IMSI 重复档案
+  });
+
+  it('瞬态 QCCID ERROR：ICCID 档案的手工号码仍是有效号码（录音 owner 不为 null）', async () => {
+    const h = createHarness();
+    await h.service.start();
+    await h.service.setSimPhone({ phone: '13900139000' });
+
+    h.responses.set('AT+QCCID', ['ERROR']);
+    h.timer.advance(10_000);
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+    expect(status.phone).toBe('13900139000');
+    expect(status.phoneSource).toBe('sim-manual');
+  });
+
+  it('初始化 QCCID 暂时 ERROR：沿用设备行上一 ICCID（不清 CNUM/设备号码），不误判换卡', async () => {
+    const h = createHarness({
+      qccid: ['ERROR'],
+      seed: { iccid: SIM_ICCID_A, phone_number: '13800138000' },
+    });
+    h.store.profiles.set(SIM_ICCID_A, {
+      sim_key: SIM_ICCID_A,
+      sim_kind: 'iccid',
+      iccid: SIM_ICCID_A,
+      imsi: SIM_IMSI_A,
+      phone_number: '13900139000',
+      created_ms: 1,
+      updated_ms: 1,
+    });
+
+    const status = await h.service.start();
+    expect(status.state).toBe('ready');
+    expect(status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+    expect(status.phone).toBe('13800138000');
+    expect(status.phoneSource).toBe('cnum');
+    expect(h.store.getDevice(IMEI)?.phone_number).toBe('13800138000');
+    expect(h.store.profiles.has(SIM_IMSI_A)).toBe(false);
+  });
+
+  it('初始化真换卡（设备行上一 ICCID ≠ 本次）：清旧 CNUM/设备号码，不借用旧档案', async () => {
+    const h = createHarness({ seed: { iccid: SIM_ICCID_A, phone_number: '13800138000' } });
+    h.store.profiles.set(SIM_ICCID_A, {
+      sim_key: SIM_ICCID_A,
+      sim_kind: 'iccid',
+      iccid: SIM_ICCID_A,
+      imsi: SIM_IMSI_A,
+      phone_number: '13900139000',
+      created_ms: 1,
+      updated_ms: 1,
+    });
+    h.responses.set('AT+QCCID', [`+QCCID: ${SIM_ICCID_B}`, 'OK']);
+    h.responses.set('AT+CIMI', [SIM_IMSI_B, 'OK']);
+
+    const status = await h.service.start();
+    expect(status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••9999' });
+    expect(status.phone).toBeNull();
+    expect(status.phoneSource).toBeNull();
+    expect(h.store.getDevice(IMEI)?.phone_number).toBeNull();
+    expect(h.store.getDevice(IMEI)?.iccid).toBe(SIM_ICCID_B);
+    // 旧 SIM 档案原样保留，新 SIM 不继承
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBe('13900139000');
+  });
+
+  it('刷新时 QCCID ERROR 但 CIMI 读到不同 IMSI：判为换卡并清旧 CNUM/设备号码', async () => {
+    const h = createHarness({ cnum: ['+CNUM: "","+8613800138000",145', 'OK'] });
+    await h.service.start();
+
+    h.responses.set('AT+QCCID', ['ERROR']);
+    h.responses.set('AT+CIMI', [SIM_IMSI_B, 'OK']);
+    h.responses.set('AT+CNUM', ['ERROR']);
+    h.timer.advance(10_000);
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.simIdentity).toEqual({ kind: 'imsi', masked: 'IMSI ••••3210' });
+    expect(status.phone).toBeNull();
+    expect(h.store.getDevice(IMEI)?.phone_number).toBeNull();
+  });
+
+  it('ICCID 恢复可读：IMSI 兜底档案 alias 到 ICCID，不留重复/孤儿，号码不丢', async () => {
+    const h = createHarness({ qccid: ['ERROR'] });
+    await h.service.start();
+    expect(h.service.getStatus().simIdentity).toEqual({ kind: 'imsi', masked: 'IMSI ••••7890' });
+    await h.service.setSimPhone({ phone: '13900139000' });
+    expect(h.store.profiles.has(SIM_IMSI_A)).toBe(true);
+
+    h.responses.set('AT+QCCID', [`+QCCID: ${SIM_ICCID_A}`, 'OK']);
+    h.timer.advance(10_000);
+    await flush();
+
+    const status = h.service.getStatus();
+    expect(status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+    expect(status.phone).toBe('13900139000');
+    expect(status.phoneSource).toBe('sim-manual');
+    expect(h.store.profiles.has(SIM_IMSI_A)).toBe(false);
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBe('13900139000');
+  });
+
+  it('启动时 ICCID 已可读：按 IMSI 找到旧 IMSI 兜底档案并 alias（跨启动不留孤儿）', async () => {
+    const h = createHarness();
+    h.store.profiles.set(SIM_IMSI_A, {
+      sim_key: SIM_IMSI_A,
+      sim_kind: 'imsi',
+      iccid: null,
+      imsi: SIM_IMSI_A,
+      phone_number: '13600136000',
+      created_ms: 1,
+      updated_ms: 1,
+    });
+
+    const status = await h.service.start();
+    expect(status.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+    expect(status.phone).toBe('13600136000');
+    expect(status.phoneSource).toBe('sim-manual');
+    expect(h.store.profiles.has(SIM_IMSI_A)).toBe(false);
+    expect(h.store.profiles.get(SIM_ICCID_A)?.phone_number).toBe('13600136000');
   });
 });

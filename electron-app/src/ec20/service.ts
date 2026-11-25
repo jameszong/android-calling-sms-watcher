@@ -46,12 +46,19 @@ import {
 } from './serialTransport';
 import {
   getEc20Device,
+  getEc20SimProfile,
+  getEc20SimProfileByIccid,
   listEc20Devices,
   markEc20Seen,
+  migrateEc20SimProfile,
+  setEc20SimPhone,
   upsertEc20Device,
   ec20DisplayName,
   type Ec20DeviceRow,
   type Ec20SeenPatch,
+  type Ec20SimProfileRow,
+  type MigrateEc20SimProfileInput,
+  type SetEc20SimPhoneInput,
   type UpsertEc20DeviceInput,
 } from './store';
 import {
@@ -71,11 +78,13 @@ import {
 import {
   parseAtiFirmware,
   parseCereg,
+  parseCimi,
   parseCnum,
   parseCopsOperator,
   parseCpin,
   parseCsq,
   parseImei,
+  parseQccid,
   parseQurcCfgPort,
   projectEc20DeviceView,
   projectEc20Status,
@@ -83,6 +92,17 @@ import {
   type Ec20DeviceView,
   type Ec20Status,
 } from './status';
+import {
+  deriveSimIdentity,
+  projectSimIdentity,
+  resolveEffectivePhone,
+  resolveSimIdentityTransition,
+  validateOwnPhone,
+  type Ec20PhoneSource,
+  type Ec20SimIdentity,
+  type Ec20SimIdentityResolution,
+  type Ec20SimIdentityView,
+} from './simIdentity';
 
 /* ============================== 默认参数（单一出处） ============================== */
 
@@ -128,6 +148,12 @@ export interface Ec20DeviceStorePort {
   markSeen(imei: string, patch?: Ec20SeenPatch): Ec20DeviceRow;
   /** 全部已登记设备行（含缺席/离线；`ec20:list` 的唯一读数口，SQL 只在 store.ts）。 */
   list(): Ec20DeviceRow[];
+  /** SIM 档案读写（2026-11-25）：SQL 只经 store.ts；完整 SIM 身份不跨 IPC。 */
+  getSimProfile(simKey: string): Ec20SimProfileRow | null;
+  getSimProfileByIccid(iccid: string): Ec20SimProfileRow | null;
+  setSimPhone(input: SetEc20SimPhoneInput): Ec20SimProfileRow;
+  /** IMSI 兜底档案 → ICCID 优先 key 的 alias（目标号码优先，删除旧行）。 */
+  migrateSimProfile(input: MigrateEc20SimProfileInput): Ec20SimProfileRow | null;
 }
 
 export type Ec20OpenTransportFn = (path: string) => Promise<SerialTransport>;
@@ -177,6 +203,19 @@ export interface Ec20OutboundSmsController {
 }
 
 export type Ec20RenameResult =
+  | { ok: true; status: Ec20Status }
+  | { ok: false; error: string };
+
+/** `ec20:simPhoneSet` 入参：空串/纯空白 = 清空（但当前必须能识别 SIM 身份）。 */
+export interface Ec20SimPhoneSetInput {
+  phone: string;
+}
+
+/**
+ * `ec20:simPhoneSet` 的返回形状（IPC 五层契约：types.d.ts type-only 转发）。
+ * 失败不伪造成功；成功返回写后 status（有效号码/source/脱敏 SIM 身份立即反映）。
+ */
+export type Ec20SimPhoneSetResult =
   | { ok: true; status: Ec20Status }
   | { ok: false; error: string };
 
@@ -264,6 +303,15 @@ export interface Ec20Service {
    */
   renameDevice(displayName: string): Promise<Ec20RenameResult>;
   /**
+   * 手工本机号码（2026-11-25）：绑定**当前 SIM 身份**（ICCID 优先/IMSI 兜底），
+   * 绝不写 ec20_devices.phone_number / settings.ec20_phone_number。
+   *  - 当前无 SIM 身份（QCCID/CIMI 都不可读）⇒ fail closed；
+   *  - 空串/纯空白 = 清空（保留档案身份行）；
+   *  - 号码校验只做 own-number 形态，不套紧急号码限制；
+   *  - 永不 throw：失败收敛为 {ok:false,error}。
+   */
+  setSimPhone(input: Ec20SimPhoneSetInput): Promise<Ec20SimPhoneSetResult>;
+  /**
    * 全部已登记设备（含缺席/离线；只读 D1 store，**不依赖活动串口**）。
    * 视图只带脱敏 IMEI——完整 IMEI 绝不跨 IPC。store 读取失败会抛出，由 IPC 层收敛成
    * {ok:false, devices:[], error}。
@@ -298,6 +346,10 @@ interface InitData {
   imei: string;
   firmware: string | null;
   sim: string | null;
+  /** AT+QCCID 读到的 ICCID（完整值只在进程内；未读到/不支持 = null） */
+  iccid: string | null;
+  /** AT+CIMI 读到的 IMSI（同上） */
+  imsi: string | null;
   /** AT+CNUM 读到的本机号码（已归一；未读到 = null，绝不编造） */
   phone: string | null;
   signal: number | null;
@@ -341,21 +393,38 @@ export function createEc20StoreAdapter(dbPath?: string): Ec20DeviceStorePort {
     upsertDevice: (input) => upsertEc20Device(input, dbPath),
     markSeen: (imei, patch) => markEc20Seen(imei, patch ?? {}, dbPath),
     list: () => listEc20Devices(dbPath),
+    getSimProfile: (simKey) => getEc20SimProfile(simKey, dbPath),
+    getSimProfileByIccid: (iccid) => getEc20SimProfileByIccid(iccid, dbPath),
+    setSimPhone: (input) => setEc20SimPhone(input, dbPath),
+    migrateSimProfile: (input) => migrateEc20SimProfile(input, dbPath),
   };
 }
 
-/** 设备列表只依赖 store 的 list 读数口（测试可注入最小假件；生产 = D1 适配器）。 */
-export type Ec20DeviceListStore = Pick<Ec20DeviceStorePort, 'list'>;
+/**
+ * 设备列表只依赖 store 的 list 读数口（测试可注入最小假件；生产 = D1 适配器）。
+ * SIM 档案反查是可选能力：最小假件没有它时退化为「只看设备行」，绝不因此丢设备。
+ */
+export type Ec20DeviceListStore = Pick<Ec20DeviceStorePort, 'list'> &
+  Partial<Pick<Ec20DeviceStorePort, 'getSimProfileByIccid'>>;
 
 /**
  * 服务无关的设备列表读数口（P1-S1 polish）：服务 null/构造失败/停止时，
  * `ec20:list` 仍能列出持久化设备（离线设备必须可见——「服务没起来」≠「没有设备」）。
  * SQL 只在 store.ts、脱敏只在 status.ts，本函数只做组合。
+ *
+ * 2026-11-25：离线设备的有效号码按「设备行 CNUM（last-known）优先，其次该行
+ * last-used ICCID 对应 SIM 档案的手工号码」投影；SIM 身份只出 masked。
  */
 export function listPersistedEc20DeviceViews(
   store: Ec20DeviceListStore = createEc20StoreAdapter(),
 ): Ec20DeviceView[] {
-  return store.list().map(projectEc20DeviceView);
+  return store.list().map((row) => {
+    const profile =
+      typeof row.iccid === 'string' && row.iccid
+        ? store.getSimProfileByIccid?.(row.iccid) ?? null
+        : null;
+    return projectEc20DeviceView(row, profile ? { profilePhone: profile.phone_number } : null);
+  });
 }
 
 /**
@@ -427,6 +496,15 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   let imei: string | null = null;
   let firmware: string | null = null;
   let sim: string | null = null;
+  /** AT+CNUM 最后成功读到的本机号码（CNUM 权威；未读/失败保留上次值）。 */
+  let cnumPhone: string | null = null;
+  /**
+   * 当前 SIM 的完整身份（含 ICCID/IMSI；只在进程内用于选档案/写库，
+   * 绝不跨 IPC/日志——对外唯一出口是 projectSimIdentity 的 masked 视图）。
+   */
+  let simIdentity: Ec20SimIdentity | null = null;
+  /** 当前 SIM 身份对应的手工号码档案（无身份/无档案 = null）。 */
+  let simProfile: Ec20SimProfileRow | null = null;
   let signal: number | null = null;
   let operatorName: string | null = null;
   let registrationStat: number | null = null;
@@ -441,10 +519,14 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
   /* ---------- 状态投影 ---------- */
 
   function getStatus(): Ec20Status {
+    const effective = effectivePhone();
     return projectEc20Status({
       state,
       imei,
       device,
+      phone: effective.phone,
+      phoneSource: effective.source,
+      simIdentity: projectSimIdentity(simIdentity),
       operator: operatorName,
       signal,
       registrationStat,
@@ -455,6 +537,66 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       lastErrorCode,
       lastSeenMs,
     });
+  }
+
+  /** 有效本机号码（唯一投影）：CNUM 优先，当前 SIM 手工档案兜底，否则 null。 */
+  function effectivePhone(): { phone: string | null; source: Ec20PhoneSource | null } {
+    return resolveEffectivePhone({
+      cnumPhone,
+      simPhone: simProfile?.phone_number ?? null,
+    });
+  }
+
+  /** 当前 SIM 身份安全视图（只含 kind+尾 4 位；完整值不跨 IPC）。 */
+  function simIdentityView(): Ec20SimIdentityView | null {
+    return projectSimIdentity(simIdentity);
+  }
+
+  /**
+   * 应用一轮读到的 ICCID/IMSI（成对比较，唯一判定 = resolveSimIdentityTransition）。
+   * previous 显式传入：init 用设备行上一 ICCID 构造，刷新用进程内当前身份，
+   * 两处共用同一判定，绝不各写一份。
+   * 档案读取失败只记账（信息类：服务仍 ready），不改变状态机。
+   */
+  function applySimIdentity(
+    previous: Ec20SimIdentity | null,
+    iccidValue: string | null,
+    imsiValue: string | null,
+  ): Ec20SimIdentityResolution {
+    const resolution = resolveSimIdentityTransition(previous, iccidValue, imsiValue);
+    simIdentity = resolution.identity;
+    loadSimProfile(resolution.identity);
+    return resolution;
+  }
+
+  /** 当前档案变更后刷新内存（setSimPhone 写库后立即反映到 status）。 */
+  function loadSimProfile(identity: Ec20SimIdentity | null): void {
+    if (!identity) {
+      simProfile = null;
+      return;
+    }
+    try {
+      let profile = store.getSimProfile(identity.simKey);
+      // IMSI 兜底 key 的历史档案：ICCID 恢复可读（或跨启动首次读到 ICCID）时
+      // alias 到 ICCID 优先 key，避免重复/孤儿；目标已有号码优先，绝不覆盖。
+      if (identity.kind === 'iccid' && identity.imsi) {
+        const legacy = store.getSimProfile(identity.imsi);
+        if (legacy && legacy.sim_kind === 'imsi' && legacy.sim_key !== identity.simKey) {
+          profile = store.migrateSimProfile({
+            fromSimKey: legacy.sim_key,
+            simKey: identity.simKey,
+            kind: identity.kind,
+            iccid: identity.iccid,
+            imsi: identity.imsi,
+          });
+        }
+      }
+      simProfile = profile;
+    } catch (e) {
+      simProfile = null;
+      lastErrorCode = 'persist';
+      lastError = `SIM 档案读取失败：${toMessage(e)}`;
+    }
   }
 
   function emit(): Ec20Status {
@@ -471,6 +613,9 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     imei = null;
     firmware = null;
     sim = null;
+    cnumPhone = null;
+    simIdentity = null;
+    simProfile = null;
     signal = null;
     operatorName = null;
     registrationStat = null;
@@ -678,6 +823,9 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
         atPnpId,
         command,
         isAlive,
+        // 2026-11-25：录音 owner 的实时来源（CNUM 优先 / 当前 SIM 手工档案兜底）。
+        // 控制器在起录/封存时各取一次，绝不在服务侧另写第二份 owner 判定。
+        getPhoneNumberOwner: () => effectivePhone().phone,
       });
       if (!controller) return;
       callController = controller;
@@ -964,6 +1112,13 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       const cpin = await command('AT+CPIN?');
       const simValue = cpin.status === 'ok' ? parseCpin(cpin.lines) : null;
 
+      // SIM 身份（信息类，2026-11-25）：CPIN 之后读 ICCID（Quectel +QCCID）与 IMSI。
+      // ERROR/空值/不支持 ⇒ null，绝不让服务失败；超时/io-error 仍走共享 needs-reinit。
+      const qccid = await command('AT+QCCID');
+      const iccidValue = qccid.status === 'ok' ? parseQccid(qccid.lines) : null;
+      const cimi = await command('AT+CIMI');
+      const imsiValue = cimi.status === 'ok' ? parseCimi(cimi.lines) : null;
+
       // 本机号码（信息类）：命令级 ERROR（SIM 未写号/运营商不提供）不是服务故障，
       // 如实落 null；超时/io-error 仍由共享的串口失效策略处理（needs-reinit 自愈，
       // 不把 CNUM 单独标成 fatal/error）。
@@ -997,6 +1152,8 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
           imei: imeiValue,
           firmware: firmwareValue,
           sim: simValue,
+          iccid: iccidValue,
+          imsi: imsiValue,
           phone: phoneValue,
           signal: signalValue,
           registrationStat: registrationValue,
@@ -1169,14 +1326,39 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     lastError = null;
     lastErrorCode = null;
 
+    // 2026-11-25：先落 SIM 身份/档案，再决定有效号码。
+    //  - 明确换卡（成对比较：上一 ICCID 正读到且不同、IMSI 也不匹配）：旧 CNUM 属于旧 SIM，
+    //    绝不带到新 SIM 上（fail closed）；
+    //  - 同卡/无结论（含上一 ICCID 存在但本轮 QCCID ERROR）：沿用上次 CNUM
+    //    （既有行为：未读取 ≠ 换号）。
+    let priorIccid: string | null = null;
+    let priorPhone: string | null = null;
+    try {
+      const prior = store.getDevice(imei);
+      priorIccid = prior?.iccid ?? null;
+      priorPhone = prior?.phone_number ?? null;
+    } catch {
+      /* 读旧行失败不阻断启动：按“未知”处理，后续 upsert 仍会落库 */
+    }
+    // 设备行只持久化 last-used ICCID（IMSI 不落库）：上一身份从 ICCID 构造。
+    const priorIdentity = deriveSimIdentity(priorIccid, null);
+    const resolution = applySimIdentity(priorIdentity, outcome.data.iccid, outcome.data.imsi);
+    cnumPhone = outcome.data.phone ?? (resolution.swapped ? null : priorPhone);
+
     try {
       device = store.upsertDevice({
         imei,
         firmware,
         lastAtPort: match.path,
         lastSeenMs,
-        // 号码只在本次真正读到（AT+CNUM ok）时写入；未读到时保留既有行值，不编造也不清空。
-        ...(outcome.data.phone ? { phoneNumber: outcome.data.phone } : {}),
+        // ICCID 仅作设备行的 last-used 诊断值（完整值不跨 IPC）。
+        ...(outcome.data.iccid ? { iccid: outcome.data.iccid } : {}),
+        // CNUM 只在本次真正读到或明确换卡清旧值时才写；未读到且同卡/无结论时保留既有行值。
+        ...(outcome.data.phone
+          ? { phoneNumber: outcome.data.phone }
+          : resolution.swapped
+            ? { phoneNumber: null }
+            : {}),
       });
       store.markSeen(imei, { lastSeenMs, lastAtPort: match.path });
     } catch (e) {
@@ -1238,17 +1420,44 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
       if (!cpin) return;
       sim = cpin.status === 'ok' ? parseCpin(cpin.lines) : null;
 
+      // 2026-11-25：SIM 身份随卡刷新。QCCID/CIMI 都是信息类——ERROR/空值只落 null，
+      // 绝不把服务打成故障；超时/io-error 仍由 query 的共享策略走 needs-reinit。
+      const qccid = await query('AT+QCCID');
+      if (!qccid) return;
+      const iccidValue = qccid.status === 'ok' ? parseQccid(qccid.lines) : null;
+      const cimi = await query('AT+CIMI');
+      if (!cimi) return;
+      const imsiValue = cimi.status === 'ok' ? parseCimi(cimi.lines) : null;
+
       // 本机号码（信息类）：换卡后号码变化要可见；ERROR/空号保持既有值（未读取 ≠ 换号）。
-      // 只有真正读到且与 D1 行不同才 upsert（when changed，避免每 10s 无谓写库）。
       const cnum = await query('AT+CNUM');
       if (!cnum) return;
-      const cnumPhone = cnum.status === 'ok' ? parseCnum(cnum.lines) : null;
-      if (cnumPhone && imei && cnumPhone !== (device?.phone_number ?? null)) {
+      const cnumPhoneValue = cnum.status === 'ok' ? parseCnum(cnum.lines) : null;
+
+      // 换卡判定唯一出处 = 成对比较（ICCID 或 IMSI 任一匹配即同卡；瞬态 ERROR 不翻转）。
+      // 只有**明确换卡**才清旧 CNUM；同一张卡读不到 CNUM 时保留上次值（未读取 ≠ 换号）。
+      const resolution = applySimIdentity(simIdentity, iccidValue, imsiValue);
+      if (resolution.swapped) cnumPhone = null;
+      if (cnumPhoneValue) cnumPhone = cnumPhoneValue;
+
+      const iccidChanged = !!iccidValue && iccidValue !== (device?.iccid ?? null);
+      const phoneChanged = !!cnumPhone && cnumPhone !== (device?.phone_number ?? null);
+      const clearStaleDevicePhone =
+        resolution.swapped && !!device?.phone_number && !cnumPhoneValue;
+      if (imei && (iccidChanged || phoneChanged || clearStaleDevicePhone)) {
         try {
-          device = store.upsertDevice({ imei, phoneNumber: cnumPhone });
+          device = store.upsertDevice({
+            imei,
+            ...(iccidValue ? { iccid: iccidValue } : {}),
+            ...(cnumPhoneValue
+              ? { phoneNumber: cnumPhoneValue }
+              : clearStaleDevicePhone
+                ? { phoneNumber: null }
+                : {}),
+          });
         } catch (e) {
           lastErrorCode = 'persist';
-          lastError = `设备号码落库失败：${toMessage(e)}`;
+          lastError = `设备号码/ICCID 落库失败：${toMessage(e)}`;
         }
       }
 
@@ -1509,8 +1718,58 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     }
   }
 
+  /**
+   * 手工本机号码（2026-11-25）：唯一落点 = ec20_sim_profiles（按 SIM 身份），
+   * 绝不写 ec20_devices.phone_number / settings.ec20_phone_number。
+   */
+  async function setSimPhone(input: Ec20SimPhoneSetInput): Promise<Ec20SimPhoneSetResult> {
+    try {
+      const raw = input && typeof input === 'object' ? input.phone : undefined;
+      if (typeof raw !== 'string') {
+        return { ok: false, error: '本机号码必须是字符串' };
+      }
+      const identity = simIdentity;
+      if (!identity) {
+        // fail closed：没有 ICCID/IMSI 就没有可信的 SIM 绑定主体，绝不伪造归属。
+        return { ok: false, error: '未识别到 SIM 身份（ICCID/IMSI），无法绑定本机号码' };
+      }
+      let phoneNumber: string | null = null;
+      if (raw.trim()) {
+        const validated = validateOwnPhone(raw);
+        if (!validated.ok) return { ok: false, error: validated.error };
+        phoneNumber = validated.phone;
+      }
+      simProfile = store.setSimPhone({
+        simKey: identity.simKey,
+        kind: identity.kind,
+        iccid: identity.iccid,
+        imsi: identity.imsi,
+        phoneNumber,
+      });
+      return { ok: true, status: emit() };
+    } catch (e) {
+      return { ok: false, error: toMessage(e) };
+    }
+  }
+
   function listDevices(): Ec20DeviceView[] {
-    return listPersistedEc20DeviceViews(store);
+    // 在线设备的身份/档案以进程内实测为准（含 IMSI 兜底 key 的场景）；
+    // 离线设备退化为「行内 last-used ICCID → 档案」的反查，绝不跨设备借用号码。
+    const currentImei = imei;
+    const currentView = simIdentityView();
+    return store.list().map((row) => {
+      if (currentImei && row.imei === currentImei) {
+        return projectEc20DeviceView(row, {
+          profilePhone: simProfile?.phone_number ?? null,
+          identity: currentView,
+        });
+      }
+      const profile =
+        typeof row.iccid === 'string' && row.iccid
+          ? store.getSimProfileByIccid(row.iccid)
+          : null;
+      return projectEc20DeviceView(row, profile ? { profilePhone: profile.phone_number } : null);
+    });
   }
 
   return {
@@ -1527,6 +1786,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     dialCall,
     getStatus,
     renameDevice,
+    setSimPhone,
     listDevices,
   };
 }

@@ -241,6 +241,8 @@ interface HarnessOverrides {
   /** 让控制器走「音频端点不可用」路径（无任何宿主端点） */
   ec20OnlyEndpoints?: boolean;
   clccMaxPolls?: number;
+  /** 通话建立时的有效本机号码（或 getter；null = 无本机号码）。 */
+  phoneNumberOwner?: string | null | (() => string | null);
   /** 额外监听来电通知回调（抛错隔离测试用）；harness 自身总会记录到 incomingCalls */
   onIncomingCall?: (event: Ec20IncomingCallEvent) => void;
 }
@@ -293,6 +295,11 @@ function makeHarness(over: HarnessOverrides = {}) {
     now: timer.now,
     clccPollMs: 1000,
     clccMaxPolls: over.clccMaxPolls ?? 4,
+    getPhoneNumberOwner: () => {
+      const v = over.phoneNumberOwner;
+      if (typeof v === 'function') return v();
+      return v ?? null;
+    },
     onRecordingFinalized: (id) => finalizedIds.push(id),
     onIncomingCall: (event) => {
       incomingCalls.push(event);
@@ -342,6 +349,7 @@ interface RecordingRow {
   id: number;
   device_serial: string;
   device_name: string | null;
+  phone_number_owner: string | null;
   number: string | null;
   direction: string | null;
   call_start_ms: number;
@@ -677,6 +685,39 @@ describe('接听成功后的录音封存', () => {
     expect(h.commands.log).toContain('AT+QPCMV=0');
     // 四路都停了
     expect(h.port.stopLog).toHaveLength(4);
+  });
+
+  it('录音 owner：起录时快照有效本机号码；无有效号码为 null', async () => {
+    const withOwner = makeHarness({ phoneNumberOwner: '13800138000' });
+    await answerActiveCall(withOwner);
+    expect(recordings()[0].phone_number_owner).toBe('13800138000');
+    await withOwner.controller.hangup();
+
+    const noOwner = makeHarness();
+    await answerActiveCall(noOwner);
+    expect(recordings()[1].phone_number_owner).toBeNull();
+  });
+
+  it('录音 owner：起录时无号、封存前才拿到有效号 ⇒ 封存补齐（只补 NULL，不覆盖已有值）', async () => {
+    let owner: string | null = null;
+    const h = makeHarness({ phoneNumberOwner: () => owner });
+    await answerActiveCall(h);
+    expect(recordings()[0].phone_number_owner).toBeNull();
+
+    owner = '13900139000';
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+    expect(recordings()[0].phone_number_owner).toBe('13900139000');
+  });
+
+  it('录音 owner：起录已有快照，封存时有效号变化 ⇒ 绝不覆盖起录值', async () => {
+    let owner: string | null = '13800138000';
+    const h = makeHarness({ phoneNumberOwner: () => owner });
+    await answerActiveCall(h);
+    expect(recordings()[0].phone_number_owner).toBe('13800138000');
+
+    owner = '13900139000';
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+    expect(recordings()[0].phone_number_owner).toBe('13800138000');
   });
 
   it('无音频帧 ⇒ status=failed（绝不伪造 finalized），无 ASR 回调', async () => {

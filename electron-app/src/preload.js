@@ -74,7 +74,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // getRules / addRule / updateRule / deleteRule 随通道整链删除（渲染层零消费，
   // 回读= settingsGet、写入= settingsSave、规则 CRUD = rule* 桥；取证见 parity 回报单）。
   // Settings
-  // ⑤a：白名单保存（15 键，整批拒绝语义；实现唯一处 settingsService.saveSettingsKv）
+  // ⑤a：白名单保存（14 键，整批拒绝语义；实现唯一处 settingsService.saveSettingsKv）
   settingsSave: (input) => ipcRenderer.invoke('settings:save', input),
   // T10：masked 设置快照（白名单键保留原值；其余键 ••••+后4位）
   settingsGet: () => ipcRenderer.invoke('settings:get'),
@@ -92,6 +92,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ec20:rename（EC20-U2/A3）：设备改名（display_name 唯一源，不写 device_names）。
   // 入参 displayName 字符串；信封 {ok:true,status}|{ok:false,error}，永不 reject。
   ec20Rename: (displayName) => ipcRenderer.invoke('ec20:rename', displayName),
+  // ec20:simPhoneSet（2026-11-25）：手工本机号码绑定当前 SIM（ICCID 优先/IMSI 兜底）。
+  // 入参 {phone}（空串 = 清空）；信封 {ok:true,status}|{ok:false,error}，永不 reject；
+  // 绝不写 ec20_devices.phone_number/settings.ec20_phone_number。形状唯一出处
+  // = src/ec20/service.ts（types.d.ts type-only 转发）。
+  ec20SimPhoneSet: (input) => ipcRenderer.invoke('ec20:simPhoneSet', input),
   // ec20:audioDevices（P1-U2）：宿主音频端点只读枚举（不开流；失败也回合法信封）。
   // 形状唯一出处＝src/ec20/audioDevices.ts：{ok:true,inputs,outputs} |
   // {ok:false,inputs:[],outputs:[],error}；永不 reject。

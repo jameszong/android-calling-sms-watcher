@@ -335,16 +335,40 @@ describe('projectEc20DeviceView（ec20:list 视图，脱敏唯一出处）', () 
     enabled: 1 as const,
   };
 
-  it('七个字段投影：脱敏 IMEI、布尔 enabled、缺席设备同样可列', () => {
+  it('字段投影：脱敏 IMEI、布尔 enabled、有效号码来源/脱敏 SIM 身份', () => {
     expect(projectEc20DeviceView(row)).toEqual({
       imeiMasked: maskImei(IMEI),
       displayName: '办公室 EC20',
       phoneNumber: '13800138000',
+      phoneSource: 'cnum',
+      simIdentity: null,
       firmware: 'EC20CEFAGR08A03M4G',
       lastAtPort: 'COM17',
       lastSeenMs: 123,
       enabled: true,
     });
+  });
+
+  it('SIM 档案兜底：无 CNUM 时手工号码生效；ICCID 只出 kind+尾 4 位', () => {
+    const ICCID = '89860012345678901234';
+    const view = projectEc20DeviceView(
+      { ...row, phone_number: null, iccid: ICCID },
+      { profilePhone: '13900139000' },
+    );
+    expect(view.phoneNumber).toBe('13900139000');
+    expect(view.phoneSource).toBe('sim-manual');
+    expect(view.simIdentity).toEqual({ kind: 'iccid', masked: 'ICCID ••••1234' });
+    const wire = JSON.stringify(view);
+    expect(wire).not.toContain(ICCID);
+  });
+
+  it('CNUM 优先于手工档案（source=cnum）', () => {
+    const view = projectEc20DeviceView(
+      { ...row, iccid: '89860012345678901234' },
+      { profilePhone: '13900139000' },
+    );
+    expect(view.phoneNumber).toBe('13800138000');
+    expect(view.phoneSource).toBe('cnum');
   });
 
   it('enabled=0 → false；空值字段如实 null，不落空串', () => {

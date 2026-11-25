@@ -238,6 +238,11 @@ export interface FinalizeInput {
   android_call_id?: string | null;
   asr_status?: AsrStatus;
   /**
+   * 2026-11-25 EC20：封存时才拿到的有效本机号码（SIM/CNUM 投影）。
+   * 只补 NULL——起录时已快照的 owner 绝不被后到的值覆盖（不篡改历史归属）。
+   */
+  phone_number_owner?: string | null;
+  /**
    * 号码/方向在起录时往往还拿不到（deviceMonitor 只在挂断那一次带 callData），
    * 故封存时补写，否则列表的号码列与号码检索永远是空。
    */
@@ -292,6 +297,7 @@ export function finalizeRecording(id: number, patch: FinalizeInput, dbPath?: str
          integrity_json = ?,
          call_id = COALESCE(?, call_id),
          android_call_id = COALESCE(?, android_call_id),
+         phone_number_owner = COALESCE(phone_number_owner, ?),
          asr_status = COALESCE(?, asr_status),
          number = COALESCE(?, number),
          direction = COALESCE(?, direction),
@@ -318,6 +324,7 @@ export function finalizeRecording(id: number, patch: FinalizeInput, dbPath?: str
       mergeIntegrity(cur.integrity_json, patch.integrity),
       patch.call_id ?? null,
       patch.android_call_id ?? null,
+      patch.phone_number_owner ?? null,
       patch.asr_status ?? null,
       patch.number ?? null,
       patch.direction ?? null,

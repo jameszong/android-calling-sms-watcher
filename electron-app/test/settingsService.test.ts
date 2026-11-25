@@ -304,11 +304,12 @@ describe('SETTINGS_PLAIN_WHITELIST 与 SettingsPage 设置区三表单键一一�
     }
   });
 
-  // EC20-U2（2026-11-25）：宿主端点选择与手动本机号码三键。本卡只做 IPC/settings
-  // 接线（无 UI 表单），故显式并入推导集合，并反向钉死它们不得出现在设置页三表单。
-  const EC20_PREF_KEYS = ['ec20_host_mic', 'ec20_host_speaker', 'ec20_phone_number'] as const;
+  // EC20-U2（2026-11-25）：宿主端点选择两键。本卡只做 IPC/settings 接线（无 UI 表单），
+  // 故显式并入推导集合，并反向钉死它们不得出现在设置页三表单。
+  // ec20_phone_number 已废弃：本机号码迁 SIM 档案（ec20:simPhoneSet），绝不入 settings 白名单。
+  const EC20_PREF_KEYS = ['ec20_host_mic', 'ec20_host_speaker'] as const;
 
-  it('白名单恰好 = 三表单键推导集合 + EC20-U2 后端三键（无表单绑定）', () => {
+  it('白名单恰好 = 三表单键推导集合 + EC20-U2 宿主音频两键（无表单绑定）', () => {
     const derived = new Set([
       ...pushKeys,
       ...courtKeys,
@@ -320,22 +321,25 @@ describe('SETTINGS_PLAIN_WHITELIST 与 SettingsPage 设置区三表单键一一�
     ]);
     expect(new Set(SETTINGS_PLAIN_WHITELIST)).toEqual(derived);
     expect(SETTINGS_PLAIN_WHITELIST.length).toBe(new Set(SETTINGS_PLAIN_WHITELIST).size);
-    expect(SETTINGS_PLAIN_WHITELIST.length).toBe(15);
+    expect(SETTINGS_PLAIN_WHITELIST.length).toBe(14);
     expect(SETTINGS_PLAIN_WHITELIST).toContain('hearing_reminder_enabled');
+    // 废弃键不得借白名单复活（本机号码唯一落点 = ec20_sim_profiles）
+    expect(SETTINGS_PLAIN_WHITELIST).not.toContain('ec20_phone_number');
+    expect(SETTING_SAVABLE_KEYS).not.toContain('ec20_phone_number');
   });
 
-  it('⑤a F-1 SETTING_SAVABLE_KEYS ≡ SETTINGS_PLAIN_WHITELIST（15 键读写同集，单一出处）', () => {
+  it('⑤a F-1 SETTING_SAVABLE_KEYS ≡ SETTINGS_PLAIN_WHITELIST（14 键读写同集，单一出处）', () => {
     expect([...SETTING_SAVABLE_KEYS].sort()).toEqual([...SETTINGS_PLAIN_WHITELIST].sort());
-    expect(SETTING_SAVABLE_KEYS.length).toBe(15);
-    expect(new Set(SETTING_SAVABLE_KEYS).size).toBe(15);
+    expect(SETTING_SAVABLE_KEYS.length).toBe(14);
+    expect(new Set(SETTING_SAVABLE_KEYS).size).toBe(14);
   });
 
-  it('EC20-U2 三键可保存可回显（本卡无 UI 表单：不得混入设置页三表单 v-model）', () => {
+  it('EC20-U2 宿主音频两键可保存可回显（本卡无 UI 表单：不得混入设置页三表单 v-model）', () => {
     const formKeys = new Set([...pushKeys, ...courtKeys, ...aiFormKeys]);
     for (const key of EC20_PREF_KEYS) {
       expect(SETTINGS_PLAIN_WHITELIST).toContain(key);
       expect(SETTING_SAVABLE_KEYS).toContain(key);
-      // 三键由 EC20 dock 自己的窄配置面读写；设置页表单不含它们
+      // 两键由 EC20 dock 自己的窄配置面读写；设置页表单不含它们
       expect(formKeys.has(key)).toBe(false);
     }
   });
@@ -396,21 +400,27 @@ describe('saveSettingsKv（白名单整批拒绝 + 值必须 string + saved 键�
     ]);
   });
 
-  it('EC20-U2 三键：空串也合法写入（「未选择/未填写」可持久，C-2 先例）', () => {
+  it('EC20-U2 宿主音频两键：空串也合法写入（「未选择」可持久，C-2 先例）', () => {
     const res = saveSettingsKv({
       ec20_host_mic: '',
       ec20_host_speaker: 'wasapi:{0.0.1.00000000}.{SPK-GUID}',
-      ec20_phone_number: '13911112222',
     });
     expect(res).toEqual({
       ok: true,
-      saved: ['ec20_host_mic', 'ec20_host_speaker', 'ec20_phone_number'],
+      saved: ['ec20_host_mic', 'ec20_host_speaker'],
     });
     expect(writes).toEqual([
       { key: 'ec20_host_mic', value: '' },
       { key: 'ec20_host_speaker', value: 'wasapi:{0.0.1.00000000}.{SPK-GUID}' },
-      { key: 'ec20_phone_number', value: '13911112222' },
     ]);
+  });
+
+  it('废弃键 ec20_phone_number 不得经 settings:save 落库（本机号码已迁 SIM 档案）', () => {
+    const res = saveSettingsKv({ ec20_phone_number: '13911112222' });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error).toContain('ec20_phone_number');
+    expect(writes).toHaveLength(0); // 整批拒绝，不部分写
   });
 
   it('非白名单键 → 整批拒绝（零写入），error 指名违规键', () => {

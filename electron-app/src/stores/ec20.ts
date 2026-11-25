@@ -138,9 +138,6 @@ export const useEc20Store = defineStore('ec20', () => {
    */
   const hostMicId = ref('');
   const hostSpkId = ref('');
-  /** 手动本机号码（settings 键 ec20_phone_number；AT+CNUM 缺失时的兜底显示）。 */
-  const manualPhone = ref('');
-
   /** 拉取宿主音频端点表（dock 诊断面板挂载/刷新时调用；桥缺席=静默空候选）。 */
   async function refreshAudioDevices(): Promise<void> {
     const bridge = api();
@@ -160,8 +157,9 @@ export const useEc20Store = defineStore('ec20', () => {
   }
 
   /**
-   * 读 EC20-U2 三键（settings:get masked 快照——三键均为非敏感配置，
+   * 读 EC20-U2 宿主端点两键（settings:get masked 快照——非敏感配置，
    * 已登记 SETTINGS_PLAIN_WHITELIST 原值透传）。缺失键 → ''（未设定/未填写）。
+   * 本机号码不走 settings（已迁 SIM 档案；唯一有效源 = ec20:status.phone）。
    */
   async function loadEc20Prefs(): Promise<void> {
     const bridge = api();
@@ -171,15 +169,17 @@ export const useEc20Store = defineStore('ec20', () => {
       const s = r && r.ok ? r.settings || {} : {};
       hostMicId.value = s.ec20_host_mic ?? '';
       hostSpkId.value = s.ec20_host_speaker ?? '';
-      manualPhone.value = s.ec20_phone_number ?? '';
+      // 本机号码唯一有效源 = ec20:status.phone（后端 resolveEffectivePhone
+      // 已合并 CNUM+SIM 手工档案），渲染层不持任何本地副本/草稿字段。
     } catch {
       /* 读失败保持当前值（表单语义同 settingsForms.init 空表兜底） */
     }
   }
 
   /**
-   * 整批保存三键（settings:save 唯一出口；只提交本域字段，envelope 失败不抛）。
-   * 空态显式写 ''——「未选择/未填写」可持久（C-2 先例，条件式残留旧值=腐蚀回路）。
+   * 整批保存宿主端点两键（settings:save 唯一出口；只提交本域字段，envelope 失败不抛）。
+   * 空态显式写 ''——「未选择」可持久（C-2 先例，条件式残留旧值=腐蚀回路）。
+   * 本机号码绝不写 settings:save（唯一出口 ec20:simPhoneSet → SIM 档案）。
    */
   async function saveEc20Prefs(): Promise<{ ok: boolean; error?: string }> {
     const bridge = api();
@@ -191,10 +191,32 @@ export const useEc20Store = defineStore('ec20', () => {
         kv: {
           ec20_host_mic: hostMicId.value,
           ec20_host_speaker: hostSpkId.value,
-          ec20_phone_number: manualPhone.value,
         },
       });
       return r && r.ok ? { ok: true } : { ok: false, error: (r && r.error) || '保存失败' };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
+   * SIM 手工本机号码写入（ec20:simPhoneSet）：绑定当前 SIM（ICCID 优先/IMSI 兜底）。
+   * 成功信封带回新 status → 立即落到 status ref（phone/phoneSource/simIdentity
+   * 即时反映，不等到下个 5s 轮询）。失败/ rejection 归并 {ok:false,error}。
+   */
+  async function setSimPhone(phone: string): Promise<{ ok: boolean; error?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20SimPhoneSet !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.ec20SimPhoneSet({ phone });
+      if (r && r.ok === true && r.status) {
+        status.value = r.status;
+        lastError.value = null;
+        return { ok: true };
+      }
+      return { ok: false, error: (r && r.ok === false ? r.error : null) || '保存失败' };
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
     }
@@ -555,15 +577,15 @@ export const useEc20Store = defineStore('ec20', () => {
     dismissCallTerminal,
     ec20LabelMap,
     labelFor,
-    // EC20-U2：宿主音频端点选择 / 手动本机号码 / Windows 通知点击
+    // EC20-U2：宿主音频端点选择 / SIM 手工本机号码 / Windows 通知点击
     audioInputs,
     audioOutputs,
     hostMicId,
     hostSpkId,
-    manualPhone,
     refreshAudioDevices,
     loadEc20Prefs,
     saveEc20Prefs,
+    setSimPhone,
     notificationClick,
     attachNotificationClick,
     detachNotificationClick,

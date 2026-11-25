@@ -16,6 +16,12 @@
 import { randomUUID } from 'node:crypto';
 import { openDb, type DB } from '../db/connection';
 import { normalizePhoneNumber } from '../db/partyContact';
+import {
+  EC20_SIM_KINDS,
+  isPlausibleIccid,
+  isPlausibleImsi,
+  type Ec20SimKind,
+} from './simIdentity';
 
 /* ============================== 状态枚举（闭集） ============================== */
 
@@ -92,6 +98,39 @@ export interface Ec20OutboxRow {
   submitted_ms: number | null;
   delivered_ms: number | null;
 }
+
+/**
+ * SIM 档案行（2026-11-25）：按 SIM 身份（ICCID 优先/IMSI 兜底）绑定手工本机号码。
+ * 完整 iccid/imsi 只存本地库，绝不跨 IPC/日志；sim_key 与 IMEI/device_id 无关。
+ */
+export interface Ec20SimProfileRow {
+  sim_key: string;
+  sim_kind: Ec20SimKind;
+  iccid: string | null;
+  imsi: string | null;
+  phone_number: string | null;
+  created_ms: number;
+  updated_ms: number;
+}
+
+export interface SetEc20SimPhoneInput {
+  /** 稳定 SIM 身份（deriveSimIdentity 的输出；不是 IMEI/device_id）。 */
+  simKey: string;
+  kind: Ec20SimKind;
+  iccid?: string | null;
+  imsi?: string | null;
+  /** null = 清空手工号码（保留 SIM 身份行）；空串/空白串拒绝（调用方先归一）。 */
+  phoneNumber: string | null;
+}
+
+/**
+ * 档案 alias 入参（2026-11-25 评审修复）：把 IMSI 兜底 key 的档案迁到 ICCID 优先 key。
+ * 目标身份字段/校验与 setEc20SimPhone 同口径；号码不在此传入（继承源档案）。
+ */
+export type MigrateEc20SimProfileInput = Omit<SetEc20SimPhoneInput, 'phoneNumber'> & {
+  /** 旧 key（通常是 IMSI 兜底档案的 sim_key）；迁移成功后该行删除。 */
+  fromSimKey: string;
+};
 
 export interface Ec20CallRow {
   id: number;
@@ -209,6 +248,8 @@ function nullableText(value: string | null | undefined): string | null {
 /** 列投影（显式列清单）：新代码一律不用 `SELECT *`（ipcGuards 的出处白名单纪律）。 */
 const DEVICE_COLUMNS =
   'imei, display_name, phone_number, iccid, firmware, last_at_port, last_seen_ms, created_ms, updated_ms, enabled';
+const SIM_PROFILE_COLUMNS =
+  'sim_key, sim_kind, iccid, imsi, phone_number, created_ms, updated_ms';
 const OUTBOX_COLUMNS =
   'outbox_id, device_id, destination, body, encoding, parts, status, attempts, error, sms_id, mr, boot_epoch, created_ms, updated_ms, submitted_ms, delivered_ms';
 const CALL_COLUMNS =
@@ -218,6 +259,12 @@ function selectDevice(db: DB, imei: string): Ec20DeviceRow | undefined {
   return db.prepare(`SELECT ${DEVICE_COLUMNS} FROM ec20_devices WHERE imei = ?`).get(imei) as
     | Ec20DeviceRow
     | undefined;
+}
+
+function selectSimProfile(db: DB, simKey: string): Ec20SimProfileRow | undefined {
+  return db
+    .prepare(`SELECT ${SIM_PROFILE_COLUMNS} FROM ec20_sim_profiles WHERE sim_key = ?`)
+    .get(simKey) as Ec20SimProfileRow | undefined;
 }
 
 function selectOutbox(db: DB, outboxId: string): Ec20OutboxRow | undefined {
@@ -406,6 +453,192 @@ export function setEc20Enabled(imei: string, enabled: boolean, dbPath?: string):
     if (res.changes === 0) throw new Ec20StoreError(`unknown EC20 device: ${maskImei(key)}`);
     return selectDevice(db, key)!;
   });
+}
+
+/* ============================== SIM 档案（手工本机号码） ============================== */
+
+function normalizeSimKind(value: unknown): Ec20SimKind {
+  if (!EC20_SIM_KINDS.includes(value as Ec20SimKind)) {
+    throw new Ec20StoreError('invalid EC20 SIM kind (allowed: iccid|imsi)');
+  }
+  return value as Ec20SimKind;
+}
+
+interface NormalizedSimProfileIdentity {
+  simKey: string;
+  kind: Ec20SimKind;
+  iccid: string | null;
+  imsi: string | null;
+}
+
+/** 目标身份校验唯一出处（setEc20SimPhone / migrateEc20SimProfile 共用）。 */
+function normalizeSimProfileIdentity(input: {
+  simKey?: unknown;
+  kind?: unknown;
+  iccid?: string | null;
+  imsi?: string | null;
+}): NormalizedSimProfileIdentity {
+  const simKey = typeof input.simKey === 'string' ? input.simKey.trim() : '';
+  if (!simKey) throw new Ec20StoreError('EC20 SIM key is required');
+  const kind = normalizeSimKind(input.kind);
+  if (kind === 'iccid' && !isPlausibleIccid(simKey)) {
+    throw new Ec20StoreError('EC20 SIM key is not a plausible ICCID');
+  }
+  if (kind === 'imsi' && !isPlausibleImsi(simKey)) {
+    throw new Ec20StoreError('EC20 SIM key is not a plausible IMSI');
+  }
+  const iccid =
+    input.iccid === undefined
+      ? kind === 'iccid'
+        ? simKey
+        : null
+      : nullableText(input.iccid);
+  const imsi =
+    input.imsi === undefined
+      ? kind === 'imsi'
+        ? simKey
+        : null
+      : nullableText(input.imsi);
+  if (iccid !== null && !isPlausibleIccid(iccid)) {
+    throw new Ec20StoreError('EC20 SIM profile ICCID is not plausible');
+  }
+  if (imsi !== null && !isPlausibleImsi(imsi)) {
+    throw new Ec20StoreError('EC20 SIM profile IMSI is not plausible');
+  }
+  return { simKey, kind, iccid, imsi };
+}
+
+/**
+ * 写入/更新一条 SIM 档案（幂等，按 sim_key）。
+ *
+ * 红线：
+ *  - **绝不**写 ec20_devices.phone_number 或 settings.ec20_phone_number；
+ *  - sim_key 必须是 deriveSimIdentity 产出的稳定 SIM 身份（ICCID 18–22 / IMSI 14–16），
+ *    与 IMEI/device_id 无关；
+ *  - phoneNumber = null 清空号码但保留身份行；空串/空白串 fail-loud（清空请显式传 null）。
+ */
+export function setEc20SimPhone(
+  input: SetEc20SimPhoneInput,
+  dbPath?: string,
+): Ec20SimProfileRow {
+  if (!input || typeof input !== 'object') {
+    throw new Ec20StoreError('setEc20SimPhone requires an input object');
+  }
+  const { simKey, kind, iccid, imsi } = normalizeSimProfileIdentity(input);
+  if (input.phoneNumber !== null && typeof input.phoneNumber !== 'string') {
+    throw new Ec20StoreError('EC20 SIM phone number must be a string or null');
+  }
+  const phoneNumber =
+    input.phoneNumber === null ? null : normalizePhoneNumber(input.phoneNumber);
+  if (input.phoneNumber !== null && !phoneNumber) {
+    throw new Ec20StoreError('EC20 SIM phone number must not be empty when set');
+  }
+
+  const now = Date.now();
+  return withDb(dbPath, (db) => {
+    const existing = selectSimProfile(db, simKey);
+    if (!existing) {
+      db.prepare(
+        `INSERT INTO ec20_sim_profiles
+           (sim_key, sim_kind, iccid, imsi, phone_number, created_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(simKey, kind, iccid, imsi, phoneNumber, now, now);
+    } else {
+      // 身份字段只补不清（COALESCE）：同 key 后续读到更完整的身份时不丢旧值。
+      db.prepare(
+        `UPDATE ec20_sim_profiles
+            SET sim_kind = ?, iccid = COALESCE(?, iccid), imsi = COALESCE(?, imsi),
+                phone_number = ?, updated_ms = ?
+          WHERE sim_key = ?`,
+      ).run(kind, iccid, imsi, phoneNumber, now, simKey);
+    }
+    return selectSimProfile(db, simKey)!;
+  });
+}
+
+/**
+ * 档案 alias（2026-11-25 评审修复）：把旧 key（IMSI 兜底）档案迁到目标 key（ICCID 优先）。
+ *  - 目标不存在 ⇒ 新建目标行并继承源号码/created_ms，随后删除源行；
+ *  - 目标已存在 ⇒ **目标号码优先**（COALESCE(target, source) 只补 NULL），随后删除源行；
+ *  - 源不存在/同 key ⇒ no-op（绝不凭空创建档案）；
+ *  - 单事务执行：删源与建目标原子完成，不留重复/孤儿行。
+ */
+export function migrateEc20SimProfile(
+  input: MigrateEc20SimProfileInput,
+  dbPath?: string,
+): Ec20SimProfileRow | null {
+  if (!input || typeof input !== 'object') {
+    throw new Ec20StoreError('migrateEc20SimProfile requires an input object');
+  }
+  const fromSimKey = typeof input.fromSimKey === 'string' ? input.fromSimKey.trim() : '';
+  if (!fromSimKey) throw new Ec20StoreError('EC20 SIM profile source key is required');
+  const { simKey, kind, iccid, imsi } = normalizeSimProfileIdentity(input);
+
+  return withDb(dbPath, (db) =>
+    db.transaction(() => {
+      const target = selectSimProfile(db, simKey);
+      if (fromSimKey === simKey) return target ?? null;
+      const source = selectSimProfile(db, fromSimKey);
+      if (!source) return target ?? null;
+
+      const now = Date.now();
+      if (!target) {
+        db.prepare(
+          `INSERT INTO ec20_sim_profiles
+             (sim_key, sim_kind, iccid, imsi, phone_number, created_ms, updated_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          simKey,
+          kind,
+          iccid ?? source.iccid,
+          imsi ?? source.imsi,
+          source.phone_number,
+          source.created_ms,
+          now,
+        );
+      } else {
+        db.prepare(
+          `UPDATE ec20_sim_profiles
+              SET sim_kind = ?, iccid = COALESCE(?, iccid), imsi = COALESCE(?, imsi),
+                  phone_number = COALESCE(phone_number, ?), updated_ms = ?
+            WHERE sim_key = ?`,
+        ).run(kind, iccid, imsi, source.phone_number, now, simKey);
+      }
+      db.prepare('DELETE FROM ec20_sim_profiles WHERE sim_key = ?').run(fromSimKey);
+      return selectSimProfile(db, simKey) ?? null;
+    })(),
+  );
+}
+
+export function getEc20SimProfile(
+  simKey: string,
+  dbPath?: string,
+): Ec20SimProfileRow | null {
+  const key = typeof simKey === 'string' ? simKey.trim() : '';
+  if (!key) return null;
+  return withDb(dbPath, (db) => selectSimProfile(db, key) ?? null);
+}
+
+/**
+ * 按 ICCID 反查档案（`ec20:list` 的离线设备投影用；设备行只持久化 last-used ICCID）。
+ * 空串/非串 → null；多条同 ICCID（历史脏数据）取最近更新的一条。
+ */
+export function getEc20SimProfileByIccid(
+  iccid: string,
+  dbPath?: string,
+): Ec20SimProfileRow | null {
+  const value = typeof iccid === 'string' ? iccid.trim() : '';
+  if (!value) return null;
+  return withDb(
+    dbPath,
+    (db) =>
+      (db
+        .prepare(
+          `SELECT ${SIM_PROFILE_COLUMNS} FROM ec20_sim_profiles
+            WHERE iccid = ? ORDER BY updated_ms DESC, created_ms DESC LIMIT 1`,
+        )
+        .get(value) as Ec20SimProfileRow | undefined) ?? null,
+  );
 }
 
 /* ============================== 短信发件箱 ============================== */

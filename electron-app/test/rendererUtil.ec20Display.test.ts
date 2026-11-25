@@ -37,6 +37,10 @@ import {
   ec20HostAudioOptions,
   ec20HostAudioSelectionLabel,
   ec20NotificationTarget,
+  ec20SignalView,
+  ec20OperatorBadge,
+  ec20RegistrationDot,
+  ec20SimPhoneEditorState,
   type Ec20CapabilityTag,
   type Ec20HostAudioDevice,
 } from '../src/rendererUtil/ec20Display';
@@ -50,6 +54,8 @@ function statusFixture(over: Partial<Ec20Status> = {}): Ec20Status {
     displayName: 'EC20 尾号1234',
     imeiMasked: '***********1234',
     phone: '13800001234',
+    phoneSource: 'cnum',
+    simIdentity: null,
     operator: '中国电信',
     signal: 20,
     signalDbm: -73,
@@ -70,6 +76,8 @@ function deviceViewFixture(over: Partial<Ec20DeviceView> = {}): Ec20DeviceView {
     imeiMasked: '***********1234',
     displayName: 'EC20 尾号1234',
     phoneNumber: '13800001234',
+    phoneSource: 'cnum',
+    simIdentity: null,
     firmware: 'EC20CEFAGR06A11M4G',
     lastAtPort: 'COM5',
     lastSeenMs: 1700000000000,
@@ -575,5 +583,215 @@ describe('ec20NotificationTarget（EC20-U2：通知点击→开 dock/预填；�
     expect(t.openDock).toBe(true);
     expect(t.prefillSmsNumber).toBeNull();
     expect(t.focusCallBanner).toBe(false);
+  });
+});
+
+/* ============================== ⑫ 信号视图（三角形/格条图标投影） ============================== */
+
+describe('ec20SignalView（信号→4级格条视图投影，唯一出处）', () => {
+  // CSQ rssi 0..31 有效；99/越界/null → unknown 灰
+  const cases: Array<[number | null, number | null, { level: number | 'unknown'; filled: number; label: string }]> = [
+    // null / 99 / 越界 → unknown（绝不谎报 0 格）
+    [null, null, { level: 'unknown', filled: 0, label: '未知' }],
+    [99, null, { level: 'unknown', filled: 0, label: '未知' }],
+    [-1, null, { level: 'unknown', filled: 0, label: '未知' }],
+    [32, null, { level: 'unknown', filled: 0, label: '未知' }],
+    // 弱：0-9 → level 1
+    [0, -113, { level: 1, filled: 1, label: '弱' }],
+    [5, -103, { level: 1, filled: 1, label: '弱' }],
+    [9, -95, { level: 1, filled: 1, label: '弱' }],
+    // 中：10-19 → level 2
+    [10, -93, { level: 2, filled: 2, label: '中' }],
+    [15, -83, { level: 2, filled: 2, label: '中' }],
+    [19, -75, { level: 2, filled: 2, label: '中' }],
+    // 强：20-31 → level 3..4（再细分两档）
+    [20, -73, { level: 3, filled: 3, label: '强' }],
+    [26, -61, { level: 4, filled: 4, label: '很强' }],
+    [31, -51, { level: 4, filled: 4, label: '很强' }],
+  ];
+  for (const [signal, dbm, want] of cases) {
+    it(`signal=${signal} dbm=${dbm} → level=${want.level} filled=${want.filled} 「${want.label}」`, () => {
+      const v = ec20SignalView(signal, dbm);
+      expect(v.level).toBe(want.level);
+      expect(v.filled).toBe(want.filled);
+      expect(v.label).toBe(want.label);
+    });
+  }
+
+  it('tooltip 保留原始数值（signal/dbm/label 三段）', () => {
+    const v = ec20SignalView(29, -55);
+    expect(v.tooltip).toContain('29/31');
+    expect(v.tooltip).toContain('-55');
+    expect(v.tooltip).toContain('很强');
+  });
+
+  it('unknown 时 tooltip 如实说「未知」，不编造数字', () => {
+    const v = ec20SignalView(null, null);
+    expect(v.tooltip).toContain('未知');
+    expect(v.tooltip).not.toMatch(/\d+\s*dBm/);
+  });
+
+  it('dbm 缺失时 tooltip 只给格数不给 dBm', () => {
+    const v = ec20SignalView(20, null);
+    expect(v.tooltip).toContain('20/31');
+    expect(v.tooltip).not.toContain('dBm');
+  });
+
+  it('色调分级：弱=warning 系、中=primary 系、强/很强=success 系、未知=灰色', () => {
+    expect(ec20SignalView(5, -103).tone).toBe('warning');
+    expect(ec20SignalView(15, -83).tone).toBe('primary');
+    expect(ec20SignalView(20, -73).tone).toBe('success');
+    expect(ec20SignalView(29, -55).tone).toBe('success');
+    expect(ec20SignalView(null, null).tone).toBe('info');
+  });
+});
+
+/* ============================== ⑬ 运营商徽标（电信/联通/移动/广电/未知） ============================== */
+
+describe('ec20OperatorBadge（运营商→中性徽标投影，唯一出处；不用官方商标）', () => {
+  const cases: Array<[string | null, { iconKey: string; label: string }]> = [
+    // 电信
+    ['CHN-CT', { iconKey: 'ct', label: '电信' }],
+    ['中国电信', { iconKey: 'ct', label: '电信' }],
+    ['CT', { iconKey: 'ct', label: '电信' }],
+    // 联通
+    ['CHN-CU', { iconKey: 'cu', label: '联通' }],
+    ['中国联通', { iconKey: 'cu', label: '联通' }],
+    ['CU', { iconKey: 'cu', label: '联通' }],
+    // 移动
+    ['CHN-CM', { iconKey: 'cm', label: '移动' }],
+    ['中国移动', { iconKey: 'cm', label: '移动' }],
+    ['CMCC', { iconKey: 'cm', label: '移动' }],
+    ['CM', { iconKey: 'cm', label: '移动' }],
+    // 广电
+    ['CBTN', { iconKey: 'cbtn', label: '广电' }],
+    ['中国广电', { iconKey: 'cbtn', label: '广电' }],
+    // 未知 → generic
+    ['UNKNOWN_OP', { iconKey: 'generic', label: '未知' }],
+    ['XYZ', { iconKey: 'generic', label: '未知' }],
+    [null, { iconKey: 'generic', label: '未知' }],
+    ['', { iconKey: 'generic', label: '未知' }],
+  ];
+  for (const [op, want] of cases) {
+    it(`operator=${JSON.stringify(op)} → iconKey=${want.iconKey} 「${want.label}」`, () => {
+      const b = ec20OperatorBadge(op);
+      expect(b.iconKey).toBe(want.iconKey);
+      expect(b.label).toBe(want.label);
+    });
+  }
+
+  it('tooltip 保留运营商原始值（未识别时原样透出）', () => {
+    const b = ec20OperatorBadge('SOME_CARRIER');
+    expect(b.tooltip).toContain('SOME_CARRIER');
+  });
+
+  it('已识别时 tooltip 含中文名+原始值', () => {
+    const b = ec20OperatorBadge('CHN-CT');
+    expect(b.tooltip).toContain('电信');
+    expect(b.tooltip).toContain('CHN-CT');
+  });
+
+  it('null → tooltip 如实「未读取」，不编造运营商', () => {
+    const b = ec20OperatorBadge(null);
+    expect(b.tooltip).toContain('未读取');
+  });
+});
+
+/* ============================== ⑭ 注册态指示点 ============================== */
+
+describe('ec20RegistrationDot（注册态→视觉指示点投影，唯一出处）', () => {
+  const cases: Array<[Ec20Status['registration'], { tone: string }]> = [
+    ['registered', { tone: 'success' }],
+    ['roaming', { tone: 'success' }],
+    ['searching', { tone: 'warning' }],
+    ['denied', { tone: 'danger' }],
+    ['not-registered', { tone: 'danger' }],
+    ['unknown', { tone: 'info' }],
+    [null, { tone: 'info' }],
+  ];
+  for (const [reg, want] of cases) {
+    it(`registration=${String(reg)} → tone=${want.tone}`, () => {
+      const d = ec20RegistrationDot(reg);
+      expect(d.tone).toBe(want.tone);
+    });
+  }
+
+  it('registered/roaming 给实心点（已注册可视），其余给空心或灰点', () => {
+    expect(ec20RegistrationDot('registered').filled).toBe(true);
+    expect(ec20RegistrationDot('roaming').filled).toBe(true);
+    expect(ec20RegistrationDot('searching').filled).toBe(false);
+    expect(ec20RegistrationDot('denied').filled).toBe(false);
+    expect(ec20RegistrationDot('not-registered').filled).toBe(false);
+    expect(ec20RegistrationDot(null).filled).toBe(false);
+  });
+
+  it('label 与 ec20RegistrationLabel 同口径（同一文案源）', () => {
+    expect(ec20RegistrationDot('registered').label).toBe('已注册');
+    expect(ec20RegistrationDot(null).label).toBe('未读取');
+  });
+});
+
+/* ============================== ⑮ SIM 手工号码编辑器状态 ============================== */
+
+describe('ec20SimPhoneEditorState（SIM 手工号编辑器可编辑性投影，唯一出处）', () => {
+  it('有 SIM 身份（ICCID）→ enabled + masked 透出 + phoneSource', () => {
+    const s = statusFixture({
+      simIdentity: { kind: 'iccid', masked: 'ICCID ••••1234' },
+      phoneSource: 'sim-manual',
+      phone: '13900001111',
+    });
+    const st = ec20SimPhoneEditorState(s);
+    expect(st.enabled).toBe(true);
+    expect(st.maskedIdentity).toBe('ICCID ••••1234');
+    expect(st.phoneSource).toBe('sim-manual');
+    expect(st.effectivePhone).toBe('13900001111');
+  });
+
+  it('SIM 身份为 null（未读到 ICCID/IMSI）→ disabled + 原因如实说明', () => {
+    const s = statusFixture({ simIdentity: null });
+    const st = ec20SimPhoneEditorState(s);
+    expect(st.enabled).toBe(false);
+    expect(st.disableReason).toMatch(/SIM|身份|无法/);
+    expect(st.maskedIdentity).toBeNull();
+  });
+
+  it('CNUM 权威（phoneSource=cnum）→ enabled 但标注 cnum 权威', () => {
+    const s = statusFixture({
+      simIdentity: { kind: 'iccid', masked: 'ICCID ••••5678' },
+      phoneSource: 'cnum',
+      phone: '13800001234',
+    });
+    const st = ec20SimPhoneEditorState(s);
+    expect(st.enabled).toBe(true);
+    expect(st.phoneSource).toBe('cnum');
+    expect(st.effectivePhone).toBe('13800001234');
+  });
+
+  it('SIM 手工兜底（phoneSource=sim-manual）→ enabled + effectivePhone=手工号', () => {
+    const s = statusFixture({
+      simIdentity: { kind: 'imsi', masked: 'IMSI ••••9012' },
+      phoneSource: 'sim-manual',
+      phone: '13911112222',
+    });
+    const st = ec20SimPhoneEditorState(s);
+    expect(st.enabled).toBe(true);
+    expect(st.effectivePhone).toBe('13911112222');
+  });
+
+  it('status=null → disabled + 原因「检测中」', () => {
+    const st = ec20SimPhoneEditorState(null);
+    expect(st.enabled).toBe(false);
+    expect(st.disableReason).toMatch(/检测|加载/);
+  });
+
+  it('无有效号码（phone=null, source=null）→ enabled + effectivePhone=null', () => {
+    const s = statusFixture({
+      simIdentity: { kind: 'iccid', masked: 'ICCID ••••1234' },
+      phoneSource: null,
+      phone: null,
+    });
+    const st = ec20SimPhoneEditorState(s);
+    expect(st.enabled).toBe(true);
+    expect(st.effectivePhone).toBeNull();
   });
 });

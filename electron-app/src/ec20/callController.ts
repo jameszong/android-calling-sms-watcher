@@ -199,6 +199,12 @@ export interface Ec20CallControllerDeps {
   clccPollMs?: number;
   clccMaxPolls?: number;
   onAudioError?: (error: Error) => void;
+  /**
+   * 2026-11-25：有效本机号码 getter（CNUM 优先 / SIM 手工档案兜底）。
+   * 起录时写入 call_recordings.phone_number_owner；封存时只补 NULL。
+   * 异常/未配置一律按 null（录音归属宁缺毋滥，绝不串号）。
+   */
+  getPhoneNumberOwner?: () => string | null;
   /** 录音 finalized 后的 ASR 入队钩子（本卡只暴露，绝不 import callAudioService） */
   onRecordingFinalized?: (recordingId: number, callId: number) => void;
   /**
@@ -301,6 +307,20 @@ function isTerminal(
 
 function toRecordingDirection(direction: string | null | undefined): 'in' | 'out' {
   return direction === '呼入' ? 'in' : 'out';
+}
+
+/**
+ * 有效本机号码快照（录音归属唯一来源）：
+ * getter 异常/空串一律 null；号码不是敏感脱敏对象（用户要求完整保留）。
+ */
+function readPhoneOwner(deps: Ec20CallControllerDeps): string | null {
+  try {
+    const value = deps.getPhoneNumberOwner?.();
+    const s = typeof value === 'string' ? value.trim() : '';
+    return s || null;
+  } catch {
+    return null;
+  }
 }
 
 /* ============================== 控制器 ============================== */
@@ -572,6 +592,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
       recordingId = recordings.store.insertCapturing({
         device_serial: ec20DeviceId(imei),
         device_name: displayName,
+        phone_number_owner: readPhoneOwner(deps),
         number: current.number,
         direction: toRecordingDirection(current.direction),
         call_start_ms: startMs,
@@ -882,6 +903,9 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         call_id: callRow.id,
         number: callRow.number,
         direction: toRecordingDirection(callRow.direction),
+        // 2026-11-25：起录后才拿到的有效本机号码在封存时补写；
+        // finalize 的 SQL 是 COALESCE，已有 owner 绝不会被覆盖。
+        phone_number_owner: readPhoneOwner(deps),
         ...(frames === 0 ? { clear_paths: true } : {}),
       });
       if (status === 'finalized') {
