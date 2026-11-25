@@ -31,7 +31,14 @@ import {
   ec20OpenPanelGate,
   ec20SmsSendResultText,
   ec20DockPhoneLabel,
+  ec20DockDeviceIdentityLabel,
+  ec20DockPhoneDisplay,
+  ec20ManualPhoneValidationMessage,
+  ec20HostAudioOptions,
+  ec20HostAudioSelectionLabel,
+  ec20NotificationTarget,
   type Ec20CapabilityTag,
+  type Ec20HostAudioDevice,
 } from '../src/rendererUtil/ec20Display';
 import type { Ec20Status, Ec20DeviceView } from '../src/rendererUtil/ec20Display';
 
@@ -395,5 +402,178 @@ describe('ec20DockPhoneLabel（⑦：手机号原样透出，绝不脱敏）', (
     const label = ec20DockPhoneLabel('13800001234');
     expect(label).not.toContain('*');
     expect(label).not.toMatch(/\*{2,}/);
+  });
+});
+
+/* ============================== ⑧ EC20-U2：设备身份标签（防与 SIM 号混淆） ============================== */
+
+describe('ec20DockDeviceIdentityLabel（EC20-U2：默认尾号名改述「设备」，自定义名穿透）', () => {
+  it('默认 IMEI 尾号名「EC20 尾号6849」→ 改述「EC20 设备 6849」（防误读为手机号尾号）', () => {
+    const s = statusFixture({ displayName: 'EC20 尾号6849', imeiMasked: '***********6849' });
+    expect(ec20DockDeviceIdentityLabel(s, [])).toBe('EC20 设备 6849');
+  });
+
+  it('自定义 displayName 原样穿透（用户命名不是 IMEI 派生，不得改写）', () => {
+    const s = statusFixture({ displayName: '办公室模块', imeiMasked: '***********6849' });
+    expect(ec20DockDeviceIdentityLabel(s, [])).toBe('办公室模块');
+  });
+
+  it('displayName 为空 → 按 imeiMasked 尾号给「EC20 设备 <tail>」', () => {
+    const s = statusFixture({ displayName: null, imeiMasked: '***********6849' });
+    expect(ec20DockDeviceIdentityLabel(s, [])).toBe('EC20 设备 6849');
+  });
+
+  it('displayName 空 + devices 唯一命中命名设备 → 用自定义名穿透', () => {
+    const s = statusFixture({ displayName: null, imeiMasked: '***********6849' });
+    const devices = [deviceViewFixture({ imeiMasked: '***********6849', displayName: '前台模块' })];
+    expect(ec20DockDeviceIdentityLabel(s, devices)).toBe('前台模块');
+  });
+
+  it('无尾号/无设备 → 如实「EC20 设备」（不猜尾号、不穿透 IMEI）', () => {
+    const s = statusFixture({ displayName: null, imeiMasked: null });
+    expect(ec20DockDeviceIdentityLabel(s, [])).toBe('EC20 设备');
+    expect(ec20DockDeviceIdentityLabel(null, [])).toBe('EC20 设备');
+  });
+
+  it('输出绝不含 15 位完整 IMEI；绝不含「尾号」（防与手机号尾号混读）', () => {
+    const s = statusFixture({ displayName: 'EC20 尾号6849', imeiMasked: '***********6849' });
+    const label = ec20DockDeviceIdentityLabel(s, []);
+    expect(label).not.toMatch(/\d{15}/);
+    expect(label).not.toContain('尾号');
+  });
+});
+
+/* ============================== ⑨ EC20-U2：本机号码（CNUM 优先 + 手动兜底） ============================== */
+
+describe('ec20DockPhoneDisplay（EC20-U2：AT+CNUM 优先，手动填写兜底）', () => {
+  it('AT+CNUM 有值 → 原样透出（主来源；手动值不顶包）', () => {
+    expect(ec20DockPhoneDisplay('13800001234', '13911112222')).toBe('13800001234');
+  });
+
+  it('AT+CNUM 缺失 + 手动填写 → 显示手动值原样（不打码）', () => {
+    expect(ec20DockPhoneDisplay(null, '13911112222')).toBe('13911112222');
+    expect(ec20DockPhoneDisplay('', ' 13911112222 ')).toBe('13911112222');
+  });
+
+  it('两者皆空 → 「手机号未读取」（不编造、不回退 IMEI）', () => {
+    expect(ec20DockPhoneDisplay(null, '')).toBe('手机号未读取');
+    expect(ec20DockPhoneDisplay(undefined, undefined)).toBe('手机号未读取');
+  });
+
+  it('手动值只作兜底：CNUM 空串/空白视为缺失才取手动', () => {
+    expect(ec20DockPhoneDisplay('  ', '13911112222')).toBe('13911112222');
+  });
+});
+
+describe('ec20ManualPhoneValidationMessage（EC20-U2：手动号码提示级校验）', () => {
+  it('空串 = 未填写 → null（合法态，不强制填写）', () => {
+    expect(ec20ManualPhoneValidationMessage('')).toBeNull();
+    expect(ec20ManualPhoneValidationMessage('   ')).toBeNull();
+  });
+
+  it('合法手机号/带 + 国际号 → null', () => {
+    expect(ec20ManualPhoneValidationMessage('13800001234')).toBeNull();
+    expect(ec20ManualPhoneValidationMessage('+8613800001234')).toBeNull();
+  });
+
+  it('注入面（字母/空白/分号/控制字符）→ 非空错误', () => {
+    for (const bad of ['abc', '138 0000', '13800001234;AT+CFUN=1', '13800\n001234', '13800001234\x00']) {
+      expect(ec20ManualPhoneValidationMessage(bad)).not.toBeNull();
+    }
+  });
+
+  it('超长/全零 → 非空错误（与短信目的号同口径上限 15 位）', () => {
+    expect(ec20ManualPhoneValidationMessage('1'.repeat(16))).not.toBeNull();
+    expect(ec20ManualPhoneValidationMessage('0000')).not.toBeNull();
+  });
+});
+
+/* ============================== ⑩ EC20-U2：宿主音频端点投影 ============================== */
+
+function audioDeviceFixture(over: Partial<Ec20HostAudioDevice> = {}): Ec20HostAudioDevice {
+  return {
+    id: 'wasapi:{0.0.1.00000000}.{AAAA-1}',
+    guid: '{AAAA-1}',
+    name: '耳机麦克风',
+    kind: 'input',
+    isDefault: false,
+    isEc20: false,
+    ...over,
+  };
+}
+
+describe('ec20HostAudioOptions（EC20-U2：候选=非默认且非 EC20，绝不把 EC20 自身端点列进选项）', () => {
+  it('过滤系统默认与 EC20 端点，余下按 id 稳定排序', () => {
+    const devices = [
+      audioDeviceFixture({ id: 'id-b', name: '乙' }),
+      audioDeviceFixture({ id: 'id-a', name: '甲' }),
+      audioDeviceFixture({ id: 'id-def', name: '默认麦', isDefault: true }),
+      audioDeviceFixture({ id: 'id-ec20', name: 'EC20 USB Audio', isEc20: true }),
+    ];
+    const opts = ec20HostAudioOptions(devices, 'input');
+    expect(opts.map((o) => o.value)).toEqual(['id-a', 'id-b']);
+    expect(opts.map((o) => o.label)).toEqual(['甲', '乙']);
+  });
+
+  it('kind 过滤：只列 input / output 对应侧', () => {
+    const devices = [
+      audioDeviceFixture({ id: 'mic', kind: 'input' }),
+      audioDeviceFixture({ id: 'spk', kind: 'output' }),
+    ];
+    expect(ec20HostAudioOptions(devices, 'input').map((o) => o.value)).toEqual(['mic']);
+    expect(ec20HostAudioOptions(devices, 'output').map((o) => o.value)).toEqual(['spk']);
+  });
+
+  it('无候选 → 空数组（组件据此显「未选择/无可用端点」，绝不编造设备）', () => {
+    expect(ec20HostAudioOptions([], 'input')).toEqual([]);
+    expect(ec20HostAudioOptions([audioDeviceFixture({ isDefault: true })], 'input')).toEqual([]);
+  });
+
+  it('选项 label 缺失 name 时回退 id（不显示空白项）', () => {
+    const opts = ec20HostAudioOptions([audioDeviceFixture({ id: 'id-x', name: '' })], 'input');
+    expect(opts[0].label).toBe('id-x');
+  });
+});
+
+describe('ec20HostAudioSelectionLabel（EC20-U2：当前选择如实显示/未选择）', () => {
+  const opts = [
+    { value: 'id-a', label: '耳机麦' },
+    { value: 'id-b', label: '乙麦' },
+  ];
+  it('已选 id 命中选项 → 显示该设备名', () => {
+    expect(ec20HostAudioSelectionLabel('id-b', opts)).toBe('乙麦');
+  });
+  it('已选 id 不在选项（设备拔出）→ 如实「未选择」不残留旧名', () => {
+    expect(ec20HostAudioSelectionLabel('id-gone', opts)).toBe('未选择');
+  });
+  it('未配置（空串）→ 「未选择」', () => {
+    expect(ec20HostAudioSelectionLabel('', opts)).toBe('未选择');
+    expect(ec20HostAudioSelectionLabel(null, opts)).toBe('未选择');
+  });
+});
+
+/* ============================== ⑪ EC20-U2：通知点击目的地 ============================== */
+
+describe('ec20NotificationTarget（EC20-U2：通知点击→开 dock/预填；绝不假发送）', () => {
+  it('sms 点击带号码 → 开 dock + 预填回复号码', () => {
+    const t = ec20NotificationTarget({ kind: 'sms', number: '13900001111' });
+    expect(t).toEqual({ openDock: true, prefillSmsNumber: '13900001111', focusCallBanner: false });
+  });
+
+  it('sms 点击无号码 → 只开 dock（不谎称按号预填）', () => {
+    const t = ec20NotificationTarget({ kind: 'sms' });
+    expect(t).toEqual({ openDock: true, prefillSmsNumber: null, focusCallBanner: false });
+  });
+
+  it('call 点击 → 开 dock + 聚焦来电横幅（接听裁决仍在用户，不自动接听）', () => {
+    const t = ec20NotificationTarget({ kind: 'call', number: '139' });
+    expect(t).toEqual({ openDock: true, prefillSmsNumber: null, focusCallBanner: true });
+  });
+
+  it('未知 kind / 缺失 → 只开 dock（保守兜底，不静默丢）', () => {
+    const t = ec20NotificationTarget({ kind: 'unknown' as 'sms' | 'call' });
+    expect(t.openDock).toBe(true);
+    expect(t.prefillSmsNumber).toBeNull();
+    expect(t.focusCallBanner).toBe(false);
   });
 });

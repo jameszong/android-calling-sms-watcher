@@ -37,6 +37,9 @@
           </el-button>
         </el-tooltip>
       </div>
+      <!-- EC20-U2：设备身份 ≠ SIM 号码。头区设备槽改述「EC20 设备 <tail>」
+           （唯一出处 ec20DockDeviceIdentityLabel），手机号槽 CNUM 优先 + 手动兜底
+           （ec20DockPhoneDisplay）——防把模块 IMEI 尾号误读为手机号尾号。 -->
       <div class="dock-signal">
         <span>信号 {{ ec20SignalText(status?.signal ?? null, status?.signalDbm ?? null) }}</span>
         <span>{{ ec20RegistrationLabel(status?.registration ?? null) }}</span>
@@ -47,11 +50,83 @@
       <template v-if="diagOpen">
         <div class="dock-diag-grid">
           <span class="dock-diag-k">SIM</span><span>{{ status?.sim ?? '未读取' }}</span>
-          <span class="dock-diag-k">模块识别（尾号）</span><span class="mono">{{ status?.imeiMasked ?? '—' }}</span>
+          <span class="dock-diag-k">模块标识（尾号）</span><span class="mono">{{ status?.imeiMasked ?? '—' }}</span>
           <span class="dock-diag-k">本机号码</span><span>{{ status?.phone ?? '—' }}</span>
           <span class="dock-diag-k">AT 口</span><span>{{ status?.atPort ?? '—' }}</span>
           <span class="dock-diag-k">固件</span><span>{{ status?.firmware ?? '—' }}</span>
         </div>
+
+        <!-- EC20-U2：宿主音频端点显式选择（修复「有 N 个非默认宿主麦克风端点，
+             拒绝猜测」拨号/接听失败）。候选=非默认且非 EC20 端点（唯一出处
+             ec20HostAudioOptions）；选 ''=未选择 可持久（回退主进程「唯一候选」
+             自动选择口径）。设置键 ec20_host_mic/ec20_host_speaker 原值=稳定 id。 -->
+        <div class="dock-audio-prefs">
+          <div class="dock-audio-row">
+            <span class="dock-diag-k">宿主麦克风</span>
+            <el-select
+              v-model="store.hostMicId"
+              size="small"
+              class="dock-audio-select"
+              :placeholder="micPlaceholder"
+              clearable
+              @change="onAudioPrefChange"
+            >
+              <el-option
+                v-for="o in micOptions"
+                :key="o.value"
+                :label="o.label"
+                :value="o.value"
+              />
+            </el-select>
+          </div>
+          <div class="dock-audio-row">
+            <span class="dock-diag-k">宿主扬声器</span>
+            <el-select
+              v-model="store.hostSpkId"
+              size="small"
+              class="dock-audio-select"
+              :placeholder="spkPlaceholder"
+              clearable
+              @change="onAudioPrefChange"
+            >
+              <el-option
+                v-for="o in spkOptions"
+                :key="o.value"
+                :label="o.label"
+                :value="o.value"
+              />
+            </el-select>
+          </div>
+          <div class="dock-audio-status" aria-live="polite" role="status">
+            麦克风：{{ micSelectionLabel }}；扬声器：{{ spkSelectionLabel }}
+          </div>
+          <el-button size="small" text :loading="audioDevicesLoading" @click="refreshAudio">
+            刷新端点列表
+          </el-button>
+        </div>
+
+        <!-- EC20-U2：本机号码手动填写（SIM 不提供 CNUM 时的兜底显示）。
+             AT+CNUM 有值时本框只作备份——显示仍以 CNUM 为准（唯一出处
+             ec20DockPhoneDisplay）。 -->
+        <div class="dock-manual-phone">
+          <el-input
+            v-model="store.manualPhone"
+            size="small"
+            placeholder="本机号码（SIM 未提供时手动填写）"
+            clearable
+            @blur="onManualPhoneBlur"
+          />
+          <div v-if="manualPhoneMsg" class="dock-validation" aria-live="polite" role="status">
+            {{ manualPhoneMsg }}
+          </div>
+        </div>
+        <div class="dock-prefs-actions">
+          <el-button size="small" type="primary" :loading="savingPrefs" @click="savePrefs">
+            保存端点/号码
+          </el-button>
+          <span v-if="prefsSaveMsg" class="dock-prefs-msg">{{ prefsSaveMsg }}</span>
+        </div>
+
         <div class="caps-row">
           <el-tooltip v-for="t in ec20CapabilityTags()" :key="t.key" :content="t.tooltip" placement="top">
             <el-tag size="small" :type="t.type" class="cap-tag">{{ t.text }}</el-tag>
@@ -243,14 +318,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { ArrowDown, InfoFilled } from '@element-plus/icons-vue';
 import { useEc20Store } from '../stores/ec20';
 import {
-  ec20ActiveDeviceLabel,
   ec20CapabilityTags,
-  ec20DockPhoneLabel,
+  ec20DockDeviceIdentityLabel,
+  ec20DockPhoneDisplay,
+  ec20HostAudioOptions,
+  ec20HostAudioSelectionLabel,
+  ec20ManualPhoneValidationMessage,
+  ec20NotificationTarget,
   ec20OpenPanelGate,
   ec20RegistrationLabel,
   ec20SignalText,
@@ -287,8 +366,11 @@ const store = useEc20Store();
 const status = computed(() => store.status);
 const stateText = computed(() => (status.value ? ec20StateLabel(status.value.state) : '检测中'));
 const stateType = computed(() => (status.value ? ec20StateTagType(status.value.state) : 'info'));
-const deviceLabel = computed(() => ec20ActiveDeviceLabel(status.value, store.devices));
-const phoneLabel = computed(() => ec20DockPhoneLabel(status.value?.phone));
+// EC20-U2：设备身份槽改述「EC20 设备 <tail>」（唯一出处 ec20DockDeviceIdentityLabel），
+// 默认 IMEI 尾号名不再用「尾号」字样——防与 SIM 号码混淆。
+const deviceLabel = computed(() => ec20DockDeviceIdentityLabel(status.value, store.devices));
+// 本机号码槽：AT+CNUM 优先，手动填写兜底（唯一出处 ec20DockPhoneDisplay）。
+const phoneLabel = computed(() => ec20DockPhoneDisplay(status.value?.phone, store.manualPhone));
 const gate = computed(() => ec20OpenPanelGate(status.value));
 
 // ---------------- 通话（与面板同口径，唯一出处 ec20CallDisplay） ----------------
@@ -424,11 +506,93 @@ async function reconnect(): Promise<void> {
   }
 }
 
+// ---------------- EC20-U2：宿主音频端点选择 ----------------
+// 候选/选中态全部走 rendererUtil/ec20Display 投影（唯一出处），组件零本地口径。
+const micOptions = computed(() => ec20HostAudioOptions(store.audioInputs, 'input'));
+const spkOptions = computed(() => ec20HostAudioOptions(store.audioOutputs, 'output'));
+const micSelectionLabel = computed(() => ec20HostAudioSelectionLabel(store.hostMicId, micOptions.value));
+const spkSelectionLabel = computed(() =>
+  ec20HostAudioSelectionLabel(store.hostSpkId, spkOptions.value),
+);
+// 无候选时下拉占位如实说明（枚举失败/全被过滤——绝不编造设备）
+const micPlaceholder = computed(() =>
+  micOptions.value.length === 0 ? '无可用端点（自动选择）' : '未选择（自动选择）',
+);
+const spkPlaceholder = computed(() =>
+  spkOptions.value.length === 0 ? '无可用端点（自动选择）' : '未选择（自动选择）',
+);
+
+const audioDevicesLoading = ref(false);
+async function refreshAudio(): Promise<void> {
+  audioDevicesLoading.value = true;
+  try {
+    await store.refreshAudioDevices();
+  } finally {
+    audioDevicesLoading.value = false;
+  }
+}
+
+// ---------------- EC20-U2：手动本机号码 ----------------
+const manualPhoneMsg = computed(() => ec20ManualPhoneValidationMessage(store.manualPhone));
+function onManualPhoneBlur(): void {
+  // 失焦时只做预检提示（保存归「保存端点/号码」按钮整批写——settings:save 整批语义，
+  // 不做部分写）。非法值不落库前的最后一道拦在 savePrefs。
+}
+
+// ---------------- EC20-U2：保存端点/号码（settings:save 整批三键） ----------------
+const savingPrefs = ref(false);
+const prefsSaveMsg = ref('');
+function onAudioPrefChange(): void {
+  // 选择变化只更新本地 ref——持久化统一走「保存端点/号码」按钮（整批写，不半持久）。
+  prefsSaveMsg.value = '';
+}
+async function savePrefs(): Promise<void> {
+  const msg = manualPhoneMsg.value;
+  if (msg) {
+    ElMessage.warning(msg);
+    return;
+  }
+  savingPrefs.value = true;
+  prefsSaveMsg.value = '';
+  try {
+    const r = await store.saveEc20Prefs();
+    if (r.ok) {
+      prefsSaveMsg.value = '已保存';
+      ElMessage.success('EC20 端点/号码已保存');
+    } else {
+      prefsSaveMsg.value = r.error || '保存失败';
+      ElMessage.warning(r.error || '保存失败');
+    }
+  } finally {
+    savingPrefs.value = false;
+  }
+}
+
 const smsHistoryLabel = ec20SmsHistoryLabel();
+
+// ---------------- EC20-U2：Windows 通知点击消费 ----------------
+// store.notificationClick 原始对象载荷：每次点击 = 新对象（watch 引用触发）。
+// 目的地投影唯一出处 ec20NotificationTarget：sms → 预填收件号（内联回复不支持
+// 时的 fallback 路径，绝不假发送）；call → 展开 dock（来电横幅经 callState 轮询
+// 已在显，接听/拒接仍用户点击，绝不自动接听）。dock 展开动作在 App 层。
+watch(
+  () => store.notificationClick,
+  (payload) => {
+    if (!payload) return;
+    const target = ec20NotificationTarget(payload);
+    if (target.prefillSmsNumber) {
+      smsForm.destination = target.prefillSmsNumber;
+    }
+    store.clearNotificationClick();
+  },
+);
 
 onMounted(() => {
   store.start();
   store.startCallPoll();
+  // EC20-U2：诊断面板数据源（幂等，桥缺席静默空候选/默认空值）
+  void store.refreshAudioDevices();
+  void store.loadEc20Prefs();
   tickTimer = setInterval(() => {
     nowTick.value = Date.now();
   }, 1000);

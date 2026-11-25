@@ -74,7 +74,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // getRules / addRule / updateRule / deleteRule 随通道整链删除（渲染层零消费，
   // 回读= settingsGet、写入= settingsSave、规则 CRUD = rule* 桥；取证见 parity 回报单）。
   // Settings
-  // ⑤a：白名单保存（12 键，整批拒绝语义；实现唯一处 settingsService.saveSettingsKv）
+  // ⑤a：白名单保存（15 键，整批拒绝语义；实现唯一处 settingsService.saveSettingsKv）
   settingsSave: (input) => ipcRenderer.invoke('settings:save', input),
   // T10：masked 设置快照（白名单键保留原值；其余键 ••••+后4位）
   settingsGet: () => ipcRenderer.invoke('settings:get'),
@@ -89,6 +89,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ec20:list（P1-1）：全部已登记设备（含缺席/离线）；视图只带脱敏 IMEI。
   // 信封 {ok:true,devices}|{ok:false,devices:[],error}，形状唯一出处 src/ec20/status.ts。
   ec20List: () => ipcRenderer.invoke('ec20:list'),
+  // ec20:audioDevices（P1-U2）：宿主音频端点只读枚举（不开流；失败也回合法信封）。
+  // 形状唯一出处＝src/ec20/audioDevices.ts：{ok:true,inputs,outputs} |
+  // {ok:false,inputs:[],outputs:[],error}；永不 reject。
+  ec20AudioDevices: () => ipcRenderer.invoke('ec20:audioDevices'),
   // ec20:smsSend（P1-S2b）：EC20 发送短信。入参 {destination,text,outboxId?}，
   // 返回 {ok,outboxId,smsId?,status,error?}（形状唯一出处 src/ec20/smsOutbound.ts）；
   // 永不 throw/reject——IPC 处理器把一切失败收敛进信封。本卡无 UI 组件。
@@ -108,6 +112,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on('ec20:sms-arrived', listener);
     return () => ipcRenderer.removeListener('ec20:sms-arrived', listener);
+  },
+  // ec20:notification-click（P1-U2）：Windows 通知点击兜底。Toast 可能不派发
+  // action/reply，主进程在 click 回调里已聚焦窗口并广播 {kind,number,displayName}；
+  // 渲染层据此开 EC20 dock（来电横幅/短信预填），绝不自动接听。返回反订阅函数。
+  onEc20NotificationClick: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('ec20:notification-click', listener);
+    return () => ipcRenderer.removeListener('ec20:notification-click', listener);
   },
   // ⑤a 转发规则域（array⇄JSON 转换唯一出处 = src/ruleService.ts，store 边界只做逗号串⇄array）
   ruleList: () => ipcRenderer.invoke('rule:list'),

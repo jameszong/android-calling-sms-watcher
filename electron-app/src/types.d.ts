@@ -65,6 +65,14 @@ import type {
   Ec20DeviceView as _Ec20DeviceView,
   Ec20DeviceListEnvelope as _Ec20DeviceListEnvelope,
 } from './ec20/status';
+// EC20 P1-U2（2026-11-25）：宿主音频端点只读枚举与 Windows 通知点击兜底载荷。
+// 形状唯一事实源＝src/ec20/audioDevices.ts / src/ec20/notificationClick.ts
+// （type-only 转发，不手抄字段，防漂移）。
+import type {
+  Ec20AudioDeviceView as _Ec20AudioDeviceView,
+  Ec20AudioDevicesEnvelope as _Ec20AudioDevicesEnvelope,
+} from './ec20/audioDevices';
+import type { Ec20NotificationClickPayload as _Ec20NotificationClickPayload } from './ec20/notificationClick';
 // EC20 P1-S2b（2026-11-23）：出站短信入参/信封形状唯一事实源＝src/ec20/smsOutbound.ts
 // （type-only 转发，不手抄字段，防漂移）。信封永不 reject。
 import type {
@@ -198,7 +206,7 @@ interface ElectronAPI {
   /**
    * T10 新通道（domain:action + envelope）：masked 设置快照。
    * 非白名单键一律掩码（`••••`+后4位，格式同 callAudio 链路 maskKey）；
-   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 12 键，⑤a F-1 读写同集；定义与逐键来源见
+   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 15 键，⑤a F-1 读写同集；定义与逐键来源见
    * src/settingsService.ts）保留原值。失败时 ok=false + error，settings 为 {}。
    */
   settingsGet: () => Promise<{ ok: boolean; settings: Record<string, string>; error?: string }>;
@@ -229,6 +237,14 @@ interface ElectronAPI {
    */
   ec20List: () => Promise<_Ec20DeviceListEnvelope>;
   /**
+   * EC20 宿主音频端点只读枚举（P1-U2）：decibri 惰性适配器，只列输入/输出端点
+   * （**不开任何流**）。形状唯一事实源＝src/ec20/audioDevices.ts（type-only 转发）：
+   * {ok:true,inputs,outputs} | {ok:false,inputs:[],outputs:[],error}；
+   * 原生模块缺失/枚举异常全部收敛进信封，永不 reject。每条只含
+   * id/guid/name/isDefault/kind（index 等内部字段不跨 IPC）。
+   */
+  ec20AudioDevices: () => Promise<_Ec20AudioDevicesEnvelope>;
+  /**
    * EC20 发送短信（P1-S2b）：入参 {destination,text,outboxId?}。
    * 返回形状唯一事实源＝src/ec20/smsOutbound.ts（type-only 转发）：
    * {ok,outboxId,smsId?,status,error?}；校验失败/未就绪/串口错误全部收敛进
@@ -254,6 +270,14 @@ interface ElectronAPI {
    * 完整 IMEI/全文绝不跨 IPC。返回反订阅函数（T15a 同口径）。
    */
   onEc20SmsArrived: (callback: (data: _Ec20SmsArrivedPayload) => void) => () => void;
+  /**
+   * EC20 Windows 通知点击兜底（P1-U2）：部分机器 Toast 不派发 action/reply，
+   * 主进程在通知 click 时已聚焦主窗口并广播 `ec20:notification-click`
+   * （{kind:'call'|'sms', number, displayName}；形状唯一事实源＝
+   * src/ec20/notificationClick.ts）。渲染层据此开 EC20 dock（来电横幅/短信预填），
+   * **绝不自动接听**。返回反订阅函数（T15a 同口径）。
+   */
+  onEc20NotificationClick: (callback: (data: _Ec20NotificationClickPayload) => void) => () => void;
   /**
    * ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
    * （iOS udid 无 canonical 族，stores/iosImport.ts 经 IosBridge 活消费）→ 保留 @deprecated。
@@ -931,7 +955,7 @@ interface ElectronAPI {
    *  授权仍由用户亲手点（不做 appops/写设置代开＝不越权） */
   helperOpenSettings: (input: { target: string }) => Promise<_HelperOpenSettingsResult>;
 
-  // —— 设置域（P 裁决：键白名单 12 键 + 值必须 string，整批拒绝不部分写）——
+  // —— 设置域（P 裁决：键白名单 15 键 + 值必须 string，整批拒绝不部分写）——
   /** 返回键 = 实际写入键序；非白名单键/非 string 值 ⇒ {ok:false,error}（零写入） */
   settingsSave: (input: { kv: Record<string, string> }) => Promise<
     { ok: true; saved: string[] } | { ok: false; error: string }
@@ -1186,6 +1210,11 @@ declare global {
   // 后续 U1 组件直接用这个别名，不手抄字段）----
   type Ec20Status = _Ec20Status;
   type Ec20DeviceView = _Ec20DeviceView;
+  // ---- EC20 P1-U2 宿主音频端点 / 通知点击兜底（唯一出处 src/ec20/audioDevices.ts
+  // 与 src/ec20/notificationClick.ts，纯转发）----
+  type Ec20AudioDeviceView = _Ec20AudioDeviceView;
+  type Ec20AudioDevicesEnvelope = _Ec20AudioDevicesEnvelope;
+  type Ec20NotificationClickPayload = _Ec20NotificationClickPayload;
   // ---- EC20 P1-S2b 出站短信形状（唯一出处 src/ec20/smsOutbound.ts，纯转发）----
   type Ec20SmsSendInput = _Ec20SmsSendInput;
   type Ec20SmsSendResult = _Ec20SmsSendResult;

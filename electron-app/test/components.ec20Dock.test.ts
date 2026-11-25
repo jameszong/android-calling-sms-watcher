@@ -94,8 +94,8 @@ describe('EC20 三栏化 ②：dock 接线与可见性单一出处', () => {
     expect(dock).toMatch(/audioEndpointNote/);
     expect(dock).not.toMatch(/Realtek|Speaker|Headset \d/i);
   });
-  it('dock 头显示完整手机号（不脱敏；唯一出处 ec20DockPhoneLabel）', () => {
-    expect(dock).toMatch(/ec20DockPhoneLabel\(/);
+  it('dock 头显示完整手机号（不脱敏；唯一出处 ec20DockPhoneDisplay，CNUM 优先+手动兜底）', () => {
+    expect(dock).toMatch(/ec20DockPhoneDisplay\(/);
     // 头区不得直写 imeiMasked（IMEI 只在诊断区）
     const headerBlock = dock.match(/dock-sub[\s\S]*?<\/div>/)?.[0] ?? '';
     expect(headerBlock).not.toMatch(/imeiMasked/);

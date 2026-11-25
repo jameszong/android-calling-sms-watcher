@@ -224,8 +224,15 @@ describe('EC20 Windows 本地通知接线守卫（来电 + 新短信）', () => 
     expect(block).toContain("'来电'");
     expect(block).toMatch(/displayName/);
     expect(block).toMatch(/number/);
-    expect(block).toMatch(/mainWindow\.show\(\)/);
-    expect(block).toMatch(/mainWindow\.focus\(\)/);
+    // P1-U2：聚焦逻辑收口到通知点击兜底 helper（Toast 不派发 action 时的 fallback），
+    // 聚焦行为本身仍必须存在（helper 内断言）。
+    expect(block).toMatch(/focusMainWindowForEc20NotificationClick\(\s*'call'/);
+    const clickHelper = main.slice(
+      main.indexOf('function focusMainWindowForEc20NotificationClick'),
+      main.indexOf('\n}', main.indexOf('function focusMainWindowForEc20NotificationClick')),
+    );
+    expect(clickHelper).toMatch(/mainWindow\.show\(\)/);
+    expect(clickHelper).toMatch(/mainWindow\.focus\(\)/);
     // 交互式通知（本卡）：接听/拒接两个按钮，动作只经 onAction 触发
     expect(block).toContain('actions');
     expect(block).toContain("'接听'");
@@ -251,8 +258,12 @@ describe('EC20 Windows 本地通知接线守卫（来电 + 新短信）', () => 
     for (const key of ['displayName', 'number', 'preview']) {
       expect(block, `本地通知正文缺少 event.${key}`).toContain(`event.${key}`);
     }
-    expect(block).toMatch(/mainWindow\.show\(\)/);
-    expect(block).toMatch(/mainWindow\.focus\(\)/);
+    // P1-U2：点击兜底同样收口到 helper（聚焦+导航事件），并带发件号码/显示名。
+    expect(block).toMatch(/focusMainWindowForEc20NotificationClick\(\s*'sms'/);
+    const helperStart = main.indexOf('function focusMainWindowForEc20NotificationClick');
+    const clickHelper = main.slice(helperStart, main.indexOf('\n}', helperStart));
+    expect(clickHelper).toMatch(/mainWindow\.show\(\)/);
+    expect(clickHelper).toMatch(/mainWindow\.focus\(\)/);
     // 交互式回复（本卡）：内联输入框，回复只经 onReply → sendSms 发出
     expect(block).toContain('hasReply');
     expect(block).toContain('replyPlaceholder');

@@ -580,3 +580,123 @@ describe('ec20 store 通话（P1-S3b）', () => {
     expect(store.callState?.terminalStatus ?? null).toBeNull();
   });
 });
+
+/* ============================== EC20-U2：宿主音频端点 / 手动号码 / 通知点击 ============================== */
+
+describe('ec20 store 音频端点与本机号码（EC20-U2）', () => {
+  const AUDIO_DEVS = {
+    ok: true,
+    inputs: [
+      { id: 'mic-a', guid: '{A}', name: '耳机麦', kind: 'input', isDefault: false, isEc20: false },
+      { id: 'mic-ec20', guid: '{E}', name: 'EC20', kind: 'input', isDefault: false, isEc20: true },
+    ],
+    outputs: [
+      { id: 'spk-a', guid: '{B}', name: '耳机扬', kind: 'output', isDefault: false, isEc20: false },
+    ],
+  };
+  const SETTINGS_OK = {
+    ec20_host_mic: 'mic-a',
+    ec20_host_speaker: 'spk-a',
+    ec20_phone_number: '13911112222',
+  };
+
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  it('refreshAudioDevices：信封直用落 inputs/outputs；桥缺席/rejection 归并不冒异常', async () => {
+    mockElectronAPI(
+      bridges({
+        ec20AudioDevices: async () => AUDIO_DEVS,
+      }),
+    );
+    const store = useEc20Store();
+    await store.refreshAudioDevices();
+    expect(store.audioInputs).toHaveLength(2);
+    expect(store.audioOutputs).toHaveLength(1);
+
+    mockElectronAPI(
+      bridges({
+        ec20AudioDevices: async () => {
+          throw new Error('enum dead');
+        },
+      }),
+    );
+    await expect(store.refreshAudioDevices()).resolves.toBeUndefined();
+    expect(store.lastError).toBe('enum dead');
+    // 桥方法未提供（Nick 未落地）→ 静默无候选，不抛
+    mockElectronAPI(bridges());
+    const store2 = useEc20Store();
+    await expect(store2.refreshAudioDevices()).resolves.toBeUndefined();
+    expect(store2.audioInputs).toEqual([]);
+  });
+
+  it('loadEc20Prefs：settings:get 快照落 hostMicId/hostSpeakerId/manualPhone（缺失键→空串）', async () => {
+    mockElectronAPI(
+      bridges({
+        settingsGet: async () => ({ ok: true, settings: SETTINGS_OK }),
+      }),
+    );
+    const store = useEc20Store();
+    await store.loadEc20Prefs();
+    expect(store.hostMicId).toBe('mic-a');
+    expect(store.hostSpkId).toBe('spk-a');
+    expect(store.manualPhone).toBe('13911112222');
+  });
+
+  it('saveEc20Prefs：整批写 settings:save 只提交三键；失败信封/rejection 归并 {ok:false,error}', async () => {
+    let savedKv: Record<string, string> | null = null;
+    mockElectronAPI(
+      bridges({
+        settingsSave: async (input: { kv: Record<string, string> }) => {
+          savedKv = input.kv;
+          return { ok: true, saved: Object.keys(input.kv) };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    store.hostMicId = 'mic-a';
+    store.hostSpkId = 'spk-a';
+    store.manualPhone = '13911112222';
+    const r = await store.saveEc20Prefs();
+    expect(r.ok).toBe(true);
+    expect(savedKv).toEqual({
+      ec20_host_mic: 'mic-a',
+      ec20_host_speaker: 'spk-a',
+      ec20_phone_number: '13911112222',
+    });
+    // 清空选择 = 写 ''（「未选择」可持久）
+    store.hostMicId = '';
+    const r2 = await store.saveEc20Prefs();
+    expect(r2.ok).toBe(true);
+    expect((savedKv as Record<string, string> | null)?.ec20_host_mic).toBe('');
+  });
+
+  it('attachNotificationClick/detachNotificationClick 配对；载荷原样落 notificationClick', () => {
+    let cb: ((d: unknown) => void) | null = null;
+    const off = vi.fn();
+    mockElectronAPI(
+      bridges({
+        onEc20NotificationClick: (fn: (d: unknown) => void) => {
+          cb = fn;
+          return off;
+        },
+      }),
+    );
+    const store = useEc20Store();
+    store.attachNotificationClick();
+    expect(cb).not.toBeNull();
+    cb!({ kind: 'sms', number: '139' });
+    expect(store.notificationClick).toEqual({ kind: 'sms', number: '139' });
+    store.detachNotificationClick();
+    expect(off).toHaveBeenCalledOnce();
+    store.clearNotificationClick();
+    expect(store.notificationClick).toBeNull();
+  });
+});

@@ -393,6 +393,201 @@ export function ec20DockPhoneLabel(phone: string | null | undefined): string {
   return trimmed || '手机号未读取';
 }
 
+/* ============================== ⑦c EC20-U2：dock 设备身份标签 ============================== */
+
+/**
+ * dock 头「设备身份」投影（EC20-U2，2026-11-25，用户实测裁决）：
+ * 后端 D1 缺省 display_name 形如「EC20 尾号6849」——「尾号」字样与手机号尾号
+ * 同形，用户实测把模块身份误读成 SIM 号码（「显示 EC20 尾号6849，但 SIM 卡的
+ * 号码不是」）。本投影只在 dock 头区把**默认 IMEI 派生名**改述为
+ * 「EC20 设备 <tail>」（模块硬件身份，非手机号），自定义 displayName 原样穿透。
+ * 不改后端 display_name（持久化值/日志/横幅唯一源在 src/ec20/*，渲染层零写）。
+ *
+ * 判定（与 ec20ActiveDeviceLabel 同序，唯一不同＝默认尾号名的措辞）：
+ *  1. status.displayName 匹配默认尾号模式 `EC20 尾号<digits>` → 「EC20 设备 <tail>」；
+ *     其余非空 displayName（用户命名）原样穿透；
+ *  2. displayName 空 → 按 status.imeiMasked 尾号：devices 唯一命中命名设备穿透
+ *     自定义名；否则「EC20 设备 <tail>」；
+ *  3. 无尾号 → 「EC20 设备」（绝不穿透完整 IMEI、绝不猜尾号）。
+ */
+export function ec20DockDeviceIdentityLabel(
+  status: Pick<Ec20Status, 'displayName' | 'imeiMasked'> | null | undefined,
+  devices: readonly Ec20DeviceView[],
+): string {
+  const name = (status?.displayName ?? '').trim();
+  const defaultTail = /^EC20 尾号(\d+)$/.exec(name)?.[1] ?? '';
+  if (name && !defaultTail) return name; // 用户自定义名穿透
+  if (defaultTail) return `EC20 设备 ${defaultTail}`;
+  const tail = maskedTail(status?.imeiMasked);
+  if (tail) {
+    const hits = devices.filter((d) => maskedTail(d.imeiMasked) === tail);
+    // 唯一命中且为自定义名（非默认尾号模式）→ 穿透；默认名/歧义/未命中一律设备尾号
+    if (hits.length === 1) {
+      const hitName = (hits[0].displayName ?? '').trim();
+      if (hitName && !/^EC20 尾号\d+$/.test(hitName)) return hitName;
+    }
+    return `EC20 设备 ${tail}`;
+  }
+  if (devices.length === 1) {
+    const only = (devices[0].displayName ?? '').trim();
+    const onlyTail = /^EC20 尾号(\d+)$/.exec(only)?.[1] ?? '';
+    if (only && !onlyTail) return only;
+    if (onlyTail) return `EC20 设备 ${onlyTail}`;
+  }
+  return 'EC20 设备';
+}
+
+/* ============================== ⑦d EC20-U2：本机号码（CNUM + 手动兜底） ============================== */
+
+/**
+ * dock 头「本机号码」投影（EC20-U2）：
+ *  - AT+CNUM（status.phone）非空 → 原样透出（**主来源**，手动值不顶包）；
+ *  - CNUM 缺失（null/空/空白）+ 手动填写 → 手动值原样透出（不打码）；
+ *  - 两者皆空 → 「手机号未读取」（不编造、绝不回退 IMEI）。
+ */
+export function ec20DockPhoneDisplay(
+  atPhone: string | null | undefined,
+  manualPhone: string | null | undefined,
+): string {
+  const at = (atPhone ?? '').trim();
+  if (at) return at;
+  const manual = (manualPhone ?? '').trim();
+  return manual || '手机号未读取';
+}
+
+/**
+ * 手动本机号码提示级校验（EC20-U2；空 = 未填写合法，权威使用仍在 AT+CNUM 优先）。
+ * 与 ec20CallDialValidationMessage 同一白名单口径（数字/开头 +）；紧急号本卡不禁
+ * （这是「本机号码标识」不是拨号目的地，误存 110 也不会被拨出——仅提示位长/字符面）。
+ * 返回 null = 通过（含空串）；非空 = 可展示原因。
+ */
+export function ec20ManualPhoneValidationMessage(raw: string | null | undefined): string | null {
+  const value = (raw ?? '').trim();
+  if (!value) return null; // 未填写 = 合法
+  if (/\s/.test(value)) return '号码不得包含空白/换行';
+  if (/[\u0000-\u001f\u007f]/.test(value)) return '号码不得包含控制字符';
+  if (!/^[+0-9]+$/.test(value)) return '号码只允许数字与开头的 +';
+  if (value.indexOf('+', 1) !== -1 || (!value.startsWith('+') && value.includes('+'))) {
+    return '+ 只能出现在号码开头且最多一个';
+  }
+  const digits = value.replace(/^\+/, '');
+  if (/^0+$/.test(digits)) return '无效号码（全零）';
+  if (digits.length > 15) return '号码过长（最多 15 位数字）';
+  if (digits.length < 3) return '号码过短（至少 3 位数字）';
+  return null;
+}
+
+/* ============================== ⑦e EC20-U2：宿主音频端点投影 ============================== */
+
+/**
+ * ec20:audioDevices 信封里单个端点的最小消费面（形状唯一事实源＝主进程
+ * src/ec20/audioDevices.ts 的 Ec20AudioDeviceView；本地接口钉住消费字段，
+ * 防渲染层反向依赖 src/ec20/audioBridge——同 Ec20SmsArrivedPayloadLike /
+ * Ec20CallStateViewLike 先例）。
+ * `id` 为 decibri 稳定 id（settings 存的就是它；`{GUID}` 形态由主进程归一为 guid 键）。
+ * `isEc20` 为可选前瞻位：现信封不含该字段（EC20 UAC 端点会如实出现在候选中，
+ * 选中后主进程 resolveHostDevice 仍以 host-mic-ec20/host-speaker-ec20 门禁兜底
+ * fail-closed）；若后端后续标注，本投影直接受益。
+ */
+export interface Ec20HostAudioDevice {
+  id: string;
+  guid: string | null;
+  name: string;
+  kind: 'input' | 'output';
+  isDefault: boolean;
+  /** 主进程标记（可选）：该端点解析自 EC20 UAC（选它即回环，不得列入候选）。 */
+  isEc20?: boolean;
+}
+
+export interface Ec20AudioOption {
+  /** 下拉 value = 端点稳定 id（settings:save 写库原值）。 */
+  value: string;
+  /** 展示名（name 缺失回退 id，不显示空白项）。 */
+  label: string;
+}
+
+/**
+ * 宿主麦克风/扬声器下拉候选（唯一出处）：
+ * **只列非默认且非 EC20 的端点**——与 src/ec20/audioRouting.ts selectHostEndpoint
+ * 的「唯一非默认非 EC20」门禁同口径（默认端点可能正是 EC20；EC20 自身端点选了
+ * 即回环）。按 id 稳定排序，无候选返回空数组（组件据此显「未选择/无可用端点」，
+ * 绝不编造设备列表）。
+ */
+export function ec20HostAudioOptions(
+  devices: readonly Ec20HostAudioDevice[],
+  kind: 'input' | 'output',
+): Ec20AudioOption[] {
+  return devices
+    .filter(
+      (d) =>
+        d.kind === kind &&
+        d.isDefault !== true &&
+        d.isEc20 !== true &&
+        typeof d.id === 'string' &&
+        d.id.trim() !== '',
+    )
+    .slice()
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((d) => ({ value: d.id, label: (d.name ?? '').trim() || d.id }));
+}
+
+/**
+ * 当前选择 → 展示名（唯一出处）：命中选项给设备名；未配置/已拔出（id 不在选项）
+ * 一律如实「未选择」——不残留旧名谎述已接设备。
+ */
+export function ec20HostAudioSelectionLabel(
+  selectedId: string | null | undefined,
+  options: readonly Ec20AudioOption[],
+): string {
+  const id = (selectedId ?? '').trim();
+  if (!id) return '未选择';
+  const hit = options.find((o) => o.value === id);
+  return hit ? hit.label : '未选择';
+}
+
+/* ============================== ⑦f EC20-U2：Windows 通知点击目的地 ============================== */
+
+/**
+ * onEc20NotificationClick 载荷的最小消费面（形状唯一事实源＝主进程
+ * src/ec20/notificationClick.ts 的 Ec20NotificationClickPayload；本地接口
+ * 钉住消费字段）。kind 闭集外一律按「只开 dock」保守兜底。
+ */
+export interface Ec20NotificationClickPayloadLike {
+  kind: 'sms' | 'call';
+  /** 来电/发件号码（主进程归一空串=未知，不编造）；预填回复/展示位共用。 */
+  number?: string;
+  /** D1 display_name 或尾号兜底（已脱敏）；本投影暂不消费，留作扩展位。 */
+  displayName?: string;
+}
+
+export interface Ec20NotificationTarget {
+  /** 恒 true——点击通知的兜底语义就是聚焦应用+展开 dock。 */
+  openDock: boolean;
+  /** sms 且号码非空 → 预填回复收件号；否则 null（不谎称按号预填）。 */
+  prefillSmsNumber: string | null;
+  /** call → true：聚焦 dock 内来电横幅（接听/拒接仍是用户点击，绝不自动接听）。 */
+  focusCallBanner: boolean;
+}
+
+/**
+ * Windows 通知点击 → 应用内目的地投影（唯一出处）：
+ *  - sms：开 dock + 预填短信收件号（内联回复不支持时的 fallback 路径，绝不假发送）；
+ *  - call：开 dock + 聚焦来电横幅（不自动接听）；
+ *  - 未知 kind → 只开 dock。
+ */
+export function ec20NotificationTarget(
+  payload: Pick<Ec20NotificationClickPayloadLike, 'kind'> & { number?: string },
+): Ec20NotificationTarget {
+  const number = (payload.number ?? '').trim();
+  if (payload.kind === 'sms') {
+    return { openDock: true, prefillSmsNumber: number || null, focusCallBanner: false };
+  }
+  if (payload.kind === 'call') {
+    return { openDock: true, prefillSmsNumber: null, focusCallBanner: true };
+  }
+  return { openDock: true, prefillSmsNumber: null, focusCallBanner: false };
+}
+
 /* ============================== ⑧ 全局新短信横幅投影（P1-S2c 载荷消费面） ============================== */
 
 /**

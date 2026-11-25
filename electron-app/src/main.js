@@ -44,6 +44,10 @@ import {
   createSmsSendFailureResult,
 } from './ec20/smsOutbound';
 import { ec20StoppedStatus } from './ec20/status';
+// P1-U2：宿主音频端点只读枚举（ec20:audioDevices）与 Windows 通知点击兜底载荷。
+// 枚举一律经 decibri 惰性适配器（不开流）；本文件只注册/转发，无设备逻辑。
+import { listEc20AudioDevices } from './ec20/audioDevices';
+import { buildEc20NotificationClickPayload } from './ec20/notificationClick';
 // P1-S3a：EC20 通话/四路音频/录音后端。SQL 只经 store 适配器，ATD/ATA/QPCMV 全在控制器；
 // 主进程只做「装配 + IPC 薄转发」，不写 UI、不拼 AT 命令。
 import {
@@ -1619,6 +1623,23 @@ function ec20HostAudioSelector(key) {
   return { kind: 'id', id: value };
 }
 
+/**
+ * Windows 通知点击兜底（P1-U2）：聚焦主窗口并把 {kind,number,displayName}
+ * 广播给渲染层（ec20:notification-click）。用途：部分机器 Windows Toast 不派发
+ * action/reply 回调时，点通知本体仍能引导用户到 EC20 dock（来电横幅/短信预填）。
+ * **点击只是导航，绝不自动接听/自动发送**（接听/拒接仍是用户显式动作）。
+ */
+function focusMainWindowForEc20NotificationClick(kind, number, displayName) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  sendToRenderer(
+    'ec20:notification-click',
+    buildEc20NotificationClickPayload(kind, number, displayName),
+  );
+}
+
 /** EC20 录音根目录：沿用通话录音设置；未设置时落 userData（不写 scrcpy 目录）。 */
 function ec20RecordingRoot() {
   const configured = String(callAudioReadSettings().dir || '').trim();
@@ -1687,7 +1708,9 @@ function startEc20Service() {
             '新短信',
             `${event.displayName} · ${event.number}：${event.preview}`,
             () => {
-              if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+              // 点击兜底（P1-U2）：Toast 不派发 reply 时仍能开 dock 并预填发件号码；
+              // 只是导航，绝不自动发送/已读。
+              focusMainWindowForEc20NotificationClick('sms', event.number, event.displayName);
             },
             {
               hasReply: true,
@@ -1754,7 +1777,9 @@ function startEc20Service() {
           const displayName = event?.displayName || ctx.displayName;
           const number = event?.number || '未知';
           showLocalNotification('来电', `${displayName}：${number}`, () => {
-            if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+            // 点击兜底（P1-U2）：Toast 不派发 action 时仍能开 dock 并聚焦来电横幅；
+            // 只是导航，绝不自动接听。
+            focusMainWindowForEc20NotificationClick('call', number, displayName);
           }, {
             actions: [
               { type: 'button', text: '接听' },
@@ -1784,8 +1809,11 @@ function startEc20Service() {
           });
         },
         audio: {
-          hostMic: ec20HostAudioSelector('ec20_host_mic'),
-          hostSpeaker: ec20HostAudioSelector('ec20_host_speaker'),
+          // P1-U2：用 getter 在**每次呼叫建立时**重新读取设置——用户在 dock 保存
+          // 宿主端点后，下一次拨号/接听立即生效，无需重连/重启（默认端点规则不变：
+          // 空值仍走「唯一非默认、非 EC20」自动选择）。
+          get hostMic() { return ec20HostAudioSelector('ec20_host_mic'); },
+          get hostSpeaker() { return ec20HostAudioSelector('ec20_host_speaker'); },
         },
         recordings: {
           rootDir: ec20RecordingRoot(),
@@ -1862,6 +1890,11 @@ ipcMain.handle('ec20:status', async () => ec20StatusEnvelope());
 // 「服务没起来」不等于「没有设备」。读数/脱敏/信封全在 src/ec20/service.ts
 // （ec20DeviceListEnvelope），本文件零 SQL、零投影；完整 IMEI 绝不跨 IPC。
 ipcMain.handle('ec20:list', async () => ec20DeviceListEnvelope(ec20Service));
+
+// ec20:audioDevices（P1-U2）：宿主音频端点只读枚举（decibri 惰性适配、不开流）。
+// 形状/失败收敛唯一出处 = src/ec20/audioDevices.ts（Ec20AudioDevicesEnvelope）；
+// 本注册点一行直通，绝不把枚举异常抛进 IPC。
+ipcMain.handle('ec20:audioDevices', async () => listEc20AudioDevices());
 
 // ec20:smsSend（P1-S2b）：EC20 发送短信。校验/落 outbox/CMGS/入库/推送全在
 // src/ec20/smsOutbound.ts；本文件只做服务委派 + 最后一道 try/catch。

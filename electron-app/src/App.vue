@@ -172,7 +172,7 @@ import { useSmsStore, type SmsEventOptions } from './stores/sms'
 import { useWorkbenchStore } from './stores/workbench'
 import { useEc20Store } from './stores/ec20'
 import { ec20CallBannerView } from './rendererUtil/ec20CallDisplay'
-import { ec20DockVisible, ec20SmsBannerTarget, ec20SmsBannerView } from './rendererUtil/ec20Display'
+import { ec20DockVisible, ec20NotificationTarget, ec20SmsBannerTarget, ec20SmsBannerView } from './rendererUtil/ec20Display'
 import { formatLocaleDateTime } from './rendererUtil/format'
 import { describeExtractOutcome, type HearingToast } from './rendererUtil/hearingExtractDisplay'
 import { syncCompletedEventParts } from './rendererUtil/deviceCompatDisplay'
@@ -303,6 +303,19 @@ const onEc20SmsBannerClick = () => {
   if (target.claim) smsClaim.value = { number: target.claim.number, hint: target.claim.hint }
 }
 
+// EC20-U2：Windows 通知点击（onEc20NotificationClick，Nick 卡 IPC）。目的地投影
+// 唯一出处 ec20NotificationTarget：openDock 恒真——点击通知的兜底语义=聚焦应用+
+// 展开 dock；sms 预填收件号在 dock 侧消费（同一 store.notificationClick 载荷，
+// App 只负责展开、不清除——清除权归 dock 消费方）。
+watch(
+  () => ec20Store.notificationClick,
+  (payload) => {
+    if (!payload) return
+    const target = ec20NotificationTarget(payload)
+    if (target.openDock) openEc20Dock()
+  },
+)
+
 // 工作台点击导航（目的地口径唯一出处=workbenchDisplay.todoNavTarget，App 只切 tab/复用装载器）
 const onWbNavigate = (nav: WorkbenchNav) => {
   activeTab.value = nav.tab === 'cases' ? 'cases' : nav.tab
@@ -420,6 +433,7 @@ onMounted(() => {
   // 全局新短信横幅订阅（ec20:sms-arrived，T15a attach/detach 配对）。
   ec20Store.start()
   ec20Store.attachSmsArrived()
+  ec20Store.attachNotificationClick() // EC20-U2：Windows 通知点击（Nick 桥缺席时 no-op）
 
   // 托盘 hide/show：回窗即重读，使隐藏期间的编辑立即可见；
   // 渲染定时器隐藏期被节流 → 同时重校准，防日计数停留旧日期
@@ -515,6 +529,7 @@ onBeforeUnmount(() => {
   // T15a：全部事件订阅可退订（store detach 各自清零；本地数组逐项调用）
   ec20Store.stopCallPoll() // S3b：退订 App 层级通话轮询（计数归零即停）
   ec20Store.detachSmsArrived() // 三栏化卡：退订全局新短信横幅
+  ec20Store.detachNotificationClick() // EC20-U2：退订 Windows 通知点击
   ec20Store.stop() // 三栏化卡：退订 App 层级状态轮询
   callRecordings.detach()
   physicalDevices.detach()

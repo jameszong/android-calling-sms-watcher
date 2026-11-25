@@ -24,6 +24,8 @@ import {
   buildEc20LabelMap,
   ec20LabelForDeviceId,
   type Ec20DeviceView,
+  type Ec20HostAudioDevice,
+  type Ec20NotificationClickPayloadLike,
   type Ec20SmsArrivedPayloadLike,
   type Ec20Status,
   type Ec20SmsSendResult,
@@ -47,6 +49,18 @@ type Ec20CallActionEnvelope = Awaited<ReturnType<typeof window.electronAPI.ec20C
 function api(): typeof window.electronAPI | undefined {
   return typeof window !== 'undefined' ? window.electronAPI : undefined;
 }
+
+/* ==================== EC20-U2：宿主音频端点 + Windows 通知点击（Nick 卡 IPC 已落地） ====================
+ * types.d.ts 已登记（2026-11-25 同卡）：
+ *  - ec20AudioDevices(): Promise<Ec20AudioDevicesEnvelope> =
+ *    {ok:true,inputs,outputs} | {ok:false,inputs:[],outputs:[],error}（永不 reject；
+ *    端点形状 Ec20AudioDeviceView = {id,guid,name,isDefault,kind}——信封不带 isEc20
+ *    标记，EC20 UAC 端点如实出现在候选中，选中后由主进程 resolveHostDevice 的
+ *    host-mic-ec20/host-speaker-ec20 门禁兜底 fail-closed）；
+ *  - onEc20NotificationClick(cb): 订阅 ec20:notification-click（载荷
+ *    Ec20NotificationClickPayload {kind:'sms'|'call', number, displayName}），
+ *    返回反订阅函数（T15a 同口径）。
+ */
 
 export const useEc20Store = defineStore('ec20', () => {
   /** 最近一次 ec20:status 快照（服务缺席也返回合法 status，无需判空兜底） */
@@ -108,6 +122,116 @@ export const useEc20Store = defineStore('ec20', () => {
   /** 横幅关闭/消费后复位（幂等）。 */
   function clearSmsArrived(): void {
     smsArrived.value = null;
+  }
+
+  /* ==================== EC20-U2：宿主音频端点 + 手动本机号码 + 通知点击 ==================== */
+
+  /**
+   * 宿主音频端点表（ec20:audioDevices，Nick 卡 IPC；本卡消费侧）。
+   * 未加载/桥缺席 = 空数组——下拉如实「未选择/无可用端点」，绝不编造设备列表。
+   */
+  const audioInputs = ref<Ec20HostAudioDevice[]>([]);
+  const audioOutputs = ref<Ec20HostAudioDevice[]>([]);
+  /**
+   * 已保存的宿主端点选择（settings 键 ec20_host_mic / ec20_host_speaker，原值=稳定 id
+   * 或 {GUID}）。'' = 未选择（写 '' 持久化空态，同 notification_type C-2 先例）。
+   */
+  const hostMicId = ref('');
+  const hostSpkId = ref('');
+  /** 手动本机号码（settings 键 ec20_phone_number；AT+CNUM 缺失时的兜底显示）。 */
+  const manualPhone = ref('');
+
+  /** 拉取宿主音频端点表（dock 诊断面板挂载/刷新时调用；桥缺席=静默空候选）。 */
+  async function refreshAudioDevices(): Promise<void> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20AudioDevices !== 'function') {
+      audioInputs.value = [];
+      audioOutputs.value = [];
+      return;
+    }
+    try {
+      const r = await bridge.ec20AudioDevices();
+      audioInputs.value = Array.isArray(r?.inputs) ? r.inputs : [];
+      audioOutputs.value = Array.isArray(r?.outputs) ? r.outputs : [];
+      if (r && r.ok === false) lastError.value = r.error ?? lastError.value;
+    } catch (err) {
+      lastError.value = String((err as Error)?.message ?? err);
+    }
+  }
+
+  /**
+   * 读 EC20-U2 三键（settings:get masked 快照——三键均为非敏感配置，
+   * 已登记 SETTINGS_PLAIN_WHITELIST 原值透传）。缺失键 → ''（未设定/未填写）。
+   */
+  async function loadEc20Prefs(): Promise<void> {
+    const bridge = api();
+    if (!bridge || typeof bridge.settingsGet !== 'function') return;
+    try {
+      const r = await bridge.settingsGet();
+      const s = r && r.ok ? r.settings || {} : {};
+      hostMicId.value = s.ec20_host_mic ?? '';
+      hostSpkId.value = s.ec20_host_speaker ?? '';
+      manualPhone.value = s.ec20_phone_number ?? '';
+    } catch {
+      /* 读失败保持当前值（表单语义同 settingsForms.init 空表兜底） */
+    }
+  }
+
+  /**
+   * 整批保存三键（settings:save 唯一出口；只提交本域字段，envelope 失败不抛）。
+   * 空态显式写 ''——「未选择/未填写」可持久（C-2 先例，条件式残留旧值=腐蚀回路）。
+   */
+  async function saveEc20Prefs(): Promise<{ ok: boolean; error?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.settingsSave !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.settingsSave({
+        kv: {
+          ec20_host_mic: hostMicId.value,
+          ec20_host_speaker: hostSpkId.value,
+          ec20_phone_number: manualPhone.value,
+        },
+      });
+      return r && r.ok ? { ok: true } : { ok: false, error: (r && r.error) || '保存失败' };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
+   * Windows 通知点击事件载荷（onEc20NotificationClick，Nick 卡 IPC；本卡消费侧）。
+   * App watch 展开 dock；dock watch 预填短信/聚焦来电横幅。null = 无待消费点击。
+   */
+  const notificationClick = ref<Ec20NotificationClickPayloadLike | null>(null);
+  const notificationClickOffs: Array<() => void> = [];
+
+  /** 订阅 onEc20NotificationClick（幂等 attach/detach 配对，App 挂载）。 */
+  function attachNotificationClick(): void {
+    detachNotificationClick();
+    const bridge = api();
+    if (!bridge || typeof bridge.onEc20NotificationClick !== 'function') return;
+    const off = bridge.onEc20NotificationClick((data) => {
+      notificationClick.value = data;
+    });
+    if (typeof off === 'function') notificationClickOffs.push(off);
+  }
+
+  /** 反订阅（幂等）。 */
+  function detachNotificationClick(): void {
+    for (const off of notificationClickOffs.splice(0)) {
+      try {
+        off();
+      } catch {
+        /* 反订阅异常可忽略 */
+      }
+    }
+  }
+
+  /** 消费后复位（幂等）。 */
+  function clearNotificationClick(): void {
+    notificationClick.value = null;
   }
 
   /* ==================== 轮询生命周期 ==================== */
@@ -407,5 +531,18 @@ export const useEc20Store = defineStore('ec20', () => {
     dismissCallTerminal,
     ec20LabelMap,
     labelFor,
+    // EC20-U2：宿主音频端点选择 / 手动本机号码 / Windows 通知点击
+    audioInputs,
+    audioOutputs,
+    hostMicId,
+    hostSpkId,
+    manualPhone,
+    refreshAudioDevices,
+    loadEc20Prefs,
+    saveEc20Prefs,
+    notificationClick,
+    attachNotificationClick,
+    detachNotificationClick,
+    clearNotificationClick,
   };
 });
