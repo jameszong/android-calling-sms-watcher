@@ -7,6 +7,8 @@
 
 // 口径词汇的唯一来源（零依赖纯模块，type-only import 不会把主进程代码带进渲染层）
 import type { CoverageCaliber } from '../callAudio/wavUtil';
+// EC20 通话结果闭集唯一出处（store.ts；type-only import 同样不进渲染层运行时）。
+import type { Ec20CallStatus } from '../ec20/store';
 
 /* ============================ 案件 cases ============================ */
 
@@ -222,6 +224,16 @@ export interface CallRow {
   android_id?: string | null;
   physical_device_id?: string | null;
   identity_epoch?: number | null;
+  /**
+   * EC20 通话结果列（ec20/schema.ts 幂等 ALTER 追加；ADB 旧行 NULL）。
+   * 终态闭集唯一出处＝src/ec20/store.ts 的 EC20_CALL_STATUSES。
+   * 通话页若要如实区分「已拒接/未接通/已结束」，必须消费本列而不是只看 direction+duration。
+   */
+  call_status?: Ec20CallStatus | null;
+  /** 通话结束时刻（epoch ms；开始中的行/旧行 NULL） */
+  call_end_ms?: number | null;
+  /** 应用重启后发现「接入前已开始」的通话，从此刻续录的标记（0/1） */
+  joined_mid_call?: 0 | 1 | null;
 }
 
 export interface SmsRow {
@@ -626,6 +638,32 @@ export interface CallRecordingIntegrity {
   channelGains?: Array<{ min: number; max: number }>;
   /** 上行（MIC）路失败或缺数据，仅含对方 */
   uplinkMissing?: boolean;
+  /**
+   * EC20 四路桥录音实测账（P1-S3a 唯一写入点 = src/ec20/callController.ts）：
+   * 只记录桥/录音汇的实际计数，不记录任何推定的「接通/成功」。
+   */
+  ec20?: {
+    /** 实际交给录音汇的立体声帧数（0 ⇒ 不得 finalized） */
+    frames: number;
+    /** 帧数 × 帧长换算的音频秒数 */
+    durationSec: number;
+    /** 录音汇积压丢弃帧数 */
+    droppedFrames: number;
+    /** 播放队列满丢弃块数 */
+    outputDroppedFrames: number;
+    /** 输出背压暂停采集次数 */
+    inputPauses: number;
+    /** 采集硬件溢出/播放硬件欠载 */
+    inputOverruns: number;
+    outputUnderruns: number;
+    /** 桥在通话中失败（整桥 fail closed） */
+    bridgeFailed?: boolean;
+  };
+  /**
+   * P1-4：进程崩溃/退出遗留的 EC20 `capturing` 行已由 EC20 启动对账认领（aborted）。
+   * 文件保留、路径不交给手机录音修复链（scrcpy repair 语义不适用）。
+   */
+  ec20Reclaimed?: boolean;
   /** 下行路失败或缺数据，仅含我方 */
   downlinkMissing?: boolean;
   /**

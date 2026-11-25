@@ -8,7 +8,7 @@
  * d. 许可证全文探测（2026-10-26 合规修复：pdf-lib 用 LICENSE.md，旧写法只认 LICENSE ⇒ 产物漏全文）。
  */
 import { describe, it, expect } from 'vitest';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   FORBIDDEN_SCRCPY_FILE_NAMES,
@@ -34,14 +34,39 @@ import {
   buildNoneInstalledMessage,
   LICENSE_FILE_CANDIDATES,
   resolveLicenseFile,
+  buildDependencyClosure,
+  buildMissingDependencyMessage,
+  deriveRequiredNativeBinaries,
+  findMissingRequiredNativeBinaries,
+  buildMissingNativeBinaryMessage,
   type Win32ProcessInfo,
   type ExternalModuleMeta,
   type NativeTargetEnv,
+  type ModuleFileList,
+  type RequiredNativeBinary,
 } from '../build/packageGuards';
 
 const PREFIXES = ['D:\\proj\\electron-app\\out', 'D:\\proj\\electron-app\\resources\\scrcpy'];
 /** 仓内 electron-app 根（源码钉与真实元数据钉共用，单一出处） */
 const repoRoot = join(__dirname, '..');
+
+/** 递归列出目录内文件的相对路径（'/' 分隔，排序稳定）；只用于真实布局钉。 */
+function recursiveFileList(dir: string, base: string = dir): string[] {
+  const out: string[] = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, e.name);
+    if (e.isDirectory()) out.push(...recursiveFileList(abs, base));
+    else out.push(abs.slice(base.length + 1).split('\\').join('/'));
+  }
+  return out.sort();
+}
+
+/** 去掉 JS 行注释与块注释，用于「源码段不得出现手写模块名」的守卫（字符串原样保留）。 */
+function stripJsComments(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+}
 
 describe('packageGuards · 守卫a：resources/scrcpy 禁含 adb 文件', () => {
   it('禁止清单固定为坑5三件套', () => {
@@ -505,9 +530,15 @@ describe('packageGuards · 守卫c：真实元数据钉（防上游改名导致�
    * 直接读该文件源码断言三个包名都在，作为「守卫取数与真实配置同步」的最小漂移钉。
    * （刻意不做正则解析配置——脆守卫；配置真取数由 forge.config.js 的动态 import 完成。）
    */
-  it('vite.main.config.mjs 的 external 仍含三个必需包（与 forge 守卫取数同步义务）', () => {
+  it('vite.main.config.mjs 的 external 仍含五个必需包（与 forge 守卫取数同步义务）', () => {
     const src = readFileSync(join(repoRoot, 'vite.main.config.mjs'), 'utf8');
-    for (const mod of ['better-sqlite3-multiple-ciphers', '@napi-rs/canvas', 'pdfjs-dist']) {
+    for (const mod of [
+      'better-sqlite3-multiple-ciphers',
+      '@napi-rs/canvas',
+      'pdfjs-dist',
+      'serialport',
+      'decibri',
+    ]) {
       expect(src).toContain(`'${mod}'`);
     }
   });
@@ -516,6 +547,14 @@ describe('packageGuards · 守卫c：真实元数据钉（防上游改名导致�
     const root = readPackageJsonRoot();
     const deps = { ...(root.dependencies || {}), ...(root.devDependencies || {}) };
     expect(deps['@napi-rs/canvas']).toBeTruthy();
+  });
+
+  it('serialport / decibri 是直接 runtime 依赖（external 才能解析到本机 node_modules）', () => {
+    const root = readPackageJsonRoot();
+    expect(root.dependencies?.['serialport']).toBeTruthy();
+    expect(root.dependencies?.['decibri']).toBeTruthy();
+    expect(root.devDependencies?.['serialport']).toBeUndefined();
+    expect(root.devDependencies?.['decibri']).toBeUndefined();
   });
 
   /**
@@ -557,14 +596,20 @@ describe('packageGuards · 守卫c：真实元数据钉（防上游改名导致�
 
 /* ==================== P2-8：本体清单单一出处（external 推导 + 唯一手写例外） ==================== */
 
-/** vite.main.config.mjs 当前的 external 三项（与守卫取数同源；漂移由上面的真实元数据钉把守） */
-const REAL_EXTERNAL = ['better-sqlite3-multiple-ciphers', '@napi-rs/canvas', 'pdfjs-dist'];
+/** vite.main.config.mjs 当前的 external 五项（与守卫取数同源；漂移由真实元数据钉把守） */
+const REAL_EXTERNAL = [
+  'better-sqlite3-multiple-ciphers',
+  '@napi-rs/canvas',
+  'pdfjs-dist',
+  'serialport',
+  'decibri',
+];
 
 describe('packageGuards · P2-8：本体清单由 external 推导（消灭第二出处）', () => {
-  it('集合等价性：推导结果与旧手写清单完全同集（4 项，不多不少）', () => {
+  it('集合等价性：推导结果 = external 五项 + node-addon-api（6 项，不多不少）', () => {
     const base = buildNativeModuleBaseList(REAL_EXTERNAL, NATIVE_MODULES_OUTSIDE_EXTERNAL);
-    expect(base).toHaveLength(4);
-    expect([...base].sort()).toEqual([...DEFECTIVE_LIST].sort());
+    expect(base).toHaveLength(6);
+    expect([...base].sort()).toEqual([...REAL_EXTERNAL, 'node-addon-api'].sort());
   });
 
   it('唯一手写例外就是 node-addon-api（新增例外必须同步改测试）', () => {
@@ -577,7 +622,9 @@ describe('packageGuards · P2-8：本体清单由 external 推导（消灭第二
     for (const mod of REAL_EXTERNAL) expect(list).toContain(mod);
     expect(list).toContain('@napi-rs/canvas-win32-x64-msvc');
     // 集合与 P0 修复后的出件清单一致（顺序无关，内容不得回退）
-    expect([...list].sort()).toEqual([...FIXED_LIST].sort());
+    expect([...list].sort()).toEqual(
+      [...REAL_EXTERNAL, 'node-addon-api', '@napi-rs/canvas-win32-x64-msvc'].sort(),
+    );
   });
 
   it('去重保序：external 自己已含手写例外时不重复追加', () => {
@@ -595,11 +642,11 @@ describe('packageGuards · P2-8：本体清单由 external 推导（消灭第二
     expect(extra).toEqual(['node-addon-api']);
   });
 
-  it('源码钉：forge.config.js 从 external 推导本体清单，不得手抄模块名数组', () => {
+  it('源码钉：forge.config.js 从 external 闭包推导本体清单，不得手抄模块名数组', () => {
     const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
-    // 正向：构建调用必须直接吃 externalModules 全量 + 唯一手写例外
+    // 正向：构建调用必须吃闭包（closure.modules，源自 external + dependencies BFS）+ 唯一手写例外
     expect(src).toMatch(
-      /packageGuards\.buildNativeModuleBaseList\(\s*externalModules\s*,\s*packageGuards\.NATIVE_MODULES_OUTSIDE_EXTERNAL\s*,?\s*\)/,
+      /packageGuards\.buildNativeModuleBaseList\(\s*closure\.modules\s*,\s*packageGuards\.NATIVE_MODULES_OUTSIDE_EXTERNAL\s*,?\s*\)/,
     );
     // 反向：不得再有 `baseNativeModules = [...]` 形态的手写清单（漏 external 任一项的子集写法也在此被咬）
     expect(src).not.toMatch(/baseNativeModules\s*=\s*\[/);
@@ -767,4 +814,472 @@ describe('packageGuards · THIRD-PARTY-NOTICES 随包组件登记（v1.1.0 验�
       expect(r.file, `${mod} 未找到许可证文件；试过：${r.tried.join(' | ')}`).toBeTruthy();
     },
   );
+});
+
+/* ==================== P1-P1：EC20 原生依赖闭包（serialport / decibri） ====================
+ * 任务书 docs/开发任务书-EC20-P1-2026-11-23.md §1 P1-P1 与 P0 评审 P1-4：
+ * Vite external 只声明 `serialport` / `decibri`（模块本体）；运行时真正需要的
+ *   - serialport 的正常依赖链（@serialport/bindings-cpp、@serialport/stream、
+ *     @serialport/parser-readline、debug、node-gyp-build、@serialport/bindings-interface…）
+ *   - decibri 的平台 optionalDependency（@decibri/decibri-win32-x64-msvc）
+ * 若不在 forge 复制清单里，绿色版解压后 `import('serialport')` 直接 MODULE_NOT_FOUND。
+ * 口径：闭包**从各包 package.json 的 dependencies 推导**，不得在 forge.config.js 手抄模块名清单。
+ */
+
+/** 伪元数据（表驱动、零真实 IO）：模拟 serialport / decibri 的真实依赖链形态 */
+function fakeMeta(
+  module: string,
+  dependencies: string[] = [],
+  optionalDependencies: string[] = [],
+): ExternalModuleMeta {
+  return { module, dependencies, optionalDependencies };
+}
+
+const SERIALPORT_GRAPH = new Map<string, ExternalModuleMeta>([
+  ['serialport', fakeMeta('serialport', [
+    '@serialport/bindings-cpp',
+    '@serialport/stream',
+    '@serialport/parser-readline',
+    'debug',
+  ])],
+  ['@serialport/bindings-cpp', fakeMeta('@serialport/bindings-cpp', [
+    '@serialport/bindings-interface',
+    '@serialport/parser-readline',
+    'debug',
+    'node-addon-api',
+    'node-gyp-build',
+  ])],
+  ['@serialport/stream', fakeMeta('@serialport/stream', ['@serialport/bindings-interface', 'debug'])],
+  ['@serialport/parser-readline', fakeMeta('@serialport/parser-readline', ['@serialport/parser-delimiter'])],
+  ['@serialport/parser-delimiter', fakeMeta('@serialport/parser-delimiter')],
+  ['@serialport/bindings-interface', fakeMeta('@serialport/bindings-interface')],
+  ['debug', fakeMeta('debug', ['ms'])],
+  ['ms', fakeMeta('ms')],
+  ['node-addon-api', fakeMeta('node-addon-api')],
+  ['node-gyp-build', fakeMeta('node-gyp-build')],
+  ['decibri', fakeMeta('decibri', [], [
+    '@decibri/decibri-win32-x64-msvc',
+    '@decibri/decibri-darwin-arm64',
+  ])],
+]);
+
+const lookupGraph = (mod: string) => SERIALPORT_GRAPH.get(mod) ?? null;
+
+function realModuleMeta(mod: string): ExternalModuleMeta | null {
+  const pkgPath = join(repoRoot, 'node_modules', ...mod.split('/'), 'package.json');
+  if (!existsSync(pkgPath)) return null;
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+    dependencies?: Record<string, string>;
+    optionalDependencies?: Record<string, string>;
+  };
+  return {
+    module: mod,
+    dependencies: Object.keys(pkg.dependencies || {}),
+    optionalDependencies: Object.keys(pkg.optionalDependencies || {}),
+  };
+}
+
+describe('P1-P1 · 运行时依赖闭包 buildDependencyClosure', () => {
+  it('从 external 根出发 BFS：展开正常依赖，去重保序', () => {
+    const r = buildDependencyClosure(['serialport', 'decibri'], lookupGraph);
+    expect(r.missing).toEqual([]);
+    expect(r.modules[0]).toBe('serialport');
+    expect(r.modules).toEqual(expect.arrayContaining([
+      'serialport',
+      '@serialport/bindings-cpp',
+      '@serialport/stream',
+      '@serialport/parser-readline',
+      '@serialport/parser-delimiter',
+      '@serialport/bindings-interface',
+      'debug',
+      'ms',
+      'node-addon-api',
+      'node-gyp-build',
+      'decibri',
+    ]));
+    expect(new Set(r.modules).size).toBe(r.modules.length);
+    expect(r.metas.map((m) => m.module).sort()).toEqual([...r.modules].sort());
+  });
+
+  it('只展开 dependencies，不展开 devDependencies（meta 无该字段也不会被读）', () => {
+    const metas = new Map<string, ExternalModuleMeta>([
+      ['a', { module: 'a', dependencies: ['b'], optionalDependencies: ['@x/a-win32-x64-msvc'] }],
+      ['b', { module: 'b', dependencies: [], optionalDependencies: [] }],
+    ]);
+    const r = buildDependencyClosure(['a'], (m) => metas.get(m) ?? null);
+    expect(r.modules).toEqual(['a', 'b']);
+  });
+
+  it('缺元数据 → missing 点名 module + requiredBy（fail-closed，不静默出包）', () => {
+    const root = SERIALPORT_GRAPH.get('serialport');
+    const r = buildDependencyClosure(['serialport'], (m) => (m === 'serialport' ? root ?? null : null));
+    expect(r.modules).toEqual(['serialport']);
+    expect(r.missing).toContainEqual({ module: '@serialport/bindings-cpp', requiredBy: 'serialport' });
+    const msg = buildMissingDependencyMessage(r.missing);
+    expect(msg).toContain('@serialport/bindings-cpp');
+    expect(msg).toContain('serialport');
+    expect(msg).toContain('npm ci');
+    expect(msg).toContain('宁停不猜');
+  });
+
+  it('external 根本身未安装 → requiredBy 指向 vite external', () => {
+    const r = buildDependencyClosure(['serialport'], () => null);
+    expect(r.modules).toEqual([]);
+    expect(r.missing).toEqual([{ module: 'serialport', requiredBy: '(vite external)' }]);
+    expect(buildMissingDependencyMessage(r.missing)).toContain('serialport');
+  });
+
+  it('依赖环不死循环（a ⇄ b）', () => {
+    const metas = new Map<string, ExternalModuleMeta>([
+      ['a', fakeMeta('a', ['b'])],
+      ['b', fakeMeta('b', ['a'])],
+    ]);
+    expect(buildDependencyClosure(['a'], (m) => metas.get(m) ?? null).modules).toEqual(['a', 'b']);
+  });
+
+  it('纯函数：不修改调用方传入的 roots 数组', () => {
+    const roots = ['serialport', 'decibri'];
+    buildDependencyClosure(roots, lookupGraph);
+    expect(roots).toEqual(['serialport', 'decibri']);
+  });
+
+  it('真实元数据钉：serialport 闭包覆盖任务书点名的全部运行时包', () => {
+    const r = buildDependencyClosure(['serialport', 'decibri'], realModuleMeta);
+    expect(r.missing, `缺失：${JSON.stringify(r.missing)}`).toEqual([]);
+    expect(r.modules).toEqual(expect.arrayContaining([
+      'serialport',
+      '@serialport/bindings-cpp',
+      '@serialport/stream',
+      '@serialport/parser-readline',
+      'debug',
+      'node-gyp-build',
+      '@serialport/bindings-interface',
+      'decibri',
+    ]));
+    // 任务书点名的 bindings-interface 以实际包名（复数）存在，不允许写成不存在的单数包
+    expect(r.modules).toContain('@serialport/bindings-interface');
+    expect(r.modules).not.toContain('@serialport/binding-interface');
+  });
+
+  it('真实元数据钉：decibri 无正常依赖，平台包在 optionalDependencies', () => {
+    const decibri = realModuleMeta('decibri');
+    expect(decibri).not.toBeNull();
+    expect(decibri?.dependencies).toEqual([]);
+    expect(platformPackageCandidates('decibri', decibri?.optionalDependencies ?? [], WIN32_X64)).toEqual([
+      '@decibri/decibri-win32-x64-msvc',
+    ]);
+  });
+
+  it('闭包 + 平台包进入复制清单（集成钉：serialport 依赖与 decibri 平台包缺一即红）', () => {
+    const closure = buildDependencyClosure(['serialport', 'decibri'], lookupGraph);
+    const base = buildNativeModuleBaseList(closure.modules, NATIVE_MODULES_OUTSIDE_EXTERNAL);
+    const list = buildNativeModuleCopyList(closure.metas, base, WIN32_X64);
+    for (const mod of [
+      'serialport',
+      '@serialport/bindings-cpp',
+      '@serialport/stream',
+      '@serialport/parser-readline',
+      'debug',
+      'node-gyp-build',
+      '@serialport/bindings-interface',
+      'decibri',
+      '@decibri/decibri-win32-x64-msvc',
+    ]) {
+      expect(list, `复制清单缺 ${mod}`).toContain(mod);
+    }
+  });
+});
+
+/* ---- 复制后 .node 自检：prebuildify 目录 / 扁平 prebuild / 平台包根 .node ---- */
+
+function flist(module: string, files: string[]): ModuleFileList {
+  return { module, files };
+}
+
+describe('P1-P1 · 原生二进制要求推导 deriveRequiredNativeBinaries', () => {
+  it('prebuildify 目录布局（@serialport/bindings-cpp）：要求目标平台目录内 .node', () => {
+    const req = deriveRequiredNativeBinaries([
+      flist('@serialport/bindings-cpp', [
+        'package.json',
+        'prebuilds/win32-x64/@serialport+bindings-cpp.node',
+        'prebuilds/darwin-x64+arm64/@serialport+bindings-cpp.node',
+        'prebuilds/linux-x64/@serialport+bindings-cpp.node',
+      ]),
+    ], WIN32_X64);
+    expect(req).toEqual([
+      {
+        module: '@serialport/bindings-cpp',
+        prebuildDir: 'prebuilds/win32-x64',
+        files: ['prebuilds/win32-x64/@serialport+bindings-cpp.node'],
+      },
+    ]);
+  });
+
+  it('darwin 通用目录 darwin-x64+arm64 同时服务 x64 与 arm64', () => {
+    const src = [flist('@serialport/bindings-cpp', [
+      'prebuilds/win32-x64/@serialport+bindings-cpp.node',
+      'prebuilds/darwin-x64+arm64/@serialport+bindings-cpp.node',
+    ])];
+    expect(deriveRequiredNativeBinaries(src, { platform: 'darwin', arch: 'arm64' })[0].files).toEqual([
+      'prebuilds/darwin-x64+arm64/@serialport+bindings-cpp.node',
+    ]);
+    expect(deriveRequiredNativeBinaries(src, { platform: 'darwin', arch: 'x64' })[0].files).toEqual([
+      'prebuilds/darwin-x64+arm64/@serialport+bindings-cpp.node',
+    ]);
+  });
+
+  it('扁平 prebuild（better-sqlite3-multiple-ciphers）：要求 prebuilds/<platform>-<arch>.node', () => {
+    const req = deriveRequiredNativeBinaries([
+      flist('better-sqlite3-multiple-ciphers', [
+        'package.json',
+        'prebuilds/win32-x64.node',
+        'prebuilds/darwin-arm64.node',
+      ]),
+    ], WIN32_X64);
+    expect(req).toEqual([
+      {
+        module: 'better-sqlite3-multiple-ciphers',
+        prebuildDir: 'prebuilds/win32-x64',
+        files: ['prebuilds/win32-x64.node'],
+      },
+    ]);
+  });
+
+  it('平台包根目录 .node（@decibri/decibri-win32-x64-msvc）：要求根 .node 全部随包', () => {
+    const req = deriveRequiredNativeBinaries([
+      flist('@decibri/decibri-win32-x64-msvc', [
+        'package.json',
+        'decibri.win32-x64-msvc.node',
+        'onnxruntime.dll',
+        'THIRD-PARTY-NOTICES.md',
+      ]),
+    ], WIN32_X64);
+    expect(req).toEqual([
+      {
+        module: '@decibri/decibri-win32-x64-msvc',
+        prebuildDir: '',
+        files: ['decibri.win32-x64-msvc.node'],
+      },
+    ]);
+  });
+
+  it('纯 JS 包（无 .node / 无 prebuilds）→ 不产生要求', () => {
+    expect(deriveRequiredNativeBinaries([
+      flist('@serialport/stream', ['package.json', 'dist/index.js']),
+      flist('debug', ['package.json', 'src/index.js']),
+    ], WIN32_X64)).toEqual([]);
+  });
+
+  it('有 prebuilds/ 但当前平台无产物 → 仍产生要求（files=[]，复制后自检必红）', () => {
+    const req = deriveRequiredNativeBinaries([
+      flist('native-thing', ['package.json', 'prebuilds/darwin-arm64/x.node']),
+    ], WIN32_X64);
+    expect(req).toEqual([
+      { module: 'native-thing', prebuildDir: 'prebuilds/win32-x64', files: [] },
+    ]);
+  });
+
+  it('嵌套 node_modules 内的 .node 不计入本模块要求（避免把依赖算成本体）', () => {
+    expect(deriveRequiredNativeBinaries([
+      flist('serialport', [
+        'package.json',
+        'node_modules/@serialport/bindings-cpp/prebuilds/win32-x64/x.node',
+      ]),
+    ], WIN32_X64)).toEqual([]);
+  });
+
+  it('真实 @serialport/bindings-cpp 包内存在 win32-x64 prebuild（布局漂移即红）', () => {
+    const dir = join(repoRoot, 'node_modules', '@serialport', 'bindings-cpp');
+    const req = deriveRequiredNativeBinaries([
+      flist('@serialport/bindings-cpp', recursiveFileList(dir)),
+    ], WIN32_X64);
+    expect(req).toHaveLength(1);
+    expect(req[0].files.some((f) => f.endsWith('.node') && f.includes('prebuilds/win32-x64/'))).toBe(true);
+  });
+
+  it.skipIf(!existsSync(join(repoRoot, 'node_modules', '@decibri', 'decibri-win32-x64-msvc')))(
+    '真实 @decibri/decibri-win32-x64-msvc 包内存在根 .node（平台包装配钉）',
+    () => {
+      const req = deriveRequiredNativeBinaries([
+        flist('@decibri/decibri-win32-x64-msvc', recursiveFileList(
+          join(repoRoot, 'node_modules', '@decibri', 'decibri-win32-x64-msvc'),
+        )),
+      ], WIN32_X64);
+      expect(req[0].files.some((f) => f === 'decibri.win32-x64-msvc.node')).toBe(true);
+    },
+  );
+});
+
+describe('P1-P1 · 复制后必需 .node 自检 findMissingRequiredNativeBinaries', () => {
+  const required: RequiredNativeBinary[] = [
+    {
+      module: '@serialport/bindings-cpp',
+      prebuildDir: 'prebuilds/win32-x64',
+      files: ['prebuilds/win32-x64/@serialport+bindings-cpp.node'],
+    },
+    {
+      module: '@decibri/decibri-win32-x64-msvc',
+      prebuildDir: '',
+      files: ['decibri.win32-x64-msvc.node'],
+    },
+  ];
+
+  it('产物文件齐全 → []', () => {
+    expect(findMissingRequiredNativeBinaries(required, [
+      flist('@serialport/bindings-cpp', ['package.json', 'prebuilds/win32-x64/@serialport+bindings-cpp.node']),
+      flist('@decibri/decibri-win32-x64-msvc', ['package.json', 'decibri.win32-x64-msvc.node', 'onnxruntime.dll']),
+    ])).toEqual([]);
+  });
+
+  it('任一 .node 缺失 → 点名模块与缺失文件（fail-closed）', () => {
+    const missing = findMissingRequiredNativeBinaries(required, [
+      flist('@serialport/bindings-cpp', ['package.json', 'dist/index.js']),
+      flist('@decibri/decibri-win32-x64-msvc', ['package.json', 'decibri.win32-x64-msvc.node']),
+    ]);
+    expect(missing).toEqual([
+      {
+        module: '@serialport/bindings-cpp',
+        missingFiles: ['prebuilds/win32-x64/@serialport+bindings-cpp.node'],
+        reason: 'missing-files',
+      },
+    ]);
+  });
+
+  it('整个模块未复制（目录为空/被 prune）→ 全部文件记为缺失', () => {
+    const missing = findMissingRequiredNativeBinaries(required, []);
+    expect(missing.map((m) => m.module)).toEqual(['@serialport/bindings-cpp', '@decibri/decibri-win32-x64-msvc']);
+    expect(missing.every((m) => m.reason === 'missing-files')).toBe(true);
+  });
+
+  it('files=[]（源包无目标平台 prebuild）→ no-target-prebuild，不因空数组静默通过', () => {
+    const missing = findMissingRequiredNativeBinaries([
+      { module: 'native-thing', prebuildDir: 'prebuilds/win32-x64', files: [] },
+    ], [flist('native-thing', ['package.json', 'prebuilds/linux-x64/x.node'])]);
+    expect(missing).toEqual([
+      {
+        module: 'native-thing',
+        missingFiles: ['prebuilds/win32-x64/*.node'],
+        reason: 'no-target-prebuild',
+      },
+    ]);
+  });
+
+  it('文件比较大小写不敏感 + 分隔符归一（Windows 产物）', () => {
+    expect(findMissingRequiredNativeBinaries(required, [
+      flist('@serialport/bindings-cpp', ['PREBUILDS/WIN32-X64/@SERIALPORT+BINDINGS-CPP.NODE']),
+      flist('@decibri/decibri-win32-x64-msvc', ['DECIBRI.WIN32-X64-MSVC.NODE']),
+    ])).toEqual([]);
+  });
+
+  it('错误消息含模块、缺失文件、目标平台、产物目录与「勿在 out/ 内 require」假绿提示', () => {
+    const missing = findMissingRequiredNativeBinaries(required, []);
+    const msg = buildMissingNativeBinaryMessage(missing, WIN32_X64, 'D:\\proj\\out\\app-win32-x64');
+    expect(msg).toContain('@serialport/bindings-cpp');
+    expect(msg).toContain('prebuilds/win32-x64/@serialport+bindings-cpp.node');
+    expect(msg).toContain('win32-x64');
+    expect(msg).toContain('D:\\proj\\out\\app-win32-x64');
+    expect(msg).toContain('向上回溯');
+    expect(msg).toContain('假绿');
+  });
+});
+
+describe('P1-P1 · 接线钉：forge.config.js 从元数据推导闭包（不得手抄清单）', () => {
+  it('postPackage 调用 buildDependencyClosure(externalModules, readModuleMeta)', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    expect(src).toContain('packageGuards.buildDependencyClosure');
+    expect(src).toContain('packageGuards.buildMissingDependencyMessage');
+    expect(src).toContain('packageGuards.deriveRequiredNativeBinaries');
+    expect(src).toContain('packageGuards.findMissingRequiredNativeBinaries');
+    expect(src).toContain('packageGuards.buildMissingNativeBinaryMessage');
+  });
+
+  it('闭包构造段没有任何手写模块名（serialport/@serialport/decibri）', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    const start = src.indexOf('const externalModules = await loadExternalModules();');
+    const end = src.indexOf('const platformPackages =');
+    expect(start, 'forge.config.js 未找到 external 读取段').toBeGreaterThan(-1);
+    expect(end, 'forge.config.js 未找到 platformPackages 推导段').toBeGreaterThan(start);
+    const section = stripJsComments(src.slice(start, end));
+    for (const name of ['serialport', '@serialport', 'decibri', 'node-pdu']) {
+      expect(section, `闭包构造段出现手写模块名 ${name}`).not.toContain(name);
+    }
+  });
+
+  it('不得出现 const nativeModules = [...] 手写清单', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    expect(src).not.toMatch(/const\s+nativeModules\s*=\s*\[/);
+  });
+});
+
+describe('P1-P1 · THIRD-PARTY-NOTICES：EC20 组件登记', () => {
+  const EC20_NOTICES_MODULES = [
+    'serialport',
+    '@serialport/bindings-cpp',
+    '@serialport/stream',
+    '@serialport/parser-readline',
+    '@serialport/parser-delimiter',
+    '@serialport/bindings-interface',
+    '@serialport/binding-mock',
+    '@serialport/parser-byte-length',
+    '@serialport/parser-cctalk',
+    '@serialport/parser-inter-byte-timeout',
+    '@serialport/parser-packet-length',
+    '@serialport/parser-ready',
+    '@serialport/parser-regex',
+    '@serialport/parser-slip-encoder',
+    '@serialport/parser-spacepacket',
+    // serialport 的传递运行时依赖（随包复制，必须登记许可证）
+    'debug',
+    'ms',
+    'node-gyp-build',
+    'node-pdu',
+    'decibri',
+  ];
+
+  it('licenses 数组登记全部 EC20 组件（漏登即红）', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    const m = /const licenses = \[([\s\S]*?)\];/.exec(src);
+    expect(m, 'forge.config.js 未找到 const licenses = [...] 段').not.toBeNull();
+    const body = (m as RegExpExecArray)[1];
+    for (const mod of EC20_NOTICES_MODULES) {
+      expect(body, `licenses 数组缺 ${mod}`).toContain(`['${mod}',`);
+    }
+  });
+
+  it.each(EC20_NOTICES_MODULES.map((mod) => [mod]))(
+    '真实 node_modules 钉：%s 能被 resolveLicenseFile 命中',
+    (mod) => {
+      const dir = join(repoRoot, 'node_modules', ...mod.split('/'));
+      const r = resolveLicenseFile(dir, existsSync);
+      expect(r.file, `${mod} 未找到许可证文件；试过：${r.tried.join(' | ')}`).toBeTruthy();
+    },
+  );
+
+  it('@decibri 平台包无 LICENSE，必须显式登记并随包复制其 THIRD-PARTY-NOTICES.md（不伪造许可证文本）', () => {
+    const platformDir = join(repoRoot, 'node_modules', '@decibri', 'decibri-win32-x64-msvc');
+    expect(resolveLicenseFile(platformDir, existsSync).file).toBeNull();
+    expect(existsSync(join(platformDir, 'THIRD-PARTY-NOTICES.md'))).toBe(true);
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    expect(src).toContain('@decibri/decibri-win32-x64-msvc');
+    expect(src).toContain('THIRD-PARTY-NOTICES.md');
+    expect(src).toContain('Apache-2.0');
+  });
+});
+
+describe('P1-P1 · EC20 驱动目录（用户自备，不伪造驱动）', () => {
+  it('resources/ec20-driver/README.md 说明用户自备 Quectel 驱动且再分发需用户裁决', () => {
+    const p = join(repoRoot, 'resources', 'ec20-driver', 'README.md');
+    expect(existsSync(p), 'resources/ec20-driver/README.md 不存在').toBe(true);
+    const text = readFileSync(p, 'utf8');
+    expect(text).toContain('Quectel');
+    expect(text).toContain('用户');
+    expect(text.toLowerCase()).toContain('license');
+  });
+
+  it('extraResource 在驱动资产存在前不得包含 ec20-driver（不得凭空随包 ING/驱动）', () => {
+    const src = readFileSync(join(repoRoot, 'forge.config.js'), 'utf8');
+    const m = /extraResource\s*:\s*\[([\s\S]*?)\]/.exec(src);
+    expect(m).not.toBeNull();
+    expect((m as RegExpExecArray)[1]).not.toContain('ec20-driver');
+  });
 });

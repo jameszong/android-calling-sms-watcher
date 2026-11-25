@@ -22,8 +22,12 @@ import 'element-plus/es/components/message-box/style/css'
 import 'element-plus/theme-chalk/base.css'
 import './index.css'
 import App from './App.vue'
+import Ec20Window from './components/Ec20Window.vue'
+import { isEc20WindowRoute } from './rendererUtil/ec20Float'
 
-const app = createApp(App)
+// EC20 浮层化改版（2026-11-25）：?ec20Window=1 → 独立 EC20 窗根（无侧栏/菜单/11 页，
+// 非第二个主 App）；其余一律主 App。判定唯一出处 rendererUtil/ec20Float。
+const app = createApp(isEc20WindowRoute(location.search) ? Ec20Window : App)
 const pinia = createPinia()
 
 app.use(pinia)

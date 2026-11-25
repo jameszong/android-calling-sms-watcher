@@ -100,26 +100,32 @@ function moduleHasOwnNativeBinary(modDir) {
 }
 
 /**
- * 读各 external 模块的 package.json 元数据（optionalDependencies 键集合），供纯函数守卫计算。
- * 读不到 package.json 一律**抛错**（fail-closed）：模块没装好时，守卫会因「无 optional 依赖」
- * 而算出零平台包并静默放过，产出缺二进制的绿色版 —— 这正是本卡要堵的假绿形态。
+ * 读单个模块的 package.json 元数据（dependencies / optionalDependencies 键集合），
+ * 供纯函数守卫推导运行时闭包与平台包。返回 null＝未安装（由 buildDependencyClosure
+ * 记入 missing 并 fail-closed，不在这里静默当空依赖）。
  */
-function readExternalModuleMeta(externalModules) {
+function readModuleMeta(name) {
   const fs = require('fs-extra');
   const path = require('path');
-  return externalModules.map((name) => {
-    const modDir = path.join(__dirname, 'node_modules', name);
-    const pkgPath = path.join(modDir, 'package.json');
-    if (!fs.existsSync(pkgPath)) {
-      throw new Error(
-        '[postPackage] 打包被拒绝：external 模块 ' + name + ' 未安装（找不到 ' + pkgPath + '）。' +
-          '请先在主仓 worktree 跑 npm ci 并同步 node_modules；守卫无法在缺元数据时判断平台子包，宁停不猜。'
-      );
-    }
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    const optionalDependencies = Object.keys(pkg.optionalDependencies || {});
-    return { module: name, optionalDependencies, hasOwnNativeBinary: moduleHasOwnNativeBinary(modDir) };
-  });
+  const modDir = path.join(__dirname, 'node_modules', name);
+  const pkgPath = path.join(modDir, 'package.json');
+  if (!fs.existsSync(pkgPath)) return null;
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  return {
+    module: name,
+    dependencies: Object.keys(pkg.dependencies || {}),
+    optionalDependencies: Object.keys(pkg.optionalDependencies || {}),
+    hasOwnNativeBinary: moduleHasOwnNativeBinary(modDir),
+  };
+}
+
+/** 带缓存的元数据 reader：闭包 BFS 可能重复访问同一模块，避免重复读盘 */
+function createModuleMetaReader() {
+  const cache = new Map();
+  return (name) => {
+    if (!cache.has(name)) cache.set(name, readModuleMeta(name));
+    return cache.get(name);
+  };
 }
 
 /** 当前打包目标（postPackage 回传的 platform/arch；缺失时从产物目录名 win32-x64 兜底解析） */
@@ -248,6 +254,32 @@ module.exports = {
       }
       if (!appDir) { console.log('[postPackage] No output app dir found'); return; }
 
+      // 0. 目标平台 + 运行时依赖闭包（P1-P1）
+      //    模块本体唯一出处 = vite.main.config.mjs 的 external；正常依赖从各包 package.json
+      //    的 dependencies 递归展开（serialport → @serialport/bindings-cpp/stream/parser-readline/
+      //    debug/node-gyp-build/@serialport/bindings-interface…），平台 optionalDependency
+      //    （@decibri/decibri-win32-x64-msvc、@napi-rs/canvas-win32-x64-msvc）由元数据推导。
+      //    **不得在本文件手写模块名清单**：改一处忘一处就会产出缺壳/缺 prebuild 的绿色版。
+      const targetEnv = resolveTargetEnv(packageResult, appDir);
+      const externalModules = await loadExternalModules();
+      const readModuleMeta = createModuleMetaReader();
+      const closure = packageGuards.buildDependencyClosure(externalModules, readModuleMeta);
+      if (closure.missing.length > 0) {
+        throw new Error(packageGuards.buildMissingDependencyMessage(closure.missing));
+      }
+      const baseNativeModules = packageGuards.buildNativeModuleBaseList(
+        closure.modules,
+        packageGuards.NATIVE_MODULES_OUTSIDE_EXTERNAL
+      );
+      const nativeModules = packageGuards.buildNativeModuleCopyList(closure.metas, baseNativeModules, targetEnv);
+      // 平台子包一律由元数据推导（不从 nativeModules 里「减去本体清单」反推：那样一旦有人把平台包
+      // 硬编码进本体清单，下面的复制后二进制自检就会把它当本体跳过，闸门静默失效）。
+      const platformPackages = packageGuards.requiredPlatformPackages(closure.metas, targetEnv);
+      console.log(
+        '[postPackage] 运行时依赖闭包（' + targetEnv.platform + '-' + targetEnv.arch + '，' +
+          closure.modules.length + ' 个普通依赖 + ' + platformPackages.length + ' 个平台包）'
+      );
+
       // 1. Copy renderer files
       const rendererSource = path.join(__dirname, 'dist');
       if (fs.existsSync(rendererSource)) {
@@ -280,6 +312,31 @@ module.exports = {
         ['plist', 'plist — MIT'],
         ['electron-squirrel-startup', 'electron-squirrel-startup — Apache-2.0'],
         ['dayjs', 'dayjs — MIT'],
+        // P1-P1（2026-11-23）：EC20 接入的随包组件。
+        // serialport 本体 + 其全部正常依赖（@serialport/* 的许可证均为 MIT，逐包复制各自 LICENSE）；
+        // debug/ms/node-gyp-build 是 serialport 的传递运行时依赖，同样随包分发；
+        // node-pdu 被 Vite 打进主进程 bundle；decibri 为 Apache-2.0。
+        // 平台包 @decibri/decibri-win32-x64-msvc 包内无 LICENSE，走下方显式条目（不伪造文本）。
+        ['serialport', 'serialport — MIT'],
+        ['@serialport/binding-mock', '@serialport/binding-mock — MIT'],
+        ['@serialport/bindings-cpp', '@serialport/bindings-cpp — MIT'],
+        ['@serialport/bindings-interface', '@serialport/bindings-interface — MIT'],
+        ['@serialport/parser-byte-length', '@serialport/parser-byte-length — MIT'],
+        ['@serialport/parser-cctalk', '@serialport/parser-cctalk — MIT'],
+        ['@serialport/parser-delimiter', '@serialport/parser-delimiter — MIT'],
+        ['@serialport/parser-inter-byte-timeout', '@serialport/parser-inter-byte-timeout — MIT'],
+        ['@serialport/parser-packet-length', '@serialport/parser-packet-length — MIT'],
+        ['@serialport/parser-readline', '@serialport/parser-readline — MIT'],
+        ['@serialport/parser-ready', '@serialport/parser-ready — MIT'],
+        ['@serialport/parser-regex', '@serialport/parser-regex — MIT'],
+        ['@serialport/parser-slip-encoder', '@serialport/parser-slip-encoder — MIT'],
+        ['@serialport/parser-spacepacket', '@serialport/parser-spacepacket — MIT'],
+        ['@serialport/stream', '@serialport/stream — MIT'],
+        ['debug', 'debug — MIT'],
+        ['ms', 'ms — MIT'],
+        ['node-gyp-build', 'node-gyp-build — MIT'],
+        ['node-pdu', 'node-pdu — MIT'],
+        ['decibri', 'decibri — Apache-2.0'],
       ];
       const indexLines = ['# 第三方组件与许可证', '', '本程序为纯本地单机应用，不外发任何用户数据。随包分发的第三方组件：', ''];
       for (const [mod, title] of licenses) {
@@ -307,6 +364,25 @@ module.exports = {
         '- **@napi-rs/canvas-win32-x64-msvc** — 许可证同 `@napi-rs/canvas`（MIT），'
         + '内嵌第三方组件清单见随包 `node_modules/@napi-rs/canvas-win32-x64-msvc/sbom.cdx.json`';
       indexLines.push(platformNotice);
+      // P1-P1：decibri 的 win32-x64 平台包同样**没有 LICENSE 文件**（只有 .node + onnxruntime.dll
+      // + THIRD-PARTY-NOTICES.md）；其许可证与 decibri 本体一致（Apache-2.0，见 package.json license）。
+      // 不伪造许可证文本：复制上游自带的第三方声明（覆盖随包的 ONNX Runtime MIT 公告）并指向它。
+      const decibriPlatformDir = path.join(__dirname, 'node_modules', '@decibri', 'decibri-win32-x64-msvc');
+      if (fs.existsSync(decibriPlatformDir)) {
+        const decibriNoticeSrc = path.join(decibriPlatformDir, 'THIRD-PARTY-NOTICES.md');
+        if (fs.existsSync(decibriNoticeSrc)) {
+          fs.copySync(
+            decibriNoticeSrc,
+            path.join(noticesDir, 'decibri-win32-x64-msvc.THIRD-PARTY-NOTICES.md'),
+          );
+          indexLines.push(
+            '- **@decibri/decibri-win32-x64-msvc** — 许可证同 `decibri`（Apache-2.0）；'
+            + '随包 ONNX Runtime（MIT）的第三方声明见 `decibri-win32-x64-msvc.THIRD-PARTY-NOTICES.md`',
+          );
+        } else {
+          indexLines.push('- **@decibri/decibri-win32-x64-msvc** — 许可证同 `decibri`（Apache-2.0）');
+        }
+      }
       fs.writeFileSync(path.join(noticesDir, 'README.md'), indexLines.join('\n'), 'utf8');
       console.log('[postPackage] Wrote THIRD-PARTY-NOTICES');
 
@@ -335,24 +411,13 @@ module.exports = {
       //   （死闸＝假元件等价物）。纯函数与回归钉保留在 test/packageGuards.test.ts（仅测试消费）。
       //
       //   本体清单唯一出处 = vite.main.config.mjs 的 external（loadExternalModules 动态读取）。
-      //   只在推导结果上追加 NATIVE_MODULES_OUTSIDE_EXTERNAL（node-addon-api，理由见
-      //   build/packageGuards.ts 该常量注释）——**不得在此手写模块名清单**（P2-8：手写清单与
-      //   external 无守卫钉关系，改一处忘一处就会产出缺壳的包而守卫全绿）。
-      const externalModules = await loadExternalModules();
-      const baseNativeModules = packageGuards.buildNativeModuleBaseList(
-        externalModules,
-        packageGuards.NATIVE_MODULES_OUTSIDE_EXTERNAL
-      );
-      const externalMeta = readExternalModuleMeta(externalModules);
-      const targetEnv = resolveTargetEnv(packageResult, appDir);
-      const nativeModules = packageGuards.buildNativeModuleCopyList(externalMeta, baseNativeModules, targetEnv);
-      // 平台子包一律由元数据推导（不从 nativeModules 里「减去本体清单」反推：那样一旦有人把平台包
-      // 硬编码进本体清单，下面的复制后二进制自检就会把它当本体跳过，闸门静默失效）。
-      const platformPackages = packageGuards.requiredPlatformPackages(externalMeta, targetEnv);
-
+      //   在此之上从各包 package.json 的 dependencies 递归展开运行时闭包（serialport 的
+      //   @serialport/* 与 debug/node-gyp-build 等），再追加 NATIVE_MODULES_OUTSIDE_EXTERNAL
+      //   （node-addon-api，理由见 build/packageGuards.ts 该常量注释）——**不得在此手写模块名
+      //   清单**（P2-8：手写清单与 external 无守卫钉关系，改一处忘一处就会产出缺壳的包而守卫全绿）。
       // 防线一（fail-closed 推导闸，先于复制）：推导根本失效（上游改命名/该平台不被支持）时，
       // 模板化推导会静默返回空、复制后自检也无候选可查，必须在这里单独拦。
-      const unresolvable = packageGuards.findUnresolvableExternalModules(externalMeta, targetEnv);
+      const unresolvable = packageGuards.findUnresolvableExternalModules(closure.metas, targetEnv);
       if (unresolvable.length > 0) {
         throw new Error(packageGuards.buildUnresolvableMessage(unresolvable, targetEnv));
       }
@@ -401,6 +466,43 @@ module.exports = {
       if (copied.length > 0) {
         console.log('[postPackage] 平台原生子包二进制自检通过（' + copied.map((c) => c.module).join(', ') + '）');
       }
+
+      // 防线三（P1-P1）：运行时闭包里的必需 .node 自检。
+      // 覆盖平台子包之外的原生提供者——serialport 的 prebuild 在普通依赖
+      // @serialport/bindings-cpp（prebuilds/win32-x64/*.node），不在 optional 平台包里；
+      // 旧的平台子包自检根本看不见它。要求从源包文件清单推导，再逐项核对产物；
+      // 源包有 prebuilds/ 却无本平台产物 ⇒ files=[] ⇒ 同样判红（fail-closed）。
+      const sourceListings = nativeModules
+        .filter((mod) => fs.existsSync(path.join(__dirname, 'node_modules', mod)))
+        .map((mod) => {
+          const dir = path.join(__dirname, 'node_modules', mod);
+          let files = [];
+          try {
+            files = listFilesRecursive(dir, dir);
+          } catch {
+            files = [];
+          }
+          return { module: mod, files };
+        });
+      const requiredBinaries = packageGuards.deriveRequiredNativeBinaries(sourceListings, targetEnv);
+      const destListings = requiredBinaries.map((req) => {
+        const dir = path.join(nodeModulesDest, req.module);
+        let files = [];
+        try {
+          files = listFilesRecursive(dir, dir);
+        } catch {
+          files = [];
+        }
+        return { module: req.module, files };
+      });
+      const missingBinaries = packageGuards.findMissingRequiredNativeBinaries(requiredBinaries, destListings);
+      if (missingBinaries.length > 0) {
+        throw new Error(packageGuards.buildMissingNativeBinaryMessage(missingBinaries, targetEnv, appDir));
+      }
+      console.log(
+        '[postPackage] 运行时原生二进制自检通过（' +
+          requiredBinaries.map((r) => r.module).join(', ') + '）'
+      );
     },
   },
   plugins: [

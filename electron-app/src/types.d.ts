@@ -55,6 +55,73 @@ import type {
 // app:info（2026-11-19，设置页内部版本显示）：信封形状唯一事实源＝src/appInfo.ts，
 // 这里只做 type-only 转发（不手抄字段，防漂移；同 _HelperApkInfo 先例）。
 import type { AppInfoEnvelope as _AppInfoEnvelope } from './appInfo';
+// EC20 虚拟设备 P1-S1（2026-11-23）：服务状态快照与 IPC 信封形状唯一事实源＝
+// src/ec20/status.ts（type-only 转发，不手抄字段，防漂移；同 _AppInfoEnvelope 先例）。
+// 完整 IMEI 绝不在该形状中（只有 imeiMasked 尾 4 位）。
+import type {
+  Ec20Status as _Ec20Status,
+  Ec20StatusEnvelope as _Ec20StatusEnvelope,
+  Ec20ReconnectResult as _Ec20ReconnectResult,
+  Ec20DeviceView as _Ec20DeviceView,
+  Ec20DeviceListEnvelope as _Ec20DeviceListEnvelope,
+} from './ec20/status';
+// EC20 设备连接开关 + 独立窗口（2026-11-25）：形状唯一事实源＝src/ec20/enableControl.ts
+// （type-only 转发，不手抄字段，防漂移）。入参只含 imeiMasked，完整 IMEI 不跨 IPC。
+import type {
+  Ec20SetEnabledInput as _Ec20SetEnabledInput,
+  Ec20SetEnabledResult as _Ec20SetEnabledResult,
+  Ec20WindowResult as _Ec20WindowResult,
+} from './ec20/enableControl';
+// EC20 每设备录音开关（2026-11-25）：形状唯一事实源＝src/ec20/recordingControl.ts
+// （type-only 转发，不手抄字段）。入参只含 imeiMasked，完整 IMEI 不跨 IPC。
+import type {
+  Ec20SetRecordingEnabledInput as _Ec20SetRecordingEnabledInput,
+  Ec20SetRecordingEnabledResult as _Ec20SetRecordingEnabledResult,
+} from './ec20/recordingControl';
+// EC20-U2/A3（2026-11-25）：设备改名信封唯一事实源＝src/ec20/service.ts。
+// SIM 身份/手工本机号码（2026-11-25）：ec20:simPhoneSet 入参/信封同源。
+import type {
+  Ec20RenameResult as _Ec20RenameResult,
+  Ec20SimPhoneSetInput as _Ec20SimPhoneSetInput,
+  Ec20SimPhoneSetResult as _Ec20SimPhoneSetResult,
+} from './ec20/service';
+// EC20 P1-U2（2026-11-25）：宿主音频端点只读枚举与 Windows 通知点击兜底载荷。
+// 形状唯一事实源＝src/ec20/audioDevices.ts / src/ec20/notificationClick.ts
+// （type-only 转发，不手抄字段，防漂移）。
+import type {
+  Ec20AudioDeviceView as _Ec20AudioDeviceView,
+  Ec20AudioDevicesEnvelope as _Ec20AudioDevicesEnvelope,
+  Ec20AudioRecommendation as _Ec20AudioRecommendation,
+} from './ec20/audioDevices';
+import type { Ec20NotificationClickPayload as _Ec20NotificationClickPayload } from './ec20/notificationClick';
+// EC20 A1（2026-11-25）：音频设置/测试（试麦/试听）形状唯一事实源＝src/ec20/audioTest.ts
+// （type-only 转发，不手抄字段，防漂移）。信封永不 reject；不含完整 IMEI/业务录音。
+import type {
+  Ec20AudioTestLevelEvent as _Ec20AudioTestLevelEvent,
+  Ec20AudioTestMicStartInput as _Ec20AudioTestMicStartInput,
+  Ec20AudioTestMicStartResult as _Ec20AudioTestMicStartResult,
+  Ec20AudioTestMicStopResult as _Ec20AudioTestMicStopResult,
+  Ec20AudioTestSpeakerInput as _Ec20AudioTestSpeakerInput,
+  Ec20AudioTestSpeakerResult as _Ec20AudioTestSpeakerResult,
+} from './ec20/audioTest';
+// EC20 P1-S2b（2026-11-23）：出站短信入参/信封形状唯一事实源＝src/ec20/smsOutbound.ts
+// （type-only 转发，不手抄字段，防漂移）。信封永不 reject。
+import type {
+  Ec20SmsSendInput as _Ec20SmsSendInput,
+  Ec20SmsSendResult as _Ec20SmsSendResult,
+} from './ec20/smsOutbound';
+// EC20 P1-S3a（2026-11-23）：通话状态/动作信封/拨号入参形状唯一事实源＝src/ec20/callTypes.ts
+// （type-only 转发，不手抄字段，防漂移）。信封永不 reject；视图不含完整 IMEI。
+import type {
+  Ec20CallActionResult as _Ec20CallActionResult,
+  Ec20CallDialInput as _Ec20CallDialInput,
+  Ec20CallStateEnvelope as _Ec20CallStateEnvelope,
+  Ec20CallStateView as _Ec20CallStateView,
+} from './ec20/callTypes';
+// EC20 P1-S2c（2026-11-24）：全局新短信事件载荷形状唯一事实源＝src/ec20/smsInbound.ts
+// （type-only 转发，不手抄字段，防漂移）。只含截断预览与脱敏设备 id，
+// 完整 IMEI/全文绝不跨 IPC。
+import type { Ec20SmsArrivedPayload as _Ec20SmsArrivedPayload } from './ec20/smsInbound';
 // L-C 评审 P1-2（2026-11-13）：sync-completed 各相位形状单一出处＝src/deviceIdentity/syncProgress.ts
 // 的 SyncCompletedSummary（含 queryFailed/queryError）。曾手抄窄形状丢两键 ⇒ 事件流/对话框
 // 把「未读取」说成绿色 0；改为 type-only 转发，形状权威恒在 syncProgress 层（不手抄，防漂移）。
@@ -170,7 +237,7 @@ interface ElectronAPI {
   /**
    * T10 新通道（domain:action + envelope）：masked 设置快照。
    * 非白名单键一律掩码（`••••`+后4位，格式同 callAudio 链路 maskKey）；
-   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 12 键，⑤a F-1 读写同集；定义与逐键来源见
+   * 仅 SETTINGS_PLAIN_WHITELIST（设置表单需回显原值的 14 键，⑤a F-1 读写同集；定义与逐键来源见
    * src/settingsService.ts）保留原值。失败时 ok=false + error，settings 为 {}。
    */
   settingsGet: () => Promise<{ ok: boolean; settings: Record<string, string>; error?: string }>;
@@ -181,6 +248,130 @@ interface ElectronAPI {
    * （打包态 = package.json 版本）；handler 任何异常收敛为 {ok:false,error}，永不 reject。
    */
   appInfo: () => Promise<_AppInfoEnvelope>;
+  /**
+   * EC20 虚拟设备 P1-S1（2026-11-23）：进程内串口服务状态快照。
+   * 形状唯一事实源＝src/ec20/status.ts（type-only 转发）：{ok:true,status} |
+   * {ok:false,status,error}。服务未启动/设备缺席也返回合法 status
+   * （state='stopped'/'absent'），永不 reject；status 不含完整 IMEI。
+   */
+  ec20Status: () => Promise<_Ec20StatusEnvelope>;
+  /**
+   * EC20 手动重连：重新枚举 COM 口 → 打开 → 重放初始化（有界退避计数清零）。
+   * {ok,status,error}；失败也带当前快照，永不 reject。
+   */
+  ec20Reconnect: () => Promise<_Ec20ReconnectResult>;
+  /**
+   * EC20 设备列表（P1-1）：全部已登记设备，**含缺席/离线**（只读 D1 store，
+   * 不依赖活动 COM 口）。形状唯一事实源＝src/ec20/status.ts（type-only 转发）：
+   * {ok:true,devices} | {ok:false,devices:[],error}；devices 只带脱敏 IMEI
+   * （imeiMasked 尾 4 位），完整 IMEI 绝不跨 IPC。永不 reject。
+   */
+  ec20List: () => Promise<_Ec20DeviceListEnvelope>;
+  /**
+   * EC20-U2/A3（2026-11-25）：设备改名。displayName 是用户唯一名称源
+   * （ec20_devices.display_name）；成功后 status/list 立即刷新。空名/含完整 IMEI/
+   * 未连接/持久化失败 → {ok:false,error}，永不 reject。完整 IMEI 不跨 IPC。
+   */
+  ec20Rename: (displayName: string) => Promise<_Ec20RenameResult>;
+  /**
+   * EC20 SIM 身份/手工本机号码（2026-11-25）：号码绑定**当前 SIM**（ICCID 优先、
+   * IMSI 兜底），绝不绑 IMEI/device_id，也绝不写 settings.ec20_phone_number。
+   * 入参 {phone}：空串 = 清空；无 SIM 身份/号码形态非法 → fail closed。
+   * 返回 {ok:true,status}|{ok:false,error}（形状唯一事实源＝src/ec20/service.ts），
+   * status 的 phone/phoneSource/simIdentity 立即反映（完整 SIM 身份不跨 IPC）。
+   */
+  ec20SimPhoneSet: (input: _Ec20SimPhoneSetInput) => Promise<_Ec20SimPhoneSetResult>;
+  /**
+   * EC20 设备管理「连接开关」（2026-11-25）。入参 {imeiMasked?, enabled}：只接受
+   * 脱敏 IMEI（status/list 的 imeiMasked），完整 IMEI 不跨 IPC；省略时按当前活动
+   * 设备/唯一已登记设备解析，多台歧义 fail loud。停用前若通话非 idle 一律拒绝
+   * （绝不切断通话）：成功则停服务/串口并关闭 EC20 窗口；启用则启动/重连服务。
+   * 返回 {ok,enabled}|{ok:false,error}（形状唯一事实源＝src/ec20/enableControl.ts），
+   * 永不 reject。可见性（浮层图标是否显示）由 status/list 的 enabled/state 计算。
+   */
+  ec20SetEnabled: (input: _Ec20SetEnabledInput) => Promise<_Ec20SetEnabledResult>;
+  /**
+   * EC20 采集状态卡「录音」开关（2026-11-25）。入参 {imeiMasked?, enabled}：
+   * 只接受脱敏 IMEI，完整 IMEI 不跨 IPC；与连接开关独立（设备停用也可切换）。
+   * 关闭后 EC20 通话/音频/短信照常，但不起 WAV、不建 call_recordings、不入 ASR；
+   * 通话中切换只影响下一通。返回 {ok,enabled}|{ok:false,error}
+   * （形状唯一事实源＝src/ec20/recordingControl.ts），永不 reject。
+   */
+  ec20SetRecordingEnabled: (input: _Ec20SetRecordingEnabledInput) => Promise<_Ec20SetRecordingEnabledResult>;
+  /**
+   * 打开独立 EC20 窗口（2026-11-25）：模块级单例，已打开则 restore/show/focus；
+   * 复用同一 preload/渲染 bundle，query 标记 ec20Window=1。窗口不是主窗口子窗口；
+   * 关闭它不影响主窗口/浮层图标/串口服务。信封永不 reject。
+   */
+  ec20OpenWindow: () => Promise<_Ec20WindowResult>;
+  /**
+   * 关闭 EC20 独立窗口（幂等）。应用退出或主窗口销毁时主进程也会自动关闭；
+   * 信封永不 reject。
+   */
+  ec20CloseWindow: () => Promise<_Ec20WindowResult>;
+  /**
+   * EC20 宿主音频端点只读枚举（P1-U2）：decibri 惰性适配器，只列输入/输出端点
+   * （**不开任何流**）。形状唯一事实源＝src/ec20/audioDevices.ts（type-only 转发）：
+   * {ok:true,inputs,outputs} | {ok:false,inputs:[],outputs:[],error}；
+   * 原生模块缺失/枚举异常全部收敛进信封，永不 reject。每条只含
+   * id/guid/name/friendlyName/isDefault/isEc20/hostSelectable/isVirtual/kind
+   * （index 等内部字段不跨 IPC；registryAvailable=false 时全部 hostSelectable=false）。
+   */
+  ec20AudioDevices: () => Promise<_Ec20AudioDevicesEnvelope>;
+  /**
+   * EC20 A1（2026-11-25）：试麦。显式选择宿主输入端点（稳定 id / WASAPI GUID），
+   * 5s 自动停、100ms 推送 RMS 电平（`onEc20AudioTestLevel`）；通话中/默认端点/
+   * 仅显示名/EC20 UAC 端点一律拒绝。信封永不 reject，失败形如
+   * {ok:false,code,error}（形状唯一事实源＝src/ec20/audioTest.ts）。
+   */
+  ec20AudioTestMicStart: (input: _Ec20AudioTestMicStartInput) => Promise<_Ec20AudioTestMicStartResult>;
+  /** 停止试麦（幂等；未在测试时也返回 {ok:true}）。 */
+  ec20AudioTestMicStop: () => Promise<_Ec20AudioTestMicStopResult>;
+  /**
+   * 试听：显式选择宿主输出端点播放 500–1000ms 低音量测试音（ding/sine），
+   * **绝不改变系统默认端点**。通话中拒绝。信封永不 reject。
+   */
+  ec20AudioTestSpeaker: (input: _Ec20AudioTestSpeakerInput) => Promise<_Ec20AudioTestSpeakerResult>;
+  /**
+   * 试麦电平/结束事件（`ec20:audio-test-level`）：done=false 为周期电平，
+   * done=true 表示流已释放；失败结束时带 code/error。返回反订阅函数。
+   * 形状唯一事实源＝src/ec20/audioTest.ts（type-only 转发）。
+   */
+  onEc20AudioTestLevel: (callback: (data: _Ec20AudioTestLevelEvent) => void) => () => void;
+  /**
+   * EC20 发送短信（P1-S2b）：入参 {destination,text,outboxId?}。
+   * 返回形状唯一事实源＝src/ec20/smsOutbound.ts（type-only 转发）：
+   * {ok,outboxId,smsId?,status,error?}；校验失败/未就绪/串口错误全部收敛进
+   * 信封，永不 reject。发送号码只允许 + / 00 国际前缀或纯数字，紧急号码拒绝；
+   * outbox 先落库再 CMGS，已提交分片绝不重发。
+   */
+  ec20SmsSend: (input: _Ec20SmsSendInput) => Promise<_Ec20SmsSendResult>;
+  /**
+   * EC20 通话（P1-S3a）：实时视图 + 接听/拒接/挂断/拨号。
+   * 形状唯一事实源＝src/ec20/callTypes.ts（type-only 转发）；全部永不 reject。
+   * 视图只有 phase/callStatus/number/audio/recording 等运行态，不含完整 IMEI。
+   */
+  ec20CallState: () => Promise<_Ec20CallStateEnvelope>;
+  ec20CallDial: (input: Ec20CallDialInput) => Promise<_Ec20CallActionResult>;
+  ec20CallAnswer: () => Promise<_Ec20CallActionResult>;
+  ec20CallReject: () => Promise<_Ec20CallActionResult>;
+  ec20CallHangup: () => Promise<_Ec20CallActionResult>;
+  /**
+   * EC20 全局新短信事件（P1-S2c）：任意页面横幅的数据源。
+   * 只在完整消息首次持久化成功后由主进程广播；CMGL 历史补收不广播（防排空风暴）。
+   * 载荷形状唯一事实源＝src/ec20/smsInbound.ts：{smsId,number,preview,time,
+   * displayName,deviceIdMasked}；preview 已截断、deviceId 已脱敏，
+   * 完整 IMEI/全文绝不跨 IPC。返回反订阅函数（T15a 同口径）。
+   */
+  onEc20SmsArrived: (callback: (data: _Ec20SmsArrivedPayload) => void) => () => void;
+  /**
+   * EC20 Windows 通知点击兜底（P1-U2）：部分机器 Toast 不派发 action/reply，
+   * 主进程在通知 click 时已聚焦主窗口并广播 `ec20:notification-click`
+   * （{kind:'call'|'sms', number, displayName}；形状唯一事实源＝
+   * src/ec20/notificationClick.ts）。渲染层据此开 EC20 dock（来电横幅/短信预填），
+   * **绝不自动接听**。返回反订阅函数（T15a 同口径）。
+   */
+  onEc20NotificationClick: (callback: (data: _Ec20NotificationClickPayload) => void) => () => void;
   /**
    * ⑤ parity 取证定夺（2026-09-19）：setDeviceName / getAllDeviceNames 零消费取证**未通过**
    * （iOS udid 无 canonical 族，stores/iosImport.ts 经 IosBridge 活消费）→ 保留 @deprecated。
@@ -858,7 +1049,7 @@ interface ElectronAPI {
    *  授权仍由用户亲手点（不做 appops/写设置代开＝不越权） */
   helperOpenSettings: (input: { target: string }) => Promise<_HelperOpenSettingsResult>;
 
-  // —— 设置域（P 裁决：键白名单 12 键 + 值必须 string，整批拒绝不部分写）——
+  // —— 设置域（P 裁决：键白名单 14 键 + 值必须 string，整批拒绝不部分写）——
   /** 返回键 = 实际写入键序；非白名单键/非 string 值 ⇒ {ok:false,error}（零写入） */
   settingsSave: (input: { kv: Record<string, string> }) => Promise<
     { ok: true; saved: string[] } | { ok: false; error: string }
@@ -1109,6 +1300,40 @@ declare global {
   // ---- ⑤a 转发规则渲染层全局形状别名（唯一出处 src/ruleService.ts，纯转发）----
   type ForwardRuleView = _ForwardRuleView;
   type ForwardRuleInput = _ForwardRuleInput;
+  // ---- EC20 P1-S1 状态面（唯一出处 src/ec20/status.ts，纯转发；
+  // 后续 U1 组件直接用这个别名，不手抄字段）----
+  type Ec20Status = _Ec20Status;
+  type Ec20DeviceView = _Ec20DeviceView;
+  // ---- EC20 设备连接开关 / 独立窗口（唯一出处 src/ec20/enableControl.ts，纯转发）----
+  type Ec20SetEnabledInput = _Ec20SetEnabledInput;
+  type Ec20SetEnabledResult = _Ec20SetEnabledResult;
+  type Ec20WindowResult = _Ec20WindowResult;
+  // ---- EC20 每设备录音开关（唯一出处 src/ec20/recordingControl.ts，纯转发）----
+  type Ec20SetRecordingEnabledInput = _Ec20SetRecordingEnabledInput;
+  type Ec20SetRecordingEnabledResult = _Ec20SetRecordingEnabledResult;
+  // ---- EC20 P1-U2 宿主音频端点 / 通知点击兜底（唯一出处 src/ec20/audioDevices.ts
+  // 与 src/ec20/notificationClick.ts，纯转发）----
+  type Ec20AudioDeviceView = _Ec20AudioDeviceView;
+  type Ec20AudioDevicesEnvelope = _Ec20AudioDevicesEnvelope;
+  type Ec20AudioRecommendation = _Ec20AudioRecommendation;
+  // ---- EC20 A1 音频设置/测试（唯一出处 src/ec20/audioTest.ts，纯转发）----
+  type Ec20AudioTestLevelEvent = _Ec20AudioTestLevelEvent;
+  type Ec20AudioTestMicStartInput = _Ec20AudioTestMicStartInput;
+  type Ec20AudioTestMicStartResult = _Ec20AudioTestMicStartResult;
+  type Ec20AudioTestMicStopResult = _Ec20AudioTestMicStopResult;
+  type Ec20AudioTestSpeakerInput = _Ec20AudioTestSpeakerInput;
+  type Ec20AudioTestSpeakerResult = _Ec20AudioTestSpeakerResult;
+  type Ec20NotificationClickPayload = _Ec20NotificationClickPayload;
+  // ---- EC20 P1-S2b 出站短信形状（唯一出处 src/ec20/smsOutbound.ts，纯转发）----
+  type Ec20SmsSendInput = _Ec20SmsSendInput;
+  type Ec20SmsSendResult = _Ec20SmsSendResult;
+  // ---- EC20 P1-S3a 通话形状（唯一出处 src/ec20/callTypes.ts，纯转发）----
+  type Ec20CallStateView = _Ec20CallStateView;
+  type Ec20CallStateEnvelope = _Ec20CallStateEnvelope;
+  type Ec20CallActionResult = _Ec20CallActionResult;
+  type Ec20CallDialInput = _Ec20CallDialInput;
+  // ---- EC20 P1-S2c 全局新短信事件载荷（唯一出处 src/ec20/smsInbound.ts，纯转发）----
+  type Ec20SmsArrivedPayload = _Ec20SmsArrivedPayload;
 }
 
 export {};

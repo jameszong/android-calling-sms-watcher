@@ -12,7 +12,7 @@
  *  - init() 走 `settings:get`（S 裁决：masked 快照；12 表单键全在 plain 白名单
  *    → 回读=原值，表单语义不变；**页面不再持有原始 KV 大包**）；失败不抛：
  *    空表兜底（各键落 init 默认值）并返回 {ok:false,error} 供组件感知。
- *  - 三 save 走 `settings:save({kv})`（P 裁决 12 键白名单；整批拒绝语义：
+ *  - 三 save 走 `settings:save({kv})`（P 裁决 15 键白名单；整批拒绝语义：
  *    envelope {ok:false,error} 不抛）。载荷由**导出的纯函数**（pushFormToKv /
  *    courtFormToKv / aiConfigFormToKv）构造——键集表驱动测试直测纯函数。
  *  - **F-5 裁决（缺失态可见）**：notification_type 初值**不**虚构 'WeCom'——
@@ -99,7 +99,7 @@ export interface ActionResult {
  * 取代原「空态不写键」条件式）：F-5 约束的是 init 读路径不得虚构 'WeCom'
  * （缺失态可见）；写路径空态显式落 ''，用户选「未设定」保存才能持久
  * （条件式下已有 'WeCom' 的库保存后旧值残留、下次回显旧值=选项静默失效，
- * F-1 同类腐蚀）。'' 是合法 string、在 12 键白名单内（saveSettingsKv 接受）；
+ * F-1 同类腐蚀）。'' 是合法 string、在 15 键白名单内（saveSettingsKv 接受）；
  * pusher 对 '' 与缺失行为严格相同（H 裁决 B-1：缺失/空→全推已配置）零扰动；
  * settings:get plain 白名单原值透传 ''。
  */

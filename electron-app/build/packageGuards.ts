@@ -153,6 +153,12 @@ export interface ExternalModuleMeta {
   /** 该模块 package.json 的 optionalDependencies **键集合**（无则 []） */
   optionalDependencies: string[];
   /**
+   * 该模块 package.json 的 dependencies **键集合**（正常运行时依赖；无则 []）。
+   * P1-P1（2026-11-23）：serialport 的原生二进制在普通依赖 `@serialport/bindings-cpp` 里，
+   * 不在 optionalDependencies，故复制清单必须沿 dependencies 递归展开，不能只看平台子包。
+   */
+  dependencies?: string[];
+  /**
    * 模块自身包内是否含 `.node`（自带二进制 ⇒ 不依赖平台子包）。例：
    * better-sqlite3-multiple-ciphers 的 prebuilds/<platform>-<arch>.node 随包目录整份复制。
    * 为 true 时该模块整条豁免（不再看 optionalDependencies）。
@@ -318,6 +324,244 @@ export function buildNativeModuleCopyList(
     if (!out.includes(name)) out.push(name);
   }
   return out;
+}
+
+/* ==================== P1-P1：运行时依赖闭包（serialport / decibri） ====================
+ * 缺陷来历（P0 评审 P1-4）：external 只声明 `serialport` / `decibri` 时，Vite 不打包它们、
+ * 运行时从 node_modules 加载；但 serialport 的 JS 实现需要 `@serialport/bindings-cpp`、
+ * `@serialport/stream`、`@serialport/parser-readline`、`debug`… 这些**正常依赖**，而真正的
+ * 原生二进制在 bindings-cpp 的 `prebuilds/win32-x64/*.node`（普通依赖，不是 optional 平台包）。
+ * 旧复制清单只列 external 本体 + optional 平台包 ⇒ 绿色版缺壳/缺 prebuild，解压即 MODULE_NOT_FOUND。
+ *
+ * 口径：闭包从各包 package.json 的 `dependencies` 递归展开（不读 devDependencies），
+ * **绝不在 forge.config.js 手抄模块名清单**。本模块保持零 IO：元数据读取由调用方注入 lookup，
+ * 单测用伪图、打包用真实 node_modules 元数据。
+ */
+
+/** 闭包缺失项：某依赖（或 external 根本身）在 node_modules 里读不到 package.json */
+export interface DependencyClosureMissing {
+  module: string;
+  /** 谁需要它：父模块名；external 根缺失时为 '(vite external)' */
+  requiredBy: string;
+}
+
+export interface DependencyClosureResult {
+  /** 根在前、依赖按 BFS 顺序展开，去重保序 */
+  modules: string[];
+  /** 与 modules 同序的元数据投影（供平台包推导与复制清单构造复用，避免二次读盘） */
+  metas: ExternalModuleMeta[];
+  /** 空数组＝闭包完整；非空由调用方 fail-closed 中断打包 */
+  missing: DependencyClosureMissing[];
+}
+
+/**
+ * 从 external 根出发展开**正常运行时依赖闭包**（纯函数；lookup 负责读 package.json）。
+ *
+ * - 只走 `dependencies`：devDependencies 不随运行时加载，体积也不该进绿色版；
+ * - optionalDependencies 不在这里递归——平台包由 requiredPlatformPackages 按 platform-arch 推导；
+ * - 依赖环用 seen 集合去重，root 与依赖同名只保留首次出现；
+ * - lookup 返回 null ⇒ 记入 missing（不抛、不静默跳过），由调用方中断打包。
+ */
+export function buildDependencyClosure(
+  roots: readonly string[],
+  lookup: (module: string) => ExternalModuleMeta | null,
+): DependencyClosureResult {
+  const modules: string[] = [];
+  const metas: ExternalModuleMeta[] = [];
+  const missing: DependencyClosureMissing[] = [];
+  const seen = new Set<string>();
+  const queue: Array<{ module: string; requiredBy: string }> = roots.map((module) => ({
+    module,
+    requiredBy: '(vite external)',
+  }));
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i];
+    if (seen.has(item.module)) continue;
+    seen.add(item.module);
+    const meta = lookup(item.module);
+    if (!meta) {
+      missing.push({ module: item.module, requiredBy: item.requiredBy });
+      continue;
+    }
+    modules.push(item.module);
+    metas.push(meta);
+    for (const dep of meta.dependencies ?? []) {
+      if (!seen.has(dep)) queue.push({ module: dep, requiredBy: item.module });
+    }
+  }
+  return { modules, metas, missing };
+}
+
+export function buildMissingDependencyMessage(missing: DependencyClosureMissing[]): string {
+  return [
+    '[postPackage] 打包被拒绝：运行时依赖闭包不完整（共 ' + missing.length + ' 项）：',
+    ...missing.map((m) => '  - ' + m.module + '（被 ' + m.requiredBy + ' 需要）'),
+    '依赖清单由各包 package.json 的 dependencies 推导；读不到元数据说明 node_modules 未装齐或被 prune。',
+    '请先在主仓 worktree 跑 npm ci 并同步 node_modules 后重新打包。守卫宁停不猜：' +
+      '缺依赖时继续出包，绿色版解压后会在 import 阶段直接 MODULE_NOT_FOUND。',
+  ].join('\n');
+}
+
+/* ==================== P1-P1：复制后必需 .node 自检 ====================
+ * 复制清单完备 ≠ 二进制真的进了产物。本节的纯函数从**源包文件清单**推导每个模块对当前
+ * platform-arch 必须存在的 .node 路径，再由 forge 对**产物文件清单**逐项核对。
+ *
+ * 覆盖三种真实布局：
+ * 1. prebuildify 目录：@serialport/bindings-cpp → prebuilds/win32-x64/@serialport+bindings-cpp.node
+ *    （darwin 通用包目录名是 prebuilds/darwin-x64+arm64/，arch 用 '+' 连接）；
+ * 2. prebuildify 扁平：better-sqlite3-multiple-ciphers → prebuilds/win32-x64.node；
+ * 3. 平台包根目录：@decibri/decibri-win32-x64-msvc → decibri.win32-x64-msvc.node。
+ * 纯 JS 包不产生要求；`prebuilds/` 存在却无当前平台产物 ⇒ files=[]，自检必然判红（fail-closed）。
+ */
+
+/** 模块目录的文件清单（相对路径，'/' 分隔；调用方递归列出注入，本模块零 IO） */
+export interface ModuleFileList {
+  module: string;
+  files: string[];
+}
+
+/** 某模块对当前平台必须随包的 .node 文件要求 */
+export interface RequiredNativeBinary {
+  module: string;
+  /** 目标平台 prebuild 目录（消息用；平台包根 .node 时为空串） */
+  prebuildDir: string;
+  /** 必须存在于产物的 .node 相对路径（全部）；空数组 = 源包有 prebuilds/ 但无本平台产物 */
+  files: string[];
+}
+
+export interface MissingNativeBinary {
+  module: string;
+  missingFiles: string[];
+  reason: 'missing-files' | 'no-target-prebuild';
+}
+
+function toPosix(p: string): string {
+  return p.replace(/\\/g, '/');
+}
+
+/** prebuilds/ 下的目录名（如 win32-x64 / darwin-x64+arm64 / linux-x64-gnu）是否服务目标平台 */
+function prebuildDirMatchesTarget(dirName: string, env: NativeTargetEnv): boolean {
+  const dash = dirName.indexOf('-');
+  if (dash <= 0) return false;
+  if (dirName.slice(0, dash) !== env.platform) return false;
+  // arch 可能是 '+' 组合（darwin-x64+arm64），也可能带 ABI 后缀（win32-x64-msvc）
+  return dirName.slice(dash + 1).split(/[+-]/).includes(env.arch);
+}
+
+/**
+ * 从源包文件清单推导必需 .node（纯函数）。
+ * 不 require 任何产物：只对文件名字符串做集合运算（out/ 内 require 会向上回溯源码
+ * node_modules 而假绿，2026-10-26 实证）。
+ */
+export function deriveRequiredNativeBinaries(
+  sources: ModuleFileList[],
+  env: NativeTargetEnv,
+): RequiredNativeBinary[] {
+  const out: RequiredNativeBinary[] = [];
+  for (const src of sources) {
+    // 只算本包自己的文件；嵌套 node_modules 内的 .node 属于依赖包，由依赖自身的要求覆盖
+    const own = src.files.map(toPosix).filter((f) => !f.startsWith('node_modules/'));
+    if (own.length === 0) continue;
+
+    const targetFlat = ('prebuilds/' + env.platform + '-' + env.arch + '.node').toLowerCase();
+    const flat = own.find((f) => f.toLowerCase() === targetFlat);
+    if (flat) {
+      out.push({ module: src.module, prebuildDir: 'prebuilds/' + env.platform + '-' + env.arch, files: [flat] });
+      continue;
+    }
+
+    const prebuildFiles = own.filter((f) => f.startsWith('prebuilds/'));
+    const dirNames: string[] = [];
+    for (const f of prebuildFiles) {
+      const rest = f.slice('prebuilds/'.length);
+      const slash = rest.indexOf('/');
+      if (slash > 0) {
+        const dir = rest.slice(0, slash);
+        if (!dirNames.includes(dir)) dirNames.push(dir);
+      }
+    }
+    const targetDirs = dirNames.filter((d) => prebuildDirMatchesTarget(d, env));
+    if (targetDirs.length > 0) {
+      const files = prebuildFiles.filter((f) => {
+        const rest = f.slice('prebuilds/'.length);
+        const slash = rest.indexOf('/');
+        if (slash <= 0) return false;
+        return targetDirs.includes(rest.slice(0, slash)) && f.toLowerCase().endsWith('.node');
+      });
+      out.push({
+        module: src.module,
+        prebuildDir: targetDirs.length === 1
+          ? 'prebuilds/' + targetDirs[0]
+          : 'prebuilds/' + env.platform + '-' + env.arch,
+        files,
+      });
+      continue;
+    }
+    if (prebuildFiles.length > 0) {
+      // 包内有 prebuilds/ 却没有本平台产物：必须让复制后自检判红，不能因「无候选」静默放过
+      out.push({ module: src.module, prebuildDir: 'prebuilds/' + env.platform + '-' + env.arch, files: [] });
+      continue;
+    }
+
+    const rootNodes = own.filter((f) => !f.includes('/') && f.toLowerCase().endsWith('.node'));
+    if (rootNodes.length > 0) {
+      out.push({ module: src.module, prebuildDir: '', files: rootNodes });
+    }
+  }
+  return out;
+}
+
+/** 产物文件清单核对必需 .node（纯函数）；文件比较大小写不敏感并归一分隔符。 */
+export function findMissingRequiredNativeBinaries(
+  required: RequiredNativeBinary[],
+  copies: ModuleFileList[],
+): MissingNativeBinary[] {
+  const byModule = new Map<string, Set<string>>();
+  for (const copy of copies) {
+    const set = byModule.get(copy.module) ?? new Set<string>();
+    for (const f of copy.files) set.add(toPosix(f).toLowerCase());
+    byModule.set(copy.module, set);
+  }
+  const missing: MissingNativeBinary[] = [];
+  for (const req of required) {
+    if (req.files.length === 0) {
+      missing.push({
+        module: req.module,
+        missingFiles: [(req.prebuildDir || 'prebuilds') + '/*.node'],
+        reason: 'no-target-prebuild',
+      });
+      continue;
+    }
+    const present = byModule.get(req.module);
+    const missingFiles = req.files.filter((f) => !present?.has(toPosix(f).toLowerCase()));
+    if (missingFiles.length > 0) {
+      missing.push({ module: req.module, missingFiles, reason: 'missing-files' });
+    }
+  }
+  return missing;
+}
+
+export function buildMissingNativeBinaryMessage(
+  missing: MissingNativeBinary[],
+  env: NativeTargetEnv,
+  appDir: string,
+): string {
+  const lines = [
+    '[postPackage] 打包被拒绝：以下模块复制到产物后缺少必需的 .node（共 ' + missing.length + ' 个）：',
+  ];
+  for (const m of missing) {
+    for (const f of m.missingFiles) {
+      lines.push('  - ' + m.module + ' → 缺少 ' + f + (m.reason === 'no-target-prebuild' ? '（源包无本平台 prebuild）' : ''));
+    }
+  }
+  lines.push(
+    '目标平台：' + env.platform + '-' + env.arch + '；产物目录：' + appDir,
+    'serialport 的原生二进制在普通依赖 @serialport/bindings-cpp 的 prebuilds/ 里，decibri 在 optional 平台包根目录；' +
+      '两者都必须随包，否则打包态 import 即崩。',
+    '注意：不要靠在 out/ 内 require 这些包来验证——产物位于源码 worktree 内，' +
+      'Node 会向上回溯命中源码 node_modules 而假绿，用户机没有这个后门。',
+  );
+  return lines.join('\n');
 }
 
 /**

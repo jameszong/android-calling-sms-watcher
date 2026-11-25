@@ -13,7 +13,7 @@
  *  4. （⑤a 收编）`SETTING_SAVABLE_KEYS` / `saveSettingsKv()` —— `settings:save` 的
  *     保存键白名单唯一出处 + 整批校验写入（旧 `saveSettings` 无键校验的洞就此封死）。
  *     ⑤a 收口 F-1：读写键集合合一——`SETTING_SAVABLE_KEYS ≡ SETTINGS_PLAIN_WHITELIST`
- *     （12 键，见下），不再各自维护一份键清单。
+ *     （14 键，见下），不再各自维护一份键清单。
  *
  * 依赖注入（同 quitCleanup/syncStartFlow 既有口径，main.js 启动时接线一次）：
  * 本模块**不 import database.js / electron**——
@@ -124,6 +124,12 @@ export function maskSecretValue(value: string | null | undefined): string {
  *  - （⑤a 收口 F-1）`hearing_reminder_enabled`（开庭提醒开关，J 裁决新键，⑤b 设置页
  *      通知仓将挂 v-model）：布尔开关非密钥，若走掩码回显则 ⑤b 表单无解，
  *      且「保存本仓」会把 `'••••'` 静默落库（腐蚀回路）——入读侧白名单即修复。
+ *  - （EC20-U2，2026-11-25）`ec20_host_mic` / `ec20_host_speaker`：
+ *      Ec20Dock.vue 诊断面板**宿主音频端点两键**——稳定 id（修复多候选
+ *      「拒绝猜测」拨号/接听失败）。窄配置面由 stores/ec20.ts 整批读写，设置页三表单不绑定；
+ *      两键均非密钥且需回显原值，空串合法（「未选择」可持久），读写同集（F-1 同口径）。
+ *      手动本机号码**不在此列**：已迁 SIM 档案（`ec20:simPhoneSet` → ec20_sim_profiles），
+ *      废弃键 `ec20_phone_number` 绝不再入白名单（避免 settings 回显/保存路径复活旧数据）。
  *
  * **不在**白名单的已知敏感键（保持 masked）：
  *  - `ios_password_*`（前缀）——回显走专用通道 ios:getStoredPassword（safeStorage 解密，
@@ -145,6 +151,9 @@ export const SETTINGS_PLAIN_WHITELIST: readonly string[] = [
   'ai_api_key',
   'ai_model',
   'hearing_reminder_enabled',
+  // EC20-U2：Ec20Dock 诊断面板（仅宿主音频端点显式选择；本机号码已迁 SIM 档案）
+  'ec20_host_mic',
+  'ec20_host_speaker',
 ];
 
 /* ---------- ⑤a settings:save 白名单（P 裁决，保存键集唯一出处） ---------- */
@@ -152,7 +161,7 @@ export const SETTINGS_PLAIN_WHITELIST: readonly string[] = [
 /**
  * `settings:save` 允许写入的键（保存白名单唯一出处 = 本数组；旧 `saveSettings`
  * 可写任意键——含 `ios_password_*`——的洞就此封死，安全改进 P 裁决）。
- * ⑤a 收口 F-1（读写键集合合一，单一出处）：**12 键读写同集** =
+ * ⑤a 收口 F-1（读写键集合合一，单一出处）：**14 键读写同集** =
  * `[...SETTINGS_PLAIN_WHITELIST]`，不再独立追加键——能回显原值的键即可保存，
  * 反之掩码键不可保存（保存 `'••••'` 即腐蚀数据，正是 F-1 要封的回路）。
  * **`hearing_reminder_last_fired` 绝不在内**（当日幂等内部键，仅主进程

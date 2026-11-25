@@ -49,6 +49,8 @@ import {
 // B3（辅助 APK 兜底重复行清理，2026-11-13）：清理本体（纯 SQL、幂等、零 adb）在
 // src/db/helperDedup.ts；本文件只做**接线与门禁**（判定仍走 deviceCompat 唯一谓词）。
 import { dedupeHelperFallbacks } from './db/helperDedup';
+// EC20 P1-D2：新短信三连（push/forward/court）抽为共享管线，ADB 链与 EC20 链同一出处。
+import { afterNewSms } from './smsPipeline';
 
 /**
  * 生产环境的 device_sync_state 端口（短连接，与 deviceRepository 其余函数一致）。
@@ -1071,40 +1073,22 @@ class DeviceMonitor extends EventEmitter {
    *   provider/通知栏两链行为逐字节不变。helper 发送短信（type=2→方向'发送'）传
    *   false：自己外发的回复里即便带法院链接，取件权威在对方收件箱，工具二次下载
    *   只会造成重复拉取（任务书 B2 口径：发送可仅落库+推送）；push 恒跑。
+   * 实现委托 `src/smsPipeline.ts` 的 `afterNewSms`（EC20 P1-D2 共享管线单一出处），
+   * 本方法只负责注入本实例的动作与事件出口。
    * @private
    */
   _afterNewSms(serial, { id, number, content, displayTime, direction, forward = true, court = true } = {}) {
-    const forwardNumber = number && number !== '未知' ? number : '';
-    pushNotification('💬 短信消息', {
-      '设备': resolveDeviceLabel(serial) || serial,
-      '方向': direction || '未知',
-      '号码': forwardNumber || '未知',
-      '短信内容': content || '',
-      '时间': displayTime || new Date().toLocaleString(),
-    }).catch(e => console.error(`[${this.serial}] Push SMS notification error:`, e.message));
-
-    // Forward SMS via rules（入口同源 serial；T6 转发规则 canonical 化）
-    if (forward) {
-      forwardSmsViaRules(serial, forwardNumber, content || '')
-        .then(results => {
-          for (const r of results) {
-            if (!r.success) {
-              const errMsg = typeof r.data === 'object' ? JSON.stringify(r.data) : (r.message || String(r.data));
-              console.error(`[${this.serial}] Forward rule ${r.ruleId} failed:`, errMsg);
-              this.emit('error', new Error(`转发规则 #${r.ruleId} 失败: ${errMsg}`));
-            } else {
-              console.log(`[${this.serial}] Forward rule ${r.ruleId}: OK`);
-            }
-          }
-        })
-        .catch(e => console.error(`[${this.serial}] SMS forward error:`, e.message));
-    }
-
-    // Process court PDF links in SMS content (fire-and-forget, non-blocking)
-    if (court) {
-      this.processCourtLinks(id, content || '', serial)
-        .catch(e => console.error(`[${this.serial}] Court PDF processing error:`, e.message));
-    }
+    // EC20 P1-D2：三连本体、射程与失败隔离唯一出处 = src/smsPipeline.ts（行为逐字等价）。
+    // 日志前缀沿用 this.serial（与抽取前一致）；动作入参沿用本轮 serial（与 addSms 同源）。
+    afterNewSms(serial, { id, number, content, displayTime, direction, forward, court }, {
+      pushNotification,
+      forwardSmsViaRules,
+      processCourtLinks: (smsId, smsContent, deviceSerial) =>
+        this.processCourtLinks(smsId, smsContent, deviceSerial),
+      resolveDeviceLabel,
+      emitError: (error) => this.emit('error', error),
+      logSerial: this.serial,
+    });
   }
 
   /* ==================== B2：辅助 APK 通道（2026-11-13） ==================== */

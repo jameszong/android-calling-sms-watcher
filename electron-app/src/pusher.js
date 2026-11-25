@@ -320,40 +320,107 @@ function getAppIconPath() {
 }
 
 /**
+ * 活动中的交互式通知引用（有界）。
+ * Electron 的 Notification 是 JS 对象：若调用方不持有引用，GC 后按钮/内联回复的
+ * 事件回调可能不再触发。这里按最近 32 条保留引用（close 后由后续入列自然淘汰）。
+ */
+const activeInteractiveNotifications = [];
+const MAX_ACTIVE_INTERACTIVE_NOTIFICATIONS = 32;
+
+/**
  * Show a local desktop notification (Windows toast / macOS notification center).
  * Only shows if local notifications are enabled in settings.
  * @param {string} title - Notification title
  * @param {string} body - Notification body text
  * @param {Function} [onClick] - Optional callback when notification is clicked
+ * @param {{
+ *   actions?: Array<{ type: 'button' | 'selection', text?: string, items?: string[] }>,
+ *   hasReply?: boolean,
+ *   replyPlaceholder?: string,
+ *   onAction?: (actionIndex: number) => void,
+ *   onReply?: (reply: string) => void,
+ * }} [options] - Optional interactive actions / inline reply (Windows/macOS).
+ * @returns {import('electron').Notification | null} 通知实例；开关关闭/系统不支持/构造失败 → null
  */
-function showLocalNotification(title, body, onClick) {
+function showLocalNotification(title, body, onClick, options = {}) {
   // Check if local notifications are enabled in settings
   const localEnabled = getSetting('local_notification_enabled', 'true');
   if (localEnabled !== 'true') {
     console.log('[LocalNotify] Local notifications are disabled in settings');
-    return;
+    return null;
   }
 
   if (!Notification.isSupported()) {
     console.log('[LocalNotify] Notification API is not supported on this system');
-    return;
+    return null;
   }
 
+  const opts = options && typeof options === 'object' ? options : {};
   try {
-    const notif = new Notification({
+    const notifOptions = {
       title,
       body,
       icon: getAppIconPath(),
       silent: false,
       urgency: 'normal',
-    });
-    if (onClick) {
+    };
+    if (Array.isArray(opts.actions) && opts.actions.length > 0) {
+      notifOptions.actions = opts.actions;
+    }
+    if (opts.hasReply) notifOptions.hasReply = true;
+    if (typeof opts.replyPlaceholder === 'string' && opts.replyPlaceholder) {
+      notifOptions.replyPlaceholder = opts.replyPlaceholder;
+    }
+    // 交互通知（接听/拒接/短信内联回复）不能用系统默认几秒超时：用户还没看清
+    // 就消失，等于按钮不存在。仅交互形态常驻；普通通知保持系统默认行为。
+    if (
+      (Array.isArray(opts.actions) && opts.actions.length > 0) ||
+      opts.hasReply
+    ) {
+      notifOptions.timeoutType = 'never';
+    }
+    const notif = new Notification(notifOptions);
+    if (typeof onClick === 'function') {
       notif.on('click', onClick);
     }
+    if (typeof opts.onAction === 'function') {
+      notif.on('action', (details, actionIndex) => {
+        // Electron 42 新形态 details.actionIndex；旧回调参数也兼容（同值兜底）。
+        const index =
+          details && typeof details.actionIndex === 'number' ? details.actionIndex : actionIndex;
+        try {
+          opts.onAction(index);
+        } catch (e) {
+          console.error('[LocalNotify] Action handler failed:', e.message);
+        }
+      });
+    }
+    if (typeof opts.onReply === 'function') {
+      notif.on('reply', (details, reply) => {
+        const text = details && typeof details.reply === 'string' ? details.reply : reply;
+        try {
+          opts.onReply(text);
+        } catch (e) {
+          console.error('[LocalNotify] Reply handler failed:', e.message);
+        }
+      });
+    }
     notif.show();
+    if (
+      typeof onClick === 'function' ||
+      typeof opts.onAction === 'function' ||
+      typeof opts.onReply === 'function'
+    ) {
+      activeInteractiveNotifications.push(notif);
+      if (activeInteractiveNotifications.length > MAX_ACTIVE_INTERACTIVE_NOTIFICATIONS) {
+        activeInteractiveNotifications.shift();
+      }
+    }
     console.log(`[LocalNotify] Notification shown: ${title}`);
+    return notif;
   } catch (e) {
     console.error('[LocalNotify] Failed to show notification:', e.message);
+    return null;
   }
 }
 

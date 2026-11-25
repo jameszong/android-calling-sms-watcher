@@ -539,6 +539,31 @@ describe('多手机隔离（核心维度）', () => {
     expect(row.phone_number_owner).toBe('13800000000');
   });
 
+  it('封存 owner 只补 NULL：起录时已快照的号码绝不被后到的有效号码覆盖', () => {
+    const captured = insertCapturing(
+      {
+        device_serial: 'S1',
+        call_start_ms: 1,
+        phone_number_owner: '13800000000',
+      },
+      dbFile,
+    );
+    finalizeRecording(
+      captured,
+      { status: 'finalized', phone_number_owner: '13900139000' },
+      dbFile,
+    );
+    expect(getCallRecording(captured, dbFile)!.phone_number_owner).toBe('13800000000');
+
+    const missing = insertCapturing({ device_serial: 'S1', call_start_ms: 2 }, dbFile);
+    finalizeRecording(
+      missing,
+      { status: 'finalized', phone_number_owner: '13900139000' },
+      dbFile,
+    );
+    expect(getCallRecording(missing, dbFile)!.phone_number_owner).toBe('13900139000');
+  });
+
   it('storageStats 按设备分列', () => {
     seedFinalized({ serial: 'S1' });
     seedFinalized({ serial: 'S1' });

@@ -74,13 +74,85 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // getRules / addRule / updateRule / deleteRule 随通道整链删除（渲染层零消费，
   // 回读= settingsGet、写入= settingsSave、规则 CRUD = rule* 桥；取证见 parity 回报单）。
   // Settings
-  // ⑤a：白名单保存（12 键，整批拒绝语义；实现唯一处 settingsService.saveSettingsKv）
+  // ⑤a：白名单保存（14 键，整批拒绝语义；实现唯一处 settingsService.saveSettingsKv）
   settingsSave: (input) => ipcRenderer.invoke('settings:save', input),
   // T10：masked 设置快照（白名单键保留原值；其余键 ••••+后4位）
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   // app:info（2026-11-19）：应用/运行时版本快照（设置页内部版本显示）。
   // 信封 {ok:true,info}|{ok:false,error}（形状唯一出处 src/appInfo.ts）
   appInfo: () => ipcRenderer.invoke('app:info'),
+  // EC20 虚拟设备 P1-S1（2026-11-23）：进程内串口服务状态快照 / 手动重连。
+  // 信封形状唯一出处 src/ec20/status.ts（type-only 转发见 types.d.ts）；
+  // 无权参数、无 UI 组件——本卡只暴露状态面。
+  ec20Status: () => ipcRenderer.invoke('ec20:status'),
+  ec20Reconnect: () => ipcRenderer.invoke('ec20:reconnect'),
+  // ec20:list（P1-1）：全部已登记设备（含缺席/离线）；视图只带脱敏 IMEI。
+  // 信封 {ok:true,devices}|{ok:false,devices:[],error}，形状唯一出处 src/ec20/status.ts。
+  ec20List: () => ipcRenderer.invoke('ec20:list'),
+  // 2026-11-25：EC20 独立窗口（主窗口只留浮层图标）。单例打开/关闭；
+  // 信封 {ok}|{ok:false,error}，永不 reject；关闭不影响主窗口与服务。
+  ec20OpenWindow: () => ipcRenderer.invoke('ec20:openWindow'),
+  ec20CloseWindow: () => ipcRenderer.invoke('ec20:closeWindow'),
+  // ec20:rename（EC20-U2/A3）：设备改名（display_name 唯一源，不写 device_names）。
+  // 入参 displayName 字符串；信封 {ok:true,status}|{ok:false,error}，永不 reject。
+  ec20Rename: (displayName) => ipcRenderer.invoke('ec20:rename', displayName),
+  // ec20:simPhoneSet（2026-11-25）：手工本机号码绑定当前 SIM（ICCID 优先/IMSI 兜底）。
+  // 入参 {phone}（空串 = 清空）；信封 {ok:true,status}|{ok:false,error}，永不 reject；
+  // 绝不写 ec20_devices.phone_number/settings.ec20_phone_number。形状唯一出处
+  // = src/ec20/service.ts（types.d.ts type-only 转发）。
+  ec20SimPhoneSet: (input) => ipcRenderer.invoke('ec20:simPhoneSet', input),
+  // ec20:setEnabled（2026-11-25）：设备管理「连接开关」。入参 {imeiMasked?, enabled}
+  // （完整 IMEI 不跨 IPC）；停用会停服务/关 EC20 窗口，通话中拒绝。
+  // 信封 {ok,enabled}|{ok:false,error}，永不 reject。形状唯一出处＝src/ec20/enableControl.ts。
+  ec20SetEnabled: (input) => ipcRenderer.invoke('ec20:setEnabled', input),
+  // ec20:setRecordingEnabled（2026-11-25）：采集状态卡「录音」开关（每设备）。
+  // 入参 {imeiMasked?, enabled}（完整 IMEI 不跨 IPC）；与连接开关独立，连接停用
+  // 也可切换；关闭后通话/音频/短信照常，但不建录音行/WAV/ASR。
+  // 信封 {ok,enabled}|{ok:false,error}，永不 reject。形状唯一出处＝src/ec20/recordingControl.ts。
+  ec20SetRecordingEnabled: (input) => ipcRenderer.invoke('ec20:setRecordingEnabled', input),
+  // ec20:audioDevices（P1-U2）：宿主音频端点只读枚举（不开流；失败也回合法信封）。
+  // 形状唯一出处＝src/ec20/audioDevices.ts：{ok:true,inputs,outputs} |
+  // {ok:false,inputs:[],outputs:[],error}；永不 reject。
+  ec20AudioDevices: () => ipcRenderer.invoke('ec20:audioDevices'),
+  // A1（2026-11-25）：音频设置/测试。试麦（start/stop）+ 试听，信封永不 reject；
+  // 形状唯一出处＝src/ec20/audioTest.ts（types.d.ts type-only 转发）。
+  // 电平/结束事件走 ec20:audio-test-level（同 sms-arrived 的订阅/反订阅约定）。
+  ec20AudioTestMicStart: (input) => ipcRenderer.invoke('ec20:audioTestMicStart', input),
+  ec20AudioTestMicStop: () => ipcRenderer.invoke('ec20:audioTestMicStop'),
+  ec20AudioTestSpeaker: (input) => ipcRenderer.invoke('ec20:audioTestSpeaker', input),
+  onEc20AudioTestLevel: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('ec20:audio-test-level', listener);
+    return () => ipcRenderer.removeListener('ec20:audio-test-level', listener);
+  },
+  // ec20:smsSend（P1-S2b）：EC20 发送短信。入参 {destination,text,outboxId?}，
+  // 返回 {ok,outboxId,smsId?,status,error?}（形状唯一出处 src/ec20/smsOutbound.ts）；
+  // 永不 throw/reject——IPC 处理器把一切失败收敛进信封。本卡无 UI 组件。
+  ec20SmsSend: (input) => ipcRenderer.invoke('ec20:smsSend', input),
+  // ec20:callState / callDial / callAnswer / callReject / callHangup（P1-S3a）：
+  // 通话实时视图与四个动作。信封形状唯一出处 src/ec20/callTypes.ts；
+  // 永不 throw/reject——主进程把一切失败收敛进信封。本卡无 UI 组件。
+  ec20CallState: () => ipcRenderer.invoke('ec20:callState'),
+  ec20CallDial: (input) => ipcRenderer.invoke('ec20:callDial', input),
+  ec20CallAnswer: () => ipcRenderer.invoke('ec20:callAnswer'),
+  ec20CallReject: () => ipcRenderer.invoke('ec20:callReject'),
+  ec20CallHangup: () => ipcRenderer.invoke('ec20:callHangup'),
+  // ec20:sms-arrived（P1-S2c）：全局新短信事件（任意页面横幅数据源）。
+  // 只在完整消息首次入库后由主进程广播（历史补收不广播）；载荷已脱敏/截断，
+  // 形状唯一出处 src/ec20/smsInbound.ts。返回反订阅函数（T15a 同口径）。
+  onEc20SmsArrived: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('ec20:sms-arrived', listener);
+    return () => ipcRenderer.removeListener('ec20:sms-arrived', listener);
+  },
+  // ec20:notification-click（P1-U2）：Windows 通知点击兜底。Toast 可能不派发
+  // action/reply，主进程在 click 回调里已聚焦窗口并广播 {kind,number,displayName}；
+  // 渲染层据此开 EC20 dock（来电横幅/短信预填），绝不自动接听。返回反订阅函数。
+  onEc20NotificationClick: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('ec20:notification-click', listener);
+    return () => ipcRenderer.removeListener('ec20:notification-click', listener);
+  },
   // ⑤a 转发规则域（array⇄JSON 转换唯一出处 = src/ruleService.ts，store 边界只做逗号串⇄array）
   ruleList: () => ipcRenderer.invoke('rule:list'),
   ruleAdd: (rule) => ipcRenderer.invoke('rule:add', rule),

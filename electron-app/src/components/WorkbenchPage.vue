@@ -18,6 +18,8 @@ import { useWorkbenchStore } from '../stores/workbench';
 import { useHearingsStore } from '../stores/hearings';
 import { useDevicesStore } from '../stores/devices';
 import { useCallRecordingsStore } from '../stores/callRecordings';
+import { useEc20Store } from '../stores/ec20';
+import { ec20CollectEmptyText, ec20RecordingTip, ec20WorkbenchRowView } from '../rendererUtil/ec20Display';
 import type { PhysicalDeviceView } from '../deviceIdentity/transportRegistry';
 import WorkbenchTodoDialog from './WorkbenchTodoDialog.vue';
 import WorkbenchAcceptDialog from './WorkbenchAcceptDialog.vue';
@@ -69,6 +71,9 @@ const deviceStore = useDevicesStore();
 /** ⑩-0B：每设备录音开关的状态唯一来源 = callRecordings store 的 deviceEnabledMap
  *  （callAudioGetState().deviceEnabled 视图）；本组件不另立状态，写也只经 store 动作。 */
 const recStore = useCallRecordingsStore();
+/** EC20 采集行（2026-11-25）：EC20 模块当一台设备列入同一采集状态卡；
+ *  行集/计数/空态唯一出处 = ec20 store + rendererUtil/ec20Display 投影。 */
+const ec20Store = useEc20Store();
 
 /** 统计卡「待办」点击：页内锚点滚动（DOM 行为留在组件，store 不碰 DOM） */
 function scrollToTodo(): void {
@@ -99,6 +104,11 @@ watch(
       void store.refreshAll(props.nowEpochMs);
       // ⑩-0B：录音回显 state 未取到才补一次（App 根 attach 一般已首拉，不重复打 IPC）
       if (recStore.state === null) void recStore.loadState();
+      // EC20 热插拔瞬态自愈（2026-11-25）：工作台回可见时强制重拉 status+devices，
+      // 让「断开→重插」后的旧快照（未检测到模块/空列表）立刻被真实态覆盖；
+      // 不伪造 ready——仍缺席就如实显示 absent/reconnect 态。
+      void ec20Store.refreshStatus();
+      void ec20Store.refreshDevices();
     }
   },
   { immediate: true },
@@ -296,6 +306,30 @@ async function onToggleRecording(d: PhysicalDeviceView, on: boolean): Promise<vo
   else if (r.persisted === false) ElMessage.warning('设备身份未识别，设置未持久化');
 }
 
+/* ---- EC20 采集行（2026-11-25）：EC20 模块当一台设备列入同一卡 ---- */
+
+/** EC20 行集投影（唯一出处 ec20WorkbenchRowView；零本地口径） */
+const ec20Rows = computed(() => ec20Store.devices.map((d) => ec20WorkbenchRowView(d, ec20Store.status)));
+
+/** 空态：ADB + EC20 皆无才显示（EC20 存在时不出 ADB-only 空文案） */
+const collectEmptyText = computed(() =>
+  ec20CollectEmptyText(deviceStore.devices.length, ec20Store.devices.length),
+);
+
+/** 左开关=连接（ec20:setEnabled）；右开关=录音（ec20:setRecordingEnabled）。
+ *  :model-value 绑真实行（失败自动回弹，不伪造态）。 */
+async function onToggleEc20Enabled(r: { imeiMasked: string }, on: boolean): Promise<void> {
+  const res = await ec20Store.setEnabled({ imeiMasked: r.imeiMasked, enabled: on });
+  if (!res.ok) ElMessage.error(res.error || '操作失败');
+}
+async function onToggleEc20Recording(r: { imeiMasked: string }, on: boolean): Promise<void> {
+  const res = await ec20Store.setRecordingEnabled({ imeiMasked: r.imeiMasked, enabled: on });
+  if (!res.ok) ElMessage.error(res.error || '切换录音开关失败');
+}
+/** EC20 录音开关提示唯一出处 = rendererUtil ec20RecordingTip（评审修复 2026-11-25：
+ *  原组件本地函数退役——通话进行中必须提示「下一通才生效」，口径不再两处各写一遍）。
+ *  连接断开也可预置（后端允许离线写 record_enabled）。 */
+
 /* ==================== 新到材料 ==================== */
 
 function onArrival(item: NewArrivalItem): void {
@@ -358,7 +392,7 @@ function onArrival(item: NewArrivalItem): void {
       <div class="wb-stat" role="button" tabindex="0" @click="emit('navigate', { tab: 'devices' })" @keyup.enter="emit('navigate', { tab: 'devices' })">
         <div class="wb-stat-v">{{ onlineCount }}</div>
         <div class="wb-stat-k">采集设备在线</div>
-        <div class="wb-stat-d">共 {{ deviceStore.devices.length }} 台<span v-if="store.pendingTransportCount > 0"> · {{ store.pendingTransportCount }} 个连接待识别</span></div>
+        <div class="wb-stat-d">共 {{ store.collectDeviceTotal }} 台<span v-if="store.pendingTransportCount > 0"> · {{ store.pendingTransportCount }} 个连接待识别</span></div>
       </div>
     </div>
 
@@ -526,8 +560,8 @@ function onArrival(item: NewArrivalItem): void {
               </div>
             </div>
           </template>
-          <div v-if="deviceStore.loading && deviceStore.devices.length === 0" style="color:#909399;padding:14px 0;text-align:center;">正在识别设备…</div>
-          <div v-else-if="deviceStore.devices.length === 0" style="color:#909399;padding:14px 0;text-align:center;">未连接任何设备（USB 或 adb 无线）</div>
+          <div v-if="deviceStore.loading && deviceStore.devices.length === 0 && ec20Store.devices.length === 0" style="color:#909399;padding:14px 0;text-align:center;">正在识别设备…</div>
+          <div v-else-if="collectEmptyText !== null" style="color:#909399;padding:14px 0;text-align:center;">{{ collectEmptyText }}</div>
           <template v-else>
             <div v-for="d in deviceStore.devices" :key="d.canonicalId" class="wb-dev">
               <span class="wb-dev-dot" :class="d.online ? 'on' : 'off'" />
@@ -558,6 +592,36 @@ function onArrival(item: NewArrivalItem): void {
                       :disabled="recordingBlocked(d)"
                       size="small"
                       @update:model-value="onToggleRecording(d, $event as boolean)"
+                    />
+                  </span>
+                </el-tooltip>
+              </div>
+            </div>
+            <!-- EC20 采集行（2026-11-25）：与 ADB 行同一 wb-dev 结构；
+                 左开关=连接（ec20:setEnabled），右开关=录音（ec20:setRecordingEnabled）。
+                 行投影唯一出处 = ec20WorkbenchRowView（rendererUtil/ec20Display）；
+                 :model-value 绑真实行回显，失败自动回弹不伪造态。 -->
+            <div v-for="r in ec20Rows" :key="r.key" class="wb-dev">
+              <span class="wb-dev-dot" :class="r.online ? 'on' : 'off'" />
+              <div class="wb-dev-main">
+                <div>{{ r.label }}</div>
+                <div class="wb-dev-sub">{{ r.stateText }}<template v-if="r.summary"> · {{ r.summary }}</template><template v-if="r.phone"> · {{ r.phone }}</template></div>
+              </div>
+              <el-tooltip :content="r.enabled ? '已连接（点击停用 EC20 服务）' : '已停用（点击启动 EC20 服务）'" placement="top">
+                <el-switch
+                  :model-value="r.enabled"
+                  size="small"
+                  @update:model-value="onToggleEc20Enabled(r, $event as boolean)"
+                />
+              </el-tooltip>
+              <div class="wb-dev-rec">
+                <span class="wb-dev-rec-cap">录音</span>
+                <el-tooltip :content="ec20RecordingTip({ enabled: r.enabled, callActive: (ec20Store.callState?.phase ?? 'idle') !== 'idle' })" placement="top">
+                  <span>
+                    <el-switch
+                      :model-value="r.recordingEnabled"
+                      size="small"
+                      @update:model-value="onToggleEc20Recording(r, $event as boolean)"
                     />
                   </span>
                 </el-tooltip>
