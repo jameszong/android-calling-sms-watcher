@@ -65,6 +65,13 @@ import type {
   Ec20DeviceView as _Ec20DeviceView,
   Ec20DeviceListEnvelope as _Ec20DeviceListEnvelope,
 } from './ec20/status';
+// EC20 设备连接开关 + 独立窗口（2026-11-25）：形状唯一事实源＝src/ec20/enableControl.ts
+// （type-only 转发，不手抄字段，防漂移）。入参只含 imeiMasked，完整 IMEI 不跨 IPC。
+import type {
+  Ec20SetEnabledInput as _Ec20SetEnabledInput,
+  Ec20SetEnabledResult as _Ec20SetEnabledResult,
+  Ec20WindowResult as _Ec20WindowResult,
+} from './ec20/enableControl';
 // EC20-U2/A3（2026-11-25）：设备改名信封唯一事实源＝src/ec20/service.ts。
 // SIM 身份/手工本机号码（2026-11-25）：ec20:simPhoneSet 入参/信封同源。
 import type {
@@ -267,6 +274,26 @@ interface ElectronAPI {
    * status 的 phone/phoneSource/simIdentity 立即反映（完整 SIM 身份不跨 IPC）。
    */
   ec20SimPhoneSet: (input: _Ec20SimPhoneSetInput) => Promise<_Ec20SimPhoneSetResult>;
+  /**
+   * EC20 设备管理「连接开关」（2026-11-25）。入参 {imeiMasked?, enabled}：只接受
+   * 脱敏 IMEI（status/list 的 imeiMasked），完整 IMEI 不跨 IPC；省略时按当前活动
+   * 设备/唯一已登记设备解析，多台歧义 fail loud。停用前若通话非 idle 一律拒绝
+   * （绝不切断通话）：成功则停服务/串口并关闭 EC20 窗口；启用则启动/重连服务。
+   * 返回 {ok,enabled}|{ok:false,error}（形状唯一事实源＝src/ec20/enableControl.ts），
+   * 永不 reject。可见性（浮层图标是否显示）由 status/list 的 enabled/state 计算。
+   */
+  ec20SetEnabled: (input: _Ec20SetEnabledInput) => Promise<_Ec20SetEnabledResult>;
+  /**
+   * 打开独立 EC20 窗口（2026-11-25）：模块级单例，已打开则 restore/show/focus；
+   * 复用同一 preload/渲染 bundle，query 标记 ec20Window=1。窗口不是主窗口子窗口；
+   * 关闭它不影响主窗口/浮层图标/串口服务。信封永不 reject。
+   */
+  ec20OpenWindow: () => Promise<_Ec20WindowResult>;
+  /**
+   * 关闭 EC20 独立窗口（幂等）。应用退出或主窗口销毁时主进程也会自动关闭；
+   * 信封永不 reject。
+   */
+  ec20CloseWindow: () => Promise<_Ec20WindowResult>;
   /**
    * EC20 宿主音频端点只读枚举（P1-U2）：decibri 惰性适配器，只列输入/输出端点
    * （**不开任何流**）。形状唯一事实源＝src/ec20/audioDevices.ts（type-only 转发）：
@@ -1261,6 +1288,10 @@ declare global {
   // 后续 U1 组件直接用这个别名，不手抄字段）----
   type Ec20Status = _Ec20Status;
   type Ec20DeviceView = _Ec20DeviceView;
+  // ---- EC20 设备连接开关 / 独立窗口（唯一出处 src/ec20/enableControl.ts，纯转发）----
+  type Ec20SetEnabledInput = _Ec20SetEnabledInput;
+  type Ec20SetEnabledResult = _Ec20SetEnabledResult;
+  type Ec20WindowResult = _Ec20WindowResult;
   // ---- EC20 P1-U2 宿主音频端点 / 通知点击兜底（唯一出处 src/ec20/audioDevices.ts
   // 与 src/ec20/notificationClick.ts，纯转发）----
   type Ec20AudioDeviceView = _Ec20AudioDeviceView;

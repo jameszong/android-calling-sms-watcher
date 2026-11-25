@@ -198,7 +198,7 @@ describe('ec20 store（P1-U1）', () => {
     expect(store.lastError).toBe('服务未启动');
   });
 
-  it('status/list rejection 归并 lastError，不冒出', async () => {
+  it('status/list rejection 各自归并 lastError/devicesError，不冒出（错误通道分离）', async () => {
     mockElectronAPI(
       bridges({
         ec20Status: async () => {
@@ -213,7 +213,9 @@ describe('ec20 store（P1-U1）', () => {
     await expect(store.refreshStatus()).resolves.toBeUndefined();
     expect(store.lastError).toBe('ipc dead');
     await expect(store.refreshDevices()).resolves.toBeUndefined();
-    expect(store.lastError).toBe('ipc dead');
+    // 2026-11-25 评审修订：列表通道错误独立记 devicesError——status 成功不该
+    // 清掉列表错误、列表失败也不该冒充状态错误（两通道各记各的）。
+    expect(store.devicesError).toBe('ipc dead');
   });
 
   it('reconnect：{ok,status,error} 直用 + 成功后刷新状态', async () => {
@@ -582,6 +584,114 @@ describe('ec20 store 通话（P1-S3b）', () => {
     store.dismissCallTerminal();
     expect(store.callState?.phase).toBe('idle');
     expect(store.callState?.terminalStatus ?? null).toBeNull();
+  });
+});
+
+/* ============================== 浮层化改版修复（2026-11-25 评审）：热插拔/列表刷新 ============================== */
+
+describe('ec20 store 热插拔与列表保活（浮层化评审修复）', () => {
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  it('轮询每 tick 刷新列表（不只刷 status）：首插/重连后 devices 能长出启用行', async () => {
+    let listCalls = 0;
+    let devices: unknown[] = [];
+    mockElectronAPI(
+      bridges({
+        ec20List: async () => {
+          listCalls += 1;
+          return { ok: true, devices };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.devices).toHaveLength(0);
+
+    // 首次插入：下一个轮询 tick 列表必须刷新出启用行（连接开关可用）
+    devices = [DEVICE_ROW];
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(listCalls).toBeGreaterThanOrEqual(2);
+    expect(store.devices).toHaveLength(1);
+    expect(store.devices[0].enabled).toBe(true);
+
+    store.stop();
+  });
+
+  it('ec20List 信封 ok:false → 不清空最后一份好列表，错误另记 devicesError', async () => {
+    let failList = false;
+    mockElectronAPI(
+      bridges({
+        ec20List: async () => {
+          if (failList) return { ok: false, devices: [], error: '列表查询失败' };
+          return { ok: true, devices: [DEVICE_ROW] };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.devices).toHaveLength(1);
+
+    // 下一轮 poll 列表失败：last-good 必须保住（否则连接开关/图标会假丢设备）
+    failList = true;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(store.devices).toHaveLength(1); // 不被 [] 覆盖
+    expect(store.devicesError).toBe('列表查询失败');
+    // 列表错误不得污染 status 通道的 lastError（两通道错误分离——评审要求）
+    expect(store.lastError).toBeNull();
+
+    // 恢复后再刷回好表，devicesError 复位
+    failList = false;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(store.devices).toHaveLength(1);
+    expect(store.devicesError).toBeNull();
+
+    store.stop();
+  });
+
+  it('ec20List rejection → 不清空 devices；devicesError 记录', async () => {
+    let rejectList = false;
+    mockElectronAPI(
+      bridges({
+        ec20List: async () => {
+          if (rejectList) throw new Error('ipc dead');
+          return { ok: true, devices: [DEVICE_ROW] };
+        },
+      }),
+    );
+    const store = useEc20Store();
+    store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.devices).toHaveLength(1);
+
+    rejectList = true;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(store.devices).toHaveLength(1);
+    expect(store.devicesError).toBe('ipc dead');
+
+    store.stop();
+  });
+
+  it('ok:false 且带 devices 字段也不采用（信封失败即不信任载荷）', async () => {
+    mockElectronAPI(
+      bridges({
+        ec20List: async () => ({ ok: false, devices: [{ ...DEVICE_ROW, enabled: false }], error: 'partial' }),
+      }),
+    );
+    const store = useEc20Store();
+    store.devices = [DEVICE_ROW]; // last-good
+    await store.refreshDevices();
+    expect(store.devices[0].enabled).toBe(true); // 仍保 last-good
+    expect(store.devicesError).toBe('partial');
   });
 });
 

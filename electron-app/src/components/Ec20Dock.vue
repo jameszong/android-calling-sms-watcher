@@ -1,7 +1,7 @@
 <!--
-  Ec20Dock（EC20 三栏化卡，2026-11-24）：EC20 常驻右侧第三栏（应用内 dock，
-  非页面/非模态/非独立窗口）。由 App 按 ec20DockVisible 门禁挂载——已登记/已接
-  模块才出现，「打开面板」入口聚焦/展开本栏。
+  Ec20Dock（EC20 三栏化卡，2026-11-24；2026-11-25 浮层化改版后挂 Ec20Window
+  standalone）：EC20 能力面板本体（拨号/接听/短信/诊断）。原 App 常驻第三栏
+  已摘净——现在唯一宿主是独立 EC20 窗口（?ec20Window=1 → Ec20Window 根）；
 
   能力逐字承接旧 Ec20PanelPage：拨号/接听/拒接/挂断/终态结果条 + 短信编写发送
   + 状态/诊断（诊断区折叠）。所有文案/判定唯一出处 = rendererUtil/ec20Display +
@@ -16,7 +16,7 @@
       <div class="dock-title-row">
         <span class="dock-title">EC20</span>
         <el-tag size="small" :type="stateType">{{ stateText }}</el-tag>
-        <el-tooltip content="收起面板" placement="left">
+        <el-tooltip v-if="!standalone" content="收起面板" placement="left">
           <el-button size="small" text class="dock-collapse" @click="emit('collapse')">«</el-button>
         </el-tooltip>
       </div>
@@ -354,7 +354,7 @@
     <div class="dock-section">
       <div class="dock-section-head">
         <span>短信</span>
-        <el-button size="small" link type="primary" @click="emit('navigate-sms')">{{ smsHistoryLabel }}</el-button>
+        <el-button v-if="!standalone" size="small" link type="primary" @click="emit('navigate-sms')">{{ smsHistoryLabel }}</el-button>
       </div>
       <el-input
         v-model="smsForm.destination"
@@ -441,6 +441,14 @@ import {
   ec20CallTerminalResultView,
   type Ec20CallStateViewLike,
 } from '../rendererUtil/ec20CallDisplay';
+
+withDefaults(
+  defineProps<{
+    /** 独立 EC20 窗口模式：隐藏折叠钮与「短信记录」跳转（跨窗无 tab——不伪造可导航性）。 */
+    standalone?: boolean;
+  }>(),
+  { standalone: false },
+);
 
 const emit = defineEmits<{
   /** 跳短信记录页（无号码预筛能力——不带号码参数，不谎述预填）。 */

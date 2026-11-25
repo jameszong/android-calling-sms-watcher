@@ -44,6 +44,12 @@ import {
   createSmsSendFailureResult,
 } from './ec20/smsOutbound';
 import { ec20StoppedStatus } from './ec20/status';
+// 2026-11-25：设备管理「连接开关」——全部停用则 boot 不启动服务；掩码目标解析与
+// 通话中拒停用判定全在 enableControl.ts（本文件只做 store/服务编排，零内存过滤）。
+import { checkEc20DisableAllowed, checkEc20DisableTarget, resolveEc20EnableTarget } from './ec20/enableControl';
+import { decideEc20ServiceBoot } from './ec20/bootPolicy';
+import { armEc20WindowShowFallback } from './ec20/windowFallback';
+import { listEc20Devices, setEc20Enabled } from './ec20/store';
 // P1-U2：宿主音频端点只读枚举（ec20:audioDevices）与 Windows 通知点击兜底载荷。
 // 枚举一律经 decibri 惰性适配器（不开流）；本文件只注册/转发，无设备逻辑。
 import { listEc20AudioDevices } from './ec20/audioDevices';
@@ -230,6 +236,13 @@ if (started) {
   app.quit();
 }
 
+/** 主窗口与 EC20 独立窗口共用的 Vite dev 地址（打包态不用；唯一出处防两窗漂移）。 */
+function mainRendererDevUrl() {
+  return typeof MAIN_WINDOW_VITE_DEV_SERVER_URL !== 'undefined'
+    ? MAIN_WINDOW_VITE_DEV_SERVER_URL
+    : 'http://localhost:5173';
+}
+
 const createWindow = () => {
   mainWindow = new BrowserWindow({
     width: 1200,
@@ -258,10 +271,7 @@ const createWindow = () => {
 
   if (!app.isPackaged) {
     // Dev mode: load from Vite dev server
-    const devUrl = typeof MAIN_WINDOW_VITE_DEV_SERVER_URL !== 'undefined'
-      ? MAIN_WINDOW_VITE_DEV_SERVER_URL
-      : 'http://localhost:5173';
-    mainWindow.loadURL(devUrl);
+    mainWindow.loadURL(mainRendererDevUrl());
   } else {
     // Production: load renderer from disk
     mainWindow.loadFile(path.join(__dirname, '../../renderer/main_window/index.html'));
@@ -282,6 +292,8 @@ const createWindow = () => {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    // 2026-11-25：主窗口销毁 ⇒ 依赖它的 EC20 独立窗口一并关闭（幂等）。
+    closeEc20Window();
   });
 
   // T4：registry 事件经 webContents 转发渲染层（窗口重建后重新绑定）。
@@ -673,6 +685,8 @@ app.on('before-quit', async (e) => {
   quitCleanupDone = true;
   // E1：退出闩——此后 registry 事件/兜底一律不再自动 startMonitoring（防与 adb 收尾赛跑）。
   autoMonitorQuitting = true;
+  // 2026-11-25：EC20 独立窗口随应用退出关闭（幂等；主窗口 destroyed 路径也调）。
+  closeEc20Window();
   // 任务 F：取消尚未执行的延迟批——否则退出期间可能突然 spawn `adb start-server`、
   // 装托盘、起 60s 定时器，与下方的 adb 收尾/shutdown 赛跑。
   // 同时放行等待中的 device:* 调用方（否则它们的 Promise 永久挂起、渲染层 loading 不落）。
@@ -1623,6 +1637,8 @@ ipcMain.handle('app:info', async () => {
 // 失败语义：start()/reconnect() 永不 throw，错误落在 status.lastError/lastErrorCode；
 // ec20:status 在服务缺席时也返回合法快照（state='stopped'），渲染层无需判空。
 let ec20Service = null;
+/** EC20 独立窗口（单例；主窗口只保留浮层图标）。关闭不影响主窗口/服务。 */
+let ec20Window = null;
 // 出站短信的 boot epoch（与 +CDS 的 mr 一起供未来跨重启关联；本波 +CDS ds=0 延后）。
 // 取应用会话启动时刻，稳定且不含设备标识。
 const ec20BootEpoch = new Date().toISOString();
@@ -1661,8 +1677,97 @@ function ec20RecordingRoot() {
   return configured || path.join(app.getPath('userData'), 'ec20-recordings');
 }
 
+/**
+ * EC20 独立窗口（2026-11-25）：主窗口只保留可拖拽浮层图标，点击图标由渲染层
+ * 调 ec20:openWindow 打开本窗口。窗口复用同一 preload 与渲染 bundle，以
+ * `?ec20Window=1` 标记（渲染层据此只挂 EC20 页面）。
+ *
+ * 单例：已存在则 restore/show/focus；关闭仅销毁本窗口，不影响主窗口、浮层图标
+ * 或串口服务。**不是主窗口子窗口**（不设 parent，避免随主窗口拖动/最小化）。
+ */
+function openEc20Window() {
+  // 退出闩：before-quit 之后不再创建新窗口（否则退出收尾期间又拉起一个渲染进程）。
+  if (quitCleanupDone) {
+    return { ok: false, error: '应用正在退出，未打开 EC20 窗口' };
+  }
+  if (ec20Window && !ec20Window.isDestroyed()) {
+    if (ec20Window.isMinimized()) ec20Window.restore();
+    ec20Window.show();
+    ec20Window.focus();
+    return { ok: true };
+  }
+  const win = new BrowserWindow({
+    width: 380,
+    height: 720,
+    minWidth: 340,
+    minHeight: 500,
+    title: 'EC20',
+    autoHideMenuBar: true,
+    show: false,
+    backgroundColor: '#f5f6f8',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  ec20Window = win;
+  // 2026-11-25：渲染层加载/首帧失败时 ready-to-show 可能永不触发——3s 硬上限兜底
+  //（主窗口 QW-5 同款先例）。ready-to-show 与 closed 都取消计时器，关闭后不复活。
+  const cancelShowFallback = armEc20WindowShowFallback(win);
+  win.once('ready-to-show', () => {
+    cancelShowFallback();
+    if (!win.isDestroyed()) win.show();
+  });
+  win.on('closed', () => {
+    cancelShowFallback();
+    if (ec20Window === win) ec20Window = null;
+  });
+  if (!app.isPackaged) {
+    const devUrl = mainRendererDevUrl();
+    const sep = devUrl.includes('?') ? '&' : '?';
+    win.loadURL(`${devUrl}${sep}ec20Window=1`);
+  } else {
+    // 打包态与主窗口同一 renderer 产物；query 标记只多一个参数。
+    win.loadFile(path.join(__dirname, '../../renderer/main_window/index.html'), {
+      query: { ec20Window: '1' },
+    });
+  }
+  return { ok: true };
+}
+
+/** 关闭 EC20 独立窗口（幂等；主窗口销毁/应用退出也走这里）。 */
+function closeEc20Window() {
+  const win = ec20Window;
+  ec20Window = null;
+  if (win && !win.isDestroyed()) {
+    win.close();
+  }
+  return { ok: true };
+}
+
+/**
+ * 启动/重连前的停用判定：读取 D1 设备行交给纯函数 bootPolicy.ts。
+ * 读库失败按 fail-open 正常发现（EC20 缺失不影响启动；停用开关不是安全边界）。
+ */
+function ec20BootDecision() {
+  try {
+    return decideEc20ServiceBoot(listEc20Devices());
+  } catch (e) {
+    console.warn('[EC20] 读取设备停用状态失败，按正常发现启动:', (e && e.message) || e);
+    return { start: true, reason: 'read-failed' };
+  }
+}
+
 function startEc20Service() {
   if (ec20Service) return;
+  // 2026-11-25：设备管理里全部 EC20 都已关闭连接 ⇒ 不启动串口服务（浮层图标
+  // 随 list.enabled=false 消失）；无设备行仍走正常发现。启用后由 setEnabled 启动。
+  const decision = ec20BootDecision();
+  if (!decision.start) {
+    console.log('[EC20] 全部已登记设备均已在设备管理中停用，跳过服务启动');
+    return;
+  }
   // P1-4：启动对账必须在任何通话/录音事件之前完成（callAudioService.boot 在 4s 后）：
   //  - 上次崩溃遗留的 ringing/active calls 行诚实收口；
   //  - EC20 capturing 录音由 EC20 自行认领（aborted + 保留证据），
@@ -1908,6 +2013,24 @@ ipcMain.handle('ec20:status', async () => ec20StatusEnvelope());
 // （ec20DeviceListEnvelope），本文件零 SQL、零投影；完整 IMEI 绝不跨 IPC。
 ipcMain.handle('ec20:list', async () => ec20DeviceListEnvelope(ec20Service));
 
+// ec20:openWindow / ec20:closeWindow（2026-11-25）：主窗口浮层图标点击 → 独立 EC20
+// 窗口。单例聚焦、关闭仅销毁本窗口；信封 {ok}|{ok:false,error}，永不 reject。
+ipcMain.handle('ec20:openWindow', async () => {
+  try {
+    return openEc20Window();
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+ipcMain.handle('ec20:closeWindow', async () => {
+  try {
+    return closeEc20Window();
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
 // ec20:rename（EC20-U2/A3）：设备改名。名称唯一源＝ec20_devices.display_name（不写
 // device_names）；校验/持久化/刷新全在 service.renameDevice，主进程只做服务委派 +
 // 最后一道 try/catch（信封永不 reject）。完整 IMEI 不跨 IPC。
@@ -1915,6 +2038,56 @@ ipcMain.handle('ec20:rename', async (_event, displayName) => {
   if (!ec20Service) return { ok: false, error: 'EC20 服务未启动，无法改名' };
   try {
     return await ec20Service.renameDevice(displayName);
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+// ec20:setEnabled（2026-11-25）：设备管理「连接开关」。入参只接受 {imeiMasked?, enabled}
+// （完整 IMEI 不跨 IPC）；省略掩码时按当前活动设备/唯一已登记设备解析，多台歧义一律
+// fail loud。停用前若通话非 idle 则拒绝（绝不切断通话），且目标必须是当前活动设备
+// （串口服务为单例，绝不因停用另一台设备而误停活动服务）；停用 = 持久化 → 停
+// 服务/串口 → 关窗口；启用 = 持久化 → 启动或重连服务。信封 {ok,enabled}|{ok:false,error}，永不 reject。
+ipcMain.handle('ec20:setEnabled', async (_event, input) => {
+  try {
+    if (!input || typeof input !== 'object' || typeof input.enabled !== 'boolean') {
+      return { ok: false, error: '参数无效：enabled 必须是布尔值' };
+    }
+    const rows = listEc20Devices();
+    const activeImeiMasked = ec20Service ? ec20Service.getStatus().imeiMasked : null;
+    const target = resolveEc20EnableTarget({
+      rows,
+      imeiMasked: input.imeiMasked,
+      activeImeiMasked,
+    });
+    if (!target.ok) return { ok: false, error: target.error };
+    if (!input.enabled) {
+      const gate = checkEc20DisableAllowed(ec20Service ? ec20Service.getCallState() : null);
+      if (!gate.ok) return { ok: false, error: gate.error };
+      // 串口服务是单例：目标必须是当前活动设备；无活动标识时只允许唯一设备行。
+      // 闸门失败绝不落库/停服务（否则会误停另一台设备的串口）。
+      const targetGate = checkEc20DisableTarget({
+        rows,
+        targetImei: target.row.imei,
+        requestedImeiMasked: input.imeiMasked,
+        activeImeiMasked,
+      });
+      if (!targetGate.ok) return { ok: false, error: targetGate.error };
+      setEc20Enabled(target.row.imei, false);
+      await stopEc20Service();
+      closeEc20Window();
+      return { ok: true, enabled: false };
+    }
+    setEc20Enabled(target.row.imei, true);
+    if (ec20Service) {
+      // 已在运行（例如另一台仍启用）：立即重连，让新启用设备的串口被重新枚举。
+      void ec20Service.reconnect().catch((e) => {
+        console.warn('[EC20] 启用后重连失败:', (e && e.message) || e);
+      });
+    } else {
+      startEc20Service();
+    }
+    return { ok: true, enabled: true };
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };
   }
@@ -2055,7 +2228,17 @@ ipcMain.handle('ec20:callHangup', async () => {
 });
 
 // ec20:reconnect：手动重连（重新枚举→打开→重放初始化）。信封 {ok,status,error}，永不 reject。
+// 2026-11-25：尊重设备管理停用状态——全部停用时不自动拉起服务，明确回 stopped 快照。
 ipcMain.handle('ec20:reconnect', async () => {
+  const decision = ec20BootDecision();
+  if (!decision.start) {
+    if (ec20Service) await stopEc20Service();
+    return {
+      ok: false,
+      status: ec20StoppedStatus(),
+      error: 'EC20 已在设备管理中停用，未执行重连',
+    };
+  }
   if (!ec20Service) startEc20Service();
   if (!ec20Service) {
     return { ok: false, status: ec20StoppedStatus(), error: 'EC20 服务不可用' };

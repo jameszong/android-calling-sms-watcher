@@ -11,9 +11,20 @@
     <div class="page-header">
       <h3>📶 EC20 4G 模块</h3>
       <div class="ec20-actions">
+        <el-tooltip :content="enableSwitchTooltip" placement="top">
+          <span class="ec20-enable">
+            <span class="ec20-enable-label">连接</span>
+            <el-switch
+              :model-value="connEnabled"
+              :loading="enableBusy"
+              :disabled="enableDisabled"
+              @change="onToggleEnabled"
+            />
+          </span>
+        </el-tooltip>
         <el-tooltip :content="gate.reason" placement="top" :disabled="gate.enabled">
           <span>
-            <el-button size="small" type="primary" :disabled="!gate.enabled" @click="emit('open-panel')">
+            <el-button size="small" type="primary" :disabled="!gate.enabled" @click="openWindow">
               打开面板
             </el-button>
           </span>
@@ -123,10 +134,6 @@ import {
   ec20StateTagType,
 } from '../rendererUtil/ec20Display';
 
-const emit = defineEmits<{
-  (e: 'open-panel'): void;
-}>();
-
 const store = useEc20Store();
 
 // 当前快照：null = 首拉未达（如实标「检测中」，不伪装 absent——评审核查 P2）；
@@ -189,7 +196,56 @@ async function reconnect(): Promise<void> {
   }
 }
 
-onMounted(() => store.start());
+/* ---------------- 浮层化改版（2026-11-25）：打开面板 → 独立窗；连接开关 ---------------- */
+
+/** 「打开面板」→ 独立 EC20 窗口（store.openWindow 薄转发；不再上抛 App 折叠第三栏）。 */
+async function openWindow(): Promise<void> {
+  const r = await store.openWindow();
+  if (!r.ok) ElMessage.warning(r.error || '打开 EC20 窗口失败');
+}
+
+/**
+ * 连接开关目标行：只按 status.imeiMasked 在 devices 里解析（完整 IMEI 绝不跨 IPC）。
+ * 无活动模块时回落「唯一已登记行」（与后端 resolveEc20EnableTarget 同口径）；
+ * 多台且无活动行 → null（开关禁用如实给原因，不任选一台）。
+ */
+const resolvedRow = computed(() => {
+  const masked = (status.value?.imeiMasked ?? '').trim();
+  if (masked) return store.devices.find((d) => d.imeiMasked === masked) ?? null;
+  return store.devices.length === 1 ? store.devices[0] : null;
+});
+const connEnabled = computed(() => resolvedRow.value?.enabled === true);
+const enableBusy = ref(false);
+const enableDisabled = computed(() => resolvedRow.value === null);
+const enableSwitchTooltip = computed(() => {
+  if (resolvedRow.value === null) {
+    return store.devices.length === 0 ? '未发现已登记的 EC20 设备' : '存在多台 EC20 设备，无法判定连接目标';
+  }
+  return connEnabled.value ? '已连接（点击停用 EC20 服务）' : '已停用（点击启动 EC20 服务）';
+});
+
+async function onToggleEnabled(next: boolean | string | number): Promise<void> {
+  const enabled = next === true || next === 'true' || next === 1;
+  const row = resolvedRow.value;
+  if (!row || enableBusy.value) return;
+  enableBusy.value = true;
+  try {
+    const r = await store.setEnabled({ imeiMasked: row.imeiMasked, enabled });
+    if (!r.ok) {
+      // 失败（含通话中拒绝停用）如实报错；:model-value 绑真实行，视觉自动回到原态（不伪造关态）
+      ElMessage.warning(r.error || '操作失败');
+    }
+  } finally {
+    enableBusy.value = false;
+  }
+}
+
+onMounted(() => {
+  store.start();
+  // 评审修复：App 可能已 start（幂等 no-op）——挂载必须显式拉一次列表，
+  // 否则首次插入/重连后 status 已 ready、devices 仍空，连接开关空挂到下轮 poll。
+  void store.refreshDevices();
+});
 onBeforeUnmount(() => store.stop());
 </script>
 
@@ -211,6 +267,16 @@ onBeforeUnmount(() => store.stop());
 .ec20-actions {
   display: flex;
   gap: 8px;
+  align-items: center;
+}
+.ec20-enable {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ec20-enable-label {
+  font-size: 12px;
+  color: var(--el-text-color-regular);
 }
 .ec20-caps {
   margin-top: 8px;

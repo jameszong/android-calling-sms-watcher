@@ -70,6 +70,12 @@ export const useEc20Store = defineStore('ec20', () => {
   /** 最近一次读/写错误（null=正常）；rejection 归并不冒出 */
   const lastError = ref<string | null>(null);
   /**
+   * 设备列表通道错误（2026-11-25 评审修复）：ec20:list 的失败与状态/操作错误
+   * 分离记账——status 成功不该把列表错误清掉、列表失败也不冒充状态错误。
+   * 列表刷新失败时 devices 保 last-good，本字段单独承载错误信号。
+   */
+  const devicesError = ref<string | null>(null);
+  /**
    * 最近一次 ec20:callState 快照（服务未启动/控制器缺席也返回合法 idle 快照）。
    * 只在面板/横幅挂载期轮询；未挂载时保持最后一次已知态。
    */
@@ -264,8 +270,10 @@ export const useEc20Store = defineStore('ec20', () => {
   let callPollRefs = 0;
 
   /**
-   * 首拉 status+list，并起状态轮询（list 低频——设备表变化慢，
-   * 每轮只刷 status；列表刷新留给显式 refreshDevices / 打开面板时）。
+   * 首拉 status+list，并起轮询：每个 tick 同刷 status+list。
+   * （2026-11-25 评审修复：原实现每轮只刷 status——首次插入/重连后 status 已
+   * ready 但 devices 恒空，设备管理「连接开关」空挂数秒。列表信封恒 <1KB，
+   * 5s 一刷代价可忽略；跨窗口停用同步也靠这一路。）
    * 幂等：重复 start 不叠定时器。
    */
   function start(): void {
@@ -274,6 +282,7 @@ export const useEc20Store = defineStore('ec20', () => {
     void refreshDevices();
     pollTimer = setInterval(() => {
       void refreshStatus();
+      void refreshDevices();
     }, EC20_STATUS_POLL_MS);
   }
 
@@ -353,18 +362,88 @@ export const useEc20Store = defineStore('ec20', () => {
     }
   }
 
+  /**
+   * 设备列表刷新（2026-11-25 评审修复：last-good 保活）。
+   * 信封失败（ok:false）或载荷畸形时**不得**把 devices 覆成 []——热插拔/启用
+   * 判定都依赖这张表，清空会让图标/连接开关假丢设备。失败只记 devicesError，
+   * 与 lastError（状态/操作通道）分离。
+   */
   async function refreshDevices(): Promise<void> {
     const bridge = api();
     if (!bridge) {
-      lastError.value = 'Electron 桥不可用';
+      devicesError.value = 'Electron 桥不可用';
       return;
     }
     try {
       const r: Ec20DeviceListEnvelope = await bridge.ec20List();
-      devices.value = r.devices;
-      lastError.value = r.ok ? lastError.value : r.error;
+      if (r && r.ok === true && Array.isArray(r.devices)) {
+        devices.value = r.devices;
+        devicesError.value = null;
+      } else {
+        // 信封失败：保 last-good，错误单独记账（不污染 status 通道 lastError）
+        devicesError.value = (r && r.ok === false ? r.error : null) ?? '设备列表响应畸形';
+      }
     } catch (err) {
-      lastError.value = String((err as Error)?.message ?? err);
+      devicesError.value = String((err as Error)?.message ?? err);
+    }
+  }
+
+  /* ==================== 浮层化改版（2026-11-25）：独立窗口 + 连接开关 ==================== */
+
+  /**
+   * 打开独立 EC20 窗口（ec20:openWindow）：单例——已开则 restore/show/focus。
+   * 信封永不 reject；rejection 归并 {ok:false,error}。
+   */
+  async function openWindow(): Promise<{ ok: boolean; error?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20OpenWindow !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.ec20OpenWindow();
+      return r && r.ok === true ? { ok: true } : { ok: false, error: (r && r.error) || '打开窗口失败' };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
+   * 关闭独立 EC20 窗口（ec20:closeWindow；幂等）。信封永不 reject。
+   */
+  async function closeWindow(): Promise<{ ok: boolean; error?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20CloseWindow !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.ec20CloseWindow();
+      return r && r.ok === true ? { ok: true } : { ok: false, error: (r && r.error) || '关闭窗口失败' };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
+   * 设备管理「连接开关」（ec20:setEnabled）：入参 {imeiMasked?, enabled}——
+   * 只传脱敏 IMEI（status/list 的 imeiMasked），完整 IMEI 绝不跨 IPC。
+   * 成功后立即刷新 devices+status（图标/卡片回显真实态，不等到下轮 5s）。
+   * 失败（含通话中拒绝停用）原样回错，不伪造关态。
+   */
+  async function setEnabled(input: { imeiMasked?: string | null; enabled: boolean }): Promise<{ ok: boolean; enabled?: boolean; error?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20SetEnabled !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.ec20SetEnabled(input);
+      if (r && r.ok === true) {
+        await refreshDevices();
+        await refreshStatus();
+        return { ok: true, enabled: r.enabled };
+      }
+      return { ok: false, error: (r && r.error) || '操作失败' };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
     }
   }
 
@@ -555,6 +634,7 @@ export const useEc20Store = defineStore('ec20', () => {
     status,
     devices,
     lastError,
+    devicesError,
     callState,
     smsArrived,
     attachSmsArrived,
@@ -566,6 +646,9 @@ export const useEc20Store = defineStore('ec20', () => {
     stopCallPoll,
     refreshStatus,
     refreshDevices,
+    openWindow,
+    closeWindow,
+    setEnabled,
     renameDevice,
     refreshCallState,
     reconnect,

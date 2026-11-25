@@ -5,9 +5,10 @@
  * 钉死五条：
  *  ① ec20-panel 页面已摘：App.vue 无 'ec20-panel' tab/Ec20PanelPage 残留；
  *    src/components/ 下无 Ec20PanelPage.vue；
- *  ② 第三栏接线：App 挂 <Ec20Dock> 且可见性唯一出处 ec20DockVisible（禁手拼
- *     devices.length/status.state 门禁）；折叠控件在 App（dock rail）；
- *    DevicePage 的 open-ec20-panel 指向 openEc20Dock（不再是切 tab）；
+ *  ② dock 挂载（2026-11-25 浮层化改版）：主窗口第三栏已摘，dock 由独立
+ *     EC20 窗口根 Ec20Window 以 standalone 挂载；浮层有效可见性唯一出处
+ *     createEc20FloatGate（offline 有界宽限；禁手拼 devices.length/status.state 门禁）；
+ *    「打开面板」链路直走 store.openWindow()（open-ec20-dock 上抛链退役）；
  *  ③ 全局横幅：来电横幅带显式 接听/拒接 按钮且走 ec20Store.answer/reject
  *     （用户点击才发 IPC——模板/脚本零 setTimeout/setInterval 自动接听）；
  *    新短信横幅走 ec20SmsBannerView + ec20Store.attachSmsArrived/detachSmsArrived
@@ -38,6 +39,7 @@ const app = stripComments(readSrc(path.join('App.vue')));
 const dock = stripComments(readSrc(path.join('components', 'Ec20Dock.vue')));
 const calls = stripComments(readSrc(path.join('components', 'CallsPage.vue')));
 const devicePage = stripComments(readSrc(path.join('components', 'DevicePage.vue')));
+const ec20Window = stripComments(readSrc(path.join('components', 'Ec20Window.vue')));
 
 /* ==================== ① ec20-panel 摘除 ==================== */
 
@@ -57,29 +59,28 @@ describe('EC20 三栏化 ①：ec20-panel 页面摘除', () => {
 
 /* ==================== ② 第三栏接线 ==================== */
 
-describe('EC20 三栏化 ②：dock 接线与可见性单一出处', () => {
-  it('App 挂 <Ec20Dock> 且 import', () => {
-    expect(app).toMatch(/import Ec20Dock from '\.\/components\/Ec20Dock\.vue'/);
-    expect(app).toMatch(/<Ec20Dock[\s>]/);
+describe('EC20 浮层化 ②：dock 挂载迁至独立窗（2026-11-25）', () => {
+  it('Ec20Window 挂 <Ec20Dock standalone>（App 不再挂 dock——第三栏已摘）', () => {
+    expect(ec20Window).toMatch(/import Ec20Dock from '\.\/Ec20Dock\.vue'/);
+    expect(ec20Window).toMatch(/<Ec20Dock[^>]*standalone/);
+    // 反向钉：主窗口不得复活第三栏 dock
+    expect(app).not.toMatch(/<Ec20Dock[\s>]/);
+    expect(app).not.toMatch(/import Ec20Dock from/);
   });
-  it('dock 可见性唯一出处 ec20DockVisible（禁手拼门禁）', () => {
-    expect(app).toMatch(/ec20DockVisible\(/);
+  it('浮层可见性走 gate（createEc20FloatGate；dock 旧投影不再在 App 消费）', () => {
+    expect(app).not.toMatch(/ec20DockVisible\(/);
     // 反向钉：App 不得绕开投影手拼「设备非空/state!==absent」门禁
-    expect(app).not.toMatch(/ec20DockShown\s*=\s*computed\(\(\)\s*=>\s*ec20Store\.devices\.length/);
+    expect(app).not.toMatch(/ec20FloatShown\s*=\s*computed\(\(\)\s*=>\s*ec20Store\.devices\.length/);
     expect(app).not.toMatch(/ec20Store\.status\?\.state\s*!==\s*['"]absent['"]/);
   });
-  it('折叠控件在 App（rail + collapse emit）', () => {
-    expect(app).toMatch(/ec20DockCollapsed/);
-    expect(app).toMatch(/@collapse="ec20DockCollapsed = true"/);
+  it('折叠钮仍在 dock（非 standalone 时）；App 不再有 collapse/rail 编排', () => {
+    expect(dock).toMatch(/dock-collapse/);
+    expect(dock).toMatch(/emit\('collapse'\)/);
+    expect(app).not.toMatch(/ec20DockCollapsed/);
   });
-  it('P2：折叠保草稿——Ec20Dock 用 v-show 隐藏不卸载（v-if 会丢拨号/短信草稿）', () => {
-    // Ec20Dock 标签上必须是 v-show（折叠不 unmount）；rail 仍 v-if（无状态）
-    expect(app).toMatch(/<Ec20Dock\s+v-show="!ec20DockCollapsed"/);
-    expect(app).not.toMatch(/<Ec20Dock\s+v-if=/);
-  });
-  it('DevicePage open-ec20-dock → openEc20Dock（不再是切 tab）', () => {
-    expect(app).toMatch(/@open-ec20-dock="openEc20Dock"/);
-    expect(devicePage).toMatch(/emit\('open-ec20-dock'\)/);
+  it('DevicePage open-panel 链路退役（「打开面板」直走 store.openWindow）', () => {
+    expect(devicePage).not.toMatch(/open-ec20-dock/);
+    expect(app).not.toMatch(/@open-ec20-dock/);
   });
   it('Ec20Dock 承接通话+短信能力（拨号/接听/拒接/挂断/发短信各有真实 handler）', () => {
     for (const handler of ['onDial', 'onAnswer', 'onReject', 'onHangup', 'send', 'reconnect']) {

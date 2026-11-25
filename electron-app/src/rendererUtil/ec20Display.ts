@@ -381,6 +381,79 @@ export function ec20DockVisible(
   return status.state === 'ready' || status.state === 'connecting' || status.state === 'needs-reinit';
 }
 
+/* ============================== ⑦a 浮层图标可见性与投影（2026-11-25 浮层化改版） ============================== */
+
+/** 浮层可见性判决原因（ec20FloatVerdict 输出；宽限门控按原因分派）。 */
+export type Ec20FloatVerdict = 'visible' | 'hidden-no-device' | 'hidden-disabled' | 'hidden-offline';
+
+/** 活跃态闭集：只有链上真见过模块才进得去（列表竞态/首拉未达不判死）。 */
+const FLOAT_ACTIVE_STATES: ReadonlySet<Ec20Status['state']> = new Set([
+  'ready',
+  'connecting',
+  'needs-reinit',
+]);
+
+/**
+ * 浮层图标可见性判决（唯一出处；2026-11-25 评审修订——用户拍板「没有 EC20
+ * 时图标消失」，启用但缺席不再永久可见）：
+ *  - 全部行已停用 → hidden-disabled（停用是确定用户信号，立即隐，不吃宽限）；
+ *  - 快照活跃（ready/connecting/needs-reinit）→ visible（含空表竞态：这三态
+ *    前提是真见过模块，列表竞态/首拉未达不得把图标/窗口判死）；
+ *  - 无启用行 + 不活跃 → hidden-no-device（「没有 EC20」，立即隐）；
+ *  - 有启用行但状态不在线（absent/error/stopped/discovering）→ hidden-offline
+ *    （USB 重枚举/错误瞬态；收不收由 createEc20FloatGate 的有界宽限裁决）。
+ * 与 ec20DockVisible 不同：那是「第三栏是否挂载」（含离线登记行）；
+ * 这是「图标/窗口是否存活」（离线登记但停用即隐、持续缺席最终隐）。
+ */
+export function ec20FloatVerdict(
+  status: Pick<Ec20Status, 'state'> | null | undefined,
+  devices: readonly Pick<Ec20DeviceView, 'enabled'>[],
+): Ec20FloatVerdict {
+  const hasEnabled = devices.some((d) => d.enabled === true);
+  if (devices.length > 0 && !hasEnabled) return 'hidden-disabled';
+  const s = status?.state;
+  if (s !== undefined && FLOAT_ACTIVE_STATES.has(s as Ec20Status['state'])) return 'visible';
+  if (!hasEnabled) return 'hidden-no-device';
+  return 'hidden-offline';
+}
+
+/**
+ * 浮层图标即时可见性（唯一出处）：`active && 非全停用`。
+ * ⚠️ 组件不要直接消费本函数做显隐/关窗——hidden-offline 的有界宽限在
+ * `createEc20FloatGate`（ec20Float.ts）。本函数=即时判定，供测试与门控内部复用。
+ */
+export function ec20FloatVisible(
+  status: Pick<Ec20Status, 'state'> | null | undefined,
+  devices: readonly Pick<Ec20DeviceView, 'enabled'>[],
+): boolean {
+  return ec20FloatVerdict(status, devices) === 'visible';
+}
+
+export interface Ec20FloatIconView {
+  /** el-tooltip 展示文案：设备名 + 状态标签（脱敏，绝不完整 IMEI）。 */
+  tooltip: string;
+  /** aria-label（屏幕阅读器可访问名）。 */
+  ariaLabel: string;
+}
+
+/**
+ * 浮层图标投影（唯一出处）：tooltip/aria-label 统一走
+ * ec20ActiveDeviceLabel + ec20StateLabel（脱敏尾号 + 中文状态）。
+ * 快照未达 → 「正在检测」如实说明；绝不编造设备名/状态。
+ */
+export function ec20FloatIconView(
+  status: Pick<Ec20Status, 'state' | 'displayName' | 'imeiMasked'> | null | undefined,
+  devices: readonly Ec20DeviceView[],
+): Ec20FloatIconView {
+  const label = ec20ActiveDeviceLabel(
+    status ? { displayName: status.displayName, imeiMasked: status.imeiMasked } : null,
+    devices,
+  );
+  const stateText = status ? ec20StateLabel(status.state) : '正在检测';
+  const body = `${label} · ${stateText}`;
+  return { tooltip: `EC20：${body}`, ariaLabel: `打开 EC20 面板（${body}）` };
+}
+
 /* ============================== ⑦b dock 头手机号标签 ============================== */
 
 /**
