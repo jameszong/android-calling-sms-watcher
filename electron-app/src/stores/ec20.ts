@@ -308,6 +308,29 @@ export const useEc20Store = defineStore('ec20', () => {
     }
   }
 
+  /**
+   * EC20-U2/A3：设备改名。成功立即落 status 并刷新 list（标签表/选择器/横幅
+   * 下一次渲染即用新名）；失败原样回错，不本地改状态（不伪造改名成功）。
+   */
+  async function renameDevice(displayName: string): Promise<{ ok: boolean; error?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20Rename !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.ec20Rename(displayName);
+      if (!r || r.ok !== true) {
+        return { ok: false, error: (r && r.error) || '改名失败' };
+      }
+      status.value = r.status;
+      lastError.value = null;
+      await refreshDevices();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
   async function refreshDevices(): Promise<void> {
     const bridge = api();
     if (!bridge) {
@@ -521,6 +544,7 @@ export const useEc20Store = defineStore('ec20', () => {
     stopCallPoll,
     refreshStatus,
     refreshDevices,
+    renameDevice,
     refreshCallState,
     reconnect,
     sendSms,

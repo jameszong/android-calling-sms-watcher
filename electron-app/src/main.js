@@ -1891,6 +1891,18 @@ ipcMain.handle('ec20:status', async () => ec20StatusEnvelope());
 // （ec20DeviceListEnvelope），本文件零 SQL、零投影；完整 IMEI 绝不跨 IPC。
 ipcMain.handle('ec20:list', async () => ec20DeviceListEnvelope(ec20Service));
 
+// ec20:rename（EC20-U2/A3）：设备改名。名称唯一源＝ec20_devices.display_name（不写
+// device_names）；校验/持久化/刷新全在 service.renameDevice，主进程只做服务委派 +
+// 最后一道 try/catch（信封永不 reject）。完整 IMEI 不跨 IPC。
+ipcMain.handle('ec20:rename', async (_event, displayName) => {
+  if (!ec20Service) return { ok: false, error: 'EC20 服务未启动，无法改名' };
+  try {
+    return await ec20Service.renameDevice(displayName);
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
 // ec20:audioDevices（P1-U2）：宿主音频端点只读枚举（decibri 惰性适配、不开流）。
 // 形状/失败收敛唯一出处 = src/ec20/audioDevices.ts（Ec20AudioDevicesEnvelope）；
 // 本注册点一行直通，绝不把枚举异常抛进 IPC。

@@ -89,6 +89,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ec20:list（P1-1）：全部已登记设备（含缺席/离线）；视图只带脱敏 IMEI。
   // 信封 {ok:true,devices}|{ok:false,devices:[],error}，形状唯一出处 src/ec20/status.ts。
   ec20List: () => ipcRenderer.invoke('ec20:list'),
+  // ec20:rename（EC20-U2/A3）：设备改名（display_name 唯一源，不写 device_names）。
+  // 入参 displayName 字符串；信封 {ok:true,status}|{ok:false,error}，永不 reject。
+  ec20Rename: (displayName) => ipcRenderer.invoke('ec20:rename', displayName),
   // ec20:audioDevices（P1-U2）：宿主音频端点只读枚举（不开流；失败也回合法信封）。
   // 形状唯一出处＝src/ec20/audioDevices.ts：{ok:true,inputs,outputs} |
   // {ok:false,inputs:[],outputs:[],error}；永不 reject。

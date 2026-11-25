@@ -65,6 +65,8 @@ import type {
   Ec20DeviceView as _Ec20DeviceView,
   Ec20DeviceListEnvelope as _Ec20DeviceListEnvelope,
 } from './ec20/status';
+// EC20-U2/A3（2026-11-25）：设备改名信封唯一事实源＝src/ec20/service.ts。
+import type { Ec20RenameResult as _Ec20RenameResult } from './ec20/service';
 // EC20 P1-U2（2026-11-25）：宿主音频端点只读枚举与 Windows 通知点击兜底载荷。
 // 形状唯一事实源＝src/ec20/audioDevices.ts / src/ec20/notificationClick.ts
 // （type-only 转发，不手抄字段，防漂移）。
@@ -236,6 +238,12 @@ interface ElectronAPI {
    * （imeiMasked 尾 4 位），完整 IMEI 绝不跨 IPC。永不 reject。
    */
   ec20List: () => Promise<_Ec20DeviceListEnvelope>;
+  /**
+   * EC20-U2/A3（2026-11-25）：设备改名。displayName 是用户唯一名称源
+   * （ec20_devices.display_name）；成功后 status/list 立即刷新。空名/含完整 IMEI/
+   * 未连接/持久化失败 → {ok:false,error}，永不 reject。完整 IMEI 不跨 IPC。
+   */
+  ec20Rename: (displayName: string) => Promise<_Ec20RenameResult>;
   /**
    * EC20 宿主音频端点只读枚举（P1-U2）：decibri 惰性适配器，只列输入/输出端点
    * （**不开任何流**）。形状唯一事实源＝src/ec20/audioDevices.ts（type-only 转发）：

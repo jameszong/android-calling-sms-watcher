@@ -176,6 +176,10 @@ export interface Ec20OutboundSmsController {
   dispose(): void;
 }
 
+export type Ec20RenameResult =
+  | { ok: true; status: Ec20Status }
+  | { ok: false; error: string };
+
 export interface Ec20ServiceOptions {
   /** 串口枚举（缺省 = serialport.list 的惰性适配） */
   listPorts?: ListPortsFn;
@@ -252,6 +256,13 @@ export interface Ec20Service {
   hangupCall(): Promise<Ec20CallActionResult>;
   dialCall(input: Ec20CallDialInput): Promise<Ec20CallActionResult>;
   getStatus(): Ec20Status;
+  /**
+   * 设备改名（EC20-U2/A3）：写 ec20_devices.display_name（唯一名称源），
+   * 成功后立即刷新 status/list；未连接/空名/含完整 IMEI/持久化失败均回
+   * {ok:false,error}，绝不 throw 到 IPC。当前连接期间已装配的控制器保留旧
+   * displayName 快照，下一次 ready/重连统一使用新名（不伪造“所有历史行已改名”）。
+   */
+  renameDevice(displayName: string): Promise<Ec20RenameResult>;
   /**
    * 全部已登记设备（含缺席/离线；只读 D1 store，**不依赖活动串口**）。
    * 视图只带脱敏 IMEI——完整 IMEI 绝不跨 IPC。store 读取失败会抛出，由 IPC 层收敛成
@@ -1482,6 +1493,22 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     }
   }
 
+  async function renameDevice(rawName: string): Promise<Ec20RenameResult> {
+    const name = typeof rawName === 'string' ? rawName.trim() : '';
+    if (!name) return { ok: false, error: '设备名称不能为空' };
+    if (!imei) return { ok: false, error: 'EC20 未连接，无法改名' };
+    if (name.includes(imei)) {
+      return { ok: false, error: '设备名称不得包含完整 IMEI' };
+    }
+    try {
+      // D1 唯一名称源；upsert 的完整 IMEI 防泄漏校验是最后防线。
+      device = store.upsertDevice({ imei, displayName: name });
+      return { ok: true, status: emit() };
+    } catch (e) {
+      return { ok: false, error: toMessage(e) };
+    }
+  }
+
   function listDevices(): Ec20DeviceView[] {
     return listPersistedEc20DeviceViews(store);
   }
@@ -1499,6 +1526,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     hangupCall,
     dialCall,
     getStatus,
+    renameDevice,
     listDevices,
   };
 }

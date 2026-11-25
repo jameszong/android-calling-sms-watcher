@@ -22,6 +22,18 @@
       </div>
       <div class="dock-sub">
         <span>{{ deviceLabel }}</span>
+        <el-tooltip content="给 EC20 设备改名（与手机别名一样）" placement="top">
+          <el-button
+            size="small"
+            text
+            class="dock-rename-btn"
+            :disabled="!gate.enabled"
+            aria-label="重命名 EC20 设备"
+            @click="openRename"
+          >
+            <el-icon><EditPen /></el-icon>
+          </el-button>
+        </el-tooltip>
         <span class="mono">{{ phoneLabel }}</span>
         <el-tooltip :content="diagOpen ? '收起诊断' : '展开诊断'" placement="top">
           <el-button
@@ -314,13 +326,29 @@
       />
     </div>
 
+    <el-dialog v-model="renameOpen" title="EC20 设备改名" width="360px" append-to-body>
+      <el-input
+        v-model="renameDraft"
+        maxlength="40"
+        show-word-limit
+        placeholder="例如：前台 4G、值班手机"
+        @keyup.enter="submitRename"
+      />
+      <div v-if="renameMsg" class="dock-validation" aria-live="polite" role="status">{{ renameMsg }}</div>
+      <div class="dock-rename-note">名称只用于本机展示，不写入手机设备名，也不包含完整设备编号。</div>
+      <template #footer>
+        <el-button size="small" @click="renameOpen = false">取消</el-button>
+        <el-button size="small" type="primary" :loading="renameSaving" @click="submitRename">保存</el-button>
+      </template>
+    </el-dialog>
+
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
-import { ArrowDown, InfoFilled } from '@element-plus/icons-vue';
+import { ArrowDown, EditPen, InfoFilled } from '@element-plus/icons-vue';
 import { useEc20Store } from '../stores/ec20';
 import {
   ec20CapabilityTags,
@@ -372,6 +400,39 @@ const deviceLabel = computed(() => ec20DockDeviceIdentityLabel(status.value, sto
 // 本机号码槽：AT+CNUM 优先，手动填写兜底（唯一出处 ec20DockPhoneDisplay）。
 const phoneLabel = computed(() => ec20DockPhoneDisplay(status.value?.phone, store.manualPhone));
 const gate = computed(() => ec20OpenPanelGate(status.value));
+
+// EC20-U2/A3：设备改名（唯一名称源=ec20_devices.display_name）。草稿取当前展示名；
+// 保存走 store.renameDevice（主进程校验空名/完整 IMEI，成功后刷新 status/list）。
+const renameOpen = ref(false);
+const renameDraft = ref('');
+const renameSaving = ref(false);
+const renameMsg = ref('');
+function openRename(): void {
+  renameDraft.value = deviceLabel.value;
+  renameMsg.value = '';
+  renameOpen.value = true;
+}
+async function submitRename(): Promise<void> {
+  if (renameSaving.value) return;
+  const name = renameDraft.value.trim();
+  if (!name) {
+    renameMsg.value = '设备名称不能为空';
+    return;
+  }
+  renameSaving.value = true;
+  renameMsg.value = '';
+  try {
+    const r = await store.renameDevice(name);
+    if (r.ok) {
+      renameOpen.value = false;
+      ElMessage.success('设备名称已更新');
+    } else {
+      renameMsg.value = r.error || '改名失败';
+    }
+  } finally {
+    renameSaving.value = false;
+  }
+}
 
 // ---------------- 通话（与面板同口径，唯一出处 ec20CallDisplay） ----------------
 const callState = computed(() => store.callState);
@@ -710,6 +771,15 @@ onBeforeUnmount(() => {
   margin-top: 4px;
   font-size: 12px;
   color: var(--el-color-warning);
+}
+.dock-rename-btn {
+  padding: 0 2px;
+  height: 18px;
+}
+.dock-rename-note {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 .dock-info-icon {
   margin-top: 6px;

@@ -473,6 +473,31 @@ describe('启动与初始化序列（happy path）', () => {
     expect(JSON.stringify(status)).not.toContain(IMEI);
   });
 
+  it('renameDevice：写 display_name 唯一源并刷新 status/list；空名/完整 IMEI 拒绝', async () => {
+    const h = createHarness();
+    await h.service.start();
+
+    const renamed = await h.service.renameDevice('公司前台');
+    expect(renamed.ok).toBe(true);
+    if (renamed.ok) expect(renamed.status.displayName).toBe('公司前台');
+    expect(h.service.getStatus().displayName).toBe('公司前台');
+    expect(h.service.listDevices().find((d) => d.imeiMasked.endsWith('0123'))?.displayName).toBe('公司前台');
+    expect(h.store.upserts.at(-1)).toMatchObject({ imei: IMEI, displayName: '公司前台' });
+
+    const empty = await h.service.renameDevice('   ');
+    expect(empty).toEqual({ ok: false, error: '设备名称不能为空' });
+    const leak = await h.service.renameDevice(`模块 ${IMEI}`);
+    expect(leak).toEqual({ ok: false, error: '设备名称不得包含完整 IMEI' });
+    // 拒绝不得回写/改名
+    expect(h.service.getStatus().displayName).toBe('公司前台');
+  });
+
+  it('renameDevice：未连接时 fail loud，不伪造成功', async () => {
+    const h = createHarness();
+    const r = await h.service.renameDevice('未连接');
+    expect(r).toEqual({ ok: false, error: 'EC20 未连接，无法改名' });
+  });
+
   it('upsert 走 D1 store 单口：15 位 IMEI / 固件 / 端口 / seen；显示名不含完整 IMEI', async () => {
     const h = createHarness();
     await h.service.start();
