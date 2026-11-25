@@ -36,6 +36,8 @@ export class FakeAudioPort implements AudioPort {
   outputWrites: Array<{ deviceId: string | null; bytes: Buffer }> = [];
   /** writeAsync 被调用次数（音频回调路径必须走它，而不是同步 write） */
   asyncWriteCount = 0;
+  /** drainAsync 被调用次数（A1 测试音必须在 stop 前排空） */
+  drainCount = 0;
   /** 注入启动失败（模拟设备被占用等） */
   failOnStart: ((kind: 'input' | 'output', deviceId: string | null) => Error | null) | null = null;
   /** 让端口报告与请求不同的实际采样率（模拟设备原生 48k 回退） */
@@ -175,7 +177,10 @@ export class FakeAudioPort implements AudioPort {
         if (!this.blockOutputWrites) return Promise.resolve();
         return new Promise<void>((resolve) => blocked.push(resolve));
       },
-      drainAsync: () => Promise.resolve(),
+      drainAsync: () => {
+        this.drainCount++;
+        return Promise.resolve();
+      },
       get underrunCount(): number {
         return underruns.get(key) ?? 0;
       },

@@ -96,6 +96,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 形状唯一出处＝src/ec20/audioDevices.ts：{ok:true,inputs,outputs} |
   // {ok:false,inputs:[],outputs:[],error}；永不 reject。
   ec20AudioDevices: () => ipcRenderer.invoke('ec20:audioDevices'),
+  // A1（2026-11-25）：音频设置/测试。试麦（start/stop）+ 试听，信封永不 reject；
+  // 形状唯一出处＝src/ec20/audioTest.ts（types.d.ts type-only 转发）。
+  // 电平/结束事件走 ec20:audio-test-level（同 sms-arrived 的订阅/反订阅约定）。
+  ec20AudioTestMicStart: (input) => ipcRenderer.invoke('ec20:audioTestMicStart', input),
+  ec20AudioTestMicStop: () => ipcRenderer.invoke('ec20:audioTestMicStop'),
+  ec20AudioTestSpeaker: (input) => ipcRenderer.invoke('ec20:audioTestSpeaker', input),
+  onEc20AudioTestLevel: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('ec20:audio-test-level', listener);
+    return () => ipcRenderer.removeListener('ec20:audio-test-level', listener);
+  },
   // ec20:smsSend（P1-S2b）：EC20 发送短信。入参 {destination,text,outboxId?}，
   // 返回 {ok,outboxId,smsId?,status,error?}（形状唯一出处 src/ec20/smsOutbound.ts）；
   // 永不 throw/reject——IPC 处理器把一切失败收敛进信封。本卡无 UI 组件。

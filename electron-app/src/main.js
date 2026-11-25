@@ -48,6 +48,16 @@ import { ec20StoppedStatus } from './ec20/status';
 // 枚举一律经 decibri 惰性适配器（不开流）；本文件只注册/转发，无设备逻辑。
 import { listEc20AudioDevices } from './ec20/audioDevices';
 import { buildEc20NotificationClickPayload } from './ec20/notificationClick';
+// A1（2026-11-25）：EC20 音频设置/测试（试麦/试听）。测试器只做宿主耳机端点的
+// 短时采集/测试音，不落业务录音；EC20 UAC 拒绝名单来自只读注册表快照。
+import {
+  EC20_AUDIO_TEST_LEVEL_CHANNEL,
+  createEc20AudioTester,
+} from './ec20/audioTest';
+import {
+  collectEc20UacGuids,
+  readWindowsAudioRegistryRaw,
+} from './ec20/registrySnapshot';
 // P1-S3a：EC20 通话/四路音频/录音后端。SQL 只经 store 适配器，ATD/ATA/QPCMV 全在控制器；
 // 主进程只做「装配 + IPC 薄转发」，不写 UI、不拼 AT 命令。
 import {
@@ -675,6 +685,11 @@ app.on('before-quit', async (e) => {
   monitorManager.stopAll();
   // ⑤a：停开庭提醒轮询（与 whenReady 的 startHearingReminder 对称）
   stopHearingReminder();
+  // A1（2026-11-25）：试麦流在退出前尽力释放（不阻塞有界退出；进程退出亦会回收）。
+  // 测试音最长 1s 且自动停，无需单独收尾。
+  if (ec20AudioTester) {
+    void ec20AudioTester.stopMic().catch(() => {});
+  }
   // EC20 P1-S1/P1-3：关串口 + 清 10s 刷新/退避定时器（进程内服务，无外部子进程）。
   // 有界收尾：停采→封 WAV→写库→CHUP→QPCMV=0→关串口；与下方 adb 收尾**并行**启动，
   // 不拖慢 ADB 清理；退出前再以 5s 硬上限 await（绝不吊死 before-quit）。
@@ -1907,6 +1922,54 @@ ipcMain.handle('ec20:rename', async (_event, displayName) => {
 // 形状/失败收敛唯一出处 = src/ec20/audioDevices.ts（Ec20AudioDevicesEnvelope）；
 // 本注册点一行直通，绝不把枚举异常抛进 IPC。
 ipcMain.handle('ec20:audioDevices', async () => listEc20AudioDevices());
+
+// ── A1 音频设置/测试（2026-11-25）：试麦 + 试听 ─────────────────────────────
+// 单例测试器：端口经 audioTest 默认工厂惰性加载 decibri；EC20 UAC 端点拒绝名单
+// 来自**只读**注册表快照（不写注册表、不碰 ADB/业务库；测试不落 call_recordings）。
+// 通话态门禁直接读 ec20Service.getCallState（裁决唯一出处=通话控制器），
+// 服务缺席视为无通话（可测试），读取异常由测试器 fail closed。
+let ec20AudioTester = null;
+function getEc20AudioTester() {
+  if (ec20AudioTester) return ec20AudioTester;
+  ec20AudioTester = createEc20AudioTester({
+    getEc20Guids: async () => collectEc20UacGuids(await readWindowsAudioRegistryRaw()),
+    isCallActive: () => {
+      if (!ec20Service) return false;
+      const state = ec20Service.getCallState();
+      return !!state && state.phase !== 'idle';
+    },
+    emitLevel: (event) => sendToRenderer(EC20_AUDIO_TEST_LEVEL_CHANNEL, event),
+  });
+  return ec20AudioTester;
+}
+
+// 试麦：显式端点 + 5s 自动停 + 100ms RMS 电平事件。信封永不 reject：
+// 测试器自身收敛 typed failure，这里再兜一层（跨 IPC 边界绝不出现 rejection）。
+ipcMain.handle('ec20:audioTestMicStart', async (_event, input) => {
+  try {
+    return await getEc20AudioTester().startMic(input);
+  } catch (e) {
+    return { ok: false, code: 'mic-start-failed', error: String((e && e.message) || e) };
+  }
+});
+
+// 试麦停止：幂等。测试器未创建 = 无测试在跑，直接 ok。
+ipcMain.handle('ec20:audioTestMicStop', async () => {
+  try {
+    return ec20AudioTester ? await ec20AudioTester.stopMic() : { ok: true };
+  } catch (e) {
+    return { ok: false, code: 'mic-stop-failed', error: String((e && e.message) || e) };
+  }
+});
+
+// 试听：显式输出端点播放 500–1000ms 低音量短音；不改系统默认端点。
+ipcMain.handle('ec20:audioTestSpeaker', async (_event, input) => {
+  try {
+    return await getEc20AudioTester().playSpeaker(input);
+  } catch (e) {
+    return { ok: false, code: 'speaker-play-failed', error: String((e && e.message) || e) };
+  }
+});
 
 // ec20:smsSend（P1-S2b）：EC20 发送短信。校验/落 outbox/CMGS/入库/推送全在
 // src/ec20/smsOutbound.ts；本文件只做服务委派 + 最后一道 try/catch。

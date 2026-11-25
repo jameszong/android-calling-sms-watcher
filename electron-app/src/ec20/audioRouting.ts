@@ -140,20 +140,57 @@ function resolveHostDevice(
   if (selector === null || selector === undefined) {
     return selectHostEndpoint(devices, kind, ec20Guids, role);
   }
-  const raw = selector as unknown as Record<string, unknown>;
+  const verdict = resolveExplicitHostEndpoint(devices, kind, selector, ec20Guids, role);
+  if (!verdict.ok) {
+    throw new CallAudioGateError(`${prefix}-${verdict.reason}` as Ec20CallAudioGateCode, verdict.message, role);
+  }
+  return verdict.device;
+}
+
+export type ExplicitHostEndpointFailureReason =
+  | 'default'
+  | 'label-only'
+  | 'missing'
+  | 'ambiguous'
+  | 'ec20'
+  | 'invalid';
+
+export type ExplicitHostEndpointResolution =
+  | { ok: true; device: AudioDevice }
+  | { ok: false; reason: ExplicitHostEndpointFailureReason; message: string };
+
+/**
+ * 显式宿主端点门禁（**纯函数、零抛错**，唯一出处）。
+ *
+ * 通话链（resolveHostDevice）与音频设置/测试面（audioTest）共用同一套规则：
+ *  - `{kind:'default'}` 一律拒绝（Windows 默认端点可能正是 EC20，会形成回环）；
+ *  - 仅显示名（label/name/displayName）一律拒绝（显示名随语言/驱动漂移）；
+ *  - 稳定 id / GUID / index 交给 audioBridge.resolveEndpoint（0=missing，>1=ambiguous）；
+ *  - 解析到 EC20 自身 UAC 端点（ec20Guids）一律拒绝。
+ *
+ * 返回 reason 而不是抛错，让调用方各自映射成自己的 typed code；判定逻辑只有这一份。
+ */
+export function resolveExplicitHostEndpoint(
+  devices: readonly AudioDevice[],
+  kind: 'input' | 'output',
+  selector: EndpointSelector,
+  ec20Guids: ReadonlySet<string>,
+  role: string,
+): ExplicitHostEndpointResolution {
+  const raw = selector as unknown as Record<string, unknown> | null;
   if (raw && typeof raw === 'object' && raw.kind === 'default') {
-    throw new CallAudioGateError(
-      `${prefix}-default`,
-      `${role}: 禁止使用系统默认音频端点（默认端点可能正是 EC20），请显式选择宿主耳机端点`,
-      role,
-    );
+    return {
+      ok: false,
+      reason: 'default',
+      message: `${role}: 禁止使用系统默认音频端点（默认端点可能正是 EC20），请显式选择宿主耳机端点`,
+    };
   }
   if (raw && typeof raw === 'object' && ('label' in raw || 'name' in raw || 'displayName' in raw)) {
-    throw new CallAudioGateError(
-      `${prefix}-label-only`,
-      `${role}: 拒绝仅用显示名选择音频端点（请用稳定 id 或 WASAPI GUID）`,
-      role,
-    );
+    return {
+      ok: false,
+      reason: 'label-only',
+      message: `${role}: 拒绝仅用显示名选择音频端点（请用稳定 id 或 WASAPI GUID）`,
+    };
   }
 
   let device: AudioDevice;
@@ -161,32 +198,31 @@ function resolveHostDevice(
     device = resolveEndpoint(devices, selector, kind, role);
   } catch (e) {
     if (e instanceof AudioBridgeError) {
-      const code =
+      const reason: ExplicitHostEndpointFailureReason =
         e.code === 'endpoint-label-only'
-          ? `${prefix}-label-only`
+          ? 'label-only'
           : e.code === 'endpoint-missing'
-            ? `${prefix}-missing`
+            ? 'missing'
             : e.code === 'endpoint-ambiguous'
-              ? `${prefix}-ambiguous`
-              : `${prefix}-invalid`;
-      throw new CallAudioGateError(code as Ec20CallAudioGateCode, e.message, role, { cause: e });
+              ? 'ambiguous'
+              : 'invalid';
+      return { ok: false, reason, message: e.message };
     }
-    throw new CallAudioGateError(
-      `${prefix}-invalid`,
-      `${role}: 音频端点解析失败：${e instanceof Error ? e.message : String(e)}`,
-      role,
-      { cause: e },
-    );
+    return {
+      ok: false,
+      reason: 'invalid',
+      message: `${role}: 音频端点解析失败：${e instanceof Error ? e.message : String(e)}`,
+    };
   }
 
   if (isEc20Device(device, ec20Guids)) {
-    throw new CallAudioGateError(
-      `${prefix}-ec20`,
-      `${role}: 宿主端点解析到 EC20 自身的 UAC 端点（会形成回环），拒绝启动`,
-      role,
-    );
+    return {
+      ok: false,
+      reason: 'ec20',
+      message: `${role}: 宿主端点解析到 EC20 自身的 UAC 端点（会形成回环），拒绝启动`,
+    };
   }
-  return device;
+  return { ok: true, device };
 }
 
 function ec20EndpointError(reason: string, details: string): CallAudioGateError {

@@ -115,6 +115,37 @@ function containerForGuid(
   return '';
 }
 
+/** EC20 UAC 音频接口键（VID_2C7C / PID_0125 / MI_05；与 endpointResolver 同一硬件口径）。 */
+const EC20_UAC_PNP_RE = /^USB\\VID_2C7C&PID_0125&MI_05(?:\\|$)/i;
+
+/**
+ * 从注册表两表收集**全部** EC20 UAC 端点 GUID（拒绝名单，不参与选择）。
+ *
+ * 用途：音频设置/测试面必须在开流前拒绝「EC20 自身 UAC 端点」，
+ * 否则会把宿主麦克风/扬声器接到模块回环上。按 MI_05 容器精确匹配
+ * （不依赖 AT 口 pnpId，因此多模块/服务未连接时同样有效），
+ * 再从 SWD\MMDEVAPI 子键尾部提取端点 GUID。
+ *
+ * 只读、纯函数；查不到就返回空集（调用方据此 fail closed，不猜名称）。
+ */
+export function collectEc20UacGuids(raw: WindowsAudioRegistryRaw): Set<string> {
+  const containers = new Set<string>();
+  for (const [key, container] of Object.entries(raw?.usbContainers ?? {})) {
+    const normalized = String(key).replaceAll('/', '\\').trim();
+    if (!EC20_UAC_PNP_RE.test(normalized)) continue;
+    const id = String(container ?? '').trim().toUpperCase();
+    if (id) containers.add(id);
+  }
+  const guids = new Set<string>();
+  if (containers.size === 0) return guids;
+  for (const [key, container] of Object.entries(raw?.swdContainers ?? {})) {
+    if (!containers.has(String(container ?? '').trim().toUpperCase())) continue;
+    const match = /\{[^{}]+\}\s*$/.exec(String(key).trim());
+    if (match) guids.add(match[0].toUpperCase());
+  }
+  return guids;
+}
+
 /**
  * 注入的设备枚举 + 注册表两表 → endpointResolver 消费的完整快照。
  * 非 WASAPI（guid=null）的端点不进入快照（不会参与 EC20 容器匹配）。

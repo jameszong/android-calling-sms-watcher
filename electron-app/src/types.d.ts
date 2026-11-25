@@ -75,6 +75,16 @@ import type {
   Ec20AudioDevicesEnvelope as _Ec20AudioDevicesEnvelope,
 } from './ec20/audioDevices';
 import type { Ec20NotificationClickPayload as _Ec20NotificationClickPayload } from './ec20/notificationClick';
+// EC20 A1（2026-11-25）：音频设置/测试（试麦/试听）形状唯一事实源＝src/ec20/audioTest.ts
+// （type-only 转发，不手抄字段，防漂移）。信封永不 reject；不含完整 IMEI/业务录音。
+import type {
+  Ec20AudioTestLevelEvent as _Ec20AudioTestLevelEvent,
+  Ec20AudioTestMicStartInput as _Ec20AudioTestMicStartInput,
+  Ec20AudioTestMicStartResult as _Ec20AudioTestMicStartResult,
+  Ec20AudioTestMicStopResult as _Ec20AudioTestMicStopResult,
+  Ec20AudioTestSpeakerInput as _Ec20AudioTestSpeakerInput,
+  Ec20AudioTestSpeakerResult as _Ec20AudioTestSpeakerResult,
+} from './ec20/audioTest';
 // EC20 P1-S2b（2026-11-23）：出站短信入参/信封形状唯一事实源＝src/ec20/smsOutbound.ts
 // （type-only 转发，不手抄字段，防漂移）。信封永不 reject。
 import type {
@@ -252,6 +262,26 @@ interface ElectronAPI {
    * id/guid/name/isDefault/kind（index 等内部字段不跨 IPC）。
    */
   ec20AudioDevices: () => Promise<_Ec20AudioDevicesEnvelope>;
+  /**
+   * EC20 A1（2026-11-25）：试麦。显式选择宿主输入端点（稳定 id / WASAPI GUID），
+   * 5s 自动停、100ms 推送 RMS 电平（`onEc20AudioTestLevel`）；通话中/默认端点/
+   * 仅显示名/EC20 UAC 端点一律拒绝。信封永不 reject，失败形如
+   * {ok:false,code,error}（形状唯一事实源＝src/ec20/audioTest.ts）。
+   */
+  ec20AudioTestMicStart: (input: _Ec20AudioTestMicStartInput) => Promise<_Ec20AudioTestMicStartResult>;
+  /** 停止试麦（幂等；未在测试时也返回 {ok:true}）。 */
+  ec20AudioTestMicStop: () => Promise<_Ec20AudioTestMicStopResult>;
+  /**
+   * 试听：显式选择宿主输出端点播放 500–1000ms 低音量测试音（ding/sine），
+   * **绝不改变系统默认端点**。通话中拒绝。信封永不 reject。
+   */
+  ec20AudioTestSpeaker: (input: _Ec20AudioTestSpeakerInput) => Promise<_Ec20AudioTestSpeakerResult>;
+  /**
+   * 试麦电平/结束事件（`ec20:audio-test-level`）：done=false 为周期电平，
+   * done=true 表示流已释放；失败结束时带 code/error。返回反订阅函数。
+   * 形状唯一事实源＝src/ec20/audioTest.ts（type-only 转发）。
+   */
+  onEc20AudioTestLevel: (callback: (data: _Ec20AudioTestLevelEvent) => void) => () => void;
   /**
    * EC20 发送短信（P1-S2b）：入参 {destination,text,outboxId?}。
    * 返回形状唯一事实源＝src/ec20/smsOutbound.ts（type-only 转发）：
@@ -1222,6 +1252,13 @@ declare global {
   // 与 src/ec20/notificationClick.ts，纯转发）----
   type Ec20AudioDeviceView = _Ec20AudioDeviceView;
   type Ec20AudioDevicesEnvelope = _Ec20AudioDevicesEnvelope;
+  // ---- EC20 A1 音频设置/测试（唯一出处 src/ec20/audioTest.ts，纯转发）----
+  type Ec20AudioTestLevelEvent = _Ec20AudioTestLevelEvent;
+  type Ec20AudioTestMicStartInput = _Ec20AudioTestMicStartInput;
+  type Ec20AudioTestMicStartResult = _Ec20AudioTestMicStartResult;
+  type Ec20AudioTestMicStopResult = _Ec20AudioTestMicStopResult;
+  type Ec20AudioTestSpeakerInput = _Ec20AudioTestSpeakerInput;
+  type Ec20AudioTestSpeakerResult = _Ec20AudioTestSpeakerResult;
   type Ec20NotificationClickPayload = _Ec20NotificationClickPayload;
   // ---- EC20 P1-S2b 出站短信形状（唯一出处 src/ec20/smsOutbound.ts，纯转发）----
   type Ec20SmsSendInput = _Ec20SmsSendInput;
