@@ -243,6 +243,11 @@ interface HarnessOverrides {
   clccMaxPolls?: number;
   /** 通话建立时的有效本机号码（或 getter；null = 无本机号码）。 */
   phoneNumberOwner?: string | null | (() => string | null);
+  /**
+   * 2026-11-25：EC20 每设备录音开关（服务注入的实时 getter）。
+   * boolean 或 getter；缺省 = 开启。
+   */
+  recordingEnabled?: boolean | (() => boolean);
   /** 额外监听来电通知回调（抛错隔离测试用）；harness 自身总会记录到 incomingCalls */
   onIncomingCall?: (event: Ec20IncomingCallEvent) => void;
 }
@@ -290,6 +295,10 @@ function makeHarness(over: HarnessOverrides = {}) {
       rootDir: path.join(tmpDir, 'recordings'),
       store,
       io,
+      isEnabled: () => {
+        const v = over.recordingEnabled;
+        return typeof v === 'function' ? v() : v !== false;
+      },
     },
     timer: timer.timer,
     now: timer.now,
@@ -759,6 +768,109 @@ describe('接听成功后的录音封存', () => {
     expect(calls()[0].call_status).toBe('ended');
     expect(recordingCount()).toBe(0);
     expect(h.finalizedIds).toEqual([]);
+  });
+});
+
+/* ============================== 每设备录音开关（2026-11-25） ============================== */
+
+describe('录音开关：关闭时通话音频照常，但不建 WAV/录音行/ASR', () => {
+  it('关闭：四路音频/ATA/active 正常；无 WAV 文件、无录音行、无 ASR', async () => {
+    const h = makeHarness({ recordingEnabled: false });
+    h.commands.clccLines = [`+CLCC: 1,1,0,0,0,"${CALL_NUMBER}",145`];
+    await h.controller.start();
+    await h.controller.handleUrc({ urc: 'RING', text: 'RING' });
+    await h.controller.handleUrc({
+      urc: 'CLIP',
+      text: '+CLIP: "+8613800138000",145',
+      fields: { number: CALL_NUMBER },
+    });
+
+    const res = await h.controller.answer();
+    expect(res.ok).toBe(true);
+    h.timer.advance(1000);
+    await flush();
+
+    // 通话本体照常：音频四路已起、CLCC 接通
+    expect(h.port.starts).toHaveLength(4);
+    expect(calls()[0].call_status).toBe('active');
+    expect(h.controller.getState().audio).toBe('running');
+    expect(h.controller.getState().recording).toBe(false);
+
+    // 录音关闭：不建目录/不打开 WAV/不落行
+    expect(h.io.dirs).toEqual([]);
+    expect(h.io.files.size).toBe(0);
+    expect(recordingCount()).toBe(0);
+
+    emitFrames(h.port);
+    await flush();
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    expect(calls()[0].call_status).toBe('ended');
+    expect(recordingCount()).toBe(0);
+    expect(h.io.finalizeCalls).toEqual([]);
+    expect(h.io.files.size).toBe(0);
+    expect(h.finalizedIds).toEqual([]);
+    expect(h.controller.getState().recording).toBe(false);
+  });
+
+  it('关闭且零音频帧：绝不产生 failed/空录音行（无行可 finalize）', async () => {
+    const h = makeHarness({ recordingEnabled: false });
+    await answerActiveCall(h);
+
+    await h.controller.hangup();
+
+    expect(calls()[0].call_status).toBe('ended');
+    expect(recordingCount()).toBe(0);
+    expect(h.io.dirs).toEqual([]);
+    expect(h.io.finalizeCalls).toEqual([]);
+    expect(h.finalizedIds).toEqual([]);
+  });
+
+  it('通话中切换只影响下一通：当前通话保持起录决定', async () => {
+    let enabled = true;
+    const h = makeHarness({ recordingEnabled: () => enabled });
+    await answerActiveCall(h);
+    expect(recordingCount()).toBe(1);
+    expect(h.controller.getState().recording).toBe(true);
+    const dirsAfterFirst = h.io.dirs.length;
+
+    // 通话进行中关闭：当前这一通已经起录，继续录完（不改写已开始的事实）
+    enabled = false;
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+    expect(recordingCount()).toBe(1);
+
+    // 下一通遵守新开关：不再建录音行/目录
+    await answerActiveCall(h);
+    expect(recordingCount()).toBe(1);
+    expect(h.io.dirs).toHaveLength(dirsAfterFirst);
+    expect(h.controller.getState().recording).toBe(false);
+  });
+
+  it('显式开启：仍按既有路径建行/封存（行为不回退）', async () => {
+    const h = makeHarness({ recordingEnabled: true });
+    await answerActiveCall(h);
+    emitFrames(h.port);
+    await flush();
+    await h.controller.handleUrc({ urc: 'NO_CARRIER', text: 'NO CARRIER' });
+
+    const [rec] = recordings();
+    expect(rec.status).toBe('finalized');
+    expect(rec.master_path).toBeTruthy();
+    expect(h.finalizedIds).toEqual([rec.id]);
+  });
+
+  it('getter 抛错：不阻断通话，按「无法确认即不录」fail closed', async () => {
+    const h = makeHarness({
+      recordingEnabled: () => {
+        throw new Error('device row unavailable');
+      },
+    });
+    await answerActiveCall(h);
+
+    expect(calls()[0].call_status).toBe('active');
+    expect(h.port.starts).toHaveLength(4);
+    expect(recordingCount()).toBe(0);
+    expect(h.controller.getState().recording).toBe(false);
   });
 });
 

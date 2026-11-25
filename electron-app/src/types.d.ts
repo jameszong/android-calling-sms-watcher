@@ -72,6 +72,12 @@ import type {
   Ec20SetEnabledResult as _Ec20SetEnabledResult,
   Ec20WindowResult as _Ec20WindowResult,
 } from './ec20/enableControl';
+// EC20 每设备录音开关（2026-11-25）：形状唯一事实源＝src/ec20/recordingControl.ts
+// （type-only 转发，不手抄字段）。入参只含 imeiMasked，完整 IMEI 不跨 IPC。
+import type {
+  Ec20SetRecordingEnabledInput as _Ec20SetRecordingEnabledInput,
+  Ec20SetRecordingEnabledResult as _Ec20SetRecordingEnabledResult,
+} from './ec20/recordingControl';
 // EC20-U2/A3（2026-11-25）：设备改名信封唯一事实源＝src/ec20/service.ts。
 // SIM 身份/手工本机号码（2026-11-25）：ec20:simPhoneSet 入参/信封同源。
 import type {
@@ -283,6 +289,14 @@ interface ElectronAPI {
    * 永不 reject。可见性（浮层图标是否显示）由 status/list 的 enabled/state 计算。
    */
   ec20SetEnabled: (input: _Ec20SetEnabledInput) => Promise<_Ec20SetEnabledResult>;
+  /**
+   * EC20 采集状态卡「录音」开关（2026-11-25）。入参 {imeiMasked?, enabled}：
+   * 只接受脱敏 IMEI，完整 IMEI 不跨 IPC；与连接开关独立（设备停用也可切换）。
+   * 关闭后 EC20 通话/音频/短信照常，但不起 WAV、不建 call_recordings、不入 ASR；
+   * 通话中切换只影响下一通。返回 {ok,enabled}|{ok:false,error}
+   * （形状唯一事实源＝src/ec20/recordingControl.ts），永不 reject。
+   */
+  ec20SetRecordingEnabled: (input: _Ec20SetRecordingEnabledInput) => Promise<_Ec20SetRecordingEnabledResult>;
   /**
    * 打开独立 EC20 窗口（2026-11-25）：模块级单例，已打开则 restore/show/focus；
    * 复用同一 preload/渲染 bundle，query 标记 ec20Window=1。窗口不是主窗口子窗口；
@@ -1292,6 +1306,9 @@ declare global {
   type Ec20SetEnabledInput = _Ec20SetEnabledInput;
   type Ec20SetEnabledResult = _Ec20SetEnabledResult;
   type Ec20WindowResult = _Ec20WindowResult;
+  // ---- EC20 每设备录音开关（唯一出处 src/ec20/recordingControl.ts，纯转发）----
+  type Ec20SetRecordingEnabledInput = _Ec20SetRecordingEnabledInput;
+  type Ec20SetRecordingEnabledResult = _Ec20SetRecordingEnabledResult;
   // ---- EC20 P1-U2 宿主音频端点 / 通知点击兜底（唯一出处 src/ec20/audioDevices.ts
   // 与 src/ec20/notificationClick.ts，纯转发）----
   type Ec20AudioDeviceView = _Ec20AudioDeviceView;

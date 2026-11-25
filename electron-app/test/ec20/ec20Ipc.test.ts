@@ -148,6 +148,7 @@ const offlineRow: Ec20DeviceRow = {
   created_ms: 1,
   updated_ms: 1,
   enabled: 1,
+  record_enabled: 1,
 };
 /** 期望的脱敏视图（尾 4 位；完整 IMEI 绝不出现）。 */
 const offlineView = {
@@ -160,6 +161,7 @@ const offlineView = {
   lastAtPort: 'COM17',
   lastSeenMs: 111,
   enabled: true,
+  recordingEnabled: true,
 } as const;
 
 describe('ec20:list 服务缺席回退（P1-S1 polish）', () => {

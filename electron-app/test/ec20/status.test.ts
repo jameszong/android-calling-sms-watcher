@@ -286,9 +286,11 @@ describe('projectEc20Status：脱敏与不编造', () => {
         created_ms: 1,
         updated_ms: 2,
         enabled: 1,
+        record_enabled: 0,
       },
     });
     expect(s.displayName).toBe('办公室 EC20');
+    expect(s.recordingEnabled).toBe(false);
     expect(s.phone).toBe('13800138000');
     expect(s.lastSeenMs).toBe(123);
   });
@@ -333,6 +335,7 @@ describe('projectEc20DeviceView（ec20:list 视图，脱敏唯一出处）', () 
     created_ms: 1,
     updated_ms: 2,
     enabled: 1 as const,
+    record_enabled: 1 as const,
   };
 
   it('字段投影：脱敏 IMEI、布尔 enabled、有效号码来源/脱敏 SIM 身份', () => {
@@ -346,6 +349,7 @@ describe('projectEc20DeviceView（ec20:list 视图，脱敏唯一出处）', () 
       lastAtPort: 'COM17',
       lastSeenMs: 123,
       enabled: true,
+      recordingEnabled: true,
     });
   });
 

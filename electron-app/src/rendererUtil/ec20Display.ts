@@ -914,3 +914,131 @@ export function ec20SmsBannerTarget(
   if (!number) return { tab: 'sms' };
   return { tab: 'sms', claim: { number, hint: 'EC20 新短信' } };
 }
+
+/* ============================== ⑬ 采集状态卡 EC20 行投影（2026-11-25） ============================== */
+
+/**
+ * 采集状态卡 EC20 行投影（唯一出处；与 ADB 行 .wb-dev 同构）。
+ *
+ * 诚实口径：
+ *  - 在线 = 本行是活动模块（imeiMasked 命中 status）且 status.state ∈
+ *    {ready, connecting, needs-reinit}（这三态前提=链上真见过模块）；
+ *    其余一律离线，绝不拿「已启用」冒充在线；
+ *  - 状态文案：活动行用 ec20StateLabel（缺席/连接中/错误如实说）；
+ *    非活动已启用行「离线（非活动模块）」——EC20 服务同时只服务一台模块，
+ *    非活动行在线是伪命题；停用行「已停用」；
+ *  - summary：活动行用 status.operator/atPort（实时值），非活动行用
+ *    lastAtPort（last-known，不谎称当前）；
+ *  - 完整 IMEI/ICCID/IMSI 绝不出任何字段（key 也只含 imeiMasked）。
+ */
+export interface Ec20WorkbenchRowView {
+  /** v-for key：`ec20:<imeiMasked>`（脱敏串，非完整 IMEI）。 */
+  key: string;
+  /** 展示名（displayName 优先 / 尾号兜底）。 */
+  label: string;
+  /** 有效本机号码（完整号码，手机号线非敏感）；无 = ''（不编造）。 */
+  phone: string;
+  /** 在线判定（活动模块 + 活跃态）。 */
+  online: boolean;
+  /** 状态文案（活动行 status 态 / 非活动「离线（非活动模块）」/「已停用」）。 */
+  stateText: string;
+  /** 端口/运营商摘要（「中国电信 · COM5」/「COM9」/空）。 */
+  summary: string;
+  /** 连接开关当前值（ec20_devices.enabled）。 */
+  enabled: boolean;
+  /** 录音开关当前值（ec20_devices.record_enabled）。 */
+  recordingEnabled: boolean;
+  /** 脱敏 IMEI（连接/录音开关的目标键；绝不完整）。 */
+  imeiMasked: string;
+}
+
+/** 活跃态闭集（与 ec20FloatVerdict 同口径：链上真见过模块才进得去）。 */
+const WB_ACTIVE_STATES: ReadonlySet<Ec20Status['state']> = new Set([
+  'ready',
+  'connecting',
+  'needs-reinit',
+]);
+
+function isActiveEc20Row(
+  device: Ec20DeviceView,
+  status: Pick<Ec20Status, 'state' | 'imeiMasked'> | null | undefined,
+): boolean {
+  if (!device.enabled) return false; // 停用行永不在线（停用是确定信号）
+  const masked = (status?.imeiMasked ?? '').trim();
+  if (!masked || masked !== (device.imeiMasked ?? '').trim()) return false;
+  return status !== null && status !== undefined && WB_ACTIVE_STATES.has(status.state);
+}
+
+/**
+ * 单台 EC20 设备行 → 采集状态卡行投影。
+ * status 为活动快照（null = 首拉未达——非活动行处理，不谎报 absent）。
+ */
+export function ec20WorkbenchRowView(
+  device: Ec20DeviceView,
+  status: Pick<Ec20Status, 'state' | 'imeiMasked' | 'operator' | 'atPort'> | null | undefined,
+): Ec20WorkbenchRowView {
+  const active = isActiveEc20Row(device, status);
+  const isStatusRow =
+    status != null &&
+    (status.imeiMasked ?? '').trim() !== '' &&
+    (status.imeiMasked ?? '').trim() === (device.imeiMasked ?? '').trim();
+
+  let stateText: string;
+  if (!device.enabled) {
+    stateText = '已停用';
+  } else if (isStatusRow && status) {
+    stateText = ec20StateLabel(status.state); // 活动行：缺席/连接中/就绪/错误如实说
+  } else {
+    stateText = '离线（非活动模块）';
+  }
+
+  // summary：活动行用实时运营商/AT 口；非活动行只用 lastAtPort（last-known，不谎称当前）
+  const parts: string[] = [];
+  if (isStatusRow && status) {
+    const op = (status.operator ?? '').trim();
+    const port = (status.atPort ?? '').trim();
+    if (op) parts.push(op);
+    if (port) parts.push(port);
+  } else {
+    const port = (device.lastAtPort ?? '').trim();
+    if (port) parts.push(port);
+  }
+
+  return {
+    key: `ec20:${(device.imeiMasked ?? '').trim()}`,
+    label: ec20DeviceLabel(device),
+    phone: (device.phoneNumber ?? '').trim(),
+    online: active,
+    stateText,
+    summary: parts.join(' · '),
+    enabled: device.enabled === true,
+    recordingEnabled: device.recordingEnabled === true,
+    imeiMasked: (device.imeiMasked ?? '').trim(),
+  };
+}
+
+/**
+ * 采集状态卡空态文案（唯一出处）：
+ * ADB 与 EC20 皆无 → 「未连接任何设备」；有任一 → null（有行可渲染）。
+ * EC20 存在时绝不回 ADB-only 文案「未连接任何设备（USB 或 adb 无线）」（误述）。
+ */
+export function ec20CollectEmptyText(adbCount: number, ec20Count: number): string | null {
+  if (adbCount <= 0 && ec20Count <= 0) return '未连接任何设备';
+  return null;
+}
+
+/**
+ * 「采集设备在线」EC20 在线数：只数活动模块（服务同时只服务一台），
+ * 停用行/非活动行不计（诚实口径，不拿「已启用」冒充在线）。
+ */
+export function ec20OnlineCount(
+  devices: readonly Ec20DeviceView[],
+  status: Pick<Ec20Status, 'state' | 'imeiMasked'> | null | undefined,
+): number {
+  return devices.filter((d) => isActiveEc20Row(d, status)).length;
+}
+
+/** 「共 N 台」总数 = ADB 行数 + EC20 行数（两域命名空间不交，不互吞）。 */
+export function ec20CollectTotalCount(adbCount: number, ec20Count: number): number {
+  return Math.max(0, adbCount) + Math.max(0, ec20Count);
+}

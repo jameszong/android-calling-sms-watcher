@@ -46,6 +46,7 @@ function device(over: Partial<Ec20DeviceView> = {}): Ec20DeviceView {
     lastAtPort: 'COM5',
     lastSeenMs: 1700000000000,
     enabled: true,
+    recordingEnabled: true,
     ...over,
   };
 }

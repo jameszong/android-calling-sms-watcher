@@ -77,7 +77,13 @@ export interface Ec20DeviceRow {
   last_seen_ms: number;
   created_ms: number;
   updated_ms: number;
+  /** 连接开关（设备管理「连接」）：0 = 停用，不启动串口服务。 */
   enabled: 0 | 1;
+  /**
+   * 每设备通话录音开关（2026-11-25）：0 = 通话照常但不建 WAV/录音行/ASR。
+   * 与 enabled 相互独立（连接停用也能切换）；默认 1。
+   */
+  record_enabled: 0 | 1;
 }
 
 export interface Ec20OutboxRow {
@@ -247,7 +253,7 @@ function nullableText(value: string | null | undefined): string | null {
 
 /** 列投影（显式列清单）：新代码一律不用 `SELECT *`（ipcGuards 的出处白名单纪律）。 */
 const DEVICE_COLUMNS =
-  'imei, display_name, phone_number, iccid, firmware, last_at_port, last_seen_ms, created_ms, updated_ms, enabled';
+  'imei, display_name, phone_number, iccid, firmware, last_at_port, last_seen_ms, created_ms, updated_ms, enabled, record_enabled';
 const SIM_PROFILE_COLUMNS =
   'sim_key, sim_kind, iccid, imsi, phone_number, created_ms, updated_ms';
 const OUTBOX_COLUMNS =
@@ -449,6 +455,28 @@ export function setEc20Enabled(imei: string, enabled: boolean, dbPath?: string):
   return withDb(dbPath, (db) => {
     const res = db
       .prepare('UPDATE ec20_devices SET enabled = ?, updated_ms = ? WHERE imei = ?')
+      .run(enabled ? 1 : 0, Date.now(), key);
+    if (res.changes === 0) throw new Ec20StoreError(`unknown EC20 device: ${maskImei(key)}`);
+    return selectDevice(db, key)!;
+  });
+}
+
+/**
+ * 每设备通话录音开关（2026-11-25）：
+ *  - 只写 ec20_devices.record_enabled，**不改 enabled**（连接开关独立）；
+ *  - 连接已停用（enabled=0）同样允许切换（录音开关可离线预置）；
+ *  - 未知设备 fail-loud；绝不写 settings / phone_number。
+ */
+export function setEc20RecordingEnabled(
+  imei: string,
+  enabled: boolean,
+  dbPath?: string,
+): Ec20DeviceRow {
+  const key = normalizeImei(imei);
+  if (typeof enabled !== 'boolean') throw new Ec20StoreError('recording enabled must be a boolean');
+  return withDb(dbPath, (db) => {
+    const res = db
+      .prepare('UPDATE ec20_devices SET record_enabled = ?, updated_ms = ? WHERE imei = ?')
       .run(enabled ? 1 : 0, Date.now(), key);
     if (res.changes === 0) throw new Ec20StoreError(`unknown EC20 device: ${maskImei(key)}`);
     return selectDevice(db, key)!;

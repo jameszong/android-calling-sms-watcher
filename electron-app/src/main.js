@@ -36,7 +36,7 @@ import { pushNotification, forwardSmsViaRules, sendWecomWebhook, sendTelegramMes
 // 本文件只做「随 app 生命周期启停 + IPC 薄转发」；状态机/串口/持久化全在 src/ec20/。
 // 硬边界：不 import adb/deviceMonitor/syncManager/callAudioService/scrcpyRunner；
 // 无独立进程、无守护进程、不写 devices/device_names。
-import { createEc20Service, ec20DeviceListEnvelope } from './ec20/service';
+import { createEc20Service, ec20DeviceListEnvelope, ec20SetRecordingEnabledEnvelope } from './ec20/service';
 import { createSmsInboundController } from './ec20/smsInbound';
 import {
   createEc20OutboxStoreAdapter,
@@ -1941,6 +1941,9 @@ function startEc20Service() {
           rootDir: ec20RecordingRoot(),
           store: createEc20CallRecordingStoreAdapter(),
           io: createEc20CallRecordingIo(),
+          // 2026-11-25：每设备录音开关（服务注入的实时行 getter，每通开始时取一次）。
+          // 关闭只停 WAV/录音行/ASR，四路音频与通话照常。
+          isEnabled: ctx.getRecordingEnabled,
         },
         // P1-1：封存后走既有 callAudioTranscribe（与手机录音同一条 asrQueue 路径）。
         // EC20 模块自身不 import callAudioService/asrQueue（守卫测试钉）；
@@ -2088,6 +2091,19 @@ ipcMain.handle('ec20:setEnabled', async (_event, input) => {
       startEc20Service();
     }
     return { ok: true, enabled: true };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+// ec20:setRecordingEnabled（2026-11-25）：采集状态卡「录音」开关（每设备）。
+// 与连接开关完全独立：只写 ec20_devices.record_enabled，不启动/停止服务、不关窗；
+// 连接停用（服务为 null）也能切（service.ts 信封回退到持久化 store）。
+// 入参只接受 {imeiMasked?, enabled}（完整 IMEI 不跨 IPC）；目标解析/落库/信封收敛
+// 唯一出处 = ec20SetRecordingEnabledEnvelope（永不 reject）。
+ipcMain.handle('ec20:setRecordingEnabled', async (_event, input) => {
+  try {
+    return ec20SetRecordingEnabledEnvelope(ec20Service, input);
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };
   }

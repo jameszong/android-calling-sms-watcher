@@ -105,6 +105,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // （完整 IMEI 不跨 IPC）；停用会停服务/关 EC20 窗口，通话中拒绝。
   // 信封 {ok,enabled}|{ok:false,error}，永不 reject。形状唯一出处＝src/ec20/enableControl.ts。
   ec20SetEnabled: (input) => ipcRenderer.invoke('ec20:setEnabled', input),
+  // ec20:setRecordingEnabled（2026-11-25）：采集状态卡「录音」开关（每设备）。
+  // 入参 {imeiMasked?, enabled}（完整 IMEI 不跨 IPC）；与连接开关独立，连接停用
+  // 也可切换；关闭后通话/音频/短信照常，但不建录音行/WAV/ASR。
+  // 信封 {ok,enabled}|{ok:false,error}，永不 reject。形状唯一出处＝src/ec20/recordingControl.ts。
+  ec20SetRecordingEnabled: (input) => ipcRenderer.invoke('ec20:setRecordingEnabled', input),
   // ec20:audioDevices（P1-U2）：宿主音频端点只读枚举（不开流；失败也回合法信封）。
   // 形状唯一出处＝src/ec20/audioDevices.ts：{ok:true,inputs,outputs} |
   // {ok:false,inputs:[],outputs:[],error}；永不 reject。

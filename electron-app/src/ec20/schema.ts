@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS ec20_devices (
   last_seen_ms INTEGER NOT NULL DEFAULT 0,
   created_ms INTEGER NOT NULL,
   updated_ms INTEGER NOT NULL,
-  enabled INTEGER NOT NULL DEFAULT 1
+  enabled INTEGER NOT NULL DEFAULT 1,
+  record_enabled INTEGER NOT NULL DEFAULT 1
 )
 `;
 
@@ -87,6 +88,16 @@ export const EC20_CALLS_ADD_COLUMNS: readonly string[] = [
 ];
 
 /**
+ * ec20_devices 追加列（2026-11-25）：每设备通话录音开关。
+ *  - 新建表已由 CREATE 带列；本列只为**既有库**补列（幂等，仅吞 duplicate column）；
+ *  - 与 enabled（连接开关）语义独立：连接停用也能切换录音；默认 1 = 录制；
+ *  - 绝不重建/删除 ec20_devices，不新增 marker 表。
+ */
+export const EC20_DEVICES_ADD_COLUMNS: readonly string[] = [
+  'ALTER TABLE ec20_devices ADD COLUMN record_enabled INTEGER NOT NULL DEFAULT 1',
+];
+
+/**
  * 幂等建表 + 补列（测试里可直接对临时库调用；生产唯一调用点 = initDb）。
  * 补列沿用仓库既有纪律：只吞 duplicate column（其余 SQLITE_BUSY/磁盘满等必须冒出来，
  * 否则会静默进入“表结构与代码不一致”的半迁移状态）。
@@ -95,7 +106,7 @@ export function ensureEc20Schema(db: DB): void {
   for (const sql of EC20_TABLE_DDL) {
     db.exec(sql);
   }
-  for (const sql of EC20_CALLS_ADD_COLUMNS) {
+  for (const sql of [...EC20_DEVICES_ADD_COLUMNS, ...EC20_CALLS_ADD_COLUMNS]) {
     try {
       db.exec(sql);
     } catch (e) {

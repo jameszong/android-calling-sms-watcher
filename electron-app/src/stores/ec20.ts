@@ -448,6 +448,30 @@ export const useEc20Store = defineStore('ec20', () => {
   }
 
   /**
+   * 采集状态卡「录音」开关（ec20:setRecordingEnabled，2026-11-25 后端已落地）：
+   * 入参 {imeiMasked?, enabled}——只传脱敏 IMEI，完整 IMEI 绝不跨 IPC。
+   * 与连接开关独立：设备停用也可预置；通话中切换只影响下一通。
+   * 成功后立即刷新 devices+status（行回显真实态）；失败原样回错不伪造关态。
+   */
+  async function setRecordingEnabled(input: { imeiMasked?: string | null; enabled: boolean }): Promise<{ ok: boolean; enabled?: boolean; error?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20SetRecordingEnabled !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.ec20SetRecordingEnabled(input);
+      if (r && r.ok === true) {
+        await refreshDevices();
+        await refreshStatus();
+        return { ok: true, enabled: r.enabled };
+      }
+      return { ok: false, error: (r && r.error) || '操作失败' };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
    * 手动重连：{ok,status,error} 直用；成功/失败都回落当前快照到 status。
    * 返回 {ok,error} 供组件弹提示（文案走 display 层）。
    */
@@ -649,6 +673,7 @@ export const useEc20Store = defineStore('ec20', () => {
     openWindow,
     closeWindow,
     setEnabled,
+    setRecordingEnabled,
     renameDevice,
     refreshCallState,
     reconnect,

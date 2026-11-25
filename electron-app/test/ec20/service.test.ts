@@ -195,6 +195,7 @@ function deviceRow(over: Partial<Ec20DeviceRow> & { imei: string }): Ec20DeviceR
     created_ms: over.created_ms ?? 1,
     updated_ms: over.updated_ms ?? 1,
     enabled: over.enabled ?? 1,
+    record_enabled: over.record_enabled ?? 1,
   };
 }
 
@@ -247,9 +248,23 @@ class FakeStore implements Ec20DeviceStorePort {
       last_at_port: input.lastAtPort ?? base?.last_at_port ?? null,
       last_seen_ms: input.lastSeenMs ?? base?.last_seen_ms ?? 0,
       created_ms: base?.created_ms ?? 1,
+      record_enabled: base?.record_enabled ?? 1,
     });
     this.rows.set(row.imei, row);
     return row;
+  }
+
+  /** 2026-11-25：每设备录音开关（连接开关独立；未知设备 fail loud）。 */
+  setRecordingEnabled(imei: string, enabled: boolean): Ec20DeviceRow {
+    const row = this.rows.get(imei);
+    if (!row) throw new Error(`unknown EC20 device: ${imei}`);
+    const next: Ec20DeviceRow = {
+      ...row,
+      record_enabled: enabled ? 1 : 0,
+      updated_ms: 2,
+    };
+    this.rows.set(imei, next);
+    return next;
   }
 
   markSeen(imei: string, patch: Ec20SeenPatch = {}): Ec20DeviceRow {
@@ -1197,6 +1212,7 @@ describe('设备列表：缺席/离线设备可列，视图只带脱敏 IMEI', (
         lastAtPort: 'COM17',
         lastSeenMs: 111,
         enabled: true,
+        recordingEnabled: true,
       },
       {
         imeiMasked: maskImei(IMEI_B),
@@ -1208,6 +1224,7 @@ describe('设备列表：缺席/离线设备可列，视图只带脱敏 IMEI', (
         lastAtPort: null,
         lastSeenMs: 0,
         enabled: false,
+        recordingEnabled: true,
       },
     ]);
     // 红线：完整 IMEI 绝不跨 IPC（JSON 化后也不许出现）

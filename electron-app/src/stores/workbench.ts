@@ -18,7 +18,9 @@ import { computed, ref } from 'vue';
 import { useCallRecordingsStore } from './callRecordings';
 import { useDevicesStore } from './devices';
 import { useDocumentsStore } from './documents';
+import { useEc20Store } from './ec20';
 import { useHearingsStore } from './hearings';
+import { ec20CollectTotalCount, ec20OnlineCount } from '../rendererUtil/ec20Display';
 import {
   ARRIVAL_WINDOW_MS,
   docArrivals,
@@ -138,9 +140,19 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     if (recStore.stats === null) await recStore.loadStats();
   }
 
-  /** 设备在线数：借 devices store 行集（App 根持有其 attach/init） */
+  /** 设备在线数：借 devices store 行集（App 根持有其 attach/init）；
+   *  2026-11-25 起并入 EC20（活动模块且活跃态才计，停用/非活动行不冒充在线） */
   const deviceStore = useDevicesStore();
-  const onlineDeviceCount = computed(() => deviceStore.devices.filter((d) => d.online).length);
+  const ec20Store = useEc20Store();
+  const ec20Online = computed(() => ec20OnlineCount(ec20Store.devices, ec20Store.status));
+  const ec20DeviceCount = computed(() => ec20Store.devices.length);
+  const onlineDeviceCount = computed(
+    () => deviceStore.devices.filter((d) => d.online).length + ec20Online.value,
+  );
+  /** 「共 N 台」总数：ADB + EC20（两域命名空间不交，不双计） */
+  const collectDeviceTotal = computed(() =>
+    ec20CollectTotalCount(deviceStore.devices.length, ec20DeviceCount.value),
+  );
   const deviceRows = computed(() => deviceStore.devices);
   const pendingTransportCount = computed(() => deviceStore.pending.length);
   /** 采集监控是否已挂上（设备列表非空即认为 App 已 init；仅用于「未接管」提示） */
@@ -378,6 +390,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     deviceRows,
     devicesLoading,
     onlineDeviceCount,
+    ec20Online,
+    ec20DeviceCount,
+    collectDeviceTotal,
     pendingTransportCount,
     hearingRows,
     hearingsLoaded,

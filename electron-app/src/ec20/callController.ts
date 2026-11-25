@@ -182,6 +182,15 @@ export interface Ec20CallRecordingOptions {
   rootDir: string;
   store: Ec20CallRecordingStorePort;
   io: Ec20CallRecordingIo;
+  /**
+   * 每设备录音开关 getter（2026-11-25，来自 ec20_devices.record_enabled）。
+   * 控制器在**每通电话开始时**读取一次：
+   *  - false ⇒ 不启 WavSink、不建目录/WAV、不 insertCapturing、不入 ASR；
+   *    双向音频桥照常运行，通话/短信完全不受影响；
+   *  - 通话中切换只影响下一通（当前通话保持起录决定，绝不中途删档）；
+   *  - 未注入 = 开启（兼容既有宿主）；getter 抛错 = fail closed（不录）。
+   */
+  isEnabled?: () => boolean;
 }
 
 export interface Ec20CallControllerDeps {
@@ -266,8 +275,12 @@ interface CountingSink extends StereoFrameSink {
 interface AudioSession {
   port: AudioPort;
   bridge: AudioBridge;
-  sink: CountingSink;
-  paths: RecordingPaths;
+  /** 录音汇；录音开关关闭 = null（桥仍在跑，只是不落盘） */
+  sink: CountingSink | null;
+  /** 录音路径；录音开关关闭 = null（不建目录、不开 WAV） */
+  paths: RecordingPaths | null;
+  /** 本通开始时的录音开关快照（中途切换不改变本通行为） */
+  recordingEnabled: boolean;
   sampleRate: number;
   frameMs: number;
   /** 桥在会话中失败（含启动阶段回调） */
@@ -320,6 +333,20 @@ function readPhoneOwner(deps: Ec20CallControllerDeps): string | null {
     return s || null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * 每通电话开始时的录音开关快照（唯一读取点）。
+ * 未注入 getter = 开启（兼容既有宿主）；getter 抛错 = fail closed：
+ * 无法确认开关状态时绝不在用户不知情的情况下录音。
+ */
+function readRecordingEnabled(recordings: Ec20CallRecordingOptions): boolean {
+  if (!recordings.isEnabled) return true;
+  try {
+    return recordings.isEnabled() !== false;
+  } catch {
+    return false;
   }
 }
 
@@ -587,6 +614,13 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     const recordings = deps.recordings;
     const session = audioSession;
     if (!recordings || !session || recordingId !== null) return;
+    // 录音开关在本通开始时已快照：关闭 ⇒ 绝不 insertCapturing（也不产生失败行）。
+    if (!session.recordingEnabled) return;
+    const paths = session.paths;
+    if (!paths) {
+      report(new Error('录音路径未初始化（录音已开启）'), '录音行建立失败');
+      return;
+    }
     const startMs = callStartedAtMs ?? now();
     try {
       recordingId = recordings.store.insertCapturing({
@@ -597,7 +631,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         direction: toRecordingDirection(current.direction),
         call_start_ms: startMs,
         audio_source: 'ec20-uac',
-        tmp_path: session.paths.tmpPath,
+        tmp_path: paths.tmpPath,
         integrity: {
           coverage: 'stereo-self-peer',
           streamMode: 'stereo-self-peer',
@@ -633,9 +667,11 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     if (!recordings) {
       throw new CallAudioGateError(
         'recording-not-configured',
-        'EC20 通话录音未配置（不存在无录音的仅监听模式）',
+        'EC20 通话录音未配置（内部接线错误）',
       );
     }
+    // 每通开始时读取一次；关闭只影响录音，不影响音频/通话。
+    const recordingEnabled = readRecordingEnabled(recordings);
 
     audioStarting = true;
     audioState = 'starting';
@@ -662,23 +698,26 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         hostSpeaker: audio.hostSpeaker ?? null,
       });
 
-      paths = buildRecordingPaths(
-        recordings.rootDir,
-        displayName,
-        { number: rawNumber, direction: direction === '呼入' ? 'in' : 'out', startMs },
-        recordings.io.existsFile ?? (() => false),
-      );
-      await recordings.io.ensureDir(paths.dir);
-      sink = await WavSink.open({
-        open: recordings.io.openWavFile(paths.tmpPath),
-        sampleRate,
-        channels: 2,
-      });
-      const counting = createCountingSink(sink);
+      // 录音开关关闭：不建目录、不开 WAV、不建计数汇；桥仍以无 sink 模式运行。
+      if (recordingEnabled) {
+        paths = buildRecordingPaths(
+          recordings.rootDir,
+          displayName,
+          { number: rawNumber, direction: direction === '呼入' ? 'in' : 'out', startMs },
+          recordings.io.existsFile ?? (() => false),
+        );
+        await recordings.io.ensureDir(paths.dir);
+        sink = await WavSink.open({
+          open: recordings.io.openWavFile(paths.tmpPath),
+          sampleRate,
+          channels: 2,
+        });
+      }
+      const counting = sink ? createCountingSink(sink) : null;
 
       bridge = new AudioBridge({
         port,
-        sink: counting,
+        ...(counting ? { sink: counting } : {}),
         localMic: plan.localMic,
         localSpeaker: plan.localSpeaker,
         remoteMic: plan.remoteMic,
@@ -713,6 +752,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         bridge,
         sink: counting,
         paths,
+        recordingEnabled,
         sampleRate,
         frameMs,
         bridgeFailed: bridge.failed,
@@ -759,10 +799,12 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     } catch (e) {
       report(e, '音频收尾失败');
     }
-    try {
-      await deps.recordings?.io.removeFile(session.paths.tmpPath);
-    } catch {
-      /* 尽力清理 */
+    if (session.paths) {
+      try {
+        await deps.recordings?.io.removeFile(session.paths.tmpPath);
+      } catch {
+        /* 尽力清理 */
+      }
     }
     audioState = 'off';
   }
@@ -792,7 +834,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
       report(e, '音频桥收尾失败');
     }
     const stats = session.bridge.stats;
-    const frames = session.sink.frames;
+    const frames = session.sink?.frames ?? 0;
     const bridgeFailed = session.bridge.failed || session.bridgeFailed;
     const capturedSec = Math.max(0, (frames * session.frameMs) / 1000);
     const callStart = callStartedAtMs ?? endMs;
@@ -801,13 +843,16 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
 
     const id = recordingId;
     recordingId = null;
-    if (id === null) {
-      // active 之前就失败/未接：没有录音行，删除临时 WAV（绝不留下无主的「录音」）。
-      // frames>0 但没有行时也无处持久化证据，按「无 row 才删」处理。
-      try {
-        await deps.recordings?.io.removeFile(session.paths.tmpPath);
-      } catch {
-        /* 清理失败不影响通话结果 */
+    const paths = session.paths;
+    // 录音开关关闭（本通快照）或路径未建：没有 WAV/录音行，绝不 finalize 空行；
+    // 若存在残留 tmp（录音开启但 insert 失败），仍按「无 row 才删」清理。
+    if (id === null || !session.recordingEnabled || !paths) {
+      if (paths) {
+        try {
+          await deps.recordings?.io.removeFile(paths.tmpPath);
+        } catch {
+          /* 清理失败不影响通话结果 */
+        }
       }
       return;
     }
@@ -827,21 +872,21 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
       // 不能在退出/断线/桥故障时把 WAV 删掉让 repair 无从恢复。
       try {
         const sealed = await (deps.recordings?.io.finalizeFile(
-          session.paths.tmpPath,
-          session.paths.masterPath,
+          paths.tmpPath,
+          paths.masterPath,
         ) ?? Promise.resolve({ size: null }));
-        finalPath = session.paths.masterPath;
+        finalPath = paths.masterPath;
         finalSize = sealed.size ?? null;
       } catch (e) {
         // rename 成功、stat/后续失败：master 已在盘上，绝不删 tmp、也绝不把 DB 留空
         // 让她变成孤儿文件。反之 rename 前失败：tmp 仍是唯一证据，保留并落路径。
-        if (fileExists(session.paths.masterPath)) {
+        if (fileExists(paths.masterPath)) {
           // rename 已成功（只是 stat/后续失败）：文件已是封口主档，finalized 仍诚实。
-          finalPath = session.paths.masterPath;
-        } else if (fileExists(session.paths.tmpPath)) {
+          finalPath = paths.masterPath;
+        } else if (fileExists(paths.tmpPath)) {
           // rename 未发生：tmp 是唯一证据，保留并落路径；但绝不能宣称 finalized
           //（扩展名与主档语义都不对，ASR/播放链不得拿它当封存件）。
-          finalPath = session.paths.tmpPath;
+          finalPath = paths.tmpPath;
           status = 'failed';
           lastError = `录音封存失败（已保留原件）：${errText(e)}`;
         } else {
@@ -855,7 +900,7 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
     } else {
       // 一帧都没有：没有证据可留，删 tmp 并清空可能指向已删文件的路径。
       try {
-        await deps.recordings?.io.removeFile(session.paths.tmpPath);
+        await deps.recordings?.io.removeFile(paths.tmpPath);
       } catch {
         /* 清理失败不伪造成功 */
       }
@@ -1457,11 +1502,13 @@ export function createEc20CallController(deps: Ec20CallControllerDeps): Ec20Call
         } catch (e) {
           report(e, '音频收尾失败');
         }
-        // 没有录音行 ⇒ 无证据可落库，删除 tmp（「无 row 才删」）
-        try {
-          await deps.recordings?.io.removeFile(session.paths.tmpPath);
-        } catch {
-          /* 尽力清理 */
+        // 没有录音行 / 录音关闭 ⇒ 无证据可落库，删除 tmp（「无 row 才删」）
+        if (session.paths) {
+          try {
+            await deps.recordings?.io.removeFile(session.paths.tmpPath);
+          } catch {
+            /* 尽力清理 */
+          }
         }
       })();
       const r = await withBudget(pending, remaining());

@@ -67,10 +67,24 @@ function onStorage(e: StorageEvent): void {
   if (e.key === EC20_SMS_PREFILL_KEY && e.newValue) consumeSmsPrefill();
 }
 
+/**
+ * 热插拔瞬态自愈（2026-11-25，用户实测「断开→手动复联→窗口仍显未检测到模块」）：
+ * 窗口最小化/不可见时后台 timer 被 Chromium 节流，5s 轮询可能停跳，快照停在
+ * absent。回可见（visibilitychange → !document.hidden）立即重拉 status+devices，
+ * 让真实态（ready/重连中/仍缺席）当场覆盖陈旧快照；不伪造 ready——仍缺席
+ * 就如实显示 absent/重连提示。
+ */
+function onVisibilityRefresh(): void {
+  if (document.hidden) return;
+  void store.refreshStatus();
+  void store.refreshDevices();
+}
+
 onMounted(() => {
   // 窗未开时写入的预填键（notification-click → 写键 → openWindow 新窗）：挂载即消费。
   consumeSmsPrefill();
   window.addEventListener('storage', onStorage);
+  document.addEventListener('visibilitychange', onVisibilityRefresh);
 
   store.start();
   store.startCallPoll();
@@ -81,6 +95,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopWatchVisible();
   window.removeEventListener('storage', onStorage);
+  document.removeEventListener('visibilitychange', onVisibilityRefresh);
   store.stopCallPoll();
   store.stop();
 });

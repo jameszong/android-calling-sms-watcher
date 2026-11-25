@@ -164,6 +164,13 @@ export interface Ec20CallContext {
    * 封存只补 NULL（绝不覆盖已有归属）。未配置/未识别 SIM = null。
    */
   getPhoneNumberOwner?: () => string | null;
+  /**
+   * 2026-11-25：每设备通话录音开关（ec20_devices.record_enabled，服务实时行）。
+   * 控制器在**每通电话开始时（prepareAudio）读取一次**：false ⇒ 不启 WavSink、
+   * 不建 call_recordings、不入 ASR；音频桥照常四路运行。通话中切换只影响下一通。
+   * 未注入 = 视为开启（兼容既有宿主/单测）。
+   */
+  getRecordingEnabled?: () => boolean;
 }
 
 /** 有界退出/断线收尾的原因（决定超时预算与日志语义）。 */

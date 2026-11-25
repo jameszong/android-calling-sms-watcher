@@ -67,6 +67,7 @@ function statusFixture(over: Partial<Ec20Status> = {}): Ec20Status {
     lastError: null,
     lastErrorCode: null,
     lastSeenMs: 1700000000000,
+    recordingEnabled: true,
     ...over,
   };
 }
@@ -82,6 +83,7 @@ function deviceViewFixture(over: Partial<Ec20DeviceView> = {}): Ec20DeviceView {
     lastAtPort: 'COM5',
     lastSeenMs: 1700000000000,
     enabled: true,
+    recordingEnabled: true,
     ...over,
   };
 }

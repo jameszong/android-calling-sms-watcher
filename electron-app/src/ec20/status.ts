@@ -85,6 +85,12 @@ export interface Ec20Status {
   /** 机器可判别错误码（imei-invalid / urc-port-mismatch / …）；正常为 null */
   lastErrorCode: string | null;
   lastSeenMs: number | null;
+  /**
+   * 每设备通话录音开关（2026-11-25，来自 ec20_devices.record_enabled）。
+   * false = 通话/音频/短信照常，但不建 call_recordings / WAV / ASR。
+   * 无设备行的快照（absent/stopped）按 schema 默认 true，不伪造“已关闭”。
+   */
+  recordingEnabled: boolean;
 }
 
 export interface Ec20CeregResult {
@@ -338,6 +344,8 @@ export interface Ec20StatusInput {
   lastError?: string | null;
   lastErrorCode?: string | null;
   lastSeenMs?: number | null;
+  /** 显式覆盖录音开关；缺省从 device.record_enabled 投影（无设备行 = true）。 */
+  recordingEnabled?: boolean;
 }
 
 export function projectEc20Status(input: Ec20StatusInput): Ec20Status {
@@ -370,6 +378,7 @@ export function projectEc20Status(input: Ec20StatusInput): Ec20Status {
     lastError: input.lastError ?? null,
     lastErrorCode: input.lastErrorCode ?? null,
     lastSeenMs: input.lastSeenMs ?? device?.last_seen_ms ?? null,
+    recordingEnabled: input.recordingEnabled ?? (device ? device.record_enabled === 1 : true),
   };
 }
 
@@ -397,7 +406,10 @@ export interface Ec20DeviceView {
   firmware: string | null;
   lastAtPort: string | null;
   lastSeenMs: number;
+  /** 连接开关（设备管理「连接」） */
   enabled: boolean;
+  /** 每设备通话录音开关（2026-11-25；与 enabled 独立） */
+  recordingEnabled: boolean;
 }
 
 /**
@@ -434,6 +446,7 @@ export function projectEc20DeviceView(
     lastAtPort: row.last_at_port ?? null,
     lastSeenMs: row.last_seen_ms,
     enabled: row.enabled === 1,
+    recordingEnabled: row.record_enabled === 1,
   };
 }
 

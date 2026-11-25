@@ -50,7 +50,9 @@ import {
   getEc20SimProfileByIccid,
   listEc20Devices,
   markEc20Seen,
+  maskImei,
   migrateEc20SimProfile,
+  setEc20RecordingEnabled,
   setEc20SimPhone,
   upsertEc20Device,
   ec20DisplayName,
@@ -92,6 +94,12 @@ import {
   type Ec20DeviceView,
   type Ec20Status,
 } from './status';
+import {
+  setEc20RecordingEnabledWithStore,
+  type Ec20RecordingControlStore,
+  type Ec20SetRecordingEnabledInput,
+  type Ec20SetRecordingEnabledResult,
+} from './recordingControl';
 import {
   deriveSimIdentity,
   projectSimIdentity,
@@ -148,6 +156,8 @@ export interface Ec20DeviceStorePort {
   markSeen(imei: string, patch?: Ec20SeenPatch): Ec20DeviceRow;
   /** 全部已登记设备行（含缺席/离线；`ec20:list` 的唯一读数口，SQL 只在 store.ts）。 */
   list(): Ec20DeviceRow[];
+  /** 每设备录音开关（2026-11-25）：只写 record_enabled，不改 enabled。 */
+  setRecordingEnabled(imei: string, enabled: boolean): Ec20DeviceRow;
   /** SIM 档案读写（2026-11-25）：SQL 只经 store.ts；完整 SIM 身份不跨 IPC。 */
   getSimProfile(simKey: string): Ec20SimProfileRow | null;
   getSimProfileByIccid(iccid: string): Ec20SimProfileRow | null;
@@ -312,6 +322,14 @@ export interface Ec20Service {
    */
   setSimPhone(input: Ec20SimPhoneSetInput): Promise<Ec20SimPhoneSetResult>;
   /**
+   * 每设备通话录音开关（2026-11-25）：只写 ec20_devices.record_enabled。
+   *  - 入参只带 imeiMasked（完整 IMEI 不跨 IPC），目标解析与连接开关同口径；
+   *  - 与连接开关独立：设备 enabled=0 / 服务未连接也允许切换；
+   *  - 当前活动设备切换后立即反映到 status（recordingEnabled）；
+   *  - 永不 throw：失败收敛为 {ok:false,error}。
+   */
+  setRecordingEnabled(input: Ec20SetRecordingEnabledInput): Ec20SetRecordingEnabledResult;
+  /**
    * 全部已登记设备（含缺席/离线；只读 D1 store，**不依赖活动串口**）。
    * 视图只带脱敏 IMEI——完整 IMEI 绝不跨 IPC。store 读取失败会抛出，由 IPC 层收敛成
    * {ok:false, devices:[], error}。
@@ -393,6 +411,7 @@ export function createEc20StoreAdapter(dbPath?: string): Ec20DeviceStorePort {
     upsertDevice: (input) => upsertEc20Device(input, dbPath),
     markSeen: (imei, patch) => markEc20Seen(imei, patch ?? {}, dbPath),
     list: () => listEc20Devices(dbPath),
+    setRecordingEnabled: (imei, enabled) => setEc20RecordingEnabled(imei, enabled, dbPath),
     getSimProfile: (simKey) => getEc20SimProfile(simKey, dbPath),
     getSimProfileByIccid: (iccid) => getEc20SimProfileByIccid(iccid, dbPath),
     setSimPhone: (input) => setEc20SimPhone(input, dbPath),
@@ -442,6 +461,28 @@ export function ec20DeviceListEnvelope(
     return { ok: true, devices };
   } catch (e) {
     return { ok: false, devices: [], error: toMessage(e) };
+  }
+}
+
+/**
+ * `ec20:setRecordingEnabled` 的信封收敛（IPC 唯一入口）。
+ *  - 服务在：委派 service（解析/落库/刷新 status 同口）；
+ *  - 服务缺席（连接停用后为 null）：直接经持久化 store 解析 + 落库，
+ *    录音开关必须能在停用态切换；
+ *  - 任何异常收敛为 {ok:false,error}，绝不 reject 到渲染层。
+ */
+export function ec20SetRecordingEnabledEnvelope(
+  service: Pick<Ec20Service, 'setRecordingEnabled'> | null,
+  input: unknown,
+  store: Ec20RecordingControlStore = createEc20StoreAdapter(),
+): Ec20SetRecordingEnabledResult {
+  try {
+    if (service) {
+      return service.setRecordingEnabled(input as Ec20SetRecordingEnabledInput);
+    }
+    return setEc20RecordingEnabledWithStore(input, store);
+  } catch (e) {
+    return { ok: false, error: toMessage(e) };
   }
 }
 
@@ -826,6 +867,9 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
         // 2026-11-25：录音 owner 的实时来源（CNUM 优先 / 当前 SIM 手工档案兜底）。
         // 控制器在起录/封存时各取一次，绝不在服务侧另写第二份 owner 判定。
         getPhoneNumberOwner: () => effectivePhone().phone,
+        // 2026-11-25：每设备录音开关（已持久化设备行的实时值）。控制器每通开始时
+        // 读取一次；关闭只停录音，不影响音频/通话。行缺失按默认开启（schema 默认 1）。
+        getRecordingEnabled: () => (device ? device.record_enabled === 1 : true),
       });
       if (!controller) return;
       callController = controller;
@@ -1752,6 +1796,32 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     }
   }
 
+  /**
+   * 每设备录音开关（2026-11-25）：解析/落库唯一编排 = recordingControl
+   * （与连接开关同一掩码解析）；这里只补「活动设备内存行同步 + emit」。
+   * 与连接开关独立：不检查 enabled，不启动/停止服务。
+   */
+  function setRecordingEnabled(
+    input: Ec20SetRecordingEnabledInput,
+  ): Ec20SetRecordingEnabledResult {
+    const currentImei = imei;
+    const result = setEc20RecordingEnabledWithStore(
+      input,
+      {
+        list: () => store.list(),
+        setRecordingEnabled: (targetImei, enabled) => {
+          const row = store.setRecordingEnabled(targetImei, enabled);
+          // 当前通话控制器持有的是服务内存行 getter：切活动设备后下一通即生效。
+          if (currentImei && targetImei === currentImei) device = row;
+          return row;
+        },
+      },
+      currentImei ? maskImei(currentImei) : null,
+    );
+    if (result.ok && currentImei && device) emit();
+    return result;
+  }
+
   function listDevices(): Ec20DeviceView[] {
     // 在线设备的身份/档案以进程内实测为准（含 IMSI 兜底 key 的场景）；
     // 离线设备退化为「行内 last-used ICCID → 档案」的反查，绝不跨设备借用号码。
@@ -1787,6 +1857,7 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
     getStatus,
     renameDevice,
     setSimPhone,
+    setRecordingEnabled,
     listDevices,
   };
 }

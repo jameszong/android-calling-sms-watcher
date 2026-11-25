@@ -91,6 +91,7 @@ describe('空库：新表/新列就位', () => {
         'created_ms',
         'updated_ms',
         'enabled',
+        'record_enabled',
       ]);
 
       const imei = column(db, 'ec20_devices', 'imei');
@@ -124,6 +125,12 @@ describe('空库：新表/新列就位', () => {
       expect(enabled.type).toBe('INTEGER');
       expect(enabled.notnull).toBe(1);
       expect(enabled.dflt_value).toBe('1');
+
+      // 2026-11-25：每设备录音开关（默认开启；连接开关独立）。
+      const recordEnabled = column(db, 'ec20_devices', 'record_enabled');
+      expect(recordEnabled.type).toBe('INTEGER');
+      expect(recordEnabled.notnull).toBe(1);
+      expect(recordEnabled.dflt_value).toBe('1');
     } finally {
       db.close();
     }
