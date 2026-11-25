@@ -512,8 +512,8 @@ function audioDeviceFixture(over: Partial<Ec20HostAudioDevice> = {}): Ec20HostAu
   };
 }
 
-describe('ec20HostAudioOptions（EC20-U2：候选=非默认且非 EC20，绝不把 EC20 自身端点列进选项）', () => {
-  it('过滤系统默认与 EC20 端点，余下按 id 稳定排序', () => {
+describe('ec20HostAudioOptions（A2：候选=非 EC20 端点；默认/虚拟保留并打徽标）', () => {
+  it('EC20 端点永不入列；默认/虚拟保留（手动口径与后端一致：显式 id 选默认/虚拟合法）；按 id 稳定排序', () => {
     const devices = [
       audioDeviceFixture({ id: 'id-b', name: '乙' }),
       audioDeviceFixture({ id: 'id-a', name: '甲' }),
@@ -521,8 +521,15 @@ describe('ec20HostAudioOptions（EC20-U2：候选=非默认且非 EC20，绝不�
       audioDeviceFixture({ id: 'id-ec20', name: 'EC20 USB Audio', isEc20: true }),
     ];
     const opts = ec20HostAudioOptions(devices, 'input');
-    expect(opts.map((o) => o.value)).toEqual(['id-a', 'id-b']);
-    expect(opts.map((o) => o.label)).toEqual(['甲', '乙']);
+    // EC20 剔除，其余全部保留并按 id 排序
+    expect(opts.map((o) => o.value)).toEqual(['id-a', 'id-b', 'id-def']);
+    // 可区分标签（友好名/name + 短尾 + 徽标），不再裸 name
+    expect(opts[0].label).toContain('甲');
+    expect(opts[1].label).toContain('乙');
+    // 默认端点如实带徽标
+    expect(opts.find((o) => o.value === 'id-def')?.label).toContain('默认');
+    // EC20 绝不出现
+    expect(opts.map((o) => o.value)).not.toContain('id-ec20');
   });
 
   it('kind 过滤：只列 input / output 对应侧', () => {
@@ -534,14 +541,20 @@ describe('ec20HostAudioOptions（EC20-U2：候选=非默认且非 EC20，绝不�
     expect(ec20HostAudioOptions(devices, 'output').map((o) => o.value)).toEqual(['spk']);
   });
 
-  it('无候选 → 空数组（组件据此显「未选择/无可用端点」，绝不编造设备）', () => {
+  it('空候选（全 EC20/全空 id）→ 空数组（组件据此显「无可用端点」，绝不编造设备）', () => {
     expect(ec20HostAudioOptions([], 'input')).toEqual([]);
-    expect(ec20HostAudioOptions([audioDeviceFixture({ isDefault: true })], 'input')).toEqual([]);
+    expect(ec20HostAudioOptions([audioDeviceFixture({ isEc20: true })], 'input')).toEqual([]);
+    expect(ec20HostAudioOptions([audioDeviceFixture({ id: '  ' })], 'input')).toEqual([]);
   });
 
-  it('选项 label 缺失 name 时回退 id（不显示空白项）', () => {
-    const opts = ec20HostAudioOptions([audioDeviceFixture({ id: 'id-x', name: '' })], 'input');
-    expect(opts[0].label).toBe('id-x');
+  it('选项 label 缺失 name 时回退中性名+短尾（不显示空白项、不回显完整 GUID）', () => {
+    const opts = ec20HostAudioOptions(
+      [audioDeviceFixture({ id: 'id-x', guid: '{12345678-ABCD-1234-EF01-1A2B3C4D5E6F}', name: '' })],
+      'input',
+    );
+    expect(opts[0].label).toContain('未命名');
+    expect(opts[0].label).toContain('5E6F');
+    expect(opts[0].label).not.toContain('12345678-ABCD-1234-EF01-1A2B3C4D5E6F');
   });
 });
 

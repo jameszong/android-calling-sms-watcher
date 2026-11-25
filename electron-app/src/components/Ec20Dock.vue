@@ -142,61 +142,12 @@
           <span class="dock-diag-k">固件</span><span>{{ status?.firmware ?? '—' }}</span>
         </div>
 
-        <!-- EC20-U2：宿主音频端点显式选择（修复「有 N 个非默认宿主麦克风端点，
-             拒绝猜测」拨号/接听失败）。候选=非默认且非 EC20 端点（唯一出处
-             ec20HostAudioOptions）；选 ''=未选择 可持久（回退主进程「唯一候选」
-             自动选择口径）。设置键 ec20_host_mic/ec20_host_speaker 原值=稳定 id。 -->
-        <div class="dock-audio-prefs">
-          <div class="dock-audio-row">
-            <span class="dock-diag-k">宿主麦克风</span>
-            <el-select
-              v-model="store.hostMicId"
-              size="small"
-              class="dock-audio-select"
-              :placeholder="micPlaceholder"
-              clearable
-              @change="onAudioPrefChange"
-            >
-              <el-option
-                v-for="o in micOptions"
-                :key="o.value"
-                :label="o.label"
-                :value="o.value"
-              />
-            </el-select>
-          </div>
-          <div class="dock-audio-row">
-            <span class="dock-diag-k">宿主扬声器</span>
-            <el-select
-              v-model="store.hostSpkId"
-              size="small"
-              class="dock-audio-select"
-              :placeholder="spkPlaceholder"
-              clearable
-              @change="onAudioPrefChange"
-            >
-              <el-option
-                v-for="o in spkOptions"
-                :key="o.value"
-                :label="o.label"
-                :value="o.value"
-              />
-            </el-select>
-          </div>
-          <div class="dock-audio-status" aria-live="polite" role="status">
-            麦克风：{{ micSelectionLabel }}；扬声器：{{ spkSelectionLabel }}
-          </div>
-          <el-button size="small" text :loading="audioDevicesLoading" @click="refreshAudio">
-            刷新端点列表
-          </el-button>
-        </div>
-
-        <div class="dock-prefs-actions">
-          <el-button size="small" type="primary" :loading="savingPrefs" @click="savePrefs">
-            保存端点
-          </el-button>
-          <span v-if="prefsSaveMsg" class="dock-prefs-msg">{{ prefsSaveMsg }}</span>
-        </div>
+        <!-- EC20-A2（2026-11-25）：宿主音频设置/测试面板——默认「自动选择（推荐）」
+             + 推荐端点友好名（无需手动挑选）；手动覆盖在折叠的高级区，含「恢复自动」
+             （清 ec20_host_mic/speaker）；EC20 UAC 端点永不作为宿主选项（投影唯一
+             出处）。试麦/试听走 A1 ec20:audioTest* 信封。端点枚举/偏好读取仍由
+             dock onMounted 拉取（store 幂等），手动覆盖持久化唯一出口在子组件。 -->
+        <Ec20AudioSettings />
 
         <div class="caps-row">
           <el-tooltip v-for="t in ec20CapabilityTags()" :key="t.key" :content="t.tooltip" placement="top">
@@ -409,12 +360,11 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus';
 import { ArrowDown, EditPen, InfoFilled } from '@element-plus/icons-vue';
 import { useEc20Store } from '../stores/ec20';
+import Ec20AudioSettings from './Ec20AudioSettings.vue';
 import {
   ec20CapabilityTags,
   ec20DockDeviceIdentityLabel,
   ec20DockPhoneLabel,
-  ec20HostAudioOptions,
-  ec20HostAudioSelectionLabel,
   ec20NotificationTarget,
   ec20OpenPanelGate,
   ec20OperatorBadge,
@@ -666,31 +616,9 @@ async function reconnect(): Promise<void> {
   }
 }
 
-// ---------------- EC20-U2：宿主音频端点选择 ----------------
-// 候选/选中态全部走 rendererUtil/ec20Display 投影（唯一出处），组件零本地口径。
-const micOptions = computed(() => ec20HostAudioOptions(store.audioInputs, 'input'));
-const spkOptions = computed(() => ec20HostAudioOptions(store.audioOutputs, 'output'));
-const micSelectionLabel = computed(() => ec20HostAudioSelectionLabel(store.hostMicId, micOptions.value));
-const spkSelectionLabel = computed(() =>
-  ec20HostAudioSelectionLabel(store.hostSpkId, spkOptions.value),
-);
-// 无候选时下拉占位如实说明（枚举失败/全被过滤——绝不编造设备）
-const micPlaceholder = computed(() =>
-  micOptions.value.length === 0 ? '无可用端点（自动选择）' : '未选择（自动选择）',
-);
-const spkPlaceholder = computed(() =>
-  spkOptions.value.length === 0 ? '无可用端点（自动选择）' : '未选择（自动选择）',
-);
-
-const audioDevicesLoading = ref(false);
-async function refreshAudio(): Promise<void> {
-  audioDevicesLoading.value = true;
-  try {
-    await store.refreshAudioDevices();
-  } finally {
-    audioDevicesLoading.value = false;
-  }
-}
+// EC20-A2（2026-11-25）：宿主音频端点选择/测试整体迁至 Ec20AudioSettings 组件
+// （候选投影、恢复自动、试麦/试听、保存手动覆盖的口径全在该组件与其唯一出处
+// rendererUtil 投影里；dock 只负责挂载与诊断折叠编排）。
 
 // ---------------- SIM 手工本机号码（绑当前 SIM，唯一出口 ec20:simPhoneSet） ----------------
 const simEditor = computed(() => ec20SimPhoneEditorState(status.value));
@@ -727,29 +655,9 @@ async function onSimPhoneSave(): Promise<void> {
   }
 }
 
-// ---------------- EC20-U2：保存端点（settings:save 整批两键） ----------------
-const savingPrefs = ref(false);
-const prefsSaveMsg = ref('');
-function onAudioPrefChange(): void {
-  // 选择变化只更新本地 ref——持久化统一走「保存端点」按钮（整批写，不半持久）。
-  prefsSaveMsg.value = '';
-}
-async function savePrefs(): Promise<void> {
-  savingPrefs.value = true;
-  prefsSaveMsg.value = '';
-  try {
-    const r = await store.saveEc20Prefs();
-    if (r.ok) {
-      prefsSaveMsg.value = '已保存';
-      ElMessage.success('EC20 端点已保存');
-    } else {
-      prefsSaveMsg.value = r.error || '保存失败';
-      ElMessage.warning(r.error || '保存失败');
-    }
-  } finally {
-    savingPrefs.value = false;
-  }
-}
+// ---------------- EC20-A2（2026-11-25）：端点选择/测试迁 Ec20AudioSettings ----------------
+// dock 仍负责诊断面板挂载时的数据源拉取（端点枚举 + 偏好读取，幂等）；
+// 「恢复自动」/保存手动覆盖/试麦试听全部在子组件内完成（唯一出处投影，组件零本地口径）。
 
 const smsHistoryLabel = ec20SmsHistoryLabel();
 

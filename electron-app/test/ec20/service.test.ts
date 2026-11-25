@@ -208,6 +208,8 @@ class FakeStore implements Ec20DeviceStorePort {
   failList: Error | null = null;
   /** 注入 SIM 档案读写失败（信息类：服务仍 ready，仅无手工号码兜底） */
   failSimProfile: Error | null = null;
+  /** 注入 getDevice 读取失败（录音开关在内存行为 null 时必须 fail closed） */
+  failGetDevice: Error | null = null;
   /** SIM key → 档案行（与生产 store 同形；服务层不得触碰 SQL） */
   profiles = new Map<string, Ec20SimProfileRow>();
   private rows = new Map<string, Ec20DeviceRow>();
@@ -224,6 +226,7 @@ class FakeStore implements Ec20DeviceStorePort {
   }
 
   getDevice(imei: string): Ec20DeviceRow | null {
+    if (this.failGetDevice) throw this.failGetDevice;
     return this.rows.get(imei) ?? null;
   }
 
@@ -2536,6 +2539,101 @@ describe('SIM 身份读取（QCCID/CIMI）与手工本机号码绑定', () => {
     await h.service.setSimPhone({ phone: '13900139000' });
     expect(created).toHaveLength(1);
     expect(created[0].ctx.getPhoneNumberOwner?.()).toBe('13900139000');
+  });
+
+  it('通话控制器上下文拿到录音开关 getter：内存设备行默认开，切换后立即生效', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      seed: { record_enabled: 1 },
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    await h.service.start();
+    await flush();
+    expect(created).toHaveLength(1);
+    expect(created[0].ctx.getRecordingEnabled?.()).toBe(true);
+    expect(h.service.getStatus().recordingEnabled).toBe(true);
+
+    const off = await h.service.setRecordingEnabled({ enabled: false });
+    expect(off).toEqual({ ok: true, enabled: false });
+    expect(created[0].ctx.getRecordingEnabled?.()).toBe(false);
+    expect(h.service.getStatus().recordingEnabled).toBe(false);
+
+    await h.service.setRecordingEnabled({ enabled: true });
+    expect(created[0].ctx.getRecordingEnabled?.()).toBe(true);
+  });
+
+  it('内存设备行为 null（落库失败）时回读持久化 record_enabled=0 ⇒ fail closed，不默认开录', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      seed: { record_enabled: 0 },
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    h.store.failUpsert = new Error('db locked');
+    const status = await h.service.start();
+    await flush();
+    expect(status.state).toBe('ready');
+    expect(created).toHaveLength(1);
+    expect(created[0].ctx.getRecordingEnabled?.()).toBe(false);
+    // 状态投影与通话链同一事实（不出现「UI 显示开、实际不录」）
+    expect(h.service.getStatus().recordingEnabled).toBe(false);
+  });
+
+  it('内存设备行为 null 但持久化行 record_enabled=1 ⇒ 仍按持久化值允许录音（不是无脑 false）', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      seed: { record_enabled: 1 },
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    h.store.failUpsert = new Error('db locked');
+    await h.service.start();
+    await flush();
+    expect(created[0].ctx.getRecordingEnabled?.()).toBe(true);
+  });
+
+  it('内存设备行为 null 且持久化行不存在 ⇒ fail closed（不默认开录）', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    h.store.failUpsert = new Error('db locked');
+    await h.service.start();
+    await flush();
+    expect(created).toHaveLength(1);
+    expect(created[0].ctx.getRecordingEnabled?.()).toBe(false);
+  });
+
+  it('回读持久化录音开关失败 ⇒ fail closed（不把读取异常当成开启）', async () => {
+    const created: FakeCallController[] = [];
+    const h = createHarness({
+      seed: { record_enabled: 1 },
+      createCall: (ctx) => {
+        const c = new FakeCallController(ctx);
+        created.push(c);
+        return c;
+      },
+    });
+    h.store.failUpsert = new Error('db locked');
+    h.store.failGetDevice = new Error('read failed');
+    await h.service.start();
+    await flush();
+    expect(created).toHaveLength(1);
+    expect(created[0].ctx.getRecordingEnabled?.()).toBe(false);
   });
 
   it('瞬态 QCCID ERROR（健康 SIM、IMSI 匹配）：身份不翻转，CNUM/设备号码/档案都不被清空', async () => {

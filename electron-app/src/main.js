@@ -1645,7 +1645,9 @@ const ec20BootEpoch = new Date().toISOString();
 
 /**
  * P1-S3a 宿主耳机端点：设置里存 decibri 稳定 id 或 WASAPI GUID（U2 设置页写入）。
- * 未配置 ⇒ 控制器只接受「唯一的非默认、非 EC20 端点」；系统默认端点永不使用。
+ * 未配置 ⇒ 自动选择（唯一出处 src/ec20/hostAudioSelection.ts）：物理默认端点优先，
+ * EC20 自身 UAC 与虚拟设备永不候选；没有任何可用物理候选才 fail closed。
+ * 显式配置仍拒绝 `{kind:'default'}`、仅显示名与 EC20 UAC 端点。
  */
 function ec20HostAudioSelector(key) {
   const value = String(getSetting(key, '') || '').trim();
@@ -1932,8 +1934,8 @@ function startEc20Service() {
         },
         audio: {
           // P1-U2：用 getter 在**每次呼叫建立时**重新读取设置——用户在 dock 保存
-          // 宿主端点后，下一次拨号/接听立即生效，无需重连/重启（默认端点规则不变：
-          // 空值仍走「唯一非默认、非 EC20」自动选择）。
+          // 宿主端点后，下一次拨号/接听立即生效，无需重连/重启（空值 = 自动选择：
+          // 物理默认优先，排除 EC20 UAC/虚拟设备；规则唯一出处 hostAudioSelection）。
           get hostMic() { return ec20HostAudioSelector('ec20_host_mic'); },
           get hostSpeaker() { return ec20HostAudioSelector('ec20_host_speaker'); },
         },

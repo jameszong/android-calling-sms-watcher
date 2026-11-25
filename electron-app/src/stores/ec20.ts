@@ -139,6 +139,28 @@ export const useEc20Store = defineStore('ec20', () => {
   const audioInputs = ref<Ec20HostAudioDevice[]>([]);
   const audioOutputs = ref<Ec20HostAudioDevice[]>([]);
   /**
+   * A2（2026-11-25）：后端自动推荐（与通话链 resolveEc20CallAudioPlan 同源）。
+   * null = 无推荐（注册表不可用/无可用候选/枚举失败）——UI 必须如实警告，
+   * 绝不本地另算一套「推荐」。
+   */
+  const audioRecommendedMic = ref<globalThis.Ec20AudioRecommendation | null>(null);
+  const audioRecommendedSpeaker = ref<globalThis.Ec20AudioRecommendation | null>(null);
+  /** 信封元数据：registryAvailable=false ⇒ 推荐停用（无法排除 EC20），UI 显警告。 */
+  const audioMeta = ref<{
+    registryAvailable: boolean;
+    warnings: string[];
+    /** 枚举本身失败（ok:false 的 error 原文或 rejection 消息；null=枚举成功） */
+    enumerateError: string | null;
+  }>({ registryAvailable: true, warnings: [], enumerateError: null });
+  /** 最近一次试麦电平/结束事件（原样转发，零加工；null=无事件）。 */
+  const audioTestLevel = ref<globalThis.Ec20AudioTestLevelEvent | null>(null);
+  /** 当前测试会话 id（startMicTest 成功回填；done/stop/重开时复位——UI 据此过滤陈旧事件）。 */
+  const audioTestTestId = ref<string | null>(null);
+  /** 麦克风测试进行中（唯一真相源=start 信封 ok 与 done 事件；绝不假「测试中」）。 */
+  const micTesting = ref(false);
+  /** 最近一次测试失败原因（start 失败信封 / done 事件 code-error；成功 start 清空）。 */
+  const audioTestError = ref<string | null>(null);
+  /**
    * 已保存的宿主端点选择（settings 键 ec20_host_mic / ec20_host_speaker，原值=稳定 id
    * 或 {GUID}）。'' = 未选择（写 '' 持久化空态，同 notification_type C-2 先例）。
    */
@@ -150,15 +172,27 @@ export const useEc20Store = defineStore('ec20', () => {
     if (!bridge || typeof bridge.ec20AudioDevices !== 'function') {
       audioInputs.value = [];
       audioOutputs.value = [];
+      audioRecommendedMic.value = null;
+      audioRecommendedSpeaker.value = null;
+      audioMeta.value = { registryAvailable: true, warnings: [], enumerateError: null };
       return;
     }
     try {
       const r = await bridge.ec20AudioDevices();
       audioInputs.value = Array.isArray(r?.inputs) ? r.inputs : [];
       audioOutputs.value = Array.isArray(r?.outputs) ? r.outputs : [];
+      audioRecommendedMic.value = r?.recommendedMic ?? null;
+      audioRecommendedSpeaker.value = r?.recommendedSpeaker ?? null;
+      audioMeta.value = {
+        registryAvailable: r?.registryAvailable !== false,
+        warnings: Array.isArray(r?.warnings) ? r.warnings : [],
+        enumerateError: r && r.ok === false ? r.error ?? '端点枚举失败' : null,
+      };
       if (r && r.ok === false) lastError.value = r.error ?? lastError.value;
     } catch (err) {
-      lastError.value = String((err as Error)?.message ?? err);
+      const msg = String((err as Error)?.message ?? err);
+      lastError.value = msg;
+      audioMeta.value = { ...audioMeta.value, enumerateError: msg };
     }
   }
 
@@ -179,6 +213,135 @@ export const useEc20Store = defineStore('ec20', () => {
       // 已合并 CNUM+SIM 手工档案），渲染层不持任何本地副本/草稿字段。
     } catch {
       /* 读失败保持当前值（表单语义同 settingsForms.init 空表兜底） */
+    }
+  }
+
+  /**
+   * A2（2026-11-25）：恢复自动——清两键并立即持久化（saveEc20Prefs 唯一出口，
+   * 写 '' = 自动，后端 resolveEc20CallAudioPlan 空 selector 走同源推荐）。
+   *
+   * 持久化失败必须回滚本地 ref：若只清内存不写库，UI 会显示「自动」但通话链
+   * resolveEc20CallAudioPlan 仍读到旧的手动 id——UI 与实际行为脱节。
+   */
+  async function resetHostAudioToAuto(): Promise<{ ok: boolean; error?: string }> {
+    const prevMic = hostMicId.value;
+    const prevSpk = hostSpkId.value;
+    hostMicId.value = '';
+    hostSpkId.value = '';
+    const r = await saveEc20Prefs();
+    if (!r.ok) {
+      hostMicId.value = prevMic;
+      hostSpkId.value = prevSpk;
+    }
+    return r;
+  }
+
+  /* ==================== A2：音频测试（试麦/试听，ec20:audioTest* 薄转发） ====================
+   * 纪律：信封直用、零字符串嗅探；rejection 归并不冒出；micTesting 只在后端
+   * 确认（start ok / done 事件）时翻转——绝不本地假「测试中」、绝不吃假电平。
+   */
+
+  const audioTestLevelOffs: Array<() => void> = [];
+
+  /** 订阅试麦电平事件（attach/detach 配对，T15a 同口径；幂等）。 */
+  function attachAudioTestLevel(): void {
+    detachAudioTestLevel();
+    const bridge = api();
+    if (!bridge || typeof bridge.onEc20AudioTestLevel !== 'function') return;
+    const off = bridge.onEc20AudioTestLevel((data) => {
+      // 会话守卫：本窗口有进行中的测试时，只消费当前 testId 的事件
+      // （陈旧测试尾巴不得翻 running/画电平）；无会话时事件原样落，
+      // UI 面由 micTesting=false ⇒ ec20MicLevelView 出空视图兜底。
+      if (audioTestTestId.value !== null && data?.testId !== audioTestTestId.value) return;
+      audioTestLevel.value = data;
+      if (data?.done === true) {
+        micTesting.value = false;
+        audioTestError.value = data.error ?? null;
+        audioTestTestId.value = null;
+      }
+    });
+    if (typeof off === 'function') audioTestLevelOffs.push(off);
+  }
+
+  /** 反订阅（幂等）。 */
+  function detachAudioTestLevel(): void {
+    for (const off of audioTestLevelOffs.splice(0)) {
+      try {
+        off();
+      } catch {
+        /* 反订阅异常可忽略 */
+      }
+    }
+  }
+
+  /** 试麦开始：deviceId=推荐 id（自动）或手动 id；成功清残影。信封永不 reject。 */
+  async function startMicTest(
+    deviceId: string,
+  ): Promise<{ ok: boolean; error?: string; code?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20AudioTestMicStart !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.ec20AudioTestMicStart({ deviceId });
+      if (r && r.ok === true) {
+        micTesting.value = true;
+        audioTestLevel.value = null;
+        audioTestError.value = null;
+        audioTestTestId.value = typeof r.testId === 'string' ? r.testId : null;
+        return { ok: true };
+      }
+      micTesting.value = false;
+      const failure = r && r.ok === false ? r : null;
+      audioTestError.value = failure?.error ?? '试麦启动失败';
+      return { ok: false, error: failure?.error ?? '试麦启动失败', code: failure?.code };
+    } catch (err) {
+      const msg = String((err as Error)?.message ?? err);
+      micTesting.value = false;
+      audioTestError.value = msg;
+      return { ok: false, error: msg };
+    }
+  }
+
+  /** 试麦停止（后端幂等）；done 事件兜底清 running。 */
+  async function stopMicTest(): Promise<{ ok: boolean; error?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20AudioTestMicStop !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.ec20AudioTestMicStop();
+      if (r && r.ok === true) {
+        micTesting.value = false;
+        audioTestTestId.value = null;
+        return { ok: true };
+      }
+      const msg = (r && r.ok === false ? r.error : null) ?? '停止失败';
+      audioTestError.value = msg;
+      return { ok: false, error: msg };
+    } catch (err) {
+      const msg = String((err as Error)?.message ?? err);
+      audioTestError.value = msg;
+      return { ok: false, error: msg };
+    }
+  }
+
+  /** 试听测试音（低音量 ding/sine；通话中后端拒绝，原样回错）。 */
+  async function playSpeakerTest(
+    deviceId: string,
+    tone?: 'ding' | 'sine',
+  ): Promise<{ ok: boolean; error?: string; code?: string }> {
+    const bridge = api();
+    if (!bridge || typeof bridge.ec20AudioTestSpeaker !== 'function') {
+      return { ok: false, error: 'Electron 桥不可用' };
+    }
+    try {
+      const r = await bridge.ec20AudioTestSpeaker({ deviceId, tone });
+      if (r && r.ok === true) return { ok: true };
+      const failure = r && r.ok === false ? r : null;
+      return { ok: false, error: failure?.error ?? '播放测试音失败', code: failure?.code };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
     }
   }
 
@@ -694,6 +857,20 @@ export const useEc20Store = defineStore('ec20', () => {
     loadEc20Prefs,
     saveEc20Prefs,
     setSimPhone,
+    // EC20-A2（2026-11-25）：自动推荐 + 恢复自动 + 音频测试
+    audioRecommendedMic,
+    audioRecommendedSpeaker,
+    audioMeta,
+    audioTestLevel,
+    micTesting,
+    audioTestError,
+    audioTestTestId,
+    resetHostAudioToAuto,
+    startMicTest,
+    stopMicTest,
+    playSpeakerTest,
+    attachAudioTestLevel,
+    detachAudioTestLevel,
     notificationClick,
     attachNotificationClick,
     detachNotificationClick,

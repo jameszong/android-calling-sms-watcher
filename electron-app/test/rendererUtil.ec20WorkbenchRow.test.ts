@@ -126,6 +126,28 @@ describe('ec20WorkbenchRowView：采集状态卡 EC20 行投影', () => {
     expect(v.stateText).toBe('离线（非活动模块）');
   });
 
+  it('评审修复（2026-11-25 A2）：真实形状 absent 快照（resetIdentity 后 imeiMasked=null）' +
+    '→ 已启用行显「未检测到模块」，不再误标「离线（非活动模块）」（后者暗示另有模块在线）', () => {
+    const v = ec20WorkbenchRowView(ROW, STATUS_ABSENT); // 后端真形状：absent 无 imeiMasked
+    expect(v.online).toBe(false);
+    expect(v.stateText).toBe('未检测到模块');
+  });
+
+  it('无活动模块但 discovering → 「正在查找模块」（当前态如实，不冒充「非活动」）', () => {
+    const v = ec20WorkbenchRowView(ROW, { ...STATUS_ABSENT, state: 'discovering' });
+    expect(v.stateText).toBe('正在查找模块');
+  });
+
+  it('另一台模块正被服务（status.imeiMasked 非空且不同）→ 仍「离线（非活动模块）」', () => {
+    const v = ec20WorkbenchRowView(ROW2, STATUS_READY);
+    expect(v.stateText).toBe('离线（非活动模块）');
+  });
+
+  it('status.stopped（未启动服务，无 imeiMasked）→ 「已停止」如实', () => {
+    const v = ec20WorkbenchRowView(ROW, { ...STATUS_ABSENT, state: 'stopped' });
+    expect(v.stateText).toBe('已停止');
+  });
+
   it('红线：任何字段不出现 15 位完整 IMEI / 完整 ICCID', () => {
     const v = ec20WorkbenchRowView(ROW, STATUS_READY);
     for (const s of [v.key, v.label, v.stateText, v.summary, v.phone]) {

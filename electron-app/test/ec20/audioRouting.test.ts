@@ -4,8 +4,9 @@
  * 硬契约（任务书 §3 S3 / 需求评审 P0-1）：
  *  - EC20 的 UAC mic/speaker 由 endpointResolver 按 AT 口 pnpId + ContainerID 解析成
  *    WASAPI GUID（decibri id 尾部同 GUID）；
- *  - 宿主耳机**只能显式选择**（稳定 id/GUID），**绝不允许 `{kind:'default'}` 或仅显示名**；
- *    未显式配置时只接受「唯一的非默认、非 EC20 端点」，多于一个/没有都 fail closed；
+ *  - 宿主耳机显式选择用稳定 id/GUID，**绝不允许 `{kind:'default'}` 或仅显示名**；
+ *    未显式配置时走 hostAudioSelection 自动选择：物理默认优先（排除 EC20 UAC/
+ *    虚拟设备），否则确定性评分选一个；没有任何可用物理候选才 fail closed；
  *  - 无 EC20 麦克风（captureGuid=null）⇒ 拒绝（本产品不存在仅监听）；
  *  - 任一端点缺失/歧义/重复角色 ⇒ typed error，绝不猜端点给上层。
  *
@@ -103,7 +104,7 @@ function expectGate(fn: () => unknown, code: string): void {
 /* ============================== 正常解析 ============================== */
 
 describe('resolveEc20CallAudioPlan：四路显式端点', () => {
-  it('EC20 两路用 WASAPI GUID；宿主耳机自动选唯一非默认端点（绝不 default）', () => {
+  it('EC20 两路用 WASAPI GUID；宿主耳机自动选择且绝不落 default', () => {
     const p = plan();
     expect(p.remoteSpeaker).toEqual({ kind: 'guid', guid: EC20_RENDER });
     expect(p.remoteMic).toEqual({ kind: 'guid', guid: EC20_CAPTURE });
@@ -159,7 +160,7 @@ describe('resolveEc20CallAudioPlan：不可用一律拒绝', () => {
     );
   });
 
-  it('宿主 selector 为 OS 默认 ⇒ host-*-default（永不使用系统默认）', () => {
+  it('显式 selector 为 OS 默认 ⇒ host-*-default（显式默认永远拒绝）', () => {
     expectGate(() => plan({ hostMic: { kind: 'default' } }), 'host-mic-default');
     expectGate(() => plan({ hostSpeaker: { kind: 'default' } }), 'host-speaker-default');
   });
@@ -189,26 +190,75 @@ describe('resolveEc20CallAudioPlan：不可用一律拒绝', () => {
     );
   });
 
-  it('宿主端点多于一个且未显式选择 ⇒ host-*-ambiguous（绝不猜）', () => {
-    const secondMic = device('{HOST-MIC-2}', 'input');
-    expectGate(() => plan({ inputs: [ec20Capture, headsetMic, secondMic] }), 'host-mic-ambiguous');
+  it('宿主端点多于一个且未显式选择 ⇒ 按确定性评分选最佳物理候选（不再 ambiguous）', () => {
+    const secondMic = device('{HOST-MIC-2}', 'input', { index: 1 });
+    const p = plan({ inputs: [ec20Capture, headsetMic, secondMic] });
+    // 两者同分（非耳机名、都有 GUID）⇒ index 小的胜出，行为完全确定。
+    expect(p.localMicDevice.guid).toBe('{HOST-MIC-2}');
+  });
+
+  it('默认端点是非 EC20/非虚拟物理设备 ⇒ 自动选默认', () => {
+    const defaultMic = device(HOST_MIC, 'input', { isDefault: true, name: '整机麦克风' });
+    const headsetNameMic = device('{HOST-MIC-2}', 'input', {
+      name: 'USB Headset Microphone',
+      index: 1,
+    });
+    const p = plan({ inputs: [ec20Capture, defaultMic, headsetNameMic] });
+    expect(p.localMicDevice.guid).toBe(HOST_MIC);
+  });
+
+  it('默认端点是虚拟设备 ⇒ 跳过，选物理候选', () => {
+    const virtualDefault = device('{VIRTUAL-MIC}', 'input', {
+      isDefault: true,
+      name: 'Steam Streaming Microphone',
+    });
+    const p = plan({ inputs: [ec20Capture, virtualDefault, headsetMic] });
+    expect(p.localMicDevice.guid).toBe(HOST_MIC);
+  });
+
+  it('注册表友好名参与评分（decibri 名中性时按 FriendlyName 选耳机）', () => {
+    const genericA = device(HOST_MIC, 'input', { name: '输入设备 1', index: 1 });
+    const genericB = device('{HOST-MIC-2}', 'input', { name: '输入设备 2', index: 2 });
+    const namedSnapshot = {
+      ...snapshot,
+      wasapiEndpoints: [
+        ...snapshot.wasapiEndpoints,
+        {
+          guid: HOST_MIC,
+          containerId: '',
+          friendlyName: '麦克风 (USB Headset)',
+          state: 'active' as const,
+          flow: 'capture' as const,
+        },
+      ],
+    };
+    const p = plan({ inputs: [ec20Capture, genericA, genericB], snapshot: namedSnapshot });
+    expect(p.localMicDevice.guid).toBe(HOST_MIC);
+  });
+
+  it('没有非 EC20/非虚拟物理候选 ⇒ host-*-missing（fail loud，绝不回退）', () => {
+    const virtual = device('{VIRTUAL-MIC}', 'input', { name: 'Voicemeeter Input' });
+    expectGate(
+      () => plan({ inputs: [ec20Capture, virtual] }),
+      'host-mic-missing',
+    );
   });
 
   it('EC20 默认端点不会污染宿主候选（即使 isDefault=true）', () => {
-    // 宿主无任何非默认端点：EC20 默认输入被排除后必须 missing
+    // 宿主无任何可用的非 EC20 物理端点：EC20 默认输入被排除后必须 missing
     expectGate(() => plan({ inputs: [ec20Capture] }), 'host-mic-missing');
   });
 });
 
 /* ============================== selectHostEndpoint 单函数 ============================== */
 
-describe('selectHostEndpoint：显式/唯一自动选择', () => {
-  it('自动选择排除默认端点与 EC20 GUID', () => {
+describe('selectHostEndpoint：自动选择（物理默认优先/确定性评分）', () => {
+  it('自动选择排除 EC20 默认端点（非 EC20 默认仍可用，见上方 plan 用例）', () => {
     const picked = selectHostEndpoint(baseInputs, 'input', new Set([EC20_CAPTURE]), 'localMic');
     expect(picked.id).toBe(headsetMic.id);
   });
 
-  it('只有默认端点时拒绝', () => {
+  it('只剩 EC20 默认端点 ⇒ 拒绝（绝不回退）', () => {
     expectGate(
       () => selectHostEndpoint([ec20Capture], 'input', new Set([EC20_CAPTURE]), 'localMic'),
       'host-mic-missing',

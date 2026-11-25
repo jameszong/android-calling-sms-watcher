@@ -9,7 +9,8 @@
  *  - 两者都**不落任何业务录音/DB 行**（本文件不 import DB/录音/文件系统），
  *    也不占用 EC20 自身 UAC 端点（拒绝名单由调用方从只读注册表快照注入）。
  *
- * 端点规则唯一出处 = audioRouting.resolveExplicitHostEndpoint（与通话链同源）：
+ * 端点规则唯一出处 = hostAudioSelection.resolveExplicitHostEndpoint（与通话链同源；
+ * audioRouting 仅保留兼容再导出）：
  *  - 默认端点选择器 / 仅显示名 / EC20 UAC 端点一律拒绝；
  *  - 缺失/歧义 fail closed（绝不猜端点）；
  *  - 通话中拒绝测试；测试期间通话开始 → 下一个电平周期自动停止（互斥）。
@@ -33,7 +34,7 @@ import {
 import {
   resolveExplicitHostEndpoint,
   type ExplicitHostEndpointFailureReason,
-} from './audioRouting.js';
+} from './hostAudioSelection.js';
 import { chunkFrames, int16LeToSamples, samplesToInt16Le } from './pcm.js';
 
 /* ============================== 常量 ============================== */
@@ -344,7 +345,7 @@ type SelectorParse = ExplicitSelectorInput | Ec20AudioTestFailure;
 /**
  * deviceId 字符串 => 显式 selector：
  *  - `{...}` 视为 WASAPI GUID；其余非空串视为稳定 id；
- *  - 运行时若收到对象（旧/恶意载荷），**原样交给 audioRouting 门禁**，
+ *  - 运行时若收到对象（旧/恶意载荷），**原样交给 hostAudioSelection 门禁**，
  *    由唯一出处拒绝 default/仅显示名/缺失/歧义/EC20。
  */
 function parseDeviceSelector(value: unknown): SelectorParse {

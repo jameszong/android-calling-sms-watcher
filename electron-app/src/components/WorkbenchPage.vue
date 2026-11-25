@@ -19,7 +19,7 @@ import { useHearingsStore } from '../stores/hearings';
 import { useDevicesStore } from '../stores/devices';
 import { useCallRecordingsStore } from '../stores/callRecordings';
 import { useEc20Store } from '../stores/ec20';
-import { ec20CollectEmptyText, ec20WorkbenchRowView } from '../rendererUtil/ec20Display';
+import { ec20CollectEmptyText, ec20RecordingTip, ec20WorkbenchRowView } from '../rendererUtil/ec20Display';
 import type { PhysicalDeviceView } from '../deviceIdentity/transportRegistry';
 import WorkbenchTodoDialog from './WorkbenchTodoDialog.vue';
 import WorkbenchAcceptDialog from './WorkbenchAcceptDialog.vue';
@@ -326,12 +326,9 @@ async function onToggleEc20Recording(r: { imeiMasked: string }, on: boolean): Pr
   const res = await ec20Store.setRecordingEnabled({ imeiMasked: r.imeiMasked, enabled: on });
   if (!res.ok) ElMessage.error(res.error || '切换录音开关失败');
 }
-/** EC20 录音开关提示（连接断开也可预置——后端允许离线写 record_enabled） */
-function ec20RecordingTip(r: { enabled: boolean }): string {
-  return r.enabled
-    ? '该模块的通话录音：开启后每一通通话自动录制并异步转写'
-    : '录音预置（当前连接已停用，接通后生效）';
-}
+/** EC20 录音开关提示唯一出处 = rendererUtil ec20RecordingTip（评审修复 2026-11-25：
+ *  原组件本地函数退役——通话进行中必须提示「下一通才生效」，口径不再两处各写一遍）。
+ *  连接断开也可预置（后端允许离线写 record_enabled）。 */
 
 /* ==================== 新到材料 ==================== */
 
@@ -619,7 +616,7 @@ function onArrival(item: NewArrivalItem): void {
               </el-tooltip>
               <div class="wb-dev-rec">
                 <span class="wb-dev-rec-cap">录音</span>
-                <el-tooltip :content="ec20RecordingTip(r)" placement="top">
+                <el-tooltip :content="ec20RecordingTip({ enabled: r.enabled, callActive: (ec20Store.callState?.phase ?? 'idle') !== 'idle' })" placement="top">
                   <span>
                     <el-switch
                       :model-value="r.recordingEnabled"

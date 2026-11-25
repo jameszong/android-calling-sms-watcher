@@ -91,6 +91,7 @@ import type {
 import type {
   Ec20AudioDeviceView as _Ec20AudioDeviceView,
   Ec20AudioDevicesEnvelope as _Ec20AudioDevicesEnvelope,
+  Ec20AudioRecommendation as _Ec20AudioRecommendation,
 } from './ec20/audioDevices';
 import type { Ec20NotificationClickPayload as _Ec20NotificationClickPayload } from './ec20/notificationClick';
 // EC20 A1（2026-11-25）：音频设置/测试（试麦/试听）形状唯一事实源＝src/ec20/audioTest.ts
@@ -313,7 +314,8 @@ interface ElectronAPI {
    * （**不开任何流**）。形状唯一事实源＝src/ec20/audioDevices.ts（type-only 转发）：
    * {ok:true,inputs,outputs} | {ok:false,inputs:[],outputs:[],error}；
    * 原生模块缺失/枚举异常全部收敛进信封，永不 reject。每条只含
-   * id/guid/name/isDefault/kind（index 等内部字段不跨 IPC）。
+   * id/guid/name/friendlyName/isDefault/isEc20/hostSelectable/isVirtual/kind
+   * （index 等内部字段不跨 IPC；registryAvailable=false 时全部 hostSelectable=false）。
    */
   ec20AudioDevices: () => Promise<_Ec20AudioDevicesEnvelope>;
   /**
@@ -1313,6 +1315,7 @@ declare global {
   // 与 src/ec20/notificationClick.ts，纯转发）----
   type Ec20AudioDeviceView = _Ec20AudioDeviceView;
   type Ec20AudioDevicesEnvelope = _Ec20AudioDevicesEnvelope;
+  type Ec20AudioRecommendation = _Ec20AudioRecommendation;
   // ---- EC20 A1 音频设置/测试（唯一出处 src/ec20/audioTest.ts，纯转发）----
   type Ec20AudioTestLevelEvent = _Ec20AudioTestLevelEvent;
   type Ec20AudioTestMicStartInput = _Ec20AudioTestMicStartInput;

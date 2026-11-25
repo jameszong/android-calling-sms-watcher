@@ -559,12 +559,34 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
 
   /* ---------- 状态投影 ---------- */
 
+  /**
+   * 每设备录音开关的唯一解析（通话链 getter 与 status 投影共用同一事实）：
+   *  - 内存行存在且属于目标 IMEI ⇒ 以内存行为准（切换后下一通/状态立即生效）；
+   *  - 内存行缺失（如启动落库失败）⇒ 回读持久化行；
+   *  - 无行/读失败/无 IMEI ⇒ false（fail closed：无法确认开关时绝不默认开录）。
+   */
+  function resolveRecordingEnabled(targetImei: string | null | undefined): boolean {
+    if (device && (!targetImei || device.imei === targetImei)) {
+      return device.record_enabled === 1;
+    }
+    if (!targetImei) return false;
+    try {
+      const row = store.getDevice(targetImei);
+      return row ? row.record_enabled === 1 : false;
+    } catch {
+      return false;
+    }
+  }
+
   function getStatus(): Ec20Status {
     const effective = effectivePhone();
     return projectEc20Status({
       state,
       imei,
       device,
+      // 与通话链 getRecordingEnabled 同一事实：内存行缺失时回读持久化行（fail closed），
+      // 绝不让 UI 显示「开」而实际不录。
+      recordingEnabled: imei ? resolveRecordingEnabled(imei) : undefined,
       phone: effective.phone,
       phoneSource: effective.source,
       simIdentity: projectSimIdentity(simIdentity),
@@ -867,9 +889,10 @@ export function createEc20Service(options: Ec20ServiceOptions = {}): Ec20Service
         // 2026-11-25：录音 owner 的实时来源（CNUM 优先 / 当前 SIM 手工档案兜底）。
         // 控制器在起录/封存时各取一次，绝不在服务侧另写第二份 owner 判定。
         getPhoneNumberOwner: () => effectivePhone().phone,
-        // 2026-11-25：每设备录音开关（已持久化设备行的实时值）。控制器每通开始时
-        // 读取一次；关闭只停录音，不影响音频/通话。行缺失按默认开启（schema 默认 1）。
-        getRecordingEnabled: () => (device ? device.record_enabled === 1 : true),
+        // 2026-11-25：每设备录音开关（与 status 投影同一解析）。控制器每通开始时
+        // 读取一次；关闭只停录音，不影响音频/通话。内存行缺失（落库失败）时
+        // 回读持久化 record_enabled，读不到/读失败一律 fail closed（不默认开录）。
+        getRecordingEnabled: () => resolveRecordingEnabled(imeiValue),
       });
       if (!controller) return;
       callController = controller;

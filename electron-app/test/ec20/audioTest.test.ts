@@ -5,8 +5,9 @@
  *  - 麦克风测试：显式输入端点（稳定 id / WASAPI GUID），按间隔推送 RMS 电平 0..1，
  *    5s 自动停；stop 幂等；**不落任何业务录音/DB 行**；结束/异常必须释放流。
  *  - 扬声器测试：显式输出端点播放 500–1000ms 低音量短音；**绝不改系统默认端点**。
- *  - 显式端点规则与 audioRouting 同源：拒绝 {kind:'default'}、仅显示名、
- *    EC20 自身 UAC 端点；缺失/歧义 fail closed；通话中拒绝测试。
+ *  - 显式端点规则与 hostAudioSelection 同源（audioRouting 仅兼容再导出）：
+ *    拒绝 {kind:'default'}、仅显示名、EC20 自身 UAC 端点；缺失/歧义 fail closed；
+ *    通话中拒绝测试。
  *  - 失败一律 typed envelope（{ok:false,code,error}），IPC 永不 reject。
  *  - 端口/计时器全部注入：单测不加载 decibri 原生绑定、不碰真实设备/注册表/DB。
  *
@@ -17,7 +18,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AudioPortError, type AudioDevice } from '../../src/ec20/audioBridge';
-import { resolveExplicitHostEndpoint } from '../../src/ec20/audioRouting';
+import { resolveExplicitHostEndpoint } from '../../src/ec20/hostAudioSelection';
+import { recommendEc20HostEndpoints } from '../../src/ec20/audioDevices';
 import { collectEc20UacGuids, type WindowsAudioRegistryRaw } from '../../src/ec20/registrySnapshot';
 import {
   EC20_AUDIO_TEST_LEVEL_CHANNEL,
@@ -326,6 +328,40 @@ describe('resolveExplicitHostEndpoint：与通话链同一条显式端点规则'
         'micTest',
       ),
     ).toMatchObject({ ok: true, device: { id: HOST_MIC_ID } });
+  });
+});
+
+/* ============================== 推荐端点 ============================== */
+
+describe('A1 可直接测试推荐端点（与通话链同一自动选择结果）', () => {
+  it('推荐麦克风 id 作为显式 deviceId 开流；绝不落到 EC20 端点', async () => {
+    const h = harness();
+    const rec = recommendEc20HostEndpoints(h.port.inputs, h.port.outputs, {
+      ec20Guids: new Set([EC20_MIC_GUID, EC20_SPK_GUID]),
+      friendlyNames: new Map(),
+    });
+    expect(rec.mic).not.toBeNull();
+    const r = await h.tester.startMic({ deviceId: rec.mic!.id });
+    expect(r.ok).toBe(true);
+    expect(h.port.starts).toEqual([
+      { kind: 'input', deviceId: HOST_MIC_ID, sampleRate: 8000, channels: 1 },
+    ]);
+    await h.tester.stopMic();
+  });
+
+  it('推荐扬声器 id 作为显式 deviceId 播放测试音；不开输入流、不碰 EC20', async () => {
+    const h = harness();
+    const rec = recommendEc20HostEndpoints(h.port.inputs, h.port.outputs, {
+      ec20Guids: new Set([EC20_MIC_GUID, EC20_SPK_GUID]),
+      friendlyNames: new Map(),
+    });
+    expect(rec.speaker).not.toBeNull();
+    const r = await h.tester.playSpeaker({ deviceId: rec.speaker!.id });
+    expect(r.ok).toBe(true);
+    expect(h.port.starts).toEqual([
+      { kind: 'output', deviceId: HOST_SPK_ID, sampleRate: 8000, channels: 1 },
+    ]);
+    expect(h.port.starts.every((s) => s.deviceId !== EC20_SPK_ID)).toBe(true);
   });
 });
 

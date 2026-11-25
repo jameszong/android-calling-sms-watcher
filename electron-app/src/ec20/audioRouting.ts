@@ -8,22 +8,37 @@
  *
  * 硬纪律：
  *  - EC20 两路由 endpointResolver 从 AT 口 pnpId + ContainerID 解析成 WASAPI GUID；
- *  - 宿主两路**只能显式选择**：稳定 id / GUID / index 均可，但
- *    **`{kind:'default'}` 与仅显示名一律拒绝**（Windows 默认端点可能正是 EC20，
- *    依赖默认会把声音接错端点/形成回环）；
- *  - 未显式配置时只接受「唯一的非默认、非 EC20 端点」——0 个或多于 1 个都 fail closed；
+ *  - 宿主两路：设置键 ec20_host_mic / ec20_host_speaker 为空（null/空串）时走
+ *    hostAudioSelection 的**自动选择**——EC20 UAC 与虚拟设备永不候选，物理默认
+ *    优先，否则确定性评分选最佳物理候选；没有可用物理候选才 fail closed；
+ *  - 显式选择（稳定 id / GUID / index）仍拒绝 `{kind:'default'}` 与仅显示名，
+ *    并拒绝 EC20 自身 UAC 端点（规则唯一出处 = hostAudioSelection）；
  *  - 无 EC20 麦克风（captureGuid=null）⇒ 拒绝（本产品不存在仅监听模式）；
- *  - 任一端点缺失/歧义/重复角色 ⇒ typed error，绝不猜。
+ *  - 任一端点缺失/显式歧义/重复角色 ⇒ typed error，绝不猜。
  *
  * 本文件零 IO：设备表/注册表快照全部由调用方注入。
  */
 import {
-  AudioBridgeError,
   resolveEndpoint,
   type AudioDevice,
   type EndpointSelector,
 } from './audioBridge.js';
+import {
+  friendlyNamesFromWasapiEndpoints,
+  resolveHostSelection,
+  selectAutoHostDevice,
+  resolveExplicitHostEndpoint,
+  type ExplicitHostEndpointFailureReason,
+  type ExplicitHostEndpointResolution,
+  type FriendlyNameSource,
+} from './hostAudioSelection.js';
 import { resolveEc20AudioEndpoint, type RegistrySnapshot } from './endpointResolver.js';
+import { collectEc20UacGuids } from './registrySnapshot.js';
+
+// 显式门禁唯一实现已迁至 hostAudioSelection（通话链/设置/测试共用）；
+// 这里保留原导出路径，避免调用方与既有测试漂移。
+export { resolveExplicitHostEndpoint };
+export type { ExplicitHostEndpointFailureReason, ExplicitHostEndpointResolution };
 
 export type Ec20CallAudioGateCode =
   | 'audio-not-configured'
@@ -85,15 +100,14 @@ export function sameAudioEndpoint(a: AudioDevice, b: AudioDevice): boolean {
   return !!ga && ga === gb;
 }
 
-function isEc20Device(device: AudioDevice, ec20Guids: ReadonlySet<string>): boolean {
-  const guid = normGuid(device.guid);
-  return !!guid && ec20Guids.has(guid);
-}
-
 /**
- * 自动选择宿主端点（仅当调用方未显式配置时）：
- * 排除系统默认（`isDefault=true`）与 EC20 的 GUID；必须恰好一个候选。
- * 这是「显式选择」的保守形态：不猜、不用 OS 默认，歧义即失败。
+ * 自动选择宿主端点（仅当调用方未显式配置时）。
+ *
+ * 规则唯一出处 = hostAudioSelection.selectAutoHostDevice：
+ *  - EC20 UAC / 虚拟设备 / 空 id 永不候选；
+ *  - 非 EC20、非虚拟的系统默认端点优先；
+ *  - 否则按确定性评分选最佳物理候选（存在最佳候选时不再因“多个”失败）；
+ *  - 只有完全没有可用物理候选才 fail loud（host-*-missing）。
  */
 export function selectHostEndpoint(
   devices: readonly AudioDevice[],
@@ -101,32 +115,11 @@ export function selectHostEndpoint(
   ec20Guids: ReadonlySet<string>,
   role: 'localMic' | 'localSpeaker',
 ): AudioDevice {
-  const prefix = rolePrefix(role);
-  const candidates = devices.filter(
-    (d) =>
-      d.kind === kind &&
-      d.isDefault !== true &&
-      typeof d.id === 'string' &&
-      d.id.trim() !== '' &&
-      !isEc20Device(d, ec20Guids),
-  );
-  if (candidates.length === 0) {
-    throw new CallAudioGateError(
-      `${prefix}-missing`,
-      `${role}: 未找到可用的宿主${kind === 'input' ? '麦克风' : '扬声器'}端点；` +
-        '系统默认端点不得使用，请在设置中显式选择宿主耳机端点',
-      role,
-    );
+  const verdict = selectAutoHostDevice({ devices, kind, ec20Guids, role });
+  if (!verdict.ok) {
+    throw new CallAudioGateError(`${rolePrefix(role)}-missing`, verdict.message, role);
   }
-  if (candidates.length > 1) {
-    throw new CallAudioGateError(
-      `${prefix}-ambiguous`,
-      `${role}: 有 ${candidates.length} 个非默认宿主${kind === 'input' ? '麦克风' : '扬声器'}端点，` +
-        '拒绝猜测，请显式选择',
-      role,
-    );
-  }
-  return candidates[0];
+  return verdict.device;
 }
 
 function resolveHostDevice(
@@ -135,94 +128,25 @@ function resolveHostDevice(
   selector: EndpointSelector | null | undefined,
   ec20Guids: ReadonlySet<string>,
   role: 'localMic' | 'localSpeaker',
+  friendlyNames?: FriendlyNameSource | null,
 ): AudioDevice {
   const prefix = rolePrefix(role);
-  if (selector === null || selector === undefined) {
-    return selectHostEndpoint(devices, kind, ec20Guids, role);
-  }
-  const verdict = resolveExplicitHostEndpoint(devices, kind, selector, ec20Guids, role);
+  const verdict = resolveHostSelection({
+    devices,
+    kind,
+    selector: selector ?? null,
+    ec20Guids,
+    friendlyNames,
+    role,
+  });
   if (!verdict.ok) {
-    throw new CallAudioGateError(`${prefix}-${verdict.reason}` as Ec20CallAudioGateCode, verdict.message, role);
+    throw new CallAudioGateError(
+      `${prefix}-${verdict.reason}` as Ec20CallAudioGateCode,
+      verdict.message,
+      role,
+    );
   }
   return verdict.device;
-}
-
-export type ExplicitHostEndpointFailureReason =
-  | 'default'
-  | 'label-only'
-  | 'missing'
-  | 'ambiguous'
-  | 'ec20'
-  | 'invalid';
-
-export type ExplicitHostEndpointResolution =
-  | { ok: true; device: AudioDevice }
-  | { ok: false; reason: ExplicitHostEndpointFailureReason; message: string };
-
-/**
- * 显式宿主端点门禁（**纯函数、零抛错**，唯一出处）。
- *
- * 通话链（resolveHostDevice）与音频设置/测试面（audioTest）共用同一套规则：
- *  - `{kind:'default'}` 一律拒绝（Windows 默认端点可能正是 EC20，会形成回环）；
- *  - 仅显示名（label/name/displayName）一律拒绝（显示名随语言/驱动漂移）；
- *  - 稳定 id / GUID / index 交给 audioBridge.resolveEndpoint（0=missing，>1=ambiguous）；
- *  - 解析到 EC20 自身 UAC 端点（ec20Guids）一律拒绝。
- *
- * 返回 reason 而不是抛错，让调用方各自映射成自己的 typed code；判定逻辑只有这一份。
- */
-export function resolveExplicitHostEndpoint(
-  devices: readonly AudioDevice[],
-  kind: 'input' | 'output',
-  selector: EndpointSelector,
-  ec20Guids: ReadonlySet<string>,
-  role: string,
-): ExplicitHostEndpointResolution {
-  const raw = selector as unknown as Record<string, unknown> | null;
-  if (raw && typeof raw === 'object' && raw.kind === 'default') {
-    return {
-      ok: false,
-      reason: 'default',
-      message: `${role}: 禁止使用系统默认音频端点（默认端点可能正是 EC20），请显式选择宿主耳机端点`,
-    };
-  }
-  if (raw && typeof raw === 'object' && ('label' in raw || 'name' in raw || 'displayName' in raw)) {
-    return {
-      ok: false,
-      reason: 'label-only',
-      message: `${role}: 拒绝仅用显示名选择音频端点（请用稳定 id 或 WASAPI GUID）`,
-    };
-  }
-
-  let device: AudioDevice;
-  try {
-    device = resolveEndpoint(devices, selector, kind, role);
-  } catch (e) {
-    if (e instanceof AudioBridgeError) {
-      const reason: ExplicitHostEndpointFailureReason =
-        e.code === 'endpoint-label-only'
-          ? 'label-only'
-          : e.code === 'endpoint-missing'
-            ? 'missing'
-            : e.code === 'endpoint-ambiguous'
-              ? 'ambiguous'
-              : 'invalid';
-      return { ok: false, reason, message: e.message };
-    }
-    return {
-      ok: false,
-      reason: 'invalid',
-      message: `${role}: 音频端点解析失败：${e instanceof Error ? e.message : String(e)}`,
-    };
-  }
-
-  if (isEc20Device(device, ec20Guids)) {
-    return {
-      ok: false,
-      reason: 'ec20',
-      message: `${role}: 宿主端点解析到 EC20 自身的 UAC 端点（会形成回环），拒绝启动`,
-    };
-  }
-  return { ok: true, device };
 }
 
 function ec20EndpointError(reason: string, details: string): CallAudioGateError {
@@ -266,7 +190,14 @@ export function resolveEc20CallAudioPlan(input: {
     );
   }
 
-  const ec20Guids = new Set([normGuid(resolved.renderGuid), normGuid(resolved.captureGuid)]);
+  // 拒绝名单取**全部** EC20 UAC 端点（多模块/历史实例，不只本次解析到的两路）；
+  // 再并上本次解析结果兜底（快照缺 MI_05/容器映射时仍不会把当前 EC20 当宿主）。
+  const ec20Guids = collectEc20UacGuids(input.snapshot);
+  ec20Guids.add(normGuid(resolved.renderGuid));
+  ec20Guids.add(normGuid(resolved.captureGuid));
+
+  // 注册表友好名参与自动评分（与 ec20:audioDevices 推荐同源）。
+  const friendlyNames = friendlyNamesFromWasapiEndpoints(input.snapshot.wasapiEndpoints);
 
   let remoteSpeakerDevice: AudioDevice;
   let remoteMicDevice: AudioDevice;
@@ -298,6 +229,7 @@ export function resolveEc20CallAudioPlan(input: {
     input.hostMic,
     ec20Guids,
     'localMic',
+    friendlyNames,
   );
   const localSpeakerDevice = resolveHostDevice(
     input.outputs,
@@ -305,6 +237,7 @@ export function resolveEc20CallAudioPlan(input: {
     input.hostSpeaker,
     ec20Guids,
     'localSpeaker',
+    friendlyNames,
   );
 
   if (sameAudioEndpoint(localMicDevice, remoteMicDevice)) {

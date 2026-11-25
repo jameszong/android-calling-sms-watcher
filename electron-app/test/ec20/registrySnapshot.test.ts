@@ -15,6 +15,7 @@ import {
   buildWindowsAudioRegistryRaw,
   parseRegQueryBlocks,
   readWindowsAudioRegistryRaw,
+  swdFriendlyNamesByGuid,
   WINDOWS_SWD_MMDEVAPI_KEY,
   WINDOWS_USB_MI05_KEY,
 } from '../../src/ec20/registrySnapshot';
@@ -117,6 +118,73 @@ describe('buildRegistrySnapshot：decibri 端点 + 注册表容器', () => {
     const raw = buildWindowsAudioRegistryRaw(USB_OUT, '');
     const snap = buildRegistrySnapshot(raw, inputs, outputs);
     expect(snap.wasapiEndpoints.every((e) => e.containerId === '')).toBe(true);
+  });
+});
+
+/* ============================== 注册表友好名（只读） ============================== */
+
+const NO_NAME = '{NO-NAME-GUID}';
+const SWD_OUT_WITH_NAMES = `
+HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\SWD\\MMDEVAPI\\{0.0.0.00000000}.${RENDER}
+    ContainerID    REG_SZ    ${A}
+    FriendlyName    REG_SZ    扬声器 (USB Audio)
+    DeviceDesc    REG_SZ    @wdma_usb.inf,%usb\\class_01.devicedesc%;Speaker Device
+
+HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\SWD\\MMDEVAPI\\{0.0.1.00000000}.${CAPTURE}
+    ContainerID    REG_SZ    ${A}
+    DeviceDesc    REG_SZ    @wdma_usb.inf,%usb\\class_01.devicedesc%;USB Audio Device
+
+HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\SWD\\MMDEVAPI\\{0.0.1.00000000}.${NO_NAME}
+    ContainerID    REG_SZ    ${B}
+`;
+
+describe('SWD FriendlyName/DeviceDesc：只读解析（无写入）', () => {
+  it('FriendlyName 优先；间接 DeviceDesc 取分号后的可读段；无值键不编造', () => {
+    const raw = buildWindowsAudioRegistryRaw(USB_OUT, SWD_OUT_WITH_NAMES);
+    const names = Object.entries(raw.swdFriendlyNames ?? {});
+    const byGuid = swdFriendlyNamesByGuid(raw);
+    expect(byGuid.get(RENDER)).toBe('扬声器 (USB Audio)');
+    expect(byGuid.get(CAPTURE)).toBe('USB Audio Device');
+    expect(byGuid.has(NO_NAME)).toBe(false);
+    // 键与 swdContainers 同口径（规范化、无 HKEY 前缀）
+    expect(names.length).toBe(2);
+    expect(names.every(([key]) => !key.startsWith('HKEY_'))).toBe(true);
+  });
+
+  it('buildRegistrySnapshot：注册表友好名进入 wasapiEndpoints，缺名回退 decibri 名', () => {
+    const raw = buildWindowsAudioRegistryRaw(USB_OUT, SWD_OUT_WITH_NAMES);
+    const withFallback = [
+      ...inputs,
+      {
+        id: `wasapi:{0.0.1.00000000}.${NO_NAME}`,
+        guid: NO_NAME,
+        name: 'decibri 回退名',
+        index: 9,
+        kind: 'input' as const,
+        isDefault: false,
+      },
+    ];
+    const snap = buildRegistrySnapshot(raw, withFallback, outputs);
+    expect(snap.wasapiEndpoints.find((e) => e.guid === RENDER)?.friendlyName).toBe(
+      '扬声器 (USB Audio)',
+    );
+    expect(snap.wasapiEndpoints.find((e) => e.guid === CAPTURE)?.friendlyName).toBe(
+      'USB Audio Device',
+    );
+    expect(snap.wasapiEndpoints.find((e) => e.guid === NO_NAME)?.friendlyName).toBe(
+      'decibri 回退名',
+    );
+  });
+
+  it('空/缺名值不产生友好名映射（不把空串当名称）', () => {
+    const raw = buildWindowsAudioRegistryRaw(
+      USB_OUT,
+      `HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\SWD\\MMDEVAPI\\{0.0.1.0}.${RENDER}
+    ContainerID    REG_SZ    ${A}
+    FriendlyName    REG_SZ
+    DeviceDesc    REG_SZ    `,
+    );
+    expect(swdFriendlyNamesByGuid(raw).has(RENDER)).toBe(false);
   });
 });
 

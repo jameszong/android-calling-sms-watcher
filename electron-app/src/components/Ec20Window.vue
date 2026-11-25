@@ -73,6 +73,8 @@ function onStorage(e: StorageEvent): void {
  * absent。回可见（visibilitychange → !document.hidden）立即重拉 status+devices，
  * 让真实态（ready/重连中/仍缺席）当场覆盖陈旧快照；不伪造 ready——仍缺席
  * 就如实显示 absent/重连提示。
+ * A2 卡补齐：窗从未最小化、只是失焦（后台可见）时同样可能被节流/停跳——
+ * focus（用户把目光投回窗口的瞬间）也触发同一刷新，手动复插后立刻自愈。
  */
 function onVisibilityRefresh(): void {
   if (document.hidden) return;
@@ -85,6 +87,7 @@ onMounted(() => {
   consumeSmsPrefill();
   window.addEventListener('storage', onStorage);
   document.addEventListener('visibilitychange', onVisibilityRefresh);
+  window.addEventListener('focus', onVisibilityRefresh);
 
   store.start();
   store.startCallPoll();
@@ -96,6 +99,7 @@ onBeforeUnmount(() => {
   stopWatchVisible();
   window.removeEventListener('storage', onStorage);
   document.removeEventListener('visibilitychange', onVisibilityRefresh);
+  window.removeEventListener('focus', onVisibilityRefresh);
   store.stopCallPoll();
   store.stop();
 });

@@ -551,7 +551,7 @@ export function ec20ManualPhoneValidationMessage(raw: string | null | undefined)
   return null;
 }
 
-/* ============================== ⑦e EC20-U2：宿主音频端点投影 ============================== */
+/* ============================== ⑦e EC20-U2/A2：宿主音频端点投影 ============================== */
 
 /**
  * ec20:audioDevices 信封里单个端点的最小消费面（形状唯一事实源＝主进程
@@ -559,9 +559,9 @@ export function ec20ManualPhoneValidationMessage(raw: string | null | undefined)
  * 防渲染层反向依赖 src/ec20/audioBridge——同 Ec20SmsArrivedPayloadLike /
  * Ec20CallStateViewLike 先例）。
  * `id` 为 decibri 稳定 id（settings 存的就是它；`{GUID}` 形态由主进程归一为 guid 键）。
- * `isEc20` 为可选前瞻位：现信封不含该字段（EC20 UAC 端点会如实出现在候选中，
- * 选中后主进程 resolveHostDevice 仍以 host-mic-ec20/host-speaker-ec20 门禁兜底
- * fail-closed）；若后端后续标注，本投影直接受益。
+ * 2026-11-25 A2 卡起后端信封带 friendlyName/isEc20/isVirtual/isDefault 与
+ * recommendedMic/recommendedSpeaker/registryAvailable/warnings；本地字段一律
+ * 可选——桥缺席（旧信封形状）时投影如实降级，绝不崩。
  */
 export interface Ec20HostAudioDevice {
   id: string;
@@ -569,23 +569,83 @@ export interface Ec20HostAudioDevice {
   name: string;
   kind: 'input' | 'output';
   isDefault: boolean;
-  /** 主进程标记（可选）：该端点解析自 EC20 UAC（选它即回环，不得列入候选）。 */
+  /** UI 友好名（注册表 SWD FriendlyName/DeviceDesc 优先；缺读回退 decibri 名）。 */
+  friendlyName?: string;
+  /** 主进程标记（可选）：该端点解析自 EC20 UAC（选它即回环，绝不列入候选）。 */
   isEc20?: boolean;
+  /** 虚拟声卡（保守启发式；不参与自动推荐，手动显式选择仍允许）。 */
+  isVirtual?: boolean;
+}
+
+/** 自动推荐的最小消费面（唯一事实源＝src/ec20/audioDevices.ts Ec20AudioRecommendation）。 */
+export interface Ec20HostAudioRecommendation {
+  id: string;
+  displayLabel: string;
+  reason: string;
+  reasonCode?: string;
+}
+
+/** 信封元数据消费面（registryAvailable=false ⇒ 无法排除 EC20，推荐停用）。 */
+export interface Ec20HostAudioMetadata {
+  registryAvailable?: boolean;
+  warnings?: readonly string[];
+  /** 枚举本身失败（ok:false 的 error 原文）；非空 ⇒ 列表不可信，如实说明。 */
+  enumerateError?: string | null;
 }
 
 export interface Ec20AudioOption {
   /** 下拉 value = 端点稳定 id（settings:save 写库原值）。 */
   value: string;
-  /** 展示名（name 缺失回退 id，不显示空白项）。 */
+  /** 可区分展示名（ec20HostAudioOptionLabel 产出：友好名 + 短尾 + 徽标）。 */
   label: string;
 }
 
 /**
- * 宿主麦克风/扬声器下拉候选（唯一出处）：
- * **只列非默认且非 EC20 的端点**——与 src/ec20/audioRouting.ts selectHostEndpoint
- * 的「唯一非默认非 EC20」门禁同口径（默认端点可能正是 EC20；EC20 自身端点选了
- * 即回环）。按 id 稳定排序，无候选返回空数组（组件据此显「未选择/无可用端点」，
- * 绝不编造设备列表）。
+ * GUID/id → 短尾（可区分同型号多端点；绝不透出整串 GUID）。
+ * 优先 guid 末段（`{...-AAAAAAAA}` → `AAAA`）；无 guid 回退 id 尾 4 位。
+ */
+export function ec20AudioEndpointGuidTail(
+  guid: string | null | undefined,
+  id?: string | null,
+): string {
+  const g = (guid ?? '').trim().replace(/[{}]/g, '');
+  if (g) {
+    const last = g.split('-').pop() ?? '';
+    const tail = last.trim().slice(-4);
+    if (tail) return tail.toUpperCase();
+  }
+  const raw = (id ?? '').trim();
+  return raw ? raw.slice(-4).toUpperCase() : '';
+}
+
+/**
+ * 单端点 → 可区分标签（唯一出处）：`友好名 · 尾号 XXXX [默认/虚拟/EC20]`。
+ * 同名设备（三台「扬声器」）靠短尾 + 徽标区分；friendlyName 缺失回退
+ * decibri name，再缺失 → 「未命名音频设备·尾号 XXXX」——绝不空白、绝不回显
+ * 完整 GUID（隐私红线：displayLabel/文案不含 GUID，id 只作选择依据）。
+ */
+export function ec20HostAudioOptionLabel(device: Ec20HostAudioDevice): string {
+  const base =
+    (device.friendlyName ?? '').trim() || (device.name ?? '').trim() || '未命名音频设备';
+  const tail = ec20AudioEndpointGuidTail(device.guid, device.id);
+  const parts = [base];
+  if (tail) parts.push(`尾号 ${tail}`);
+  const tags: string[] = [];
+  if (device.isEc20 === true) tags.push('EC20');
+  if (device.isDefault === true) tags.push('默认');
+  if (device.isVirtual === true) tags.push('虚拟');
+  if (tags.length > 0) parts.push(`[${tags.join('·')}]`);
+  return parts.join(' · ');
+}
+
+/**
+ * 宿主麦克风/扬声器手动下拉候选（唯一出处；2026-11-25 A2 卡改口径）：
+ *  - **EC20 UAC 端点永不入列**（用户红线：选了即回环，主进程门禁只是兜底）；
+ *  - 系统默认/虚拟端点**保留**在手动候选里并打徽标——自动口径已升级为
+ *    「优先非 EC20 非虚拟的系统默认」（hostAudioSelection），手动面不再
+ *    沿旧「非默认」排除（否则用户无法把已确认可用的默认物理端点显式固定）；
+ *  - 默认选项列表里 EC20 已被剔除，无需再排默认。
+ * 按 id 稳定排序；无候选返回空数组（组件据此如实显「无可用端点」，绝不编造）。
  */
 export function ec20HostAudioOptions(
   devices: readonly Ec20HostAudioDevice[],
@@ -595,18 +655,17 @@ export function ec20HostAudioOptions(
     .filter(
       (d) =>
         d.kind === kind &&
-        d.isDefault !== true &&
         d.isEc20 !== true &&
         typeof d.id === 'string' &&
         d.id.trim() !== '',
     )
     .slice()
     .sort((a, b) => a.id.localeCompare(b.id))
-    .map((d) => ({ value: d.id, label: (d.name ?? '').trim() || d.id }));
+    .map((d) => ({ value: d.id.trim(), label: ec20HostAudioOptionLabel(d) }));
 }
 
 /**
- * 当前选择 → 展示名（唯一出处）：命中选项给设备名；未配置/已拔出（id 不在选项）
+ * 当前选择 → 展示名（唯一出处）：命中选项给可区分标签；未配置/已拔出（id 不在选项）
  * 一律如实「未选择」——不残留旧名谎述已接设备。
  */
 export function ec20HostAudioSelectionLabel(
@@ -617,6 +676,159 @@ export function ec20HostAudioSelectionLabel(
   if (!id) return '未选择';
   const hit = options.find((o) => o.value === id);
   return hit ? hit.label : '未选择';
+}
+
+/** 「自动/手动」模式视图（唯一出处；UI 零本地口径）。 */
+export interface Ec20HostAudioModeView {
+  /** '' = 自动（未覆盖）；其余 = 手动指定 id。 */
+  mode: 'auto' | 'manual';
+  /** 标题：「自动选择（推荐）」/「手动指定」。 */
+  headline: string;
+  /** 副行：推荐 displayLabel / 命中选项标签 / 如实不可用说明。绝不 GUID 整串。 */
+  detail: string;
+  /** 悬停提示：推荐原因 / 警告 / 手动项 reason。 */
+  hint: string;
+  /** false = 无法诚实给出可用端点（注册表不可用/无候选/已拔出）——UI 必须显警告。 */
+  available: boolean;
+}
+
+function joinWarnings(warnings: readonly string[] | undefined): string {
+  return (warnings ?? []).filter((w) => typeof w === 'string' && w.trim()).join('；');
+}
+
+/**
+ * 宿主端点「自动选择（推荐）」模式投影（唯一出处）：
+ *  - 自动 + 推荐可用 → 显示推荐 displayLabel（后端保证不含 GUID）+ 原因；
+ *  - 自动 + registryAvailable=false → 如实「元数据不可用」警告，**不假推荐**；
+ *  - 自动 + 推荐 null（有元数据但无可用候选）→ 如实「未检测到可用端点」；
+ *  - 手动覆盖 → 命中选项显可区分标签；id 不在选项（拔出/EC20 剔除）→
+ *    如实「已保存的端点当前不可用」，绝不冒充已接设备。
+ */
+export function ec20HostAudioModeView(
+  selectedId: string | null | undefined,
+  options: readonly Ec20AudioOption[],
+  recommendation: Ec20HostAudioRecommendation | null | undefined,
+  metadata?: Ec20HostAudioMetadata | null,
+): Ec20HostAudioModeView {
+  const id = (selectedId ?? '').trim();
+  const warningsText = joinWarnings(metadata?.warnings);
+  const enumError = (metadata?.enumerateError ?? '').trim();
+  if (enumError) {
+    return {
+      mode: id ? 'manual' : 'auto',
+      headline: id ? '手动指定' : '自动选择（推荐）',
+      detail: '无法读取音频设备列表',
+      hint: enumError,
+      available: false,
+    };
+  }
+  if (id) {
+    const hit = options.find((o) => o.value === id);
+    if (hit) {
+      return {
+        mode: 'manual',
+        headline: '手动指定',
+        detail: hit.label,
+        hint: '已显式固定该端点；点「恢复自动」可回到自动选择（推荐）',
+        available: true,
+      };
+    }
+    return {
+      mode: 'manual',
+      headline: '手动指定',
+      detail: '已保存的端点当前不可用（已拔出或被排除）',
+      hint: warningsText || '可在高级区重新选择端点，或点「恢复自动」回到自动选择',
+      available: false,
+    };
+  }
+  if (metadata && metadata.registryAvailable === false) {
+    return {
+      mode: 'auto',
+      headline: '自动选择（推荐）',
+      detail: '音频元数据不可用，暂时无法自动推荐',
+      hint: warningsText || 'Windows 音频注册表不可用：无法排除 EC20 自身端点，请手动选择或修复后重试',
+      available: false,
+    };
+  }
+  if (recommendation) {
+    return {
+      mode: 'auto',
+      headline: '自动选择（推荐）',
+      detail: (recommendation.displayLabel ?? '').trim() || '（推荐端点名称缺失）',
+      hint: recommendation.reason || warningsText,
+      available: true,
+    };
+  }
+  return {
+    mode: 'auto',
+    headline: '自动选择（推荐）',
+    detail: '未检测到可用端点（已排除 EC20 与虚拟设备）',
+    hint: warningsText || '没有可自动推荐的宿主端点；可在高级区手动选择，或检查本机音频设备',
+    available: false,
+  };
+}
+
+/* ============================== ⑦g A2：音频测试视图投影（试麦/试听） ============================== */
+
+/** 试麦电平事件的最小消费面（唯一事实源＝src/ec20/audioTest.ts Ec20AudioTestLevelEvent）。 */
+export interface Ec20MicLevelEventLike {
+  level: number;
+  hasData: boolean;
+}
+
+export interface Ec20MicLevelView {
+  /** 电平条百分比 0..100（钳位；非法值归 0）。 */
+  percent: number;
+  /** 数值文案：「无数据」/「静音」/「NN%」；未在测试 = 空串。 */
+  text: string;
+}
+
+/**
+ * 试麦电平 → 视图（唯一出处）。诚实红线：
+ *  - hasData=false ⇒「无数据」——**绝不把「没收到 PCM」画成 0% 静音**（假电平）；
+ *  - level 越界钳位 [0,1]；非有限值按 0；
+ *  - running=false 或无事件 ⇒ 空视图（残影不冒充当前电平）。
+ */
+export function ec20MicLevelView(
+  event: Ec20MicLevelEventLike | null | undefined,
+  running: boolean,
+): Ec20MicLevelView {
+  if (!running || !event) return { percent: 0, text: '' };
+  if (event.hasData !== true) return { percent: 0, text: '无数据' };
+  const raw = typeof event.level === 'number' && Number.isFinite(event.level) ? event.level : 0;
+  const clamped = Math.min(1, Math.max(0, raw));
+  const percent = Math.round(clamped * 100);
+  return { percent, text: percent === 0 ? '静音' : `${percent}%` };
+}
+
+/**
+ * 音频测试与通话互斥门禁（唯一出处；与主进程 preflightCall 同语义的渲染面）：
+ * idle 才可测试；其余 phase（含未知/null 保守）禁用并给真实原因——
+ * 「通话进行中，不能测试音频」不伪造可点性。
+ */
+export function ec20AudioTestCallBlock(
+  phase: string | null | undefined,
+): { disabled: boolean; reason: string } {
+  if (phase === 'idle') return { disabled: false, reason: '' };
+  if (phase === 'incoming') return { disabled: true, reason: '来电振铃中，不能测试音频' };
+  if (phase === 'dialing' || phase === 'answering' || phase === 'active') {
+    return { disabled: true, reason: '通话进行中，不能测试音频（测试与正式通话互斥）' };
+  }
+  return { disabled: true, reason: '通话状态未知，暂不可测试音频' };
+}
+
+/**
+ * EC20 录音开关 tooltip（唯一出处；从 WorkbenchPage 本地函数收编，评审修复）：
+ *  - 停用行：预置语义（接通后生效）；
+ *  - 启用 + 通话进行中：**明示本通不受影响、下一通才生效**（后端切只影响下一通）；
+ *  - 启用 + 无通话：原文案。
+ */
+export function ec20RecordingTip(input: { enabled: boolean; callActive: boolean }): string {
+  if (!input.enabled) return '录音预置（当前连接已停用，接通后生效）';
+  if (input.callActive) {
+    return '该模块的通话录音：当前通话进行中，本通不受影响，开关从下一通开始生效';
+  }
+  return '该模块的通话录音：开启后每一通通话自动录制并异步转写';
 }
 
 /* ============================== ⑦f EC20-U2：Windows 通知点击目的地 ============================== */
@@ -959,6 +1171,13 @@ const WB_ACTIVE_STATES: ReadonlySet<Ec20Status['state']> = new Set([
   'needs-reinit',
 ]);
 
+/** 「当前没有任何模块在被服务」的快照闭集（空 imeiMasked 时行文案如实透传）。 */
+const NO_MODULE_STATES: ReadonlySet<Ec20Status['state']> = new Set([
+  'absent',
+  'discovering',
+  'stopped',
+]);
+
 function isActiveEc20Row(
   device: Ec20DeviceView,
   status: Pick<Ec20Status, 'state' | 'imeiMasked'> | null | undefined,
@@ -988,6 +1207,14 @@ export function ec20WorkbenchRowView(
     stateText = '已停用';
   } else if (isStatusRow && status) {
     stateText = ec20StateLabel(status.state); // 活动行：缺席/连接中/就绪/错误如实说
+  } else if (status && !(status.imeiMasked ?? '').trim() && NO_MODULE_STATES.has(status.state)) {
+    // 评审修复（2026-11-25 A2）：真实形状缺席快照（runAttempt not-found 走
+    // resetIdentity ⇒ state='absent' 且 imeiMasked=null）——此时**没有任何模块
+    // 在被服务**，登记行标「离线（非活动模块）」是误述（暗示另有模块在线）。
+    // absent/discovering/stopped 三态如实透传状态标签（未检测到模块/正在查找
+    // 模块/已停止）；error/connecting/ready/needs-reinit 配空 imei 属竞态/
+    // 旧身份残留，保守回退「离线（非活动模块）」，不谎称任一具体状态。
+    stateText = ec20StateLabel(status.state);
   } else {
     stateText = '离线（非活动模块）';
   }

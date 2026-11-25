@@ -43,6 +43,12 @@ export interface WindowsAudioRegistryRaw {
   usbContainers: Record<string, string>;
   /** SWD 子键（大写、已剥 `HKEY...\Enum\` 前缀）→ ContainerID */
   swdContainers: Record<string, string>;
+  /**
+   * SWD 子键（同口径规范化）→ 端点显示名（`FriendlyName` 优先，`DeviceDesc` 兜底）。
+   * 只读元数据，供设置面用友好名展示/评分；**不参与** ContainerID 解析。
+   * 可选：旧快照/测试夹具没有这一列时按「无友好名」处理（绝不编造）。
+   */
+  swdFriendlyNames?: Record<string, string>;
 }
 
 /** 解析 `reg query <key> /s` 的块式输出（大小写/空白宽容）。 */
@@ -81,7 +87,39 @@ function normalizeRegKey(key: string): string {
 }
 
 /**
- * USB/SWD 两份输出 → 原始两表。只接受带 ContainerID 的键；
+ * 注册表显示名归一：
+ *  - 直接字符串（`扬声器 (USB Audio)`）原样使用；
+ *  - 间接资源串（`@wdma_usb.inf,%usb\class_01.devicedesc%;USB Audio Device`）
+ *    只取分号后的可读回退段；取不到可读段就返回空串（不猜、不展示资源路径）。
+ */
+function normalizeRegistryDisplayName(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  if (!raw.startsWith('@')) return raw;
+  const semicolon = raw.lastIndexOf(';');
+  if (semicolon < 0) return '';
+  const fallback = raw.slice(semicolon + 1).trim();
+  return fallback && !fallback.startsWith('@') ? fallback : '';
+}
+
+/**
+ * SWD\MMDEVAPI 的只读友好名表：`FriendlyName` 优先，`DeviceDesc` 兜底。
+ * 只收非空显示名；无值的键（例如 `\Properties` 子键）不进入表。
+ */
+function collectSwdFriendlyNames(swdStdout: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const block of parseRegQueryBlocks(swdStdout)) {
+    const name =
+      normalizeRegistryDisplayName(block.values.FriendlyName) ||
+      normalizeRegistryDisplayName(block.values.DeviceDesc);
+    if (!name) continue;
+    out[normalizeRegKey(block.key)] = name;
+  }
+  return out;
+}
+
+/**
+ * USB/SWD 两份输出 → 原始两表 + 只读友好名表。只接受带 ContainerID 的键；
  * 键统一规范化（endpointResolver 内部也按大写/反斜杠比对）。
  */
 export function buildWindowsAudioRegistryRaw(
@@ -97,7 +135,51 @@ export function buildWindowsAudioRegistryRaw(
     }
     return out;
   };
-  return { usbContainers: collect(usbStdout), swdContainers: collect(swdStdout) };
+  return {
+    usbContainers: collect(usbStdout),
+    swdContainers: collect(swdStdout),
+    swdFriendlyNames: collectSwdFriendlyNames(swdStdout),
+  };
+}
+
+/** GUID 统一按「大写、带花括号」作为显示名表键（与 SWD 子键尾部同形）。 */
+function regGuidKey(guid: string): string {
+  const upper = String(guid ?? '').trim().toUpperCase();
+  if (!upper) return '';
+  return upper.startsWith('{') ? upper : `{${upper}}`;
+}
+
+/** SWD 子键尾部 `{...}` → 大写 GUID（`\Properties` 等无 GUID 子键返回 null）。 */
+function guidFromSwdKey(key: string): string | null {
+  const match = /\{[^{}]+\}\s*$/.exec(String(key ?? '').trim());
+  return match ? match[0].toUpperCase() : null;
+}
+
+/**
+ * 只读投影：GUID（大写带花括号）→ 注册表显示名。
+ * 同 GUID 多条只取第一条（注册表键不应重复；重复时不猜）。
+ */
+export function swdFriendlyNamesByGuid(
+  raw: WindowsAudioRegistryRaw | null | undefined,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [key, value] of Object.entries(raw?.swdFriendlyNames ?? {})) {
+    const guid = guidFromSwdKey(key);
+    const name = normalizeRegistryDisplayName(value);
+    if (!guid || !name || out.has(guid)) continue;
+    out.set(guid, name);
+  }
+  return out;
+}
+
+/** 按 GUID 查注册表友好名；查不到返回 null（调用方回退 decibri 名）。 */
+export function swdFriendlyNameForGuid(
+  raw: WindowsAudioRegistryRaw | null | undefined,
+  guid: string,
+): string | null {
+  const key = regGuidKey(guid);
+  if (!key) return null;
+  return swdFriendlyNamesByGuid(raw).get(key) ?? null;
 }
 
 /** 从 SWD 表里按 `{0.0.1.00000000}.{GUID}` 后缀找 ContainerID。 */
@@ -157,6 +239,8 @@ export function buildRegistrySnapshot(
 ): RegistrySnapshot {
   const wasapiEndpoints: RegistrySnapshot['wasapiEndpoints'] = [];
   const seen = new Set<string>();
+  // 注册表显示名（只读）：FriendlyName/DeviceDesc 优先，缺读回退 decibri 名。
+  const friendlyNames = swdFriendlyNamesByGuid(raw);
   for (const device of [...inputs, ...outputs]) {
     const guid = typeof device.guid === 'string' ? device.guid.trim() : '';
     if (!guid) continue;
@@ -166,7 +250,7 @@ export function buildRegistrySnapshot(
     wasapiEndpoints.push({
       guid,
       containerId: containerForGuid(raw.swdContainers, guid),
-      friendlyName: device.name,
+      friendlyName: friendlyNames.get(regGuidKey(guid)) ?? device.name,
       state: 'active',
       flow: device.kind === 'input' ? 'capture' : 'render',
     });

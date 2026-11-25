@@ -292,12 +292,13 @@ describe('ec20CallBannerView（⑥）', () => {
 
 /* ============================== ⑦ 端点说明 ============================== */
 
-describe('ec20CallAudioEndpointNote（⑦：不编造设备列表）', () => {
-  it('如实标「自动选择」与非默认/非 EC20 约束', () => {
+describe('ec20CallAudioEndpointNote（⑦：不编造设备列表；A2 起与新自动口径一致）', () => {
+  it('如实标「自动选择」与非 EC20/虚拟约束，并指向面板手动选择/恢复自动（契约更新 2026-11-25：自动口径=物理默认优先，旧「唯一非默认」措辞已随 hostAudioSelection 退役）', () => {
     const note = ec20CallAudioEndpointNote();
     expect(note).toMatch(/自动选择/);
-    expect(note).toMatch(/非默认/);
     expect(note).toMatch(/EC20/);
+    expect(note).toMatch(/虚拟/);
+    expect(note).toMatch(/默认/);
     // 不得编造任何具体设备名/列表
     expect(note).not.toMatch(/Realtek|Speaker|Headset \d/i);
   });

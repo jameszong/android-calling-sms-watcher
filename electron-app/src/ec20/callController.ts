@@ -170,7 +170,11 @@ export interface Ec20CallRecordingIo {
 export interface Ec20CallAudioOptions {
   createPort?: () => Promise<AudioPort>;
   readRegistry?: () => Promise<WindowsAudioRegistryRaw>;
-  /** 宿主耳机麦克风：显式 id/GUID/index；null/缺省 = 自动选唯一非默认非 EC20 端点 */
+  /**
+   * 宿主耳机麦克风：显式 id/GUID/index；null/缺省 = 自动选择（唯一出处
+   * hostAudioSelection）：物理默认优先，排除 EC20 UAC 与虚拟设备；
+   * 没有任何可用物理候选才 fail closed。
+   */
   hostMic?: EndpointSelector | null;
   /** 宿主耳机扬声器：同上 */
   hostSpeaker?: EndpointSelector | null;
