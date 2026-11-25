@@ -265,15 +265,39 @@ export function buildRegistrySnapshot(
 /** 注入的 reg 执行器：key + args → stdout。 */
 export type ExecRegFn = (key: string, args: string[]) => Promise<string>;
 
+/**
+ * reg.exe stdout 解码（纯函数、零 IO）。
+ *
+ * 中文 Windows 的 `reg query` 通过 ANSI/OEM 代码页（CP936/GBK）向管道输出，
+ * 旧实现按 UTF-8 读 stdout 会把「内部 AUX」变成替换字符（2026-11-25 生产缺陷）。
+ * 顺序：严格 UTF-8（英文 / 65001 系统）→ GB18030（中文 ANSI/OEM）
+ * → 宽容 UTF-8 兜底（怪字节/缺解码器时也绝不抛，采集失败应走显式错误路径）。
+ */
+export function decodeRegStdout(stdout: Uint8Array): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(stdout);
+  } catch {
+    // 不是合法 UTF-8：大概率是中文 Windows 的 ANSI/OEM（GBK/CP936）输出。
+  }
+  try {
+    return new TextDecoder('gb18030').decode(stdout);
+  } catch {
+    // 运行环境无 gb18030 解码器：最后一次兜底，宁可出现替换字符也不抛。
+    return new TextDecoder('utf-8').decode(stdout);
+  }
+}
+
 const execFileAsync = promisify(execFile);
 
 const defaultExecReg: ExecRegFn = async (key, args) => {
   const { stdout } = await execFileAsync('reg', ['query', key, ...args], {
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
-    encoding: 'utf8',
+    // 关键：不要用 encoding:'utf8'——中文 Windows 的 reg.exe 输出是 GBK/GB18030，
+    // 必须取原始字节交给 decodeRegStdout 按代码页还原（见上方注释）。
+    encoding: 'buffer',
   });
-  return stdout;
+  return decodeRegStdout(stdout);
 };
 
 /**

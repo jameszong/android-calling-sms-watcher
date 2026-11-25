@@ -8,11 +8,13 @@
  *
  * 本文件只测「reg query /s 文本 → 快照」的解析与注入式 exec（零真实注册表/进程）。
  */
-import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { describe, it, expect, vi } from 'vitest';
 import {
   Ec20AudioRegistryError,
   buildRegistrySnapshot,
   buildWindowsAudioRegistryRaw,
+  decodeRegStdout,
   parseRegQueryBlocks,
   readWindowsAudioRegistryRaw,
   swdFriendlyNamesByGuid,
@@ -208,5 +210,115 @@ describe('readWindowsAudioRegistryRaw：注入 exec，零真实注册表', () =>
         throw new Error('reg.exe failed (access denied)');
       }),
     ).rejects.toBeInstanceOf(Ec20AudioRegistryError);
+  });
+});
+
+/* ============== reg.exe 输出编码（中文 Windows GBK 乱码回归 2026-11-25） ============== */
+
+/**
+ * 生产缺陷：中文 Windows 上 `reg query` 走 ANSI/OEM 代码页（CP936/GBK）输出，
+ * 旧实现以 `encoding:'utf8'` 读 stdout ⇒ 「内部 AUX」在设置面显示为替换字符。
+ * 解码契约：严格 UTF-8 → GB18030 → 宽容 UTF-8，任何字节都不许抛。
+ */
+const GBK_INTERNAL_AUX = Uint8Array.from([0xc4, 0xda, 0xb2, 0xbf, 0x20, 0x41, 0x55, 0x58]);
+
+describe('decodeRegStdout：reg.exe 原始字节 → 字符串（表驱动）', () => {
+  it.each([
+    {
+      name: 'GBK/CP936 中文（中文 Windows 的真实输出：内部 AUX）',
+      bytes: GBK_INTERNAL_AUX,
+      expected: '内部 AUX',
+    },
+    {
+      name: 'UTF-8 中文（65001 / UTF-8 beta 系统）',
+      bytes: new TextEncoder().encode('内部 AUX'),
+      expected: '内部 AUX',
+    },
+    {
+      name: '纯 ASCII（两种代码页下都按 UTF-8 通过）',
+      bytes: Uint8Array.from(Buffer.from('FriendlyName    REG_SZ    Speakers\r\n', 'ascii')),
+      expected: 'FriendlyName    REG_SZ    Speakers\r\n',
+    },
+    {
+      name: 'ASCII + GBK 混排（reg query /s 的真实形态）',
+      bytes: Uint8Array.from([
+        ...Buffer.from('FriendlyName    REG_SZ    ', 'ascii'),
+        ...GBK_INTERNAL_AUX,
+        ...Buffer.from('\r\n', 'ascii'),
+      ]),
+      expected: 'FriendlyName    REG_SZ    内部 AUX\r\n',
+    },
+    {
+      name: '空输出',
+      bytes: new Uint8Array(0),
+      expected: '',
+    },
+    {
+      name: '非法字节不抛（宽容替换而非异常）',
+      bytes: Uint8Array.from([0xff, 0x41]),
+      expected: '\uFFFDA',
+    },
+  ])('$name', ({ bytes, expected }) => {
+    expect(decodeRegStdout(bytes)).toBe(expected);
+  });
+
+  it('运行环境缺 gb18030 解码器时不抛（最后一次兜底宽容 UTF-8）', () => {
+    const RealTextDecoder = globalThis.TextDecoder;
+    class Gb18030UnavailableTextDecoder extends RealTextDecoder {
+      constructor(label?: string, options?: TextDecoderOptions) {
+        if (String(label ?? '').toLowerCase() === 'gb18030') {
+          throw new RangeError(`unsupported encoding: ${label}`);
+        }
+        super(label ?? 'utf-8', options);
+      }
+    }
+    vi.stubGlobal('TextDecoder', Gb18030UnavailableTextDecoder);
+    try {
+      const out = decodeRegStdout(GBK_INTERNAL_AUX);
+      expect(typeof out).toBe('string');
+      expect(out).toContain('\uFFFD');
+      expect(out).toContain(' AUX');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('defaultExecReg：必须取原始字节再解码（防回退到 encoding:utf8）', () => {
+  it('源码以 encoding:buffer 捕获 stdout，并在返回前经 decodeRegStdout 解码', () => {
+    const source = readFileSync(
+      new URL('../../src/ec20/registrySnapshot.ts', import.meta.url),
+      'utf8',
+    );
+    const start = source.indexOf('const defaultExecReg');
+    expect(start).toBeGreaterThan(-1);
+    const end = source.indexOf('\n};', start);
+    expect(end).toBeGreaterThan(start);
+    const body = source.slice(start, end);
+    expect(body).toContain("encoding: 'buffer'");
+    expect(body).toContain('decodeRegStdout(');
+    expect(body).not.toContain("encoding: 'utf8'");
+  });
+});
+
+describe('解码后的中文经注入 exec 进入快照（不再二次损坏）', () => {
+  const SWD_OUT_CN = `
+HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\SWD\\MMDEVAPI\\{0.0.1.00000000}.${CAPTURE}
+    ContainerID    REG_SZ    ${A}
+    FriendlyName    REG_SZ    内部 AUX
+`;
+
+  it('buildWindowsAudioRegistryRaw 直接解析中文输出原样保留', () => {
+    const raw = buildWindowsAudioRegistryRaw(USB_OUT, SWD_OUT_CN);
+    expect(raw.swdFriendlyNames?.[Object.keys(raw.swdFriendlyNames ?? {})[0]]).toBe('内部 AUX');
+    expect(swdFriendlyNamesByGuid(raw).get(CAPTURE)).toBe('内部 AUX');
+  });
+
+  it('readWindowsAudioRegistryRaw + 假 ExecRegFn（已解码中文）→ swdFriendlyNames 原样保留', async () => {
+    const raw = await readWindowsAudioRegistryRaw(async (key) =>
+      key.includes('VID_2C7C&PID_0125&MI_05') ? USB_OUT : SWD_OUT_CN,
+    );
+    expect(Object.values(raw.swdFriendlyNames ?? {})).toContain('内部 AUX');
+    expect(swdFriendlyNamesByGuid(raw).get(CAPTURE)).toBe('内部 AUX');
   });
 });
