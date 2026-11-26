@@ -13,6 +13,8 @@
  * 密钥只从 settings 来，日志/错误不得出现 key 明文与音频内容（架构宪法①④）。
  */
 import crypto from 'node:crypto';
+import type { AsrRequestPlan } from './asrLanguage';
+import type { SpeakerAttribution } from './dialogue';
 
 export const DOUBAO_SUBMIT_URL = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/submit';
 export const DOUBAO_QUERY_URL = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/query';
@@ -65,6 +67,16 @@ export interface DoubaoUtteranceInput {
   words: DoubaoWordInput[];
 }
 
+/**
+ * builder 只消费请求计划中的**编码字段**。语种/能力判定唯一出处 =
+ * `asrLanguage.resolveAsrRequestPlan`；本模块不得再按 language 值自行推断
+ * speaker_info / ssd_version（P0-1 单一出处契约）。
+ */
+export type DoubaoSubmitPlan = Pick<
+  AsrRequestPlan,
+  'wireLanguage' | 'speakerInfoEffective' | 'ssdVersion' | 'ddc'
+>;
+
 export interface DoubaoSubmitOptions {
   apiKey: string;
   taskId: string;
@@ -74,14 +86,12 @@ export interface DoubaoSubmitOptions {
   format: 'wav' | 'mp3' | 'ogg' | 'raw';
   /** 1 单声道 / 2 立体声 */
   channel: 1 | 2;
-  /** 空=中英+方言自动；'zh-CN' 等 */
-  language?: string;
+  /** 已解析的请求计划（唯一出处 asrLanguage.resolveAsrRequestPlan） */
+  plan: DoubaoSubmitPlan;
   req: {
-    /** 单声道：说话人聚类分离 */
-    speakerInfo?: boolean;
-    punc?: boolean;
-    itn?: boolean;
-    ddc?: boolean;
+    /** 标点 / ITN：**显式传值**（调用方从设置取；本模块不设默认，避免第二套口径） */
+    punc: boolean;
+    itn: boolean;
   };
 }
 
@@ -107,23 +117,26 @@ export function buildDoubaoSubmit(input: DoubaoSubmitOptions): HttpRequestSpec {
     format: input.format,
     channel: input.channel,
     ...(hasData ? { data: input.data } : { url: input.url }),
-    ...(input.language ? { language: input.language } : {}),
+    // auto = 省略 language（不是发字符串 auto）；zh/en 由 plan 映射成 wire 值
+    ...(input.plan.wireLanguage ? { language: input.plan.wireLanguage } : {}),
   };
   const request: Record<string, unknown> = {
     model_name: 'bigmodel',
+    // 官方取 speaker/utterances 的前提：恒真（测试钉死；不由 plan 传入，防被脏计划关掉）
     show_utterances: true,
-    enable_itn: input.req.itn ?? true,
-    enable_punc: input.req.punc ?? true,
-    enable_ddc: input.req.ddc ?? false,
+    enable_itn: input.req.itn,
+    enable_punc: input.req.punc,
+    enable_ddc: input.plan.ddc,
   };
   if (input.channel === 2) {
-    // 官方：双声道通常需要同时打开 VAD 分句
+    // 官方：双声道通常需要同时打开 VAD 分句；双声道不发 speaker/ssd
     request.enable_channel_split = true;
     request.vad_segment = true;
-  } else {
-    request.enable_speaker_info = input.req.speakerInfo ?? true;
-    // 仅在 language 为空或 zh-CN 时生效
-    if (!input.language || input.language === 'zh-CN') request.ssd_version = '200';
+  } else if (input.plan.speakerInfoEffective) {
+    // 仅 plan 判定生效时发送（豆包 + 单声道 + auto/zh + 用户开关开）；
+    // ssd_version 只有 200 一档（本波能力面）
+    request.enable_speaker_info = true;
+    if (input.plan.ssdVersion) request.ssd_version = input.plan.ssdVersion;
   }
   return {
     url: DOUBAO_SUBMIT_URL,
@@ -278,6 +291,39 @@ export interface MappedSegment {
   text: string;
   rawSpeaker?: string;
   words?: Array<{ text: string; startSec: number; endSec: number; blankSec: number }>;
+}
+
+export interface SpeakerAttributionTally {
+  attribution: Exclude<SpeakerAttribution, 'not-requested'>;
+  /** 非空 speaker 编号去重计数（none ⇒ 0） */
+  speakerCount: number;
+}
+
+/**
+ * 说话人归属诚实统计（P0-5，2026-11-26）。**按非空文本句**统计：全带 speaker ⇒ full，
+ * 部分带 ⇒ partial，一个都没带 ⇒ none；空文本句不参与（那是占位/噪声，不是发言）。
+ *
+ * ⚠ **时序红线：必须在 `utterancesToSegments` 之前调用。** 后者对空 speaker 归一为
+ * `'1'` 结构占位（cluster 模式的投影不变量），回填后再统计会把「服务端一个 speaker
+ * 都没给」误报成 full——诚实退化失效。`test/doubaoAsr.test.ts` 有顺序反证钉，
+ * 重构时不得把本函数挪到映射之后。
+ */
+export function speakerAttributionOf(
+  utterances: Array<Pick<MappableUtterance, 'text' | 'additions'>>,
+): SpeakerAttributionTally {
+  const withText = utterances.filter((u) => (u.text ?? '').trim() !== '');
+  if (!withText.length) return { attribution: 'none', speakerCount: 0 };
+  const speakers = new Set<string>();
+  let attributed = 0;
+  for (const u of withText) {
+    const sp = (u.additions?.speaker ?? '').trim();
+    if (!sp) continue;
+    attributed += 1;
+    speakers.add(sp);
+  }
+  const attribution: SpeakerAttributionTally['attribution'] =
+    attributed === 0 ? 'none' : attributed === withText.length ? 'full' : 'partial';
+  return { attribution, speakerCount: speakers.size };
 }
 
 export function utterancesToSegments(

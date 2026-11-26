@@ -66,6 +66,49 @@ export interface DialogueTranscript {
   plan?: Array<{ ch: 0 | 1; startSec: number; endSec: number }>;
   /** 整条未完成（有片段失败）：UI 必须显示"已完成 x/y 段"，不得当作完整转写 */
   partial?: boolean;
+  /**
+   * 缓存身份（P0-4，2026-11-26）：`asrLanguage.asrRunKey` 的产物，**每次快照**
+   * （partial 与 done）都写当前值。断点续传只复用 runKey 完全匹配的旧片段——
+   * 改语种/模型/供应商后旧片段不得跨身份复用（否则文本与请求语义打架）。
+   * 旧 JSON 无此字段（升级前存量）⇒ 一律视为不可复用，全量重发（一次性费用）。
+   */
+  runKey?: string;
+  /** 生成本条时**实际生效**的设置语种（auto/zh/en，审计用；与 runKey 同写） */
+  language?: 'auto' | 'zh' | 'en';
+  /**
+   * 说话人归属诚实度（P0-5，仅豆包单声道写入）：
+   *  - full/partial/none = 已请求说话人分离时，服务端对非空句的返回覆盖度；
+   *  - not-requested = 语种/开关决定本条根本没请求说话人分离。
+   * 旧 JSON 无字段 ⇒ UI/导出不提示（不得倒推）。
+   */
+  speakerAttribution?: SpeakerAttribution;
+  /** 聚类号去重计数（speakerAttribution=none 时为 0；not-requested 时不写） */
+  speakerCount?: number;
+}
+
+export type SpeakerAttribution = 'full' | 'partial' | 'none' | 'not-requested';
+
+/**
+ * 说话人归属提示的**唯一文案出处**（P0-5，2026-11-26）。
+ * UI 时间轴与 txt 导出表头都只调本函数，禁止另写第二份文案。
+ *  - full / 旧数据（undefined/null）⇒ null（不提示，旧 JSON 文本零变化）；
+ *  - none / partial ⇒ 明说「占位不是真实双方」，避免把结构占位 `'1'` 当成人；
+ *  - not-requested ⇒ 说清是**没请求**（语种/开关），不是请求失败。
+ */
+export function speakerAttributionNotice(
+  attribution: SpeakerAttribution | null | undefined,
+): string | null {
+  switch (attribution) {
+    case 'none':
+      return '说明：本条已请求说话人分离，但服务端未返回任何说话人编号；正文中的说话人标记仅为占位，不能据此判断哪一方是机主本人。';
+    case 'partial':
+      return '说明：本条只有部分句子返回了说话人编号，缺失处的说话人标记仅为占位，身份归属不完整，仅供参考。';
+    case 'not-requested':
+      return '说明：本条未请求说话人分离（当前语种或「说话人分离」开关未启用），全文不区分说话人。';
+    default:
+      // full 与旧数据（无字段）：不提示。
+      return null;
+  }
 }
 
 /** 降级为普通整片转写的原因（必须能原样呈现给用户） */
@@ -224,6 +267,19 @@ export function parseDialogue(raw: string | null | undefined): DialogueTranscrip
   } catch {
     return null;
   }
+}
+
+/**
+ * 断点续传的缓存身份判定（P0-4 单一出处）：只有旧 JSON 的 `runKey` **逐字节等于**
+ * 当前身份才允许复用已完成片段。旧 JSON 无 runKey（升级前存量）、当前身份缺失、
+ * 或语种/模型/供应商任一变更都会让键不同 ⇒ 全量重发。
+ * 调用方不得再自写 `t.runKey === runKey` 比较（两处各写一遍必漂移）。
+ */
+export function dialogueResumeMatches(
+  t: DialogueTranscript | null | undefined,
+  runKey: string | null | undefined,
+): t is DialogueTranscript & { runKey: string } {
+  return !!t && !!runKey && !!t.runKey && t.runKey === runKey;
 }
 
 /**

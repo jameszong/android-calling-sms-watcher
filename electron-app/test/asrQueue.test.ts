@@ -7,7 +7,14 @@
  *  - 任一分片失败时**不得写入半截 asr_text**；
  *  - 任何落库/日志文本里不得出现 API Key 明文。
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3-multiple-ciphers';
+import { CREATE_CASES_TABLE } from '../src/db/schema.js';
+import { setTestDbPath } from '../src/db/connection';
+import { ensureCallRecordingSchema, getCallRecording } from '../src/db/callRecordingService.js';
 import {
   AsrQueue,
   ASR_POLL_TICK_MS,
@@ -16,6 +23,7 @@ import {
   isRateLimited,
   joinChunkTexts,
   napInterruptible,
+  planAsrTaskResetForSettingsChange,
   resolveGating,
   shouldRetry,
   transcribeOne,
@@ -24,6 +32,18 @@ import {
   type AsrProgressEvent,
 } from '../src/callAudio/asrQueue.js';
 import type { AsrPatch } from '../src/db/callRecordingService.js';
+import { asrRunKey, parseAsrLanguageSetting } from '../src/callAudio/asrLanguage.js';
+import type { AsrLanguageSetting, AsrProviderId } from '../src/callAudio/asrLanguage.js';
+
+// bootstrap.ts 顶层 import electron；P0-4 的接线用例（loadJob / callAudioTranscribe /
+// callAudioWriteSettings）动态 import 它 ⇒ 假 electron 足够，不启动任何服务/窗口。
+vi.mock('electron', () => ({
+  app: { getAppPath: () => '/fake/app', getPath: () => '/tmp/fake-userdata', isPackaged: false },
+  BrowserWindow: class {
+    static getAllWindows(): unknown[] { return []; }
+  },
+  shell: { openPath: () => undefined },
+}));
 import { encodeWav } from '../src/callAudio/wavUtil.js';
 import type { AsrParsed } from '../src/callAudio/mimoAsr.js';
 import type { CallAudioSettings } from '../src/db/types.js';
@@ -51,7 +71,8 @@ interface Harness {
 }
 
 function makePorts(opts: {
-  settings?: Partial<CallAudioSettings>;
+  /** asrLanguageRaw：P0-2 起生产装配会带出的原始 KV 串（可为脏值） */
+  settings?: Partial<CallAudioSettings> & { asrLanguageRaw?: string };
   wav?: Buffer | null;
   results?: AsrParsed[];
   now?: number;
@@ -60,7 +81,7 @@ function makePorts(opts: {
   const events: AsrProgressEvent[] = [];
   const specs: Harness['specs'] = [];
   const queue = [...(opts.results ?? [])];
-  const settings: Partial<CallAudioSettings> = {
+  const settings: Partial<CallAudioSettings> & { asrLanguageRaw?: string } = {
     asrEnabled: true,
     // 既有用例测的是 MiMo 路径：harness 默认 mimo，需要测豆包的用例显式覆盖
     asrProvider: 'mimo',
@@ -648,40 +669,118 @@ describe('transcribeOne 对话式转写路径', () => {
     expect(String(last.patch.asr_error)).toContain('重试只补剩余');
   });
 
-  // Q5=A 的核心价值：第二次跑**只补没成功的段**，不重送已花钱拿到的内容
-  it('失败后重试 ⇒ 已成功片段直接跳过，只请求剩余片段', async () => {
-    const jobRow = {
-      id: 7, master_path: 'D:/x/master.wav', asr_attempts: 0, status: 'finalized',
-      channels: 2, coverage: 'stereo-self-peer', voicedTotalSec: 24,
-    } as AsrJobRow;
-    const fail = { ok: false, error: '临时网络错误', retryable: true } as AsrParsed;
-    // 第一次：第 2 段两次尝试都失败 ⇒ 整条停在半途
+  interface SavedDialogueJson {
+    mode: string;
+    partial?: boolean;
+    reason?: string;
+    runKey?: string;
+    language?: string;
+    plan: Array<{ ch: 0 | 1; startSec: number; endSec: number }>;
+    segments: Array<{ ch: 0 | 1; startSec: number; endSec: number; text: string; rawSpeaker?: string }>;
+  }
+  const parseSaved = (json: string): SavedDialogueJson => JSON.parse(json) as SavedDialogueJson;
+  const dialogueJobRow = (): AsrJobRow => ({
+    id: 7, master_path: 'D:/x/master.wav', asr_attempts: 0, status: 'finalized',
+    channels: 2, coverage: 'stereo-self-peer', voicedTotalSec: 24,
+  } as AsrJobRow);
+
+  /** 跑一次「第 2 段连续失败」的首轮，返回半途落库 JSON 供续跑/缓存隔离用例 */
+  async function failedDialogueFirstRun(
+    settings: Partial<CallAudioSettings> & { asrLanguageRaw?: string } = {},
+  ): Promise<{ jobRow: AsrJobRow; plan: SavedDialogueJson; json: string; total: number }> {
     const first = makePorts({
       wav: stereoMasterSixSegments(),
-      results: [okParsed('第一句'), fail, fail],
+      settings,
+      results: [
+        okParsed('第一句'),
+        { ok: false, error: '临时网络错误', retryable: true } as AsrParsed,
+        { ok: false, error: '临时网络错误', retryable: true } as AsrParsed,
+      ],
     });
-    const r1 = await transcribeOne(jobRow, first.ports);
+    const r1 = await transcribeOne(dialogueJobRow(), first.ports);
     expect(r1.ok).toBe(false);
     const saved = first.updates.filter((u) => u.patch.asr_dialogue_json).pop()!;
     const json = String(saved.patch.asr_dialogue_json);
-    const plan = JSON.parse(json);
-    const total: number = plan.plan.length;
+    const plan = parseSaved(json);
+    return { jobRow: dialogueJobRow(), json, plan, total: plan.plan.length };
+  }
+
+  /** 首轮半途 JSON ⇒ 继续跑完（全部片段请求成功） */
+  async function resumeWith(
+    json: string,
+    settings: Partial<CallAudioSettings> & { asrLanguageRaw?: string } = {},
+  ): Promise<{ specs: Harness['specs']; done: SavedDialogueJson; ok: boolean }> {
+    const total = parseSaved(json).plan.length;
+    const again = makePorts({
+      wav: stereoMasterSixSegments(),
+      settings,
+      results: Array.from({ length: total }, () => okParsed('续跑补上')),
+    });
+    const out = await transcribeOne(
+      { ...dialogueJobRow(), asr_dialogue_json: json, asr_attempts: 1 },
+      again.ports,
+    );
+    const done = parseSaved(
+      String(again.updates.filter((u) => u.patch.asr_dialogue_json).pop()!.patch.asr_dialogue_json),
+    );
+    return { specs: again.specs, done, ok: out.ok };
+  }
+
+  // Q5=A 的核心价值：第二次跑**只补没成功的段**，不重送已花钱拿到的内容
+  it('失败后重试 ⇒ 已成功片段直接跳过，只请求剩余片段', async () => {
+    const { jobRow, json, plan, total } = await failedDialogueFirstRun();
     expect(total).toBeGreaterThanOrEqual(4);
     expect(plan.segments).toHaveLength(1);
     expect(plan.partial).toBe(true);
 
     // 第二次：把已得的 json 当作行上现状传入（真实链路里它就在 DB 里）⇒ 只补剩下的
-    const again = makePorts({
-      wav: stereoMasterSixSegments(),
-      results: Array.from({ length: total }, () => okParsed('补上的一句')),
-    });
-    const r2 = await transcribeOne({ ...jobRow, asr_dialogue_json: json, asr_attempts: 1 }, again.ports);
-    expect(r2.ok).toBe(true);
+    const { specs, done, ok } = await resumeWith(json);
+    expect(ok).toBe(true);
     // 关键断言：只请求剩下的 total-1 段，那 1 段已花钱的不重送
-    expect(again.specs.length).toBe(total - 1);
-    const done = JSON.parse(String(again.updates.filter((u) => u.patch.asr_dialogue_json).pop()!.patch.asr_dialogue_json));
+    expect(specs.length).toBe(total - 1);
     expect(done.segments).toHaveLength(total);
     expect(done.partial).toBe(false);
+    expect(jobRow.id).toBe(7);
+  });
+
+  /* ---------- P0-4：runKey 缓存身份（partial 与 done 两次快照都带） ---------- */
+
+  it('partial 与 done 两次快照都写 runKey/language；同 runKey 续跑只补缺段', async () => {
+    const { json, plan, total } = await failedDialogueFirstRun();
+    // runKey 唯一出处 = asrLanguage.asrRunKey（provider+有效语种+model+format）；
+    // MiMo 对话路径的 format 恒 'wav'，model 取 cfg.asrModel（默认空串）
+    const wantKey = asrRunKey('mimo', parseAsrLanguageSetting(undefined), '', 'wav');
+    expect(plan.runKey).toBe(wantKey);
+    expect(plan.language).toBe('auto');
+    // 半途快照（partial）已带身份 ⇒ 同语种续跑能安全复用
+    const { specs, done } = await resumeWith(json);
+    expect(specs.length).toBe(total - 1);
+    expect(done.runKey).toBe(wantKey);
+    expect(done.language).toBe('auto');
+    expect(done.segments).toHaveLength(total);
+  });
+
+  it('runKey 不同（语种变更）⇒ 旧片段全量重发，不跨语种复用', async () => {
+    const { json, plan, total } = await failedDialogueFirstRun();
+    expect(plan.segments).toHaveLength(1);
+    // 首轮 auto，续跑 zh ⇒ runKey 变化（语种进入缓存身份）
+    const { specs, done } = await resumeWith(json, { asrLanguage: 'zh' });
+    expect(specs.length).toBe(total);                 // 一段都不复用
+    expect(done.segments).toHaveLength(total);
+    expect(done.segments.map((s) => s.text)).not.toContain('第一句');
+    expect(done.runKey).toBe(asrRunKey('mimo', 'zh', '', 'wav'));
+    expect(done.language).toBe('zh');
+  });
+
+  it('旧 JSON 无 runKey（升级前存量）⇒ 全量重发（发布说明的一次性费用）', async () => {
+    const { json, total } = await failedDialogueFirstRun();
+    const legacy = parseSaved(json);
+    delete legacy.runKey;
+    delete legacy.language;
+    const { specs, done } = await resumeWith(JSON.stringify(legacy));
+    expect(specs.length).toBe(total);
+    expect(done.segments).toHaveLength(total);
+    expect(done.runKey).toBe(asrRunKey('mimo', parseAsrLanguageSetting(undefined), '', 'wav'));
   });
 
   // Q6=A：数字静音不送云端（真机见过 peak=0 的 65 秒件被转成 2 个字的幻觉文本）
@@ -751,7 +850,8 @@ function makeDoubaoPorts(opts: {
   submit?: () => Promise<DoubaoSubmitResult>;
   query?: (round: number) => Promise<DoubaoQueryOutcome>;
   shutdownAfterRound?: number;
-  settings?: Partial<CallAudioSettings>;
+  /** asrLanguageRaw：P0-2 起生产装配会带出的原始 KV 串（可为脏值） */
+  settings?: Partial<CallAudioSettings> & { asrLanguageRaw?: string };
   /** 第 N 次 sleep 返回时置位停机（精确测「≤1 tick 退出」） */
   stopAfterSleepTicks?: number;
   /** 时钟注入：测 30 分钟硬期限分支用（缺省每次 +1ms） */
@@ -766,7 +866,7 @@ function makeDoubaoPorts(opts: {
   const sleepSlices: number[] = [];
   let submitCalls = 0;
   let queryCalls = 0;
-  const settings: Partial<CallAudioSettings> = {
+  const settings: Partial<CallAudioSettings> & { asrLanguageRaw?: string } = {
     asrEnabled: true,
     asrProvider: 'doubao',
     asrConsentAt: '2026-09-22 10:00:00',
@@ -1116,5 +1216,483 @@ describe('D8-0 豆包路径不再同步阻塞主进程（首转与重转共用�
     }
     // 3s 单声道主档 = 42 个编码块 ⇒ 块边界逐次让出；改前同步编码期间轮数为 0
     expect(spins).toBeGreaterThanOrEqual(20);
+  });
+});
+
+/* ============ P0-3（2026-11-26）：语种映射与审计 —— 统一 resolveAsrRequestPlan ============ */
+
+describe('P0-3 队列语种映射（唯一出处 asrLanguage）', () => {
+  interface ParsedBody {
+    audio?: { language?: string; channel?: number };
+    request?: Record<string, unknown>;
+    asr_options?: { language?: string };
+  }
+  const bodyOf = (spec: { body: string }): ParsedBody => JSON.parse(spec.body) as ParsedBody;
+
+  it('MiMo invalid（原始 KV 脏值）→ skipped + 门禁未通过：invalidLanguageSetting，零请求', async () => {
+    const h = makePorts({ settings: { asrLanguageRaw: 'zh-CN' } });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(false);
+    expect(h.specs).toHaveLength(0);
+    const p = h.updates.at(-1)!.patch;
+    expect(p.asr_status).toBe('skipped');
+    expect(p.asr_error).toBe('门禁未通过：invalidLanguageSetting');
+    expect(h.events.at(-1)!.phase).toBe('gating-skipped');
+  });
+
+  it('MiMo invalid 时连 master 都不读（语种门在文件读取之前）', async () => {
+    let reads = 0;
+    const h = makePorts({ settings: { asrLanguageRaw: 'bogus' } });
+    const ports: AsrPorts = {
+      ...h.ports,
+      readMasterWav: () => {
+        reads += 1;
+        return wavOf(3);
+      },
+    };
+    await transcribeOne(row(), ports);
+    expect(reads).toBe(0);
+  });
+
+  it.each(['auto', 'zh', 'en'] as const)(
+    'MiMo %s：wire 与 running 预写 asr_language 同为有效值',
+    async (lang) => {
+      const h = makePorts({ settings: { asrLanguage: lang } });
+      const out = await transcribeOne(row(), h.ports);
+      expect(out.ok).toBe(true);
+      expect(h.specs).toHaveLength(1);
+      expect(bodyOf(h.specs[0]).asr_options?.language).toBe(lang);
+      expect(h.updates[0].patch.asr_language).toBe(lang);
+    },
+  );
+
+  it.each([
+    ['auto', undefined],
+    ['zh', 'zh-CN'],
+    ['en', 'en-US'],
+  ] as const)('豆包 %s → audio.language=%s（golden payload）', async (lang, wire) => {
+    const h = makeDoubaoPorts({ settings: { asrLanguage: lang } });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(true);
+    const body = bodyOf(h.submitSpecs[0]);
+    if (wire === undefined) expect(body.audio).not.toHaveProperty('language');
+    else expect(body.audio?.language).toBe(wire);
+    expect(body.request?.show_utterances).toBe(true);
+  });
+
+  it('豆包默认 auto + speaker 开：单声道 speaker/ssd 均发', async () => {
+    const h = makeDoubaoPorts();
+    await transcribeOne(row(), h.ports);
+    const r = bodyOf(h.submitSpecs[0]).request!;
+    expect(r.enable_speaker_info).toBe(true);
+    expect(r.ssd_version).toBe('200');
+  });
+
+  it('豆包 speaker 关：enable_speaker_info 与 ssd_version 都不发（旧实现会误发 ssd）', async () => {
+    const h = makeDoubaoPorts({ settings: { asrSpeakerInfo: false } });
+    await transcribeOne(row(), h.ports);
+    const r = bodyOf(h.submitSpecs[0]).request!;
+    expect(r.enable_speaker_info).toBeUndefined();
+    expect(r.ssd_version).toBeUndefined();
+  });
+
+  it('豆包 en：绝不发 speaker/ssd（即使 speaker 开关开）', async () => {
+    const h = makeDoubaoPorts({ settings: { asrLanguage: 'en', asrSpeakerInfo: true } });
+    await transcribeOne(row(), h.ports);
+    const body = bodyOf(h.submitSpecs[0]);
+    expect(body.audio?.language).toBe('en-US');
+    expect(body.request?.enable_speaker_info).toBeUndefined();
+    expect(body.request?.ssd_version).toBeUndefined();
+  });
+
+  it('豆包双声道：channel_split + vad_segment，不发 speaker/ssd', async () => {
+    const h = makeDoubaoPorts({ readMasterWav: () => stereoMaster() });
+    await transcribeOne(row({ channels: 2 }), h.ports);
+    const body = bodyOf(h.submitSpecs[0]);
+    expect(body.audio?.channel).toBe(2);
+    expect(body.request?.enable_channel_split).toBe(true);
+    expect(body.request?.vad_segment).toBe(true);
+    expect(body.request?.enable_speaker_info).toBeUndefined();
+    expect(body.request?.ssd_version).toBeUndefined();
+  });
+
+  it('豆包 invalid：按 auto 提交（无 language、无 speaker/ssd），并把 warning 交回调用方', async () => {
+    const h = makeDoubaoPorts({ settings: { asrLanguageRaw: 'zh-CN' } });
+    const out = await transcribeOne(row(), h.ports);
+    expect(out.ok).toBe(true);
+    expect(out.warning).toBe('invalidLanguageSetting');
+    const body = bodyOf(h.submitSpecs[0]);
+    expect(body.audio).not.toHaveProperty('language');
+    // §4 脏值矩阵：未知值不推测能力面——即使 asrSpeakerInfo 默认开也不发 speaker/ssd
+    expect(body.request?.enable_speaker_info).toBeUndefined();
+    expect(body.request?.ssd_version).toBeUndefined();
+  });
+
+  it('豆包新 submit 写逻辑 asr_language；已有 task_id 的 query 续查不覆盖', async () => {
+    const fresh = makeDoubaoPorts({ settings: { asrLanguage: 'zh' } });
+    await transcribeOne(row(), fresh.ports);
+    expect(fresh.updates.some((u) => u.patch.asr_language === 'zh')).toBe(true);
+
+    const resume = makeDoubaoPorts();
+    await transcribeOne(row({ asr_task_id: 'resume-lang' }), resume.ports);
+    expect(resume.submitCalls()).toBe(0);
+    expect(resume.updates.some((u) => 'asr_language' in u.patch)).toBe(false);
+  });
+});
+
+/* ============ P0-4（2026-11-26）：已有 task_id 的语种/供应商对账（loadJob 处理点） ============ */
+
+describe('planAsrTaskResetForSettingsChange：known mismatch 清号重排（纯决策，bootstrap.loadJob 单点调用）', () => {
+  const current = (language: AsrLanguageSetting, provider: AsrProviderId) => ({ language, provider });
+  const job = (over: Partial<AsrJobRow> = {}): AsrJobRow => ({
+    id: 9,
+    master_path: 'D:/x/master.wav',
+    asr_attempts: 0,
+    status: 'finalized',
+    asr_task_id: 'task-old',
+    asr_language: 'zh',
+    asr_provider: 'doubao',
+    ...over,
+  });
+
+  it('已记录语种与当前不同 ⇒ 清号 + queued + 中文原因；返回新行，不改入参', () => {
+    const base = job();
+    const got = planAsrTaskResetForSettingsChange(base, current('auto', 'doubao'));
+    expect(got).not.toBeNull();
+    expect(got!.row.asr_task_id).toBeNull();
+    expect(got!.row.asr_status).toBe('queued');
+    expect(got!.row.asr_error).toBe(
+      '语种已变更（原：zh，当前：auto）；旧任务号已清除，将按新语种重新提交',
+    );
+    // 入参不被就地修改（调用方拿到的是新投影）
+    expect(base.asr_task_id).toBe('task-old');
+    expect(base.asr_status).toBeUndefined();
+    expect(base.asr_error).toBeUndefined();
+  });
+
+  it.each([
+    ['语种相同、供应商相同', { asr_language: 'auto', asr_provider: 'doubao' }, current('auto', 'doubao')],
+    ['历史 null 语种（legacy）⇒ 保持有 task_id 只 query', { asr_language: null, asr_provider: 'doubao' }, current('auto', 'doubao')],
+    ['历史 wire 串 zh-CN 不算已知语种', { asr_language: 'zh-CN', asr_provider: 'doubao' }, current('en', 'doubao')],
+    ['供应商未知（null）且语种相同', { asr_language: 'auto', asr_provider: null }, current('auto', 'mimo')],
+    ['running 行不碰（不自动重提正在跑的任务）', { asr_language: 'zh', asr_status: 'running' }, current('auto', 'doubao')],
+    ['无 task_id ⇒ 无需对账', { asr_language: 'zh', asr_task_id: null }, current('auto', 'doubao')],
+    ['task_id 是空白 ⇒ 无需对账', { asr_language: 'zh', asr_task_id: '   ' }, current('auto', 'doubao')],
+  ] as Array<[string, Partial<AsrJobRow>, { language: AsrLanguageSetting; provider: AsrProviderId }]>)(
+    '%s ⇒ 不返回计划',
+    (_name, over, cur) => {
+      expect(planAsrTaskResetForSettingsChange(job(over), cur)).toBeNull();
+    },
+  );
+
+  it('供应商已知且不同 ⇒ 同样清号，但原因如实写「供应商已变更」（不谎称语种变更）', () => {
+    const got = planAsrTaskResetForSettingsChange(
+      job({ asr_language: 'auto', asr_provider: 'doubao' }),
+      current('auto', 'mimo'),
+    );
+    expect(got).not.toBeNull();
+    expect(got!.row.asr_task_id).toBeNull();
+    expect(got!.row.asr_status).toBe('queued');
+    expect(got!.row.asr_error).toBe(
+      '供应商已变更（原：doubao，当前：mimo）；旧任务号已清除，将按当前设置重新提交',
+    );
+  });
+
+  it('语种与供应商同时变更 ⇒ 以语种原因为准（语种变化本身已解释重排）', () => {
+    const got = planAsrTaskResetForSettingsChange(job(), current('en', 'mimo'));
+    expect(got!.row.asr_error).toContain('语种已变更（原：zh，当前：en）');
+  });
+
+  it('下一轮 pump 用清理后的行提交新语种、绝不 query 旧 task_id', async () => {
+    const h = makeDoubaoPorts({ settings: { asrLanguage: 'auto' } });
+    const stale = job({ asr_language: 'zh', asr_provider: 'doubao', asr_task_id: 'old-task-uuid' });
+    let cleared = 0;
+    const deps = {
+      ...h.ports,
+      pendingIds: (() => {
+        let given = false;
+        return () => (given ? [] : ((given = true), [9]));
+      })(),
+      loadJob: () => {
+        // 复刻 bootstrap.loadJob：判定 → clearAsrTaskId → updateAsr(queued/原因) → 返回新行
+        const plan = planAsrTaskResetForSettingsChange(stale, { language: 'auto', provider: 'doubao' });
+        if (!plan) return stale;
+        cleared += 1;
+        return plan.row;
+      },
+      requeueStale: () => 0,
+      hasDeferred: () => false,
+      setTimer: () => () => undefined,
+    };
+    const q = new AsrQueue(deps);
+    q.enqueue(9);
+    await q.pump();
+    expect(cleared).toBe(1);
+    expect(h.submitCalls()).toBe(1);                 // 按当前语种重新提交
+    // 唯一的一次 query 只能查**新提交**的任务号；旧任务号一个请求都收不到
+    expect(h.querySpecs).toHaveLength(1);
+    const newTaskId = h.submitSpecs[0].headers['X-Api-Request-Id'];
+    expect(h.querySpecs[0].headers['X-Api-Request-Id']).toBe(newTaskId);
+    expect(newTaskId).not.toBe('old-task-uuid');
+    expect(h.submitSpecs[0].headers['X-Api-Request-Id']).not.toBe('old-task-uuid');
+    expect(JSON.parse(h.submitSpecs[0].body).audio).not.toHaveProperty('language'); // auto
+  });
+
+  it('legacy null 语种：仍按旧契约只 query 现有 task_id（不清号、不重提）', async () => {
+    const h = makeDoubaoPorts();
+    const legacy = job({ asr_language: null, asr_provider: 'doubao', asr_task_id: 'legacy-uuid' });
+    expect(planAsrTaskResetForSettingsChange(legacy, { language: 'auto', provider: 'doubao' })).toBeNull();
+    await transcribeOne(legacy, h.ports);
+    expect(h.submitCalls()).toBe(0);
+    expect(h.querySpecs[0].headers['X-Api-Request-Id']).toBe('legacy-uuid');
+  });
+});
+
+/* ============ P0-4（2026-11-26）：forceResubmit / clearedTaskIds / loadJob 真接线 ============ */
+
+interface TranscribeProbe {
+  calls: string[];
+  deps: {
+    queue: { enqueue(id: number): void; enqueueNow(id: number): void } | null;
+    getRow(id: number): { asr_status?: string | null } | null;
+    clearTaskId(id: number): void;
+  };
+}
+
+/** callAudioTranscribe 的信封探针（注入端口，零 DB/零队列） */
+function transcribeProbe(row: { asr_status?: string | null } | null, queueUp = true): TranscribeProbe {
+  const calls: string[] = [];
+  return {
+    calls,
+    deps: {
+      queue: queueUp
+        ? {
+            enqueue: (id) => calls.push(`enqueue:${id}`),
+            enqueueNow: (id) => calls.push(`now:${id}`),
+          }
+        : null,
+      getRow: () => row,
+      clearTaskId: (id) => calls.push(`clear:${id}`),
+    },
+  };
+}
+
+describe('P0-4 forceResubmit（现有 callAudio:transcribe opts 扩展，不新增 IPC）', () => {
+  it('forceResubmit ⇒ 先清 task_id 再入队（now=true 走 enqueueNow）', async () => {
+    const { callAudioTranscribe } = await import('../src/callAudio/bootstrap');
+    const p = transcribeProbe({ asr_status: 'queued' });
+    expect(callAudioTranscribe(5, { forceResubmit: true, now: true }, p.deps)).toEqual({ ok: true });
+    expect(p.calls).toEqual(['clear:5', 'now:5']);
+  });
+
+  it('forceResubmit + now 缺省 ⇒ 清号后走普通 enqueue（不插队）', async () => {
+    const { callAudioTranscribe } = await import('../src/callAudio/bootstrap');
+    const p = transcribeProbe({ asr_status: 'queued' });
+    expect(callAudioTranscribe(6, { forceResubmit: true }, p.deps)).toEqual({ ok: true });
+    expect(p.calls).toEqual(['clear:6', 'enqueue:6']);
+  });
+
+  it('running 行 ⇒ 拒绝且不清号不入队', async () => {
+    const { callAudioTranscribe } = await import('../src/callAudio/bootstrap');
+    const p = transcribeProbe({ asr_status: 'running' });
+    expect(callAudioTranscribe(7, { forceResubmit: true, now: true }, p.deps)).toEqual({
+      ok: false,
+      error: '转写进行中，不能强制重新提交',
+    });
+    expect(p.calls).toEqual([]);
+  });
+
+  it('默认（无 forceResubmit）⇒ 不读行、不清号，保持「有 task_id 只 query」契约', async () => {
+    const { callAudioTranscribe } = await import('../src/callAudio/bootstrap');
+    const p = transcribeProbe({ asr_status: 'queued' });
+    expect(callAudioTranscribe(8, { now: true }, p.deps)).toEqual({ ok: true });
+    expect(p.calls).toEqual(['now:8']);
+  });
+
+  it('队列未启动 ⇒ {ok:false} 且不触行/不清号', async () => {
+    const { callAudioTranscribe } = await import('../src/callAudio/bootstrap');
+    const p = transcribeProbe({ asr_status: 'queued' }, false);
+    expect(callAudioTranscribe(9, { forceResubmit: true }, p.deps)).toEqual({ ok: false });
+    expect(p.calls).toEqual([]);
+  });
+});
+
+describe('P0-4 bootstrap 真接线：loadJob 清号重排 + settings clearedTaskIds 透传', () => {
+  let tmpDir: string;
+  let dbFile: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asr-p04-'));
+    dbFile = path.join(tmpDir, 'test.db');
+    const db = new Database(dbFile);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        time TEXT, direction TEXT, number TEXT, duration TEXT,
+        device_id TEXT, recording_file TEXT, android_id TEXT
+      )
+    `);
+    db.exec('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)');
+    db.exec(CREATE_CASES_TABLE);
+    ensureCallRecordingSchema(db);
+    db.close();
+    setTestDbPath(dbFile);
+  });
+
+  afterEach(() => {
+    setTestDbPath(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function insertRow(
+    over: {
+      asr_language?: string | null;
+      asr_provider?: string | null;
+      asr_task_id?: string | null;
+      asr_status?: string | null;
+    } = {},
+  ): number {
+    const db = new Database(dbFile);
+    const info = db
+      .prepare(
+        `INSERT INTO call_recordings
+           (device_serial, call_start_ms, status, master_path, asr_status, asr_language, asr_provider, asr_task_id)
+         VALUES ('serial-1', 1763000000000, 'finalized', 'D:/x/master.wav', ?, ?, ?, ?)`,
+      )
+      .run(
+        over.asr_status === undefined ? 'queued' : over.asr_status,
+        over.asr_language === undefined ? 'zh' : over.asr_language,
+        over.asr_provider === undefined ? 'doubao' : over.asr_provider,
+        over.asr_task_id === undefined ? 'old-task' : over.asr_task_id,
+      );
+    db.close();
+    return Number(info.lastInsertRowid);
+  }
+
+  it('known mismatch（行 zh / 当前默认 auto）⇒ loadJob 内清号 + queued + 中文原因；返回行已无任务号', async () => {
+    const { loadAsrJobForQueue } = await import('../src/callAudio/bootstrap');
+    const id = insertRow();
+    const job = loadAsrJobForQueue(id);
+    expect(job).not.toBeNull();
+    expect(job!.asr_task_id).toBeNull();
+    expect(job!.asr_status).toBe('queued');
+    expect(job!.asr_error).toBe('语种已变更（原：zh，当前：auto）；旧任务号已清除，将按新语种重新提交');
+    const after = getCallRecording(id)!;
+    expect(after.asr_task_id).toBeNull();
+    expect(after.asr_status).toBe('queued');
+    expect(after.asr_error).toBe('语种已变更（原：zh，当前：auto）；旧任务号已清除，将按新语种重新提交');
+  });
+
+  it('legacy null 语种 ⇒ 原样返回，task_id 保留（重启只 query 不重提）', async () => {
+    const { loadAsrJobForQueue } = await import('../src/callAudio/bootstrap');
+    const id = insertRow({ asr_language: null });
+    const job = loadAsrJobForQueue(id);
+    expect(job!.asr_task_id).toBe('old-task');
+    expect(getCallRecording(id)!.asr_task_id).toBe('old-task');
+    expect(getCallRecording(id)!.asr_status).toBe('queued');
+  });
+
+  it('历史 wire 串 zh-CN ⇒ 不视为已知语种，保持只 query', async () => {
+    const { loadAsrJobForQueue } = await import('../src/callAudio/bootstrap');
+    const id = insertRow({ asr_language: 'zh-CN' });
+    expect(loadAsrJobForQueue(id)!.asr_task_id).toBe('old-task');
+    expect(getCallRecording(id)!.asr_task_id).toBe('old-task');
+  });
+
+  it('running 行 ⇒ 不碰（不自动重提正在跑的任务）', async () => {
+    const { loadAsrJobForQueue } = await import('../src/callAudio/bootstrap');
+    const id = insertRow({ asr_status: 'running' });
+    const job = loadAsrJobForQueue(id);
+    expect(job!.asr_task_id).toBe('old-task');
+    expect(getCallRecording(id)!.asr_task_id).toBe('old-task');
+    expect(getCallRecording(id)!.asr_status).toBe('running');
+  });
+
+  it('bootstrap.callAudioWriteSettings 透传 guarded 的 clearedTaskIds（语种变更清 queued 旧任务号）', async () => {
+    const { callAudioWriteSettings } = await import('../src/callAudio/bootstrap');
+    const queued = insertRow({ asr_status: 'queued', asr_language: 'auto' });
+    insertRow({ asr_status: 'running', asr_language: 'auto' });
+    const res = callAudioWriteSettings({ asrLanguage: 'zh' });
+    expect(res.ok).toBe(true);
+    expect(res.clearedTaskIds).toEqual([queued]);
+    // 语种未变 ⇒ 字段不出现（UI 用 0/1/N 三态 toast，不得把「无变化」当「清除 0 条」）
+    const same = callAudioWriteSettings({ asrLanguage: 'zh' });
+    expect(same.ok).toBe(true);
+    expect(same.clearedTaskIds).toBeUndefined();
+  });
+});
+
+/* ============ P0-5（2026-11-26）：豆包 done 快照的说话人归属诚实退化 ============ */
+
+describe('P0-5 豆包 done 快照的 speakerAttribution（先统计、后回填；双声道不写）', () => {
+  const utt = (text: string, speaker?: string): DoubaoUtteranceInput => ({
+    text,
+    startMs: 0,
+    endMs: 1000,
+    additions: speaker === undefined ? {} : { speaker },
+    words: [],
+  });
+  interface AttributionMeta {
+    speakerAttribution?: string;
+    speakerCount?: number;
+    segments: Array<{ rawSpeaker?: string }>;
+  }
+  const metaOf = (h: DoubaoHarness): AttributionMeta =>
+    JSON.parse(String(h.updates.at(-1)!.patch.asr_dialogue_json)) as AttributionMeta;
+
+  it('单声道 + speaker 开关开 + 全部返回 ⇒ full + 去重人数', async () => {
+    const h = makeDoubaoPorts({
+      query: async () => queryDone([utt('甲', '1'), utt('乙', '2'), utt('丙', '1')]),
+    });
+    await transcribeOne(row(), h.ports);
+    const t = metaOf(h);
+    expect(t.speakerAttribution).toBe('full');
+    expect(t.speakerCount).toBe(2);
+  });
+
+  it('部分缺失 ⇒ partial；缺失处仍是结构占位 "1"（不得译成双方）', async () => {
+    const h = makeDoubaoPorts({ query: async () => queryDone([utt('甲', '2'), utt('乙')]) });
+    await transcribeOne(row(), h.ports);
+    const t = metaOf(h);
+    expect(t.speakerAttribution).toBe('partial');
+    expect(t.speakerCount).toBe(1);
+    expect(t.segments.map((s) => s.rawSpeaker)).toEqual(['2', '1']);
+  });
+
+  it('全部缺失/空白 ⇒ none + speakerCount 0；占位保留', async () => {
+    const h = makeDoubaoPorts({ query: async () => queryDone([utt('甲'), utt('乙', '')]) });
+    await transcribeOne(row(), h.ports);
+    const t = metaOf(h);
+    expect(t.speakerAttribution).toBe('none');
+    expect(t.speakerCount).toBe(0);
+    expect(t.segments.map((s) => s.rawSpeaker)).toEqual(['1', '1']);
+  });
+
+  it('说话人开关关 ⇒ not-requested，且不写 speakerCount', async () => {
+    const h = makeDoubaoPorts({
+      settings: { asrSpeakerInfo: false },
+      query: async () => queryDone([utt('甲', '1')]),
+    });
+    await transcribeOne(row(), h.ports);
+    const t = metaOf(h);
+    expect(t.speakerAttribution).toBe('not-requested');
+    expect('speakerCount' in t).toBe(false);
+  });
+
+  it('en（说话人能力面不生效）⇒ not-requested', async () => {
+    const h = makeDoubaoPorts({
+      settings: { asrLanguage: 'en', asrSpeakerInfo: true },
+      query: async () => queryDone([utt('a', '1')]),
+    });
+    await transcribeOne(row(), h.ports);
+    expect(metaOf(h).speakerAttribution).toBe('not-requested');
+  });
+
+  it('双声道 ⇒ 不写 speakerAttribution/speakerCount（身份由 channel_id 承载）', async () => {
+    const h = makeDoubaoPorts({ readMasterWav: () => stereoMaster() });
+    await transcribeOne(row({ channels: 2 }), h.ports);
+    const t = metaOf(h);
+    expect('speakerAttribution' in t).toBe(false);
+    expect('speakerCount' in t).toBe(false);
   });
 });

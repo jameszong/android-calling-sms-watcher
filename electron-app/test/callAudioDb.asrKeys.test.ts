@@ -11,7 +11,9 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
 import {
+  applySettingsDefaults,
   backfillAsrProvider,
+  clearQueuedAsrTaskIdsForLanguageChange,
   readCallAudioSettings,
   toSettingsView,
   writeCallAudioSettings,
@@ -194,5 +196,101 @@ describe('toSettingsView：两把 key 各自回显（D-UI 契约）', () => {
     expect(view.asrKeyConfigured).toBe(false);
     expect(view.asrDoubaoKeyConfigured).toBe(false);
     expect(view.asrApiKeyDoubaoMasked).toBe('');
+  });
+});
+
+/*
+ * P0-2（2026-11-26）：语种默认 auto、校验与未知值策略。
+ * 本文件是 settings-only 库（无 call_recordings 表）——正好钉「清任务号 no-op 不抛」。
+ */
+describe('P0-2 语种设置：默认 auto / 未知值保留 raw / 非法零触库 / 无表 no-op', () => {
+  it('applySettingsDefaults：缺失/空 → auto；显式 zh/en 保持（老用户不静默迁移）', () => {
+    expect(applySettingsDefaults({}).asrLanguage).toBe('auto');
+    expect(applySettingsDefaults({ asrLanguage: '' as never }).asrLanguage).toBe('auto');
+    expect(applySettingsDefaults({ asrLanguage: 'zh' }).asrLanguage).toBe('zh');
+    expect(applySettingsDefaults({ asrLanguage: 'en' }).asrLanguage).toBe('en');
+  });
+
+  it('未知值：有效值解析为 auto，原始串保留给视图，且不写回 KV', () => {
+    writeCallAudioSettings({ asrLanguage: 'zh-CN' as never }, dbFile);
+    const raw = readCallAudioSettings(dbFile);
+    expect(raw.asrLanguage).toBe('zh-CN'); // KV 原样（未被默认值写回）
+    expect(applySettingsDefaults(raw).asrLanguage).toBe('auto');
+
+    const view = toSettingsView({ ...raw, asrLanguageRaw: raw.asrLanguage as string });
+    expect(view.asrLanguage).toBe('auto');
+    expect(view.asrLanguageStatus).toBe('invalid');
+    expect(view.asrLanguageRaw).toBe('zh-CN');
+    expect(kv('callAudio.asrLanguage')).toBe('zh-CN');
+    expect(kv('callAudio.asrLanguageRaw')).toBeUndefined();
+    expect(kv('callAudio.asrLanguageStatus')).toBeUndefined();
+  });
+
+  it('toSettingsView：缺失 → default，显式 → valid，同时带出 status/raw', () => {
+    const d = toSettingsView({});
+    expect(d.asrLanguage).toBe('auto');
+    expect(d.asrLanguageStatus).toBe('default');
+    expect(d.asrLanguageRaw).toBeUndefined();
+
+    const v = toSettingsView({ asrLanguage: 'en' });
+    expect(v.asrLanguage).toBe('en');
+    expect(v.asrLanguageStatus).toBe('valid');
+    expect(v.asrLanguageRaw).toBeUndefined();
+
+    const inv = toSettingsView({ asrLanguage: 'auto', asrLanguageRaw: 'yue-CN' });
+    expect(inv.asrLanguage).toBe('auto');
+    expect(inv.asrLanguageStatus).toBe('invalid');
+    expect(inv.asrLanguageRaw).toBe('yue-CN');
+  });
+
+  it('patch 带 asrLanguageStatus/asrLanguageRaw：settings 表无这两个键（派生字段不落库）', () => {
+    const r = writeCallAudioSettingsGuarded(
+      {
+        asrLanguage: 'zh',
+        asrLanguageStatus: 'invalid',
+        asrLanguageRaw: 'zh-CN',
+      } as Partial<CallAudioSettings>,
+      dbFile,
+    );
+    expect(r.ok).toBe(true);
+    expect(kv('callAudio.asrLanguage')).toBe('zh');
+    expect(kv('callAudio.asrLanguageStatus')).toBeUndefined();
+    expect(kv('callAudio.asrLanguageRaw')).toBeUndefined();
+  });
+
+  it.each(['zh-CN', 'en-US', 'yue-CN', 'bogus', ''])(
+    '非法语种 %j → 门禁未通过：invalidLanguageSetting，且失败路径零触库',
+    (bad) => {
+      writeCallAudioSettings({ rawKeepDays: 5 }, dbFile);
+      const before = settingRows();
+      const r = writeCallAudioSettingsGuarded({ asrLanguage: bad as never, dir: 'D:/x' }, dbFile);
+      expect(r.ok).toBe(false);
+      expect(r.error).toBe('门禁未通过：invalidLanguageSetting');
+      expect(settingRows()).toBe(before);
+      expect(kv('callAudio.rawKeepDays')).toBe('5');
+    },
+  );
+
+  it('语种变更写库成功：无 call_recordings 表时批量清任务号 no-op（不抛）且返回空数组', () => {
+    expect(() => clearQueuedAsrTaskIdsForLanguageChange(dbFile)).not.toThrow();
+    expect(clearQueuedAsrTaskIdsForLanguageChange(dbFile)).toEqual([]);
+    writeCallAudioSettings({ asrLanguage: 'zh' }, dbFile);
+    const r = writeCallAudioSettingsGuarded({ asrLanguage: 'auto' }, dbFile);
+    expect(r.ok).toBe(true);
+    expect(r.clearedTaskIds).toEqual([]);
+  });
+
+  it('语种未实际变化（auto→auto）：不清任务、不返回 clearedTaskIds', () => {
+    writeCallAudioSettings({ asrLanguage: 'auto' }, dbFile);
+    const r = writeCallAudioSettingsGuarded({ asrLanguage: 'auto' }, dbFile);
+    expect(r.ok).toBe(true);
+    expect(r.clearedTaskIds).toBeUndefined();
+  });
+
+  it('未传 asrLanguage 的其它设置补丁不触发语种逻辑', () => {
+    const r = writeCallAudioSettingsGuarded({ rawKeepDays: 3 }, dbFile);
+    expect(r.ok).toBe(true);
+    expect(r.clearedTaskIds).toBeUndefined();
+    expect(kv('callAudio.rawKeepDays')).toBe('3');
   });
 });

@@ -7,6 +7,8 @@
 
 // 口径词汇的唯一来源（零依赖纯模块，type-only import 不会把主进程代码带进渲染层）
 import type { CoverageCaliber } from '../callAudio/wavUtil';
+// ASR 语种域的唯一出处（P0-1，零依赖纯模块）：设置值/派生态只引用，不在此重复定义。
+import type { AsrLanguageSetting, AsrLanguageStatus } from '../callAudio/asrLanguage';
 // EC20 通话结果闭集唯一出处（store.ts；type-only import 同样不进渲染层运行时）。
 import type { Ec20CallStatus } from '../ec20/store';
 
@@ -821,7 +823,12 @@ export interface CallAudioSettings {
   asrEnableDdc: boolean;
   /** ASR 完成后异步生成 ≤200 字纪要（复用 ai_api_key） */
   summaryEnabled: boolean;
-  asrLanguage: 'auto' | 'zh' | 'en';
+  /**
+   * 应用层语种设置（P0-1：唯一出处 `callAudio/asrLanguage.ts`）。
+   * 持久化/运行时类型只有有效三值；KV 里的原始串（可能非法）不在这里，
+   * 由 `readCallAudioSettings` 原样带出、`toSettingsView` 计算 status/raw。
+   */
+  asrLanguage: AsrLanguageSetting;
   asrMaxSec: number;
   asrConsentAt: string;
   /**
@@ -864,4 +871,15 @@ export interface CallAudioSettingsView extends Omit<CallAudioSettings, 'asrApiKe
   asrApiKeyDoubaoMasked: string;
   /** 豆包那把 key 是否已配置（与 MiMo 的 asrKeyConfigured 各自独立，二选一无回退链） */
   asrDoubaoKeyConfigured: boolean;
+  /**
+   * P0-2：`asrLanguage` 的**派生**状态（不落库）——
+   * `default`＝KV 缺失/空；`valid`＝精确 auto/zh/en；`invalid`＝其它脏串（有效值按 auto）。
+   * 由 `toSettingsView` 从原始 KV 值计算，设置页据此显示「无效值请重新选择」。
+   */
+  asrLanguageStatus?: AsrLanguageStatus;
+  /**
+   * P0-2：KV 里的原始 asrLanguage 串（仅在 invalid 时携带，供 UI 原样展示；
+   * 合法/缺失不携带）。派生字段，绝不写回 settings 表。
+   */
+  asrLanguageRaw?: string;
 }

@@ -343,6 +343,12 @@
           <span v-if="correctionsPayload !== null" class="crw-dirty">有未保存的逐句校订 · 随「确认保存」落库</span>
           <span v-if="row.asr_seconds">计费 {{ row.asr_seconds }}s</span>
           <span v-if="row.asr_model">{{ row.asr_model }}</span>
+          <!-- P0-5：实际生效语种（auto/zh/en → label；null/未知 → 「未记录」） -->
+          <span>语种 {{ asrLanguageLabel(row.asr_language) }}</span>
+          <!-- P0-5：queued 行因语种变更被清号（非阻断，不冒充 failed） -->
+          <span v-if="row.asr_status === 'queued' && row.asr_error && row.asr_error.includes('旧任务号已清除')" class="crw-sub">
+            {{ row.asr_error }}
+          </span>
           <span v-if="row.asr_status === 'failed' && row.asr_error" class="crw-err">
             {{ row.asr_error }}
           </span>
@@ -386,6 +392,8 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { parseDialogue } from '../callAudio/dialogue';
+// P0-5：ASR 语种域单一出处（label 查询/legacy 判定/无效提示全在 asrLanguage）
+import { ASR_GLOBAL_LANGUAGE_OPTIONS, isAsrLanguageSetting } from '../callAudio/asrLanguage';
 import { billGapWarns } from '../callAudio/wavUtil';
 // 采集分段（拼接徽标 / 逐段诊断 / 取证提示）的判据与文案唯一出处（零依赖纯函数）
 import {
@@ -662,6 +670,13 @@ const asrTag = computed(() => {
 const asrPlaceholder = computed(() =>
   row.value?.asr_status === 'done' ? '' : '尚无转写结果。可在上方「转写」区点「转写」立即送云端识别（音频将上传至你自配的服务）。',
 );
+
+/** P0-5：row.asr_language 的显示标签（auto/zh/en → ASR_GLOBAL_LANGUAGE_OPTIONS 的 label；null/未知 → 「未记录」） */
+function asrLanguageLabel(lang: string | null | undefined): string {
+  if (!lang) return '未记录';
+  const opt = ASR_GLOBAL_LANGUAGE_OPTIONS.find((o) => o.value === lang);
+  return opt ? opt.label : '未记录';
+}
 const canTranscribe = computed(() => {
   const r = row.value;
   // M2（2026-11-13）：MIUI 导入件已接通 MP3 帧切片转写（asrQueue 按 audio_source 分派），
@@ -1001,9 +1016,24 @@ async function discard(): Promise<void> {
 async function doTranscribe(): Promise<void> {
   const r = row.value;
   if (!r) return;
+  // P0-5：legacy 行（有 task_id 但 asr_language 为 null/未知）手动重新转写时，
+  // 先确认「将清除旧任务号并按当前设置重新提交，可能产生额外费用」；
+  // known mismatch（语种不同但已知）由后端 loadJob 自动清号重排，前端不额外确认。
+  const isLegacy = !!r.asr_task_id && !isAsrLanguageSetting(r.asr_language);
+  if (isLegacy) {
+    try {
+      await ElMessageBox.confirm(
+        '本条转写任务的语种记录已丢失或无效。将清除旧任务号并按当前设置重新提交，可能产生额外费用。是否继续？',
+        '重新转写确认',
+        { type: 'warning', confirmButtonText: '重新提交', cancelButtonText: '取消' },
+      );
+    } catch {
+      return; // 用户取消
+    }
+  }
   busy.value = true;
   try {
-    const res = await store.transcribe(r.id, { now: true });
+    const res = await store.transcribe(r.id, { now: true, forceResubmit: isLegacy });
     if (!res.ok) ElMessage.error(res.error || '转写失败');
     else ElMessage.success('已提交转写，完成后本页会自动刷新');
     const after = store.current;

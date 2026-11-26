@@ -55,6 +55,9 @@
       </div>
     </section>
 
+    <!-- P0-5：说话人归属诚实退化提示（非阻断；full/旧 JSON 无字段不显示） -->
+    <div v-if="speakerNotice" class="ttl-speaker-notice">{{ speakerNotice }}</div>
+
     <!-- ============ 工具栏（D7-2：裁决版全部按钮出齐且逐个真接线，零假按钮） ============ -->
     <div class="ttl-toolbar">
       <span class="ttl-search">
@@ -437,6 +440,7 @@ import {
   orderSegments,
   parseCorrections,
   applyCorrections,
+  speakerAttributionNotice,
   type CorrectionEntry,
   type DialogueSegment,
 } from '../callAudio/dialogue';
@@ -521,6 +525,8 @@ const emit = defineEmits<{ (e: 'corrections-payload', v: string | null): void }>
 const parsed = computed(() => parseDialogue(props.row?.asr_dialogue_json ?? null));
 /** ASR 原段（几何与原文；校订只替换 text，不动 start/end/ch ⇒ segmentKey 恒可回推） */
 const rawSegments = computed(() => parsed.value?.segments ?? []);
+/** P0-5：说话人归属诚实退化提示（dialogue.speakerAttributionNotice 单源；full/无字段 → null 不显示） */
+const speakerNotice = computed(() => speakerAttributionNotice(parsed.value?.speakerAttribution));
 /** 存量校订原文（corrections_json；写侧契约见 callRecordingService.confirmCallRecording JSDoc） */
 const persistedRaw = computed(() => props.row?.corrections_json ?? null);
 /**
@@ -1370,6 +1376,16 @@ onBeforeUnmount(() => {
   flex: 1;
   min-width: 240px;
   white-space: normal;
+}
+
+/* P0-5：说话人归属诚实退化提示（非阻断横幅，证据条与工具栏之间） */
+.ttl-speaker-notice {
+  padding: 5px 12px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: #8a5a00;
+  background: #fdf6ec;
+  border-bottom: 1px solid #dfe3e9;
 }
 
 /* ---------- 工具栏 ---------- */

@@ -5,66 +5,144 @@ import {
   buildDoubaoQuery,
   parseDoubaoQuery,
   utterancesToSegments,
+  speakerAttributionOf,
   DOUBAO_CODE,
   type MappableUtterance,
 } from '../src/callAudio/doubaoAsr';
+import { resolveAsrRequestPlan, type AsrLanguageSetting } from '../src/callAudio/asrLanguage';
 import { segmentsToAsrText } from '../src/callAudio/dialogue';
 
-describe('buildDoubaoSubmit', () => {
+describe('buildDoubaoSubmit（P0-3：只编码已解析 plan，不再自行猜语种）', () => {
   const base = {
     apiKey: 'test-key',
     taskId: 'uuid-1',
     format: 'wav' as const,
     channel: 2 as 1 | 2,
-    req: {},
+    /** punc/itn 显式传值：builder 不再给默认 */
+    req: { punc: true, itn: true },
   };
+  const planOf = (
+    language: AsrLanguageSetting,
+    opts: { channel?: 1 | 2; speakerInfo?: boolean; ddc?: boolean } = {},
+  ) => resolveAsrRequestPlan('doubao', language, opts);
 
   it('缺 key 抛配置错误', () => {
-    expect(() => buildDoubaoSubmit({ ...base, apiKey: '' })).toThrow(/API Key/);
+    expect(() => buildDoubaoSubmit({ ...base, apiKey: '', plan: planOf('auto') })).toThrow(/API Key/);
   });
 
   it('data/url 必须二选一：都没有', () => {
-    expect(() => buildDoubaoSubmit({ ...base })).toThrow(/二选一/);
+    expect(() => buildDoubaoSubmit({ ...base, plan: planOf('auto') })).toThrow(/二选一/);
   });
 
   it('data/url 必须二选一：都提供', () => {
-    expect(() => buildDoubaoSubmit({ ...base, data: 'aaa', url: 'http://x' })).toThrow(/二选一/);
+    expect(() =>
+      buildDoubaoSubmit({ ...base, plan: planOf('auto'), data: 'aaa', url: 'http://x' }),
+    ).toThrow(/二选一/);
   });
 
-  it('双声道：channel_split + vad_segment，不含 speaker_info', () => {
-    const spec = buildDoubaoSubmit({ ...base, data: 'bbb' });
+  it('双声道：channel_split + vad_segment，不发 speaker/ssd；show_utterances 恒真', () => {
+    const spec = buildDoubaoSubmit({
+      ...base,
+      data: 'bbb',
+      plan: planOf('auto', { channel: 2, speakerInfo: true }),
+    });
     expect(spec.headers['X-Api-Resource-Id']).toBe('volc.seedasr.auc');
     expect(spec.headers['X-Api-Sequence']).toBe('-1');
     const body = JSON.parse(spec.body);
     expect(body.request.enable_channel_split).toBe(true);
     expect(body.request.vad_segment).toBe(true);
     expect(body.request.enable_speaker_info).toBeUndefined();
+    expect(body.request.ssd_version).toBeUndefined();
+    expect(body.request.show_utterances).toBe(true);
     expect(body.audio.data).toBe('bbb');
     expect(body.audio.channel).toBe(2);
+    expect(body.audio.language).toBeUndefined(); // auto = 省略字段
   });
 
-  it('单声道：speaker_info + ssd_version=200', () => {
-    const spec = buildDoubaoSubmit({ ...base, channel: 1, url: 'http://x/a.wav' });
+  it('单声道 auto + speaker 开：speaker=true + ssd=200 + show_utterances=true；language 省略', () => {
+    const spec = buildDoubaoSubmit({
+      ...base,
+      channel: 1,
+      url: 'http://x/a.wav',
+      plan: planOf('auto', { channel: 1, speakerInfo: true }),
+    });
     const body = JSON.parse(spec.body);
+    expect(body.audio.language).toBeUndefined();
+    expect(body.audio.url).toBe('http://x/a.wav');
     expect(body.request.enable_speaker_info).toBe(true);
     expect(body.request.ssd_version).toBe('200');
-    expect(body.audio.url).toBe('http://x/a.wav');
+    expect(body.request.show_utterances).toBe(true);
   });
 
-  it('指定非中文语种时不带 ssd_version', () => {
-    const spec = buildDoubaoSubmit({ ...base, channel: 1, data: 'x', language: 'en-US' });
-    expect(JSON.parse(spec.body).request.ssd_version).toBeUndefined();
-  });
-
-  it('开关：punc/itn/ddc 透传', () => {
+  it('单声道 auto + speaker 关：speaker/ssd 两者都不发（旧实现会误发 ssd）', () => {
     const spec = buildDoubaoSubmit({
-      ...base, channel: 1, data: 'x',
-      req: { punc: false, itn: false, ddc: true },
+      ...base,
+      channel: 1,
+      data: 'x',
+      plan: planOf('auto', { channel: 1, speakerInfo: false }),
+    });
+    const r = JSON.parse(spec.body).request;
+    expect(r.enable_speaker_info).toBeUndefined();
+    expect(r.ssd_version).toBeUndefined();
+  });
+
+  it('zh：language=zh-CN + 单声道 speaker/ssd', () => {
+    const spec = buildDoubaoSubmit({
+      ...base,
+      channel: 1,
+      data: 'x',
+      plan: planOf('zh', { channel: 1, speakerInfo: true }),
+    });
+    const body = JSON.parse(spec.body);
+    expect(body.audio.language).toBe('zh-CN');
+    expect(body.request.enable_speaker_info).toBe(true);
+    expect(body.request.ssd_version).toBe('200');
+  });
+
+  it.each([1, 2] as const)('en（channel=%i）：language=en-US，绝不发 speaker/ssd', (channel) => {
+    const spec = buildDoubaoSubmit({
+      ...base,
+      channel,
+      data: 'x',
+      plan: planOf('en', { channel, speakerInfo: true }),
+    });
+    const body = JSON.parse(spec.body);
+    expect(body.audio.language).toBe('en-US');
+    expect(body.request.enable_speaker_info).toBeUndefined();
+    expect(body.request.ssd_version).toBeUndefined();
+  });
+
+  it('plan.ddc 是唯一来源：true 时透传 enable_ddc', () => {
+    const spec = buildDoubaoSubmit({
+      ...base,
+      channel: 1,
+      data: 'x',
+      plan: planOf('zh', { channel: 1, ddc: true }),
+    });
+    expect(JSON.parse(spec.body).request.enable_ddc).toBe(true);
+  });
+
+  it('punc/itn 显式传值（false 也如实写 false，不是缺省）', () => {
+    const spec = buildDoubaoSubmit({
+      ...base,
+      channel: 1,
+      data: 'x',
+      plan: planOf('auto', { channel: 1 }),
+      req: { punc: false, itn: false },
     });
     const r = JSON.parse(spec.body).request;
     expect(r.enable_punc).toBe(false);
     expect(r.enable_itn).toBe(false);
-    expect(r.enable_ddc).toBe(true);
+  });
+
+  it.each(['auto', 'zh', 'en'] as const)('show_utterances 恒 true（%s）', (lang) => {
+    const spec = buildDoubaoSubmit({
+      ...base,
+      channel: 1,
+      data: 'x',
+      plan: planOf(lang, { channel: 1 }),
+    });
+    expect(JSON.parse(spec.body).request.show_utterances).toBe(true);
   });
 });
 
@@ -208,5 +286,44 @@ describe('utterancesToSegments', () => {
     );
     expect(s.length).toBe(1);
     expect(s[0].words?.[0]).toMatchObject({ text: '有', startSec: 0.5, blankSec: 0.1 });
+  });
+});
+
+/* ================= P0-5（2026-11-26）：说话人归属诚实退化（先统计、后回填） ================= */
+
+describe('speakerAttributionOf：按非空文本句统计 full/partial/none', () => {
+  const u = (text: string, speaker?: string): MappableUtterance => ({
+    text, startMs: 0, endMs: 1000, words: [],
+    additions: speaker === undefined ? {} : { speaker },
+  });
+
+  it.each([
+    ['全部带 speaker（两个不同编号）', [u('甲', '1'), u('乙', '2')], 'full', 2],
+    ['全部带 speaker（同一编号）', [u('甲', '1'), u('乙', '1')], 'full', 1],
+    ['部分缺失（空串/纯空白/无字段）', [u('甲', '1'), u('乙', ''), u('丙', '  '), u('丁')], 'partial', 1],
+    ['全部缺失', [u('甲'), u('乙', ''), u('丙', '   ')], 'none', 0],
+    ['空文本句不参与统计（有字句全带 speaker ⇒ full）', [u('甲', '1'), u('   '), u('', '2')], 'full', 1],
+    ['全为空文本 ⇒ none', [u('   '), u('', '1')], 'none', 0],
+    ['空数组 ⇒ none', [], 'none', 0],
+  ] as Array<[string, MappableUtterance[], string, number]>)(
+    '%s',
+    (_name, utterances, attribution, speakerCount) => {
+      expect(speakerAttributionOf(utterances)).toEqual({ attribution, speakerCount });
+    },
+  );
+
+  // 时序红线的可执行说明：必须在 utterancesToSegments 把空 speaker 归一成 '1' **之前**
+  // 统计。若先回填再统计，下面这件会被误报成 full（服务端其实一个 speaker 都没给）。
+  it('时序钉：先统计 ⇒ none；随后回填的 "1" 只是结构占位（不得当成真实归属）', () => {
+    const raw: MappableUtterance[] = [u('甲'), u('乙', '  ')];
+    const before = speakerAttributionOf(raw);
+    const segments = utterancesToSegments(raw, 'cluster');
+    expect(before).toEqual({ attribution: 'none', speakerCount: 0 });
+    expect(segments.map((s) => s.rawSpeaker)).toEqual(['1', '1']);
+    // 反证：对回填后的 segments 直接统计（错误顺序）会把占位当真实说话人
+    const afterBackfill = speakerAttributionOf(
+      segments.map((s) => ({ text: s.text, startMs: 0, endMs: 0, words: [], additions: { speaker: s.rawSpeaker } })),
+    );
+    expect(afterBackfill.attribution).toBe('full');
   });
 });

@@ -149,6 +149,79 @@ describe('callRecordings store：设置读写归口（T11c）', () => {
 });
 
 /**
+ * P0-5（2026-11-26）：transcribe 透传 forceResubmit；updateSettings 返回 clearedTaskIds。
+ * 后端契约：callAudioTranscribe(id, {now?, forceResubmit?})；callAudioUpdateSettings
+ * 返回 {ok,error,view,clearedTaskIds?}（仅在语种实际变化时出现）。
+ */
+describe('callRecordings store：P0-5 transcribe forceResubmit + clearedTaskIds', () => {
+  beforeEach(() => {
+    prevWindow = (globalThis as Record<string, unknown>).window;
+    setActivePinia(createPinia());
+  });
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).window = prevWindow;
+  });
+
+  it('transcribe(id, {now:true, forceResubmit:true})：opts 原样透传到 IPC', async () => {
+    let args: Record<string, unknown> | null = null;
+    mockElectronAPI({
+      callAudioTranscribe: async (_id: number, opts: Record<string, unknown>) => {
+        args = opts;
+        return { ok: true };
+      },
+      callAudioGetState: async () => ({ ok: true }),
+    });
+    const store = useCallRecordingsStore();
+    const res = await store.transcribe(42, { now: true, forceResubmit: true });
+    expect(res.ok).toBe(true);
+    expect(args).not.toBeNull();
+    expect(args).toEqual({ now: true, forceResubmit: true });
+  });
+
+  it('transcribe(id, {now:true})：不带 forceResubmit 时该键为 undefined（不伪造）', async () => {
+    let args: Record<string, unknown> | null = null;
+    mockElectronAPI({
+      callAudioTranscribe: async (_id: number, opts: Record<string, unknown>) => {
+        args = opts;
+        return { ok: true };
+      },
+      callAudioGetState: async () => ({ ok: true }),
+    });
+    const store = useCallRecordingsStore();
+    await store.transcribe(42, { now: true });
+    expect(args).toEqual({ now: true });
+    expect(args!.forceResubmit).toBeUndefined();
+  });
+
+  it('updateSettings 成功且带 clearedTaskIds：原样透传到返回值', async () => {
+    mockElectronAPI({
+      callAudioUpdateSettings: async () => ({
+        ok: true,
+        error: null,
+        view: VIEW,
+        clearedTaskIds: [7, 9],
+      }),
+      callAudioGetState: async () => ({ ok: true }),
+    });
+    const store = useCallRecordingsStore();
+    const res = await store.updateSettings({ asrLanguage: 'auto' });
+    expect(res.ok).toBe(true);
+    expect(res.clearedTaskIds).toEqual([7, 9]);
+  });
+
+  it('updateSettings 成功但无 clearedTaskIds：返回 undefined（不吞字段语义）', async () => {
+    mockElectronAPI({
+      callAudioUpdateSettings: async () => ({ ok: true, error: null, view: VIEW }),
+      callAudioGetState: async () => ({ ok: true }),
+    });
+    const store = useCallRecordingsStore();
+    const res = await store.updateSettings({ rawKeepDays: 30 });
+    expect(res.ok).toBe(true);
+    expect(res.clearedTaskIds).toBeUndefined();
+  });
+});
+
+/**
  * ⑩a §3：统计条「待确认」改走后端现成参数 pendingOnly（与 stats.pending 同 SQL 口径）。
  * 钉三件事：showPending 置位且清其余筛选、buildOpts 仅在该位时产 pendingOnly、
  * resetFilters 复位该位（旧 decision='pending' 深链口径不再复用）。

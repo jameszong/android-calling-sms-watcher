@@ -29,6 +29,7 @@ import {
 } from './wavUtil';
 import {
   DIALOGUE_SPEAKERS,
+  dialogueResumeMatches,
   dialogueToText,
   parseDialogue,
   planDialogueLadder,
@@ -67,6 +68,7 @@ import {
   buildDoubaoQuery,
   submitDoubaoTask,
   queryDoubaoTask,
+  speakerAttributionOf,
   utterancesToSegments,
   newTaskId,
 } from './doubaoAsr';
@@ -76,6 +78,20 @@ import { resolveAsrKey } from './asrProvider';
 import type { DoubaoQueryOutcome, DoubaoSubmitResult, FetchLike as DoubaoFetchLike, HttpRequestSpec } from './doubaoAsr';
 import type { AsrStatus, CallAudioSettings } from '../db/types';
 import { applySettingsDefaults, type AsrPatch } from '../db/callRecordingService';
+// P0-1/P0-3：语种解析/映射/门禁文案的唯一出处（零依赖纯模块，不构成循环）。
+// 本队列只调 resolveAsrRequestPlan，禁止再写第二套三元映射。
+import {
+  ASR_LANGUAGE_GATE_ERROR,
+  ASR_LANGUAGE_INVALID_REASON,
+  asrRunKey,
+  isAsrLanguageSetting,
+  parseAsrLanguageSetting,
+  resolveAsrRequestPlan,
+  type AsrLanguageResolution,
+  type AsrLanguageSetting,
+  type AsrProviderId,
+  type AsrRequestPlan,
+} from './asrLanguage';
 
 /** 最多 3 次尝试（首发 + 2 次重试），退避 2s / 8s / 20s */
 export const MAX_ASR_ATTEMPTS = 3;
@@ -165,11 +181,81 @@ export interface AsrJobRow {
   /** 豆包任务 UUID（重启续查；已存在则只 query 不重提） */
   asr_task_id?: string | null;
   /**
+   * 行上记录的**新 submit 语种**（P0-4 审计列 `call_recordings.asr_language`）。
+   * 精确 auto/zh/en 才算已知；null/空/历史 wire 串（zh-CN 等）一律按「未记录」处理
+   * （保持「有 task_id 只 query」的旧契约，UI 显示未记录）。
+   */
+  asr_language?: string | null;
+  /** 行上记录的供应商（doubao/mimo）；null/未知 = 未记录 */
+  asr_provider?: string | null;
+  /** 行当前 ASR 状态（loadJob 对账用；running 行不自动重提） */
+  asr_status?: string | null;
+  /** 行当前 ASR 错误文案（对账后返回更新后的投影；调用方不必回读库） */
+  asr_error?: string | null;
+  /**
    * 主档来源（db 列 audio_source）。`'miui-builtin'` ＝ MIUI 系统录音导入件
    * （外部单声道 MP3）：M2 分派走 MP3 帧边界切片路径，**不进 WAV 管线、不进分轨对话**；
    * 缺失/null ⇒ scrcpy 采集链（既有语义逐字节不变）。
    */
   audio_source?: string | null;
+}
+
+/** `loadJob` 对账目标：当前**有效**语种（parse 后）与当前供应商（applySettingsDefaults 后） */
+export interface AsrJobSettingsTarget {
+  language: AsrLanguageSetting;
+  provider: AsrProviderId;
+}
+
+export interface AsrTaskResetPlan {
+  /** 清理后的行投影：task_id=null、asr_status='queued'、asr_error=原因 */
+  row: AsrJobRow;
+  /** 要写进 `asr_error` 的中文原因（调用方 updateAsr 与返回行共用一个字符串） */
+  asrError: string;
+}
+
+/**
+ * 已有 `task_id` 的行与当前设置对账（P0-4，2026-11-26）。
+ *
+ * **唯一决策出处**：生产调用点只有 `bootstrap.loadJob`（拿到行后、返回给队列前）；
+ * 命中后由 loadJob 做两步副作用 `clearAsrTaskId(id)` + `updateAsr(id, {queued, error})`，
+ * `transcribeOne` 拿到的已是无任务号的行 ⇒ 自然按新设置 submit，
+ * **不保留旧 task_id、不进入 failed 死循环、也不在 pump 里扫全表**。
+ *
+ * 触发条件（OR）：
+ *  - 行上 `asr_language` 是精确 auto|zh|en 且 != 当前有效语种；
+ *  - 行上 `asr_provider` 是 doubao|mimo 且 != 当前供应商。
+ *
+ * 刻意不触发（保持旧契约）：
+ *  - 无 task_id（没东西可清）；
+ *  - `asr_status='running'`（不自动重提正在跑的任务；遗留 running 由 requeueStale 处理）；
+ *  - 语种为 null/空/历史 wire 串（zh-CN 等）且供应商相同/未记录 ⇒ 继续「有 task_id 只 query」。
+ */
+export function planAsrTaskResetForSettingsChange(
+  row: AsrJobRow,
+  current: AsrJobSettingsTarget,
+): AsrTaskResetPlan | null {
+  const taskId = (row.asr_task_id ?? '').trim();
+  if (!taskId) return null;
+  if (row.asr_status === 'running') return null;
+
+  const recordedLanguage: AsrLanguageSetting | null = isAsrLanguageSetting(row.asr_language)
+    ? row.asr_language
+    : null;
+  const languageChanged = recordedLanguage !== null && recordedLanguage !== current.language;
+
+  const recordedProvider: AsrProviderId | null =
+    row.asr_provider === 'doubao' || row.asr_provider === 'mimo' ? row.asr_provider : null;
+  const providerChanged = recordedProvider !== null && recordedProvider !== current.provider;
+
+  if (!languageChanged && !providerChanged) return null;
+
+  const asrError = languageChanged
+    ? `语种已变更（原：${recordedLanguage}，当前：${current.language}）；旧任务号已清除，将按新语种重新提交`
+    : `供应商已变更（原：${recordedProvider}，当前：${current.provider}）；旧任务号已清除，将按当前设置重新提交`;
+  return {
+    row: { ...row, asr_task_id: null, asr_status: 'queued', asr_error: asrError },
+    asrError,
+  };
 }
 
 export type AsrPhase =
@@ -197,7 +283,12 @@ export interface AsrProgressEvent {
 export type SleepFn = (ms: number) => Promise<void>;
 
 export interface AsrPorts {
-  loadSettings(): Partial<CallAudioSettings>;
+  /**
+   * 生效设置。P0-2/P0-3：可选 `asrLanguageRaw` = settings 表里的**原始** asrLanguage 串
+   * （可能非法，如 `zh-CN`）；队列据此区分 valid/default/invalid。缺失时回落到
+   * 已解析的 `asrLanguage`（生产装配 bootstrap.loadSettingsResolved 会带出原始串）。
+   */
+  loadSettings(): Partial<CallAudioSettings> & { asrLanguageRaw?: string };
   /**
    * ASR 完成后触发纪要队列。**唯一调用点在队列泵**（`pump` 里 `out.ok` 之后，
    * D-SUM 裁决 2：两 provider 分发一处，禁止在 transcribeOne 各 done 分支再各写一遍）。
@@ -241,6 +332,11 @@ export interface TranscribeOutcome {
   attemptsUsed: number;
   /** 下次重试时间（未安排则为 null） */
   nextRetryMs: number | null;
+  /**
+   * 非致命提示（P0-3）：如豆包 invalid 语种按 auto 提交时回传 `invalidLanguageSetting`，
+   * 供上层 UI 提示；不改变成功/失败语义。
+   */
+  warning?: string;
 }
 
 /**
@@ -257,7 +353,9 @@ export async function transcribeOne(
   ports: AsrPorts,
   rate?: RateGate,
 ): Promise<TranscribeOutcome> {
-  const cfg = applySettingsDefaults(ports.loadSettings());
+  // 原始设置只读一次：cfg 是解析后的有效态；asrLanguageRaw 保留 KV 原串（P0-3）。
+  const rawSettings = ports.loadSettings();
+  const cfg = applySettingsDefaults(rawSettings);
   /** 本次实际使用的 key = 所选供应商那一把（脱敏与发送共用同一个解析结果，防两处口径分叉） */
   const asrKey = resolveAsrKey(cfg);
   /** 上游/文件系统错误文本入库前统一脱敏 */
@@ -303,6 +401,31 @@ export async function transcribeOne(
     return finish(false, '', `门禁未通过：${gating.reason}`, 0);
   }
 
+  /* ---- 语种解析（P0-3：在无语音/门禁之后、任何文件读取/外发之前） ----
+   * 原始 KV 串优先（invalid 由 status 区分；豆包按 auto 提交，MiMo 零请求）；
+   * 缺失时回落到已解析值。映射唯一出处 = asrLanguage.resolveAsrRequestPlan。 */
+  const langSetting = parseAsrLanguageSetting(
+    typeof rawSettings.asrLanguageRaw === 'string'
+      ? rawSettings.asrLanguageRaw
+      : rawSettings.asrLanguage,
+  );
+  const provider: AsrProviderId = cfg.asrProvider === 'mimo' ? 'mimo' : 'doubao';
+  const langPlan = resolveAsrRequestPlan(provider, langSetting, {
+    speakerInfo: cfg.asrSpeakerInfo,
+    ddc: cfg.asrEnableDdc,
+  });
+  if (!langPlan.supported) {
+    // MiMo invalid：队列零请求（连主档都不读），错误串与设置写入共用同一机器码。
+    ports.updateAsr(row.id, { asr_status: 'skipped', asr_error: ASR_LANGUAGE_GATE_ERROR });
+    ports.onEvent({
+      type: 'asr-progress',
+      id: row.id,
+      phase: 'gating-skipped',
+      error: ASR_LANGUAGE_INVALID_REASON,
+    });
+    return finish(false, '', ASR_LANGUAGE_GATE_ERROR, 0);
+  }
+
   if (!row.master_path) {
     const msg = '主档路径为空';
     ports.updateAsr(row.id, { asr_status: 'failed', asr_error: msg });
@@ -328,7 +451,9 @@ export async function transcribeOne(
   // 放在三重门禁与主档路径检查**之后**：门禁/路径语义与既有链路完全一致；
   // 放 provider 分发与 WAV 声道解析**之前**：单声道外部件不进分轨/对话式路径。
   if (row.audio_source === 'miui-builtin') {
-    return await transcribeMiuiMp3(row, ports, cfg, buf, asrKey, safe, base, finish);
+    return await transcribeMiuiMp3(
+      row, ports, cfg, buf, asrKey, safe, base, finish, langSetting, langPlan,
+    );
   }
 
   const duration = wavDurationSec(buf);
@@ -341,7 +466,7 @@ export async function transcribeOne(
 
   // 供应商分发：豆包录音文件识别（默认）走独立的 submit→query 异步路径。
   if (cfg.asrProvider !== 'mimo') {
-    return await transcribeDoubao(row, ports, cfg, buf, duration, asrKey);
+    return await transcribeDoubao(row, ports, cfg, buf, duration, asrKey, langSetting);
   }
 
   /**
@@ -383,12 +508,14 @@ export async function transcribeOne(
       },
       safe, base, finish, rate ?? makeRateGate(ports, { rpm: cfg.asrRpm, tpm: cfg.asrTpm }),
       asrKey,
+      langPlan,
     );
   }
 
   const plans = planAsrChunks(duration, cfg.asrMaxSec);
   return await transcribeMonoChunks({
     row, ports, cfg, apiKey: asrKey, safe, base, finish,
+    languagePlan: langPlan,
     count: plans.length,
     format: 'wav',
     marker: monoMarker(decision),
@@ -409,6 +536,8 @@ interface MonoChunkArgs {
   cfg: CallAudioSettings;
   /** 门禁已放行的 MiMo key（resolveAsrKey 结果；与豆包路径同法穿透，取键唯一出处） */
   apiKey: string;
+  /** 已解析的 MiMo 请求计划（supported 入口已判定；MiMo wire == value） */
+  languagePlan: AsrRequestPlan;
   safe: (s: string | null | undefined) => string;
   base: Omit<TranscribeOutcome, 'ok' | 'text' | 'error' | 'chunks'>;
   finish: (
@@ -433,14 +562,15 @@ interface MonoChunkArgs {
  * 失败/重试语义天然与既有 ASR 一致，不存在第二套）。
  */
 async function transcribeMonoChunks(a: MonoChunkArgs): Promise<TranscribeOutcome> {
-  const { row, ports, cfg, apiKey, safe, base, finish, count, format, marker, getPiece } = a;
+  const { row, ports, cfg, apiKey, languagePlan, safe, base, finish, count, format, marker, getPiece } = a;
   ports.updateAsr(row.id, {
     asr_status: 'running',
     asr_requested_at: ports.now(),
     asr_error: null,
     asr_provider: DEFAULT_ASR_PROVIDER,
     asr_model: cfg.asrModel || DEFAULT_ASR_MODEL,
-    asr_language: cfg.asrLanguage,
+    // P0-3 审计：新请求写有效逻辑值（MiMo 只会到这里，invalid 已在入口 skip）
+    asr_language: languagePlan.value,
     asr_chunks: count,
     // 重新转写先清掉旧的对话结构：否则界面上会拿着上一版的分段配新一版文本
     asr_dialogue_json: JSON.stringify(marker),
@@ -469,7 +599,8 @@ async function transcribeMonoChunks(a: MonoChunkArgs): Promise<TranscribeOutcome
         model: cfg.asrModel,
         wavBase64: piece.buf.toString('base64'),
         format,
-        language: cfg.asrLanguage,
+        // MiMo wire == 有效值（auto/zh/en）；mapper 唯一出处仍是 asrLanguage 的 plan
+        language: languagePlan.value,
       });
       parsed = await ports.request(spec);
     } catch (e) {
@@ -565,6 +696,10 @@ async function transcribeMiuiMp3(
     chunks: number,
     extra?: Partial<TranscribeOutcome>,
   ) => TranscribeOutcome,
+  /** 语种解析结果（原始 KV→有效值；豆包 invalid 按 auto、MiMo invalid 入口已 skip） */
+  langSetting: AsrLanguageResolution,
+  /** MiMo 请求计划（MIUI 分支只用 MiMo 时读；豆包分支传 langSetting 重新按声道解析） */
+  langPlan: AsrRequestPlan,
 ): Promise<TranscribeOutcome> {
   const probe = probeMp3(buf);
   const duration = probe?.durationSec ?? 0;
@@ -576,7 +711,7 @@ async function transcribeMiuiMp3(
     return finish(false, '', msg, 0);
   }
   if (cfg.asrProvider !== 'mimo') {
-    return await transcribeDoubao(row, ports, cfg, buf, duration, apiKey, {
+    return await transcribeDoubao(row, ports, cfg, buf, duration, apiKey, langSetting, {
       dataB64: buf.toString('base64'),
       format: 'mp3',
       channels: 1,
@@ -585,6 +720,7 @@ async function transcribeMiuiMp3(
   const slices = splitMp3ByDurationDetailed(buf, cfg.asrMaxSec);
   return await transcribeMonoChunks({
     row, ports, cfg, apiKey, safe, base, finish,
+    languagePlan: langPlan,
     count: slices.length,
     format: 'mp3',
     marker: miuiMonoMarker(),
@@ -659,6 +795,8 @@ async function transcribeDoubao(
   duration: number,
   /** 门禁已放行的豆包 key（resolveAsrKey 的结果；此处不再自行取键，杜绝第二出处） */
   apiKey: string,
+  /** 语种解析结果（原始 KV→有效值）；plan 在拿到真实声道数后由 runDoubaoSubmitQuery 生成 */
+  langSetting: AsrLanguageResolution,
   /**
    * M2：MIUI 外部 MP3 的容器参数（原始字节 base64、format:'mp3'、channel:1）。
    * 传入即**跳过 parseWav/encodeMp3FromPcm**（对 MP3 跑 WAV 解析正是 M1 必败根因）；
@@ -667,7 +805,7 @@ async function transcribeDoubao(
   audioOverride?: DoubaoAudio,
 ): Promise<TranscribeOutcome> {
   const audio = audioOverride ?? await prepareDoubaoAudio(ports, buf);
-  return await runDoubaoSubmitQuery(row, ports, cfg, audio, duration, apiKey);
+  return await runDoubaoSubmitQuery(row, ports, cfg, audio, duration, apiKey, langSetting);
 }
 
 /** 豆包请求的音频容器参数（M2 公共化的接缝：WAV 编码产物 / MIUI 原始 MP3 都归一到这一个形状） */
@@ -709,15 +847,29 @@ async function runDoubaoSubmitQuery(
   duration: number,
   /** 门禁已放行的豆包 key（resolveAsrKey 的结果；此处不再自行取键，杜绝第二出处） */
   apiKey: string,
+  /** 语种解析结果（原始 KV→有效值）；invalid 按 auto 提交 */
+  langSetting: AsrLanguageResolution,
 ): Promise<TranscribeOutcome> {
   const safe = (s: string | null | undefined) => scrubSecret(s, apiKey);
+  // P0-3：请求计划唯一出处。真实声道数在这里才确定（MIUI 链恒 1；WAV 链来自主档）。
+  const plan = resolveAsrRequestPlan('doubao', langSetting, {
+    channel: audio.channels === 2 ? 2 : 1,
+    speakerInfo: cfg.asrSpeakerInfo,
+    ddc: cfg.asrEnableDdc,
+  });
+  /** invalid 不阻断（按 auto 提交），但提示随结果回传，不能静默丢 */
+  const langWarning = plan.status === 'invalid' ? ASR_LANGUAGE_INVALID_REASON : undefined;
   const base: Omit<TranscribeOutcome, 'ok' | 'text' | 'error' | 'chunks'> = {
     seconds: 0, tokens: 0,
     attemptsUsed: Math.max(0, row.asr_attempts ?? 0), nextRetryMs: null,
   };
   const finish = (ok: boolean, text: string, error: string | null, chunks: number,
     extra: Partial<TranscribeOutcome> = {}): TranscribeOutcome =>
-    ({ ok, text, error, chunks, ...base, ...extra });
+    ({
+      ok, text, error, chunks, ...base,
+      ...(langWarning ? { warning: langWarning } : {}),
+      ...extra,
+    });
 
   if (!apiKey) {
     // 理论不可达（resolveGating 已挡）；保留为纵深防御：宁可 skipped 也不发无 key 请求
@@ -731,22 +883,22 @@ async function runDoubaoSubmitQuery(
    * 根本不存在的 UUID，此后所有重试都走「只 query 不重提」分支 → 永不可恢复。
    * 失败侧口径与 MiMo 重试一致（同一 backoffMs/MAX_ASR_ATTEMPTS 出处）：
    * attempts+1 + asr_next_retry_ms，并显式清 task_id（防御存量坏行）。 */
+  const existingTaskId = (row.asr_task_id ?? '').trim();
   ports.updateAsr(row.id, {
     asr_status: 'running', asr_error: null,
     asr_provider: 'doubao', asr_model: 'volc.seedasr.auc',
     asr_chunks: 1, asr_requested_at: ports.now(),
+    // P0-3 审计：新 submit 写逻辑值 auto/zh/en；已有 task_id 的 query 续查**不覆盖**行上原值
+    ...(existingTaskId ? {} : { asr_language: plan.value }),
   });
-  let taskId = (row.asr_task_id ?? '').trim();
+  let taskId = existingTaskId;
   if (!taskId) {
     taskId = newTaskId();
     const spec = buildDoubaoSubmit({
       apiKey, taskId, data: audio.dataB64, format: audio.format,
       channel: (audio.channels === 2 ? 2 : 1) as 1 | 2,
-      language: cfg.asrLanguage === 'en' ? 'en-US' : cfg.asrLanguage === 'zh' ? 'zh-CN' : undefined,
-      req: {
-        speakerInfo: cfg.asrSpeakerInfo,
-        punc: cfg.asrEnablePunc, itn: cfg.asrEnableItn, ddc: cfg.asrEnableDdc,
-      },
+      plan,
+      req: { punc: cfg.asrEnablePunc, itn: cfg.asrEnableItn },
     });
     ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'start', chunkCount: 1 });
     const sub = await (ports.submitDoubao?.(spec) ?? submitDoubaoTask(spec));
@@ -836,11 +988,24 @@ async function runDoubaoSubmitQuery(
      * ch 0/1 仅是展示槽位（首现序），**不得**被翻译成「我方/对方」——rawSpeaker 原样随
      * 句落库，身份呈现（「说话人N（身份待确认）」）归 UI 层（D-UI 卡）。 */
     const isStereo = audio.channels === 2;
+    // P0-5 时序红线：统计必须在 utterancesToSegments 回填占位 '1' **之前**
+    // （回填后统计会把「服务端没给 speaker」误报成 full，诚实退化失效）。
+    const speakerTally = isStereo ? null : speakerAttributionOf(q.utterances);
     const segments = utterancesToSegments(q.utterances, isStereo ? 'channel' : 'cluster');
     const t: DialogueTranscript = {
       mode: 'dialogue', provider: 'doubao', resourceId: 'volc.seedasr.auc',
       speakers: { self: DIALOGUE_SPEAKERS.self, peer: DIALOGUE_SPEAKERS.peer },
       segments, requests: 1, partial: false, audioSec: duration,
+      // 单声道才写归属元数据：not-requested = 语种/开关没请求（不是请求失败）；
+      // 请求了则如实记 full/partial/none 与实际聚类人数。双声道不写（身份由 channel_id 承载）。
+      ...(speakerTally
+        ? {
+            speakerAttribution: plan.speakerInfoEffective
+              ? speakerTally.attribution
+              : ('not-requested' as const),
+            ...(plan.speakerInfoEffective ? { speakerCount: speakerTally.speakerCount } : {}),
+          }
+        : {}),
     };
     // asr_text 投影单点（D7-3A 修复轮 Y-F 收编）：channel→我方/对方、cluster→说话人N
     // 的分支判定唯一在 dialogue.segmentsToAsrText（按段自身 rawSpeaker，非 isStereo），
@@ -892,15 +1057,26 @@ async function transcribeDialogue(
   /** 门禁已放行的 MiMo key（resolveAsrKey 结果；与 transcribeDoubao 同法穿透，
    *  不再自行取 cfg——取键唯一出处，修复轮 Tom D4） */
   apiKey: string,
+  /** 已解析的 MiMo 请求计划（supported 入口已判定；MiMo wire == value） */
+  languagePlan: AsrRequestPlan,
 ): Promise<TranscribeOutcome> {
   /**
    * 断点续传（用户 09-15 拍板 Q5=A）：已成功的片段先落库，重跑时**只补没成功的**，
    * 不重送全通 —— 已花出去的额度不能白费。键是 `ch@起-止`（阈值变了键就变，
    * 那正是我们要的：换了切法就等于换了一份工作，不该复用旧文本）。
+   *
+   * P0-4（2026-11-26）：段键之上再加一层**缓存身份** `runKey`（provider+有效语种+
+   * model+format）。旧 JSON 无 runKey（升级前存量）或身份不同（改语种/模型）⇒
+   * 旧片段一律不复用、全量重发——跨语种复用会让「文本是谁说的/是哪国语种」自相矛盾。
+   * 判定唯一出处 = dialogue.dialogueResumeMatches，勿在此自写比较。
    */
+  const runKey = asrRunKey('mimo', languagePlan, cfg.asrModel, 'wav');
+  const previous = parseDialogue(row.asr_dialogue_json);
   const done = new Map<string, DialogueSegment>();
-  for (const s of parseDialogue(row.asr_dialogue_json)?.segments ?? []) {
-    done.set(segmentKey(s.ch, s.startSec, s.endSec), s);
+  if (dialogueResumeMatches(previous, runKey)) {
+    for (const s of previous.segments) {
+      done.set(segmentKey(s.ch, s.startSec, s.endSec), s);
+    }
   }
   const pending = items.filter((it) => !done.has(segmentKey(it.ch, it.startSec, it.endSec)));
 
@@ -910,7 +1086,8 @@ async function transcribeDialogue(
     asr_error: null,
     asr_provider: DEFAULT_ASR_PROVIDER,
     asr_model: cfg.asrModel || DEFAULT_ASR_MODEL,
-    asr_language: cfg.asrLanguage,
+    // P0-3 审计：新请求写有效逻辑值（MiMo invalid 已在入口 skip，绝不落脏串）
+    asr_language: languagePlan.value,
     asr_chunks: items.length,
   });
   ports.onEvent({ type: 'asr-progress', id: row.id, phase: 'start', chunkCount: items.length });
@@ -936,6 +1113,10 @@ async function transcribeDialogue(
       droppedEmpty,
       plan: items,
       partial,
+      // P0-4：partial 与 done **两次快照都写**当前缓存身份（只写 done 会让半途
+      // 续跑把旧片段当无身份数据全量重发，断点续传价值归零）
+      runKey,
+      language: languagePlan.value,
     };
     if (!partial) delete t.reason;
     return t;
@@ -990,7 +1171,8 @@ async function transcribeDialogue(
           model: cfg.asrModel,
           wavBase64: piece.toString('base64'),
           format: 'wav',
-          language: cfg.asrLanguage,
+          // MiMo wire == 有效值（auto/zh/en）；mapper 唯一出处仍是 asrLanguage 的 plan
+          language: languagePlan.value,
         });
         parsed = await ports.request(spec);
         rate.settle(sentAt, typeof parsed.tokens === 'number' ? parsed.tokens : 0);
@@ -1320,7 +1502,8 @@ export class AsrQueue {
 
 /** 生产环境的默认端口装配（唯一的"脏"地方：真 fs / 真 fetch / 真 DB） */
 export interface DefaultPortsInput {
-  loadSettings: () => Partial<CallAudioSettings>;
+  /** 生产装配传 bootstrap.loadSettingsResolved（带原始 asrLanguageRaw，P0-3） */
+  loadSettings: () => Partial<CallAudioSettings> & { asrLanguageRaw?: string };
   updateAsr: (id: number, patch: AsrPatch) => void;
   onEvent?: (ev: AsrProgressEvent) => void;
   log?: (msg: string) => void;

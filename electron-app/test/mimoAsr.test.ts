@@ -62,6 +62,20 @@ describe('buildAsrRequest', () => {
     expect(spec.url).toBe('https://token-plan-cn.xiaomimimo.com/v1/chat/completions');
   });
 
+  it.each(['auto', 'zh', 'en'] as const)('只接受 auto/zh/en：%s 原样进入 asr_options.language', (lang) => {
+    const spec = buildAsrRequest({ apiKey: KEY, wavBase64: 'QUJD', language: lang });
+    expect(JSON.parse(spec.body).asr_options.language).toBe(lang);
+  });
+
+  it.each(['zh-CN', 'en-US', 'yue-CN', 'bogus', 'AUTO'])(
+    '未知语种 %s 直接挡下，绝不进入 asr_options.language（队列前还有一道 skip）',
+    (bad) => {
+      expect(() =>
+        buildAsrRequest({ apiKey: KEY, wavBase64: 'QUJD', language: bad as never }),
+      ).toThrow(AsrConfigError);
+    },
+  );
+
   it.each([
     ['缺 key', { apiKey: '', wavBase64: 'QUJD' }],
     ['只有空格', { apiKey: '   ', wavBase64: 'QUJD' }],

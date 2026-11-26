@@ -13,6 +13,7 @@ import {
   CLUSTER_HEADER_NOTE,
 } from '../src/callAudio/transcriptExport';
 import type { DialogueSegment } from '../src/callAudio/dialogue';
+import { speakerAttributionNotice } from '../src/callAudio/dialogue';
 
 describe('secToHms', () => {
   it.each([
@@ -274,5 +275,38 @@ describe('correctionsNote 表头审计行（D7-3A：导出卷宗面自带校订�
     expect(withEmpty.text).toBe(without.text);
     expect(withEmpty.text).not.toContain('已校订');
     expect(withEmpty.lines).toEqual(without.lines);
+  });
+});
+
+/* ================= P0-5（2026-11-26）：说话人归属提示（txt 表头加、SRT 不动） ================= */
+
+describe('speakerAttribution 导出提示（文案唯一出处=dialogue.speakerAttributionNotice）', () => {
+  const voiceSegs: DialogueSegment[] = [{ ch: 0, startSec: 0, endSec: 3, text: '甲' }];
+
+  it.each(['none', 'partial', 'not-requested'] as const)(
+    '%s ⇒ txt 表头追加同一提示，位于正文之前',
+    (attribution) => {
+      const note = speakerAttributionNotice(attribution);
+      expect(note).toBeTruthy();
+      const { text } = buildLinedTranscript(voiceSegs, { header: { speakerAttribution: attribution } });
+      expect(text).toContain(note as string);
+      expect(text.indexOf(note as string)).toBeLessThan(text.indexOf('0001\t'));
+    },
+  );
+
+  it('full / 缺省 / 旧 JSON（undefined）⇒ 零痕迹：与不传字段逐字节相等', () => {
+    const base = buildLinedTranscript(voiceSegs, { header: {} }).text;
+    expect(buildLinedTranscript(voiceSegs, { header: { speakerAttribution: 'full' } }).text).toBe(base);
+    expect(buildLinedTranscript(voiceSegs, { header: { speakerAttribution: undefined } }).text).toBe(base);
+    expect(base).not.toContain('占位');
+    expect(base).not.toContain('未请求说话人');
+  });
+
+  it('SRT 不变：字幕格式无表头，不掺说话人归属提示', () => {
+    const srt = buildSrt(voiceSegs);
+    expect(srt).toContain('我方：甲');
+    expect(srt).not.toContain('占位');
+    expect(srt).not.toContain('未请求说话人');
+    expect(buildSrtArtifact(voiceSegs)).toBe(srt);
   });
 });

@@ -140,6 +140,12 @@ describe('rendererUtil/format · asrErrorDisplay（门禁未通过 → 中文指
       expect(asrErrorDisplay(`门禁未通过：${r}`)).toContain('设置 → 通话录音');
     }
   });
+  it('invalidLanguageSetting（P0-5 语种校验失败）映射为中文并指设置页', () => {
+    const t = asrErrorDisplay('门禁未通过：invalidLanguageSetting')!;
+    expect(t).toContain('语种设置无效');
+    expect(t).toContain('设置 → 通话录音');
+    expect(t).not.toContain('invalidLanguageSetting');
+  });
   it('门禁前缀但未知原因 ⇒ 保留前缀 + 原文透传（不认得的错误不吞）', () => {
     expect(asrErrorDisplay('门禁未通过：newReason')).toBe('门禁未通过：newReason');
     expect(asrErrorDisplay('门禁未通过：')).toBe('门禁未通过：');

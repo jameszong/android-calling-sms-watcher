@@ -20,7 +20,13 @@ import { getAdbPathSync } from '../adbPath';
 
 import { CallAudioService, isPlayable, parseDialingActive, type CallAudioDeps, type CallState, type StartResult } from './callAudioService';
 import { MirrorManager, MIRROR_OFF, type MirrorActionResult, type MirrorState } from './mirrorService';
-import { AsrQueue, createDefaultAsrPorts, type AsrQueueDeps } from './asrQueue';
+import {
+  AsrQueue,
+  createDefaultAsrPorts,
+  planAsrTaskResetForSettingsChange,
+  type AsrJobRow,
+  type AsrQueueDeps,
+} from './asrQueue';
 import { SummaryQueue, createDefaultSummaryDeps, type SummaryRefineResult } from './summaryQueue';
 import { resolveScrcpy, type ScrcpyResolution } from './paths';
 import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren, probeScrcpyVersion } from './scrcpyRunner';
@@ -28,6 +34,8 @@ import type { AsrParsed } from './mimoAsr';
 import { loadVisionApiConfig } from '../settingsService';
 import { applyCorrections, correctionsAuditNote, parseDialogue } from './dialogue';
 import { buildLinedTranscript, buildSrtArtifact, type TranscriptFormat, type TranscriptHeaderInfo } from './transcriptExport';
+// P0-4：loadJob 的「语种/供应商不符 ⇒ 清号重排」使用语种单一出处的解析函数。
+import { parseAsrLanguageSetting } from './asrLanguage';
 import {
   applySettingsDefaults,
   assignCase,
@@ -41,6 +49,7 @@ import {
   linkedCallIds,
   listUnlinkedForDevice,
   clearCallLink,
+  clearAsrTaskId,
   patchRecordingNumber,
   renameRecording,
   getDeviceDisplayName,
@@ -109,15 +118,27 @@ export function defaultRecordingRoot(): string {
 }
 
 /**
+ * 设置快照 + **原始语种串**（P0-2）。
+ *
+ * `asrLanguage` 是解析后的有效值（auto/zh/en）；`asrLanguageRaw` 是 settings 表里的原值
+ * （可能非法，如 `zh-CN`），供 `toSettingsView` 计算 status/raw、供 ASR 队列判定 MiMo
+ * invalid 零请求。派生字段只在快照/视图层，绝不写回 KV。
+ */
+export type ResolvedCallAudioSettings = CallAudioSettings & { asrLanguageRaw?: string };
+
+/**
  * 设置快照。
  * ⚠ 必须在这里补 dir 默认值：`callAudioService` 用 `cfg.dir || '.'` 决定落盘目录，
  * 而 KV 里 dir 的默认值是空串 —— 不补就会把录音写进进程工作目录（安装目录，
  * 通常无写权限且卸载即丢），所以默认值在本层落地而不是 KV 层。
  */
-export function loadSettingsResolved(): CallAudioSettings {
-  const cfg = applySettingsDefaults(readCallAudioSettings());
+export function loadSettingsResolved(): ResolvedCallAudioSettings {
+  const raw = readCallAudioSettings();
+  const cfg = applySettingsDefaults(raw);
   if (!cfg.dir.trim()) cfg.dir = defaultRecordingRoot();
-  return cfg;
+  // 原始 asrLanguage 串随快照带出（缺失 = undefined；空串照带，parse 会落 default）。
+  const asrLanguageRaw = typeof raw.asrLanguage === 'string' ? raw.asrLanguage : undefined;
+  return asrLanguageRaw === undefined ? cfg : { ...cfg, asrLanguageRaw };
 }
 
 const ownNumberCache = new Map<string, string | null>();
@@ -333,6 +354,74 @@ function buildSummaryQueue0(): SummaryQueue {
   return new SummaryQueue(deps, { limit: 20 });
 }
 
+/**
+ * `AsrQueue` 的 loadJob 实现（P0-4 起独立导出，供真接线测试；生产唯一调用点=下方 deps）。
+ *
+ * 除既有的 coverage/channelStats 投影外，本函数承担 **task_id 设置对账**：
+ * 行上有任务号但语种/供应商与当前设置不符时，当场清号 + 置 queued + 写中文原因，
+ * 返回清理后的行；transcribeOne 据此自然按新设置 submit（不保留旧号、不进 failed 死循环）。
+ * 处理点只在这里，不在 pump 里扫全表；running 行与 legacy 未记录语种由纯决策函数
+ * `planAsrTaskResetForSettingsChange` 判定为「不碰」。
+ */
+export function loadAsrJobForQueue(id: number): AsrJobRow | null {
+  const r = getCallRecording(id);
+  if (!r) return null;
+  // 对话式转写的准入判断需要 coverage（不能只看声道数：旧双路件也是 2 声道，
+  // 但两轨时间轴没对齐，拿它做气泡就是造“谁在何时说了什么”的假话）
+  let coverage: string | null = null;
+  let ig: Record<string, unknown> = {};
+  try {
+    ig = JSON.parse(r.integrity_json ?? '{}') as Record<string, unknown>;
+    coverage = typeof ig.coverage === 'string' ? ig.coverage : null;
+  } catch {
+    coverage = null;
+  }
+  // 有声秒数与峰值来自封存时写入的 channelStats：缺字段就是“没测过”，
+  // 必须保持 undefined 让限流/跳过判定知道“不知道”，不要拿 0 冒充 0
+  let voicedTotalSec: number | undefined;
+  let channelPeaks: number[] | undefined;
+  try {
+    const cs = ig.channelStats;
+    if (Array.isArray(cs) && cs.length) {
+      voicedTotalSec = cs.reduce((s: number, c: { voicedSec?: number }) => s + (c?.voicedSec ?? 0), 0);
+      channelPeaks = cs.map((c: { peak?: number }) => c?.peak ?? 0);
+    }
+  } catch {
+    /* 没有 channelStats 就走保守分支 */
+  }
+  const job: AsrJobRow = {
+    id: r.id,
+    master_path: r.master_path,
+    asr_attempts: r.asr_attempts,
+    status: r.status,
+    channels: r.channels,
+    coverage,
+    voicedTotalSec,
+    channelPeaks,
+    asr_dialogue_json: r.asr_dialogue_json ?? null,
+    asr_task_id: r.asr_task_id ?? null,
+    // M2（2026-11-13）：主档来源透传——'miui-builtin' 行由 transcribeOne 分派到
+    // MP3 帧切片路径（不进 WAV 管线/分轨对话）；scrcpy 行为 null/其它值，路径不变。
+    audio_source: r.audio_source ?? null,
+    // P0-4（2026-11-26）：任务号对账字段透传（null/未知 = 未记录，保持旧契约）。
+    asr_language: r.asr_language ?? null,
+    asr_provider: r.asr_provider ?? null,
+    asr_status: r.asr_status ?? null,
+    asr_error: r.asr_error ?? null,
+  };
+  const settings = loadSettingsResolved();
+  const plan = planAsrTaskResetForSettingsChange(job, {
+    language: parseAsrLanguageSetting(
+      typeof settings.asrLanguageRaw === 'string' ? settings.asrLanguageRaw : settings.asrLanguage,
+    ).value,
+    provider: settings.asrProvider,
+  });
+  if (!plan) return job;
+  clearAsrTaskId(id);
+  updateAsr(id, { asr_status: 'queued', asr_error: plan.asrError });
+  return plan.row;
+}
+
 function buildAsrQueue(): AsrQueue {
   const ports = createDefaultAsrPorts({
     loadSettings: () => loadSettingsResolved(),
@@ -344,48 +433,7 @@ function buildAsrQueue(): AsrQueue {
   const deps: AsrQueueDeps = {
     ...ports,
     pendingIds: (limit) => pendingAsrIds(limit),
-    loadJob: (id) => {
-      const r = getCallRecording(id);
-      if (!r) return null;
-      // 对话式转写的准入判断需要 coverage（不能只看声道数：旧双路件也是 2 声道，
-      // 但两轨时间轴没对齐，拿它做气泡就是造“谁在何时说了什么”的假话）
-      let coverage: string | null = null;
-      let ig: Record<string, unknown> = {};
-      try {
-        ig = JSON.parse(r.integrity_json ?? '{}') as Record<string, unknown>;
-        coverage = typeof ig.coverage === 'string' ? ig.coverage : null;
-      } catch {
-        coverage = null;
-      }
-      // 有声秒数与峰值来自封存时写入的 channelStats：缺字段就是“没测过”，
-      // 必须保持 undefined 让限流/跳过判定知道“不知道”，不要拿 0 冒充 0
-      let voicedTotalSec: number | undefined;
-      let channelPeaks: number[] | undefined;
-      try {
-        const cs = ig.channelStats;
-        if (Array.isArray(cs) && cs.length) {
-          voicedTotalSec = cs.reduce((s: number, c: { voicedSec?: number }) => s + (c?.voicedSec ?? 0), 0);
-          channelPeaks = cs.map((c: { peak?: number }) => c?.peak ?? 0);
-        }
-      } catch {
-        /* 没有 channelStats 就走保守分支 */
-      }
-      return {
-        id: r.id,
-        master_path: r.master_path,
-        asr_attempts: r.asr_attempts,
-        status: r.status,
-        channels: r.channels,
-        coverage,
-        voicedTotalSec,
-        channelPeaks,
-        asr_dialogue_json: r.asr_dialogue_json ?? null,
-        asr_task_id: r.asr_task_id ?? null,
-        // M2（2026-11-13）：主档来源透传——'miui-builtin' 行由 transcribeOne 分派到
-        // MP3 帧切片路径（不进 WAV 管线/分轨对话）；scrcpy 行为 null/其它值，路径不变。
-        audio_source: r.audio_source ?? null,
-      };
-    },
+    loadJob: (id) => loadAsrJobForQueue(id),
     requeueStale: (maxAgeMs) => requeueStaleAsr(maxAgeMs),
     hasDeferred: () => hasDeferredAsr(),
     // 定时器 unref：否则退出时会被自己的退避计时器拖住
@@ -1030,13 +1078,49 @@ export function callAudioAssignCase(id: number, caseId: number | null): { ok: bo
  * 解禁退役），此处不再引用。
  * 队列未启动仍回 {ok:false}，与旧 boolean false 包壳等价。
  */
+/** 手动转写端口（可注入：单测钉「forceResubmit 的副作用顺序」，生产用默认实现） */
+export interface CallAudioTranscribeQueue {
+  enqueue(id: number): void;
+  enqueueNow(id: number): void;
+}
+
+export interface CallAudioTranscribeDeps {
+  queue: CallAudioTranscribeQueue | null;
+  /** 只读 asr_status（forceResubmit 的 running 拒绝判据） */
+  getRow(id: number): { asr_status?: string | null } | null;
+  /** 清单行 task_id（生产 = callRecordingService.clearAsrTaskId） */
+  clearTaskId(id: number): void;
+}
+
 export function callAudioTranscribe(
   id: number,
-  opts: { now?: boolean } = {},
+  opts: { now?: boolean; forceResubmit?: boolean } = {},
+  deps: CallAudioTranscribeDeps = {
+    queue,
+    getRow: (rowId) => getCallRecording(rowId),
+    clearTaskId: (rowId) => {
+      clearAsrTaskId(rowId);
+    },
+  },
 ): { ok: boolean; error?: string } {
-  if (!queue) return { ok: false };
-  if (opts.now) queue.enqueueNow(id);
-  else queue.enqueue(id);
+  const q = deps.queue;
+  if (!q) return { ok: false };
+  /*
+   * P0-4（2026-11-26）：forceResubmit 是现有 `callAudio:transcribe` 的 opts 扩展
+   * （无新 IPC 通道）。语义：
+   *  - 行在跑（asr_status='running'）⇒ 拒绝，绝不断一个进行中的任务；
+   *  - 其余先清旧 task_id 再入队 ⇒ transcribeOne 走新 submit（仅 legacy/显式确认后使用）；
+   *  - 缺省 false 保持「有 task_id 只 query」的既有契约，零行为变更。
+   */
+  if (opts.forceResubmit) {
+    const row = deps.getRow(id);
+    if (row?.asr_status === 'running') {
+      return { ok: false, error: '转写进行中，不能强制重新提交' };
+    }
+    deps.clearTaskId(id);
+  }
+  if (opts.now) q.enqueueNow(id);
+  else q.enqueue(id);
   return { ok: true };
 }
 
@@ -1114,6 +1198,8 @@ export function callAudioSaveTranscript(id: number, format: TranscriptFormat = '
     deviceName: row.device_name ?? undefined,
     // 卷宗审计面：有校订才出现这一行（文案出处=dialogue.correctionsAuditNote，零自造）
     correctionsNote: correctionsAuditNote(row.corrections_json) ?? undefined,
+    // P0-5：说话人归属诚实提示（旧 JSON 无字段 ⇒ undefined ⇒ 导出文本逐字节不变）
+    speakerAttribution: parsed.speakerAttribution,
   };
   const { text } = buildLinedTranscript(corrected, { header });
   const outPath = uniquePathLike(path.join(path.dirname(row.master_path), `${baseName}.转写.txt`));
@@ -1203,7 +1289,7 @@ export function callAudioReadSettings(): CallAudioSettingsView {
  */
 export function callAudioWriteSettings(
   patch: Partial<CallAudioSettings>,
-): { ok: boolean; error: string | null; view: CallAudioSettingsView } {
+): { ok: boolean; error: string | null; view: CallAudioSettingsView; clearedTaskIds?: number[] } {
   const before = loadSettingsResolved();
   // 用户把目录清空 = 回到默认目录，不能让空串穿透到落盘层（默认值在本层落地，见 loadSettingsResolved 注）
   const eff: Partial<CallAudioSettings> = { ...patch };
@@ -1218,7 +1304,14 @@ export function callAudioWriteSettings(
   // 幂等：scheduled 闩挡重复排程，代价至多一次 pendingIds 空读）。门禁未过的行不会
   // 因此转写：泵顶 resolveGating 仍逐行判定。
   queue?.wake();
-  return { ok: true, error: null, view: toSettingsView(after) };
+  // P0-4：语种**实际变化**且写库成功时，guarded 已批量清掉 queued 行的旧 task_id；
+  // 同一 IPC 响应把被清行 id 带给设置页（0/1/N 三态 toast；未变语种时字段不出现）。
+  return {
+    ok: true,
+    error: null,
+    view: toSettingsView(after),
+    ...(gate.clearedTaskIds !== undefined ? { clearedTaskIds: gate.clearedTaskIds } : {}),
+  };
 }
 
 /**

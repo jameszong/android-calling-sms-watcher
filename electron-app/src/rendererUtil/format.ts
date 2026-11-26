@@ -105,10 +105,13 @@ export const ASR_SKIPPED_HINT = '转写未开启或未配 key，请到「设置 
  * 非门禁错误（静音跳过/上游报错）原样返回——那些本就是面向用户的中文/事实串。
  * 红线：门禁句只说「为什么没跑+去哪开」，不得把原因渲染成「无法/不支持转写」。
  */
+import { ASR_LANGUAGE_INVALID_MESSAGE } from '../callAudio/asrLanguage';
+
 const ASR_GATING_REASON_TEXT: Record<string, string> = {
   asrDisabled: '自动转写未开启',
   noConsent: '未勾选云端转写合规确认',
   noApiKey: '未配置转写服务 API Key',
+  invalidLanguageSetting: ASR_LANGUAGE_INVALID_MESSAGE,
 };
 
 export function asrErrorDisplay(error: string | null | undefined): string | null {

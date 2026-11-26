@@ -617,8 +617,9 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
     }
   }
 
-  /** 触发/重试一次转写。后端门禁不满足时返回 gating 原因，不会发网络请求。 */
-  async function transcribe(id: number, opts?: { now?: boolean }): Promise<{ ok: boolean; error?: string }> {
+  /** 触发/重试一次转写。后端门禁不满足时返回 gating 原因，不会发网络请求。
+   *  P0-5：opts 增加 forceResubmit（先清旧 task_id 再入队；仅 legacy 任务号/显式确认后使用）。 */
+  async function transcribe(id: number, opts?: { now?: boolean; forceResubmit?: boolean }): Promise<{ ok: boolean; error?: string }> {
     setBusy(id, true);
     try {
       const res = await api().callAudioTranscribe(id, opts);
@@ -927,12 +928,13 @@ export const useCallRecordingsStore = defineStore('callRecordings', () => {
 
   async function updateSettings(
     patch: Partial<CallAudioSettingsView> & { asrApiKey?: string; asrApiKeyDoubao?: string },
-  ): Promise<{ ok: boolean; error?: string; view?: CallAudioSettingsView }> {
+  ): Promise<{ ok: boolean; error?: string; view?: CallAudioSettingsView; clearedTaskIds?: number[] }> {
     const res = await api().callAudioUpdateSettings(patch);
     if (res?.ok && state.value) state.value = { ...state.value, settings: res.view };
     else await loadState();
     // view 一并回传：设置页保存成功后要就地刷新草稿基线（original 快照）
-    return { ok: res?.ok === true, error: res?.error ?? undefined, view: res?.view };
+    // P0-5：clearedTaskIds 原样透传（语种实际变化时后端才携带；0/1/N 三态提示在设置页）
+    return { ok: res?.ok === true, error: res?.error ?? undefined, view: res?.view, clearedTaskIds: res?.clearedTaskIds };
   }
 
   /**

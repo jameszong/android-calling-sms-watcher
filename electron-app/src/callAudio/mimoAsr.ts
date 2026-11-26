@@ -12,6 +12,7 @@
  *  日志/错误信息里不得出现 key 明文，也不得出现音频内容。
  */
 import { base64Length } from './wavUtil';
+import { isAsrLanguageSetting } from './asrLanguage';
 
 export const DEFAULT_ASR_BASE = 'https://api.xiaomimimo.com/v1';
 export const DEFAULT_ASR_MODEL = 'mimo-v2.5-asr';
@@ -57,6 +58,12 @@ export function buildAsrRequest(input: AsrRequestInput): AsrRequestSpec {
       `音频 base64 长度 ${b64.length} 超过 MiMo 上限 ${MIMO_BASE64_LIMIT}，需缩短分片`,
     );
   }
+  // P0-3：只接受 auto/zh/en；未知串绝不进入 asr_options.language。
+  // 队列在更早一层已按 invalid 零请求 skip，本处是纵深防御（防其它调用点绕过队列）。
+  const language: unknown = input.language ?? 'auto';
+  if (!isAsrLanguageSetting(language)) {
+    throw new AsrConfigError('语种设置无效（invalidLanguageSetting）');
+  }
   const body = JSON.stringify({
     model: input.model || DEFAULT_ASR_MODEL,
     messages: [
@@ -70,7 +77,7 @@ export function buildAsrRequest(input: AsrRequestInput): AsrRequestSpec {
         ],
       },
     ],
-    asr_options: { language: input.language || 'auto' },
+    asr_options: { language },
   });
   return {
     url: asrEndpoint(input.base),

@@ -14,7 +14,9 @@ import {
   normalizeUplinkMode,
   assignCase,
   backfillLegacyKeepSemantics,
+  clearAsrTaskId,
   clearCallLink,
+  clearQueuedAsrTaskIdsForLanguageChange,
   callRecordingsForCase,
   confirmCallRecording,
   deleteCallRecording,
@@ -44,7 +46,9 @@ import {
   readDeviceRecordingEnabled,
   readDeviceRecordingEnabledMap,
   readDeviceRecordingEnabledOverride,
+  readCallAudioSettings,
   writeCallAudioSettings,
+  writeCallAudioSettingsGuarded,
   writeDeviceRecordingEnabled,
 } from '../src/db/callRecordingService.js';
 // D7-5：会话日志命名推导的单一出处（断言与清理共用同名函数=同口径守卫，不另写字面量）
@@ -160,7 +164,12 @@ describe('建表与幂等', () => {
     expect(d.asrEnabled).toBe(false);
     const empty = applySettingsDefaults({});
     expect(empty.rawKeepDays).toBe(7);
-    expect(empty.asrLanguage).toBe('zh');
+    // P0-2（2026-11-26 用户裁决）：默认语种从 zh 改为 auto；显式 zh/en 不静默迁移。
+    expect(empty.asrLanguage).toBe('auto');
+    expect(applySettingsDefaults({ asrLanguage: 'zh' }).asrLanguage).toBe('zh');
+    expect(applySettingsDefaults({ asrLanguage: 'en' }).asrLanguage).toBe('en');
+    // 未知串解析为有效值 auto；原始串由 readCallAudioSettings / toSettingsView 保留，不写回 KV
+    expect(applySettingsDefaults({ asrLanguage: 'zh-CN' as never }).asrLanguage).toBe('auto');
     // 旧值收敛：mix / separate-file 都只能落到 mic-fallback（混音路径已删），
     // 脏值/空值一律 off。KV 表里什么年代的字串都可能存着，不收敛会直接进逻辑层。
     expect(applySettingsDefaults({}).uplinkMode).toBe('off');
@@ -239,6 +248,84 @@ describe('建表与幂等', () => {
     const second = backfillLegacyKeepSemantics(db);
     expect(second).toEqual({ statusRestored: 0, keepBackfilled: 0 });
     db.close();
+  });
+});
+
+/* ============ P0-2（2026-11-26）：全局语种变更清 queued task_id（无新表/列） ============ */
+
+describe('语种变更清 queued task_id（P0-2）', () => {
+  function setAsr(id: number, status: string, taskId: string | null) {
+    const db = new Database(dbFile);
+    db.prepare('UPDATE call_recordings SET asr_status = ?, asr_task_id = ? WHERE id = ?').run(status, taskId, id);
+    db.close();
+  }
+  function taskOf(id: number): { asr_status: string; asr_task_id: string | null } {
+    const db = new Database(dbFile);
+    const r = db.prepare('SELECT asr_status, asr_task_id FROM call_recordings WHERE id = ?').get(id) as {
+      asr_status: string;
+      asr_task_id: string | null;
+    };
+    db.close();
+    return r;
+  }
+
+  it('实际变化：只清 queued 且 task_id 非空的行，返回被清 id；running/done 不动', () => {
+    const q1 = seedFinalized();
+    const q2 = seedFinalized();
+    const running = seedFinalized();
+    const done = seedFinalized();
+    const queuedNoTask = seedFinalized();
+    setAsr(q1, 'queued', 't-1');
+    setAsr(q2, 'queued', 't-2');
+    setAsr(running, 'running', 't-3');
+    setAsr(done, 'done', 't-4');
+    setAsr(queuedNoTask, 'queued', null);
+    writeCallAudioSettings({ asrLanguage: 'zh' }, dbFile);
+
+    const r = writeCallAudioSettingsGuarded({ asrLanguage: 'auto' }, dbFile);
+    expect(r.ok).toBe(true);
+    expect([...(r.clearedTaskIds ?? [])].sort((a, b) => a - b)).toEqual([q1, q2].sort((a, b) => a - b));
+
+    expect(taskOf(q1)).toEqual({ asr_status: 'queued', asr_task_id: null });
+    expect(taskOf(q2)).toEqual({ asr_status: 'queued', asr_task_id: null });
+    expect(taskOf(running).asr_task_id).toBe('t-3'); // 不碰在跑的
+    expect(taskOf(done).asr_task_id).toBe('t-4'); // 不碰已完成的
+    expect(taskOf(queuedNoTask).asr_task_id).toBeNull();
+  });
+
+  it('未实际变化：zh→zh 不返回 clearedTaskIds、task_id 原样保留', () => {
+    const q = seedFinalized();
+    setAsr(q, 'queued', 'keep-me');
+    writeCallAudioSettings({ asrLanguage: 'zh' }, dbFile);
+    const r = writeCallAudioSettingsGuarded({ asrLanguage: 'zh' }, dbFile);
+    expect(r.ok).toBe(true);
+    expect(r.clearedTaskIds).toBeUndefined();
+    expect(taskOf(q).asr_task_id).toBe('keep-me');
+  });
+
+  it('invalid 原值（有效值 auto）→ 选择 auto 不算实际变化，不清任务号', () => {
+    const q = seedFinalized();
+    setAsr(q, 'queued', 'invalid-keep');
+    writeCallAudioSettings({ asrLanguage: 'bogus' as never }, dbFile);
+    const r = writeCallAudioSettingsGuarded({ asrLanguage: 'auto' }, dbFile);
+    expect(r.ok).toBe(true);
+    expect(r.clearedTaskIds).toBeUndefined();
+    expect(taskOf(q).asr_task_id).toBe('invalid-keep');
+  });
+
+  it('clearAsrTaskId 单行幂等：第一次 true，第二次 false，行上恒 NULL', () => {
+    const id = seedFinalized();
+    setAsr(id, 'queued', 'single');
+    expect(clearAsrTaskId(id, dbFile)).toBe(true);
+    expect(clearAsrTaskId(id, dbFile)).toBe(false);
+    expect(taskOf(id).asr_task_id).toBeNull();
+  });
+
+  it('批量清口可重复调用（幂等）：第二次返回空数组', () => {
+    const q = seedFinalized();
+    setAsr(q, 'queued', 'once');
+    expect(clearQueuedAsrTaskIdsForLanguageChange(dbFile)).toEqual([q]);
+    expect(clearQueuedAsrTaskIdsForLanguageChange(dbFile)).toEqual([]);
   });
 });
 

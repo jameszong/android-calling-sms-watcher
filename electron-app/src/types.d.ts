@@ -834,8 +834,10 @@ interface ElectronAPI {
    * M2（2026-11-13）：`audio_source='miui-builtin'` 导入行**不再被拒**——MP3 按帧边界
    * 切片直送用户配置的 ASR（单声道，无分轨对话）；M1 时代的
    * `{ok:false, error:MIUI_IMPORTED_ASR_NOTE}` 拒绝信封已退役，成败由 asr_status/asr_error 如实记账。
+   * P0-4（2026-11-26）：`forceResubmit` = 先清行上旧 task_id 再入队（仅 legacy 任务号/显式确认后
+   * 使用；行在跑时后端拒绝）。缺省 false 保持「有 task_id 只 query」契约。
    */
-  callAudioTranscribe: (id: number, opts?: { now?: boolean }) => Promise<{ ok: boolean; error?: string }>;
+  callAudioTranscribe: (id: number, opts?: { now?: boolean; forceResubmit?: boolean }) => Promise<{ ok: boolean; error?: string }>;
   callAudioDelete: (id: number) => Promise<{ ok: boolean; error?: string; rawPath?: string | null; masterPath?: string | null }>;
   /** R1：重跑话单匹配（先清关联再按时间最近，保留已手动补过的号码） */
   callAudioRelink: (id: number) => Promise<{ ok: boolean; error?: string; linked?: boolean; number?: string | null }>;
@@ -843,8 +845,13 @@ interface ElectronAPI {
   callAudioSetNumber: (id: number, number: string) => Promise<{ ok: boolean; error?: string; linked?: boolean; number?: string | null }>;
   callAudioStats: () => Promise<{ ok: boolean; error?: string; stats?: CallRecordingStats; storage?: CallStorageStats }>;
   callAudioGetSettings: () => Promise<{ ok: boolean; view: CallAudioSettingsView }>;
-  /** 两把独立 key（D-ASR 二选一契约）：asrApiKey=MiMo / asrApiKeyDoubao=豆包语音；空 key 保存会被后端守卫拒存 */
-  callAudioUpdateSettings: (patch: Partial<CallAudioSettingsView> & { asrApiKey?: string; asrApiKeyDoubao?: string }) => Promise<{ ok: boolean; error: string | null; view: CallAudioSettingsView }>;
+  /**
+   * 两把独立 key（D-ASR 二选一契约）：asrApiKey=MiMo / asrApiKeyDoubao=豆包语音；空 key 保存会被后端守卫拒存。
+   * P0-4（2026-11-26）：语种**实际变化**且写库成功时，同响应带 `clearedTaskIds`——
+   * 被清除旧 task_id 的 queued 行 id（未变语种/失败路径不出现该字段）。设置页据此做
+   * 0/1/N 三态提示（0 不弹），不新增 IPC 通道。
+   */
+  callAudioUpdateSettings: (patch: Partial<CallAudioSettingsView> & { asrApiKey?: string; asrApiKeyDoubao?: string }) => Promise<{ ok: boolean; error: string | null; view: CallAudioSettingsView; clearedTaskIds?: number[] }>;
   callAudioOpen: (id: number, mode: 'file' | 'folder') => Promise<{ ok: boolean; error: string | null }>;
   callAudioTestCapture: (args: { serial: string; seconds?: number; source?: string }) => Promise<{ ok: boolean; error?: string; result?: CallAudioTestResult }>;
   /** 投影模式：开（或换）镜像窗口。单实例——同设备幂等，异设备先收旧窗口 */

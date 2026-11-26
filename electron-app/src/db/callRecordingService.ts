@@ -24,6 +24,13 @@ import { DEFAULT_RATE_LIMITS } from '../callAudio/asrRateLimit';
 import { applyCorrections, parseDialogue, segmentsToAsrText } from '../callAudio/dialogue';
 // D-ASR：供应商→key 解析与写入门禁的单一出处（该模块零值依赖，不构成循环）
 import { evaluateAsrSettingsGate, looksLikeDoubaoKey } from '../callAudio/asrProvider';
+// P0-2（2026-11-26）：语种解析/校验/门禁文案的唯一出处（零依赖纯模块，不构成循环）。
+// 本层只消费，不另写第二套 auto|zh|en 判定或「门禁未通过：…」拼接。
+import {
+  ASR_LANGUAGE_GATE_ERROR,
+  isAsrLanguageSetting,
+  parseAsrLanguageSetting,
+} from '../callAudio/asrLanguage';
 // D7-5：采集会话日志路径推导的单一出处（sessionLog.ts 零 IO 纯函数，不构成循环）——
 // 日志与到期原始件**同批清理**，命名/位置判定不在本层另写第二遍字面量。
 import { sessionLogPathNear } from '../callAudio/sessionLog';
@@ -1811,7 +1818,10 @@ export function applySettingsDefaults(s: Partial<CallAudioSettings>): CallAudioS
     asrEnableItn: s.asrEnableItn ?? true,
     asrEnableDdc: s.asrEnableDdc ?? false,
     summaryEnabled: s.summaryEnabled ?? true,
-    asrLanguage: s.asrLanguage || 'zh',
+    // P0-2（2026-11-26 用户裁决）：默认从 zh 改为 auto；显式 zh/en 保持原值，
+    // 未知/脏串解析为有效值 auto（原始串由 readCallAudioSettings / toSettingsView 保留，
+    // 绝不写回 KV）。parse 唯一出处 = callAudio/asrLanguage。
+    asrLanguage: parseAsrLanguageSetting(s.asrLanguage).value,
     /**
      * 上限 200 秒不是拍脑袋：16k 单声道 PCM16 分片后走 base64，
      * 200s ≈ 6.1MB → base64 ≈ 8.2MB，仍在 MiMo 的 10,000,000 字符上限内；
@@ -1919,21 +1929,113 @@ export function writeCallAudioSettings(patch: Partial<CallAudioSettings>, dbPath
   return readCallAudioSettings(dbPath);
 }
 
+/** 设置写入补丁：持久化字段 + 视图派生字段（后者只用于透传，绝不落库）。 */
+export type CallAudioSettingsPatch = Partial<CallAudioSettings> & {
+  asrLanguageStatus?: string;
+  asrLanguageRaw?: string;
+};
+
+/** guarded 写入结果：clearedTaskIds 只在「语种实际变化且写库成功」时出现。 */
+export interface CallAudioSettingsWriteResult {
+  ok: boolean;
+  error: string | null;
+  /** 被清除 task_id 的 queued 行 id（无表/无行 = []；未变语种 = 字段不出现） */
+  clearedTaskIds?: number[];
+}
+
 /**
  * 带守卫的设置写入（D-ASR 裁决 3，判定唯一出处 `asrProvider.evaluateAsrSettingsGate`）：
  * 合并补丁得到**生效态**后先过门禁——云端转写开着而所选供应商 key 为空（或未勾合规确认）
  * ⇒ 拒绝，**失败路径零触库**（连 dir 这类无关键也不写，保证一次保存要么全生效要么全无）。
  * dir 清空回默认等展示层语义仍由调用方（bootstrap）处理后再进本函数。
+ *
+ * P0-2（2026-11-26）新增两道：
+ *  1. 入口校验 `asrLanguage`（运行时可能被视图/旧前端塞脏值）：只允许精确 auto|zh|en，
+ *     非法直接拒绝且零触库；错误串与队列共用 `ASR_LANGUAGE_GATE_ERROR`。
+ *  2. 语种**实际变化**（按有效值比较，invalid 有效值即 auto）且写库成功 ⇒ 清
+ *     `asr_status='queued'` 且 task_id 非空的旧任务号，返回 clearedTaskIds；
+ *     不碰 running/done（不自动重提正在跑的任务）。
+ * 派生字段 `asrLanguageStatus`/`asrLanguageRaw` 在合并与写库前显式剥离。
  */
 export function writeCallAudioSettingsGuarded(
-  patch: Partial<CallAudioSettings>,
+  patch: CallAudioSettingsPatch,
   dbPath?: string,
-): { ok: boolean; error: string | null } {
+): CallAudioSettingsWriteResult {
+  if (patch.asrLanguage !== undefined && !isAsrLanguageSetting(patch.asrLanguage)) {
+    return { ok: false, error: ASR_LANGUAGE_GATE_ERROR };
+  }
+  const persisted: Partial<CallAudioSettings> = { ...patch };
+  delete (persisted as Record<string, unknown>).asrLanguageStatus;
+  delete (persisted as Record<string, unknown>).asrLanguageRaw;
+
   const before = readCallAudioSettings(dbPath);
-  const gate = evaluateAsrSettingsGate(applySettingsDefaults({ ...before, ...patch }));
+  const gate = evaluateAsrSettingsGate(applySettingsDefaults({ ...before, ...persisted }));
   if (!gate.ok) return { ok: false, error: gate.error };
-  writeCallAudioSettings(patch, dbPath);
-  return { ok: true, error: null };
+  writeCallAudioSettings(persisted, dbPath);
+
+  if (persisted.asrLanguage === undefined) return { ok: true, error: null };
+  const beforeLang = parseAsrLanguageSetting(before.asrLanguage).value;
+  const afterLang = persisted.asrLanguage; // 已过精确校验 = 写库值
+  if (afterLang === beforeLang) return { ok: true, error: null };
+  return {
+    ok: true,
+    error: null,
+    clearedTaskIds: clearQueuedAsrTaskIdsForLanguageChange(dbPath),
+  };
+}
+
+/** 只有「call_recordings 表不存在」这一种错误被容错吞掉（settings-only 库/极端旧库）。 */
+function isMissingCallRecordingsTable(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return /no such table:\s*call_recordings/i.test(msg);
+}
+
+/**
+ * 单行清 task_id（P0-4 的 loadJob/forceResubmit 复用；无新表/新列）。
+ * 幂等：已是 NULL ⇒ changes=0 ⇒ false。表缺失（settings-only 库）⇒ false，不抛。
+ */
+export function clearAsrTaskId(id: number, dbPath?: string): boolean {
+  try {
+    return withDb((db) => {
+      const info = db
+        .prepare(
+          `UPDATE call_recordings SET asr_task_id = NULL, updated_at = ?
+            WHERE id = ? AND asr_task_id IS NOT NULL`,
+        )
+        .run(NOW(), id);
+      return info.changes > 0;
+    }, dbPath);
+  } catch (e) {
+    if (isMissingCallRecordingsTable(e)) return false;
+    throw e;
+  }
+}
+
+/**
+ * 全局语种变更的批量清号：只清 `asr_status='queued'` 且 task_id 非空的行，
+ * 返回被清行 id（升序）；running/done 一律不碰。无 call_recordings 表 ⇒ []，不抛。
+ */
+export function clearQueuedAsrTaskIdsForLanguageChange(dbPath?: string): number[] {
+  try {
+    return withDb((db) => {
+      const rows = db
+        .prepare(
+          `SELECT id FROM call_recordings
+            WHERE asr_status = 'queued' AND asr_task_id IS NOT NULL AND asr_task_id <> ''
+            ORDER BY id ASC`,
+        )
+        .all() as Array<{ id: number }>;
+      if (!rows.length) return [];
+      db.prepare(
+        `UPDATE call_recordings SET asr_task_id = NULL, updated_at = ?
+          WHERE asr_status = 'queued' AND asr_task_id IS NOT NULL AND asr_task_id <> ''`,
+      ).run(NOW());
+      return rows.map((r) => r.id);
+    }, dbPath);
+  } catch (e) {
+    if (isMissingCallRecordingsTable(e)) return [];
+    throw e;
+  }
 }
 
 /**
@@ -2161,8 +2263,14 @@ export function readDeviceProfileMap(dbPath?: string): Record<string, DeviceReco
  * 行为变化（有意，安全修复）：≤4 位的 key 原实现会「••••+整值」明文回显，
  * 现收敛为常量 '••••'；>4 位区间逐字节不变（test/settingsService.test.ts 有等价断言）。
  */
-export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettingsView {
+export function toSettingsView(
+  s: Partial<CallAudioSettings> & { asrLanguageRaw?: string },
+): CallAudioSettingsView {
   const cfg = applySettingsDefaults(s);
+  // P0-2：status/raw 从**原始 KV 值**计算（raw 优先；缺失回落到已解析值）。
+  // invalid 时 asrLanguage 仍是有效值 auto，原始串单独带出供 UI 显示；
+  // 这两个派生字段只在视图出现，绝不写回 settings 表。
+  const language = parseAsrLanguageSetting(s.asrLanguageRaw ?? s.asrLanguage);
   const key = cfg.asrApiKey.trim();
   return {
     enabled: cfg.enabled,
@@ -2179,7 +2287,9 @@ export function toSettingsView(s: Partial<CallAudioSettings>): CallAudioSettings
     asrEnableItn: cfg.asrEnableItn,
     asrEnableDdc: cfg.asrEnableDdc,
     summaryEnabled: cfg.summaryEnabled,
-    asrLanguage: cfg.asrLanguage,
+    asrLanguage: language.value,
+    asrLanguageStatus: language.status,
+    ...(language.raw !== undefined ? { asrLanguageRaw: language.raw } : {}),
     asrMaxSec: cfg.asrMaxSec,
     asrConsentAt: cfg.asrConsentAt,
     asrDialogue: cfg.asrDialogue,

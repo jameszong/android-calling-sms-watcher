@@ -8,7 +8,13 @@
  * 时间语义（防误导硬规范）：区间是**录音文件内位置**，不是通话墙钟；
  * voice-call 源静音期不产帧，故文件时间与墙钟可能不一致——表头必须写明。
  */
-import { orderSegments, speakerOf, type DialogueSegment } from './dialogue';
+import {
+  orderSegments,
+  speakerAttributionNotice,
+  speakerOf,
+  type DialogueSegment,
+  type SpeakerAttribution,
+} from './dialogue';
 
 /** 秒 → 满位时钟 HH:MM:SS（导出与 SRT 共用；UI 角标仍用 dialogue.secToClock） */
 export function secToHms(sec: number): string {
@@ -49,6 +55,12 @@ export interface TranscriptHeaderInfo {
    * dialogue.correctionsAuditNote 单点产出，渲染层/主进程只透传不自造；缺省不加行。
    */
   correctionsNote?: string;
+  /**
+   * 说话人归属诚实度（P0-5）：提示文案唯一出处 = dialogue.speakerAttributionNotice；
+   * full/undefined（旧 JSON）⇒ 不加行、文本逐字节不变；none/partial/not-requested ⇒ 加一行。
+   * SRT 无表头概念，不受本字段影响。
+   */
+  speakerAttribution?: SpeakerAttribution;
 }
 
 export interface LinedTranscriptOptions {
@@ -178,6 +190,8 @@ function renderHeader(h: TranscriptHeaderInfo): string[] {
     // 校订审计行进表头（文案由 dialogue.correctionsAuditNote 产出，本层零自造）；
     // 位置在「时间语义说明」之前，让说明恒为表头末行
     h.correctionsNote || '',
+    // P0-5：说话人归属提示同样在时间语义说明之前（文案单源 dialogue.speakerAttributionNotice）
+    speakerAttributionNotice(h.speakerAttribution) ?? '',
     '说明：下列时间为「录音位置」（相对录音文件；静音期不产帧，故与通话墙钟可能不一致）。',
   ];
   return rows.filter((r) => r.length > 0);

@@ -166,7 +166,7 @@ describe('D8-1 · 能力零丢失（工作区逐项承接旧弹窗）', () => {
 
   it('转写状态智能单钮（三态文案，降位在侧栏；链路=store.transcribe 既有）', () => {
     expect(WS).toContain("row.asr_status === 'done' ? '重新转写' : row.asr_status === 'failed' ? '重试' : '转写'");
-    expect(WS).toContain('store.transcribe(r.id, { now: true })');
+    expect(WS).toContain('store.transcribe(r.id, { now: true, forceResubmit: isLegacy })');
     expect(WS).toContain('canTranscribe');
   });
 

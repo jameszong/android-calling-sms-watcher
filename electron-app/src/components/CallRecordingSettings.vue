@@ -362,12 +362,15 @@
         </template>
 
         <el-form-item label="语种">
-          <el-select v-model="form.asrLanguage" style="width: 180px">
-            <el-option label="自动检测" value="auto" />
-            <el-option label="中文" value="zh" />
-            <el-option label="英文" value="en" />
+          <el-select v-model="form.asrLanguage" style="width: 280px">
+            <el-option v-for="opt in ASR_GLOBAL_LANGUAGE_OPTIONS" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
-          <span class="crs-tip">两家服务都使用该设置；明确语种可提升准确率。</span>
+          <span class="crs-tip">{{ asrLanguageHint(form.asrProvider, form.asrLanguage) }}</span>
+          <!-- P0-5：KV 里的脏值（非 auto/zh/en）回显时提示重新选择；合法值/默认值不显示。
+               P2-9b：去掉尾部重复——ASR_LANGUAGE_INVALID_MESSAGE 已含「请重新选择」，不再拼接。 -->
+          <div v-if="form.asrLanguageStatus === 'invalid'" class="crs-sub" style="color: var(--el-color-warning)">
+            {{ ASR_LANGUAGE_INVALID_MESSAGE }}{{ form.asrLanguageRaw ? `（当前保存值：${form.asrLanguageRaw}）` : '' }}
+          </div>
         </el-form-item>
 
         <el-form-item label="合规确认">
@@ -479,7 +482,15 @@ import {
 } from '../callAudio/deviceProfileDisplay';
 import CallRecordingCalibrationDialog from './CallRecordingCalibrationDialog.vue';
 // T15c：mb 收编进 rendererUtil/format（与 CallRecordingsPage 曾是守卫不一致的两份）
-import { formatMb, formatDateTime } from '../rendererUtil/format';
+import { formatMb, formatDateTime, asrErrorDisplay } from '../rendererUtil/format';
+// P0-5：语种域单一出处（选项表/默认值/提示/无效文案全部来自 asrLanguage，组件零本地映射）
+import {
+  ASR_GLOBAL_LANGUAGE_OPTIONS,
+  DEFAULT_ASR_LANGUAGE,
+  ASR_LANGUAGE_INVALID_MESSAGE,
+  asrLanguageHint,
+  isAsrLanguageSetting,
+} from '../callAudio/asrLanguage';
 // L-C：MIUI 导入卡片的能力视图与文案唯一出处（组件零本地措辞）
 import {
   callAudioCapabilityViewOrUnknown,
@@ -527,7 +538,7 @@ const form = reactive<CallAudioSettingsView>({
   summaryEnabled: true,
   asrBase: 'https://api.xiaomimimo.com/v1',
   asrModel: 'mimo-v2.5-asr',
-  asrLanguage: 'zh',
+  asrLanguage: DEFAULT_ASR_LANGUAGE,
   asrMaxSec: 180,
   asrDialogue: true,
   asrRpm: 80,
@@ -770,6 +781,9 @@ const dirty = computed(() => {
   if (!original.value) return false;
   if (doubaoKeyInput.value.trim() || mimoKeyInput.value.trim()) return true;
   if (consentChecked.value !== Boolean(original.value.asrConsentAt.trim())) return true;
+  // P1：KV 里是脏值时（status=invalid）即使下拉重选回 auto 也算 dirty——必须允许
+  // 保存把合法值写回覆盖 invalid 原串，否则 MiMo 因 supported=false 持续零请求。
+  if (form.asrLanguageStatus === 'invalid') return true;
   return KEYS.some((k) => form[k] !== original.value![k]);
 });
 
@@ -828,6 +842,11 @@ async function save(): Promise<void> {
   }
   const patch: Record<string, unknown> = {};
   for (const k of KEYS) if (form[k] !== original.value[k]) patch[k] = form[k];
+  // P1：invalid 状态下 form.asrLanguage 必为合法值（auto/zh/en），强制写入覆盖 KV 脏串。
+  // 否则用户重选 auto 不会产生 patch（form 与 original 都是 auto），invalid 永远无法被合法值覆盖。
+  if (form.asrLanguageStatus === 'invalid') {
+    patch.asrLanguage = form.asrLanguage;
+  }
   // 二选一契约：两把 key 各走各的键位，未填的那把绝不发空串覆盖（清空已启用 key 由后端 guard 把关）
   if (doubaoKeyInput.value.trim()) patch.asrApiKeyDoubao = doubaoKeyInput.value.trim();
   if (mimoKeyInput.value.trim()) patch.asrApiKey = mimoKeyInput.value.trim();
@@ -848,8 +867,15 @@ async function save(): Promise<void> {
       applyView(res.view!);
       await store.loadState();
       ElMessage.success('已保存');
+      // P0-5：语种实际变化时后端清除 queued 行旧 task_id，0 不弹/1 短句/N 带费用警告
+      const ids = res.clearedTaskIds;
+      if (ids && ids.length === 1) {
+        ElMessage.info('已清除 1 条排队任务的旧任务号');
+      } else if (ids && ids.length > 1) {
+        ElMessage.warning(`已清除 ${ids.length} 条排队任务的旧任务号；它们会按新语种重新提交，可能产生额外费用`);
+      }
     } else {
-      ElMessage.error(res.error || '保存失败');
+      ElMessage.error(asrErrorDisplay(res.error) || '保存失败');
       if (res.view) applyView(res.view);
     }
   } finally {
@@ -935,6 +961,17 @@ watch(
     if (!testSerial.value && list.length > 0) testSerial.value = list[0].serial;
   },
   { deep: true },
+);
+
+// P0-5：用户把 invalid 语种改选为合法值后，status 复位（原始值源，禁新对象）
+watch(
+  () => form.asrLanguage,
+  (v) => {
+    if (form.asrLanguageStatus === 'invalid' && isAsrLanguageSetting(v)) {
+      form.asrLanguageStatus = 'valid';
+      form.asrLanguageRaw = undefined;
+    }
+  },
 );
 
 onMounted(async () => {

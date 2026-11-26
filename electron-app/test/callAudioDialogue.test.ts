@@ -34,7 +34,11 @@ import {
   applyCorrections,
   correctionsAuditNote,
   segmentsToAsrText,
+  dialogueResumeMatches,
+  speakerAttributionNotice,
   type DialogueSegment,
+  type DialogueTranscript,
+  type SpeakerAttribution,
   type VoicedRun,
 } from '../src/callAudio/dialogue';
 // F-4（修复轮 2）漂移钉：故意从 timelineLayout 的 re-export 路径引徽标文案——
@@ -280,6 +284,84 @@ describe('asr_dialogue_json 的读写边界', () => {
       { ch: 1, startSec: 1, endSec: 2, text: '好的' },
     ]);
     expect(t).toBe('我方：我听得到\n对方（对端）：好的');
+  });
+});
+
+describe('runKey / language：对话缓存身份（P0-4，跨语种不得复用旧片段）', () => {
+  const segments: DialogueSegment[] = [{ ch: 0, startSec: 0, endSec: 1, text: '甲' }];
+  const key = 'asr:v1|mimo|auto||wav';
+  const t = (over: Partial<DialogueTranscript> = {}): DialogueTranscript => ({
+    mode: 'dialogue', runKey: key, language: 'auto', segments, ...over,
+  });
+
+  it('parseDialogue 原样保留 runKey/language（审计字段不参与段过滤）', () => {
+    const v = parseDialogue(JSON.stringify(t()));
+    expect(v?.runKey).toBe(key);
+    expect(v?.language).toBe('auto');
+    expect(v?.segments.map((s) => s.text)).toEqual(['甲']);
+  });
+
+  it('旧 JSON（无 runKey/language）解析为零痕迹：字段 undefined，段原样', () => {
+    const v = parseDialogue(JSON.stringify({ mode: 'dialogue', segments }));
+    expect(v?.runKey).toBeUndefined();
+    expect(v?.language).toBeUndefined();
+    expect(v?.segments.map((s) => s.text)).toEqual(['甲']);
+  });
+
+  it.each([
+    ['同 runKey ⇒ 可复用旧片段', t(), key, true],
+    ['不同 runKey（语种变更）⇒ 全量重发', t(), 'asr:v1|mimo|zh||wav', false],
+    ['旧 JSON 无 runKey ⇒ 全量重发（一次性费用）', t({ runKey: undefined }), key, false],
+    ['当前 runKey 缺失 ⇒ 不复用', t(), undefined, false],
+    ['旧 JSON 本身为 null ⇒ 不复用', null, key, false],
+  ] as Array<[string, DialogueTranscript | null, string | undefined, boolean]>)(
+    '%s',
+    (_name, transcript, runKey, want) => {
+      expect(dialogueResumeMatches(transcript, runKey)).toBe(want);
+    },
+  );
+});
+
+describe('speakerAttributionNotice：说话人诚实退化的唯一文案出处（P0-5）', () => {
+  const attributionCases: Array<[string, SpeakerAttribution]> = [
+    ['full（服务端全部返回）', 'full'],
+    ['none（请求了但一个都没返回）', 'none'],
+    ['partial（部分句缺失）', 'partial'],
+    ['not-requested（语种/开关未请求）', 'not-requested'],
+  ];
+
+  it('full 与旧数据（undefined/null）绝不提示：旧 JSON 文本零变化', () => {
+    expect(speakerAttributionNotice('full')).toBeNull();
+    expect(speakerAttributionNotice(undefined)).toBeNull();
+    expect(speakerAttributionNotice(null)).toBeNull();
+  });
+
+  it.each(attributionCases.filter(([, a]) => a !== 'full'))(
+    '%s ⇒ 非空中文提示（不含 undefined/null 占位）',
+    (_name, attribution) => {
+      const text = speakerAttributionNotice(attribution);
+      expect(text).toBeTruthy();
+      expect(text!.length).toBeGreaterThan(10);
+      expect(text).not.toMatch(/undefined|null/);
+    },
+  );
+
+  it('none/partial 明说「占位不是真实双方」；not-requested 明说「未请求」', () => {
+    expect(speakerAttributionNotice('none')).toContain('占位');
+    expect(speakerAttributionNotice('partial')).toContain('占位');
+    expect(speakerAttributionNotice('not-requested')).toContain('未请求');
+  });
+
+  it('parseDialogue 原样保留 speakerAttribution/speakerCount；旧 JSON 为 undefined', () => {
+    const segments: DialogueSegment[] = [{ ch: 0, startSec: 0, endSec: 1, text: '甲' }];
+    const v = parseDialogue(JSON.stringify({
+      mode: 'dialogue', speakerAttribution: 'none', speakerCount: 0, segments,
+    }));
+    expect(v?.speakerAttribution).toBe('none');
+    expect(v?.speakerCount).toBe(0);
+    const old = parseDialogue(JSON.stringify({ mode: 'dialogue', segments }));
+    expect(old?.speakerAttribution).toBeUndefined();
+    expect(old?.speakerCount).toBeUndefined();
   });
 });
 
