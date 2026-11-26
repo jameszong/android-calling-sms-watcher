@@ -1964,9 +1964,13 @@ export function writeCallAudioSettingsGuarded(
   if (patch.asrLanguage !== undefined && !isAsrLanguageSetting(patch.asrLanguage)) {
     return { ok: false, error: ASR_LANGUAGE_GATE_ERROR };
   }
-  const persisted: Partial<CallAudioSettings> = { ...patch };
-  delete (persisted as Record<string, unknown>).asrLanguageStatus;
-  delete (persisted as Record<string, unknown>).asrLanguageRaw;
+  // P2：派生字段用解构剥离（不再 {...patch} + delete + Record cast）。`_ignored*`
+  // 只是占位未用变量，eslint 的 varsIgnorePattern '^_' 放行；两者绝不进 persisted。
+  const {
+    asrLanguageStatus: _ignoredStatus,
+    asrLanguageRaw: _ignoredRaw,
+    ...persisted
+  } = patch;
 
   const before = readCallAudioSettings(dbPath);
   const gate = evaluateAsrSettingsGate(applySettingsDefaults({ ...before, ...persisted }));

@@ -13,13 +13,15 @@
  */
 import { base64Length } from './wavUtil';
 import { isAsrLanguageSetting } from './asrLanguage';
+import type { AsrLanguageSetting } from './asrLanguage';
 
 export const DEFAULT_ASR_BASE = 'https://api.xiaomimimo.com/v1';
 export const DEFAULT_ASR_MODEL = 'mimo-v2.5-asr';
 export const DEFAULT_ASR_PROVIDER = 'mimo';
 /** MiMo 侧硬限制：base64 字符串上限 10,000,000 字符 */
 export const MIMO_BASE64_LIMIT = 10_000_000;
-export type AsrLanguage = 'auto' | 'zh' | 'en';
+/** 兼容外部既有名；单一出处 = asrLanguage.AsrLanguageSetting（P2 收编）。 */
+export type AsrLanguage = AsrLanguageSetting;
 
 /** 拼接 completions 端点，容忍用户填了带斜杠或带完整路径的 base */
 export function asrEndpoint(base: string | undefined | null): string {

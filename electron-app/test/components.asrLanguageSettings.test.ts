@@ -12,6 +12,8 @@
  *  ⑤ status/raw 是派生展示字段：不得进 KEYS 保存白名单、不得进 patch（防写回 settings 表）。
  *  ⑥ save() 失败提示走 asrErrorDisplay(res.error) || '保存失败'（未知错误原文透传）。
  *  ⑦ save() 成功后 clearedTaskIds 0/1/N 三态提示（0 不弹；N 带「可能产生额外费用」）。
+ *  ⑧ P2-4：DDC 提示单源 asrDdcHint——豆包 + auto（含 invalid 有效 auto）开 DDC 时提示；
+ *     组件不得手抄 ASR_DDC_DIALECT_HINT 原文。
  */
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
@@ -131,5 +133,29 @@ describe('P0-5 设置页 · clearedTaskIds 提示三态', () => {
   });
   it('不显示「已清除 0 条」（0 不弹）', () => {
     expect(settings).not.toContain('已清除 0 条');
+  });
+});
+
+/* ==================== ⑧ P2-4：DDC 提示单源 asrDdcHint ==================== */
+
+describe('P2-4 设置页 · DDC auto 提示接线', () => {
+  it('import asrDdcHint（文案唯一出处，组件零手抄）', () => {
+    expect(settings).toMatch(/import[^;]*asrDdcHint[^;]*from\s*['"][^'"]*callAudio\/asrLanguage['"]/);
+  });
+  it('存在 ddcHint computed（判定只在有效值上做）', () => {
+    expect(settings).toMatch(/ddcHint\s*=\s*computed\(/);
+    // P2-6（Tom）：provider 必须传真实表单值，不再硬编码字面量 'doubao'——
+    // 即使未来 DDC 块被移出 doubao-only 模板分支也仍正确（mimo 时 helper 返回 null）。
+    expect(settings).toMatch(/asrDdcHint\(\s*form\.asrProvider\s*,\s*form\.asrLanguage\s*\)/);
+    expect(settings).not.toMatch(/asrDdcHint\(\s*['"]doubao['"]\s*,/);
+  });
+  it('模板在 DDC 开关处 v-if 含 form.asrEnableDdc 与 ddcHint', () => {
+    // v-if 条件必须同时吃到「用户打开 DDC 开关」与「asrDdcHint 非 null」两个判据
+    expect(settings).toMatch(/v-if="[^"]*form\.asrEnableDdc[^"]*ddcHint[^"]*"|v-if="[^"]*ddcHint[^"]*form\.asrEnableDdc[^"]*"/);
+  });
+  it('组件不得手抄 ASR_DDC_DIALECT_HINT 原文', () => {
+    // 字面量文案唯一出处是 asrLanguage.ts 的常量；组件引用 asrDdcHint 返回值
+    expect(settings).not.toContain('方言/自动场景官方未保证语义顺滑');
+    expect(settings).not.toMatch(/ASR_DDC_DIALECT_HINT\s*=/);
   });
 });

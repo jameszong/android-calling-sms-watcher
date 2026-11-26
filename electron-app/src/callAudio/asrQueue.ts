@@ -332,11 +332,6 @@ export interface TranscribeOutcome {
   attemptsUsed: number;
   /** 下次重试时间（未安排则为 null） */
   nextRetryMs: number | null;
-  /**
-   * 非致命提示（P0-3）：如豆包 invalid 语种按 auto 提交时回传 `invalidLanguageSetting`，
-   * 供上层 UI 提示；不改变成功/失败语义。
-   */
-  warning?: string;
 }
 
 /**
@@ -857,8 +852,7 @@ async function runDoubaoSubmitQuery(
     speakerInfo: cfg.asrSpeakerInfo,
     ddc: cfg.asrEnableDdc,
   });
-  /** invalid 不阻断（按 auto 提交），但提示随结果回传，不能静默丢 */
-  const langWarning = plan.status === 'invalid' ? ASR_LANGUAGE_INVALID_REASON : undefined;
+  /** invalid 不阻断（按 auto 提交）；提示由 asrLanguageStatus 在设置视图承担，队列不构造 warning */
   const base: Omit<TranscribeOutcome, 'ok' | 'text' | 'error' | 'chunks'> = {
     seconds: 0, tokens: 0,
     attemptsUsed: Math.max(0, row.asr_attempts ?? 0), nextRetryMs: null,
@@ -867,7 +861,6 @@ async function runDoubaoSubmitQuery(
     extra: Partial<TranscribeOutcome> = {}): TranscribeOutcome =>
     ({
       ok, text, error, chunks, ...base,
-      ...(langWarning ? { warning: langWarning } : {}),
       ...extra,
     });
 
@@ -996,15 +989,16 @@ async function runDoubaoSubmitQuery(
       mode: 'dialogue', provider: 'doubao', resourceId: 'volc.seedasr.auc',
       speakers: { self: DIALOGUE_SPEAKERS.self, peer: DIALOGUE_SPEAKERS.peer },
       segments, requests: 1, partial: false, audioSec: duration,
-      // 单声道才写归属元数据：not-requested = 语种/开关没请求（不是请求失败）；
-      // 请求了则如实记 full/partial/none 与实际聚类人数。双声道不写（身份由 channel_id 承载）。
+      // 单声道才写归属元数据。P2：**以 tally 实际结果为准，不用当前 plan 误判**——
+      // 提交时开了 speaker、查询前又关掉时，服务端返回的 speaker 必须如实记 full/partial；
+      // 未检出（none）才回落到计划口径：请求过 ⇒ none + 0，没请求过 ⇒ not-requested（不写人数）。
+      // 双声道不写（身份由 channel_id 承载）。
       ...(speakerTally
-        ? {
-            speakerAttribution: plan.speakerInfoEffective
-              ? speakerTally.attribution
-              : ('not-requested' as const),
-            ...(plan.speakerInfoEffective ? { speakerCount: speakerTally.speakerCount } : {}),
-          }
+        ? speakerTally.attribution !== 'none'
+          ? { speakerAttribution: speakerTally.attribution, speakerCount: speakerTally.speakerCount }
+          : plan.speakerInfoEffective
+            ? { speakerAttribution: 'none' as const, speakerCount: 0 }
+            : { speakerAttribution: 'not-requested' as const }
         : {}),
     };
     // asr_text 投影单点（D7-3A 修复轮 Y-F 收编）：channel→我方/对方、cluster→说话人N

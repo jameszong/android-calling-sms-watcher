@@ -345,10 +345,10 @@
           <span v-if="row.asr_model">{{ row.asr_model }}</span>
           <!-- P0-5：实际生效语种（auto/zh/en → label；null/未知 → 「未记录」） -->
           <span>语种 {{ asrLanguageLabel(row.asr_language) }}</span>
-          <!-- P0-5：queued 行因语种变更被清号（非阻断，不冒充 failed） -->
-          <span v-if="row.asr_status === 'queued' && row.asr_error && row.asr_error.includes('旧任务号已清除')" class="crw-sub">
-            {{ row.asr_error }}
-          </span>
+          <!-- P2-6 + Tom P2：本条记录的语种/供应商与当前设置不同 → 非阻断提示
+               （判定与文案单源 asrSettingsMismatchNotice；相等或行值为 null/历史 wire 串（zh-CN 等）
+               → 不显示，legacy 由既有 forceResubmit 确认承担） -->
+          <span v-if="languageMismatchNotice" class="crw-sub">{{ languageMismatchNotice }}</span>
           <span v-if="row.asr_status === 'failed' && row.asr_error" class="crw-err">
             {{ row.asr_error }}
           </span>
@@ -393,7 +393,12 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { parseDialogue } from '../callAudio/dialogue';
 // P0-5：ASR 语种域单一出处（label 查询/legacy 判定/无效提示全在 asrLanguage）
-import { ASR_GLOBAL_LANGUAGE_OPTIONS, isAsrLanguageSetting } from '../callAudio/asrLanguage';
+// Tom P2-1/P2-3：行 label 与「本条 vs 当前设置」差异文案也收编为模块纯函数，组件零本地映射零拼串
+import {
+  asrLanguageLabel,
+  asrSettingsMismatchNotice,
+  isAsrLanguageSetting,
+} from '../callAudio/asrLanguage';
 import { billGapWarns } from '../callAudio/wavUtil';
 // 采集分段（拼接徽标 / 逐段诊断 / 取证提示）的判据与文案唯一出处（零依赖纯函数）
 import {
@@ -671,12 +676,26 @@ const asrPlaceholder = computed(() =>
   row.value?.asr_status === 'done' ? '' : '尚无转写结果。可在上方「转写」区点「转写」立即送云端识别（音频将上传至你自配的服务）。',
 );
 
-/** P0-5：row.asr_language 的显示标签（auto/zh/en → ASR_GLOBAL_LANGUAGE_OPTIONS 的 label；null/未知 → 「未记录」） */
-function asrLanguageLabel(lang: string | null | undefined): string {
-  if (!lang) return '未记录';
-  const opt = ASR_GLOBAL_LANGUAGE_OPTIONS.find((o) => o.value === lang);
-  return opt ? opt.label : '未记录';
-}
+/**
+ * P2-6 + Tom P2-1/P2-3/P2-5：本条记录 vs 当前设置的差异提示（**computed 比较，
+ * 不用 watch**，源全是原始值——红线合规）。判定与文案唯一出处 =
+ * callAudio/asrLanguage.asrSettingsMismatchNotice（语种+供应商两维，组件零本地拼串）。
+ *  - settings 未加载（store.state?.settings 为空）⇒ 不比较 ⇒ null——禁止 `?? 'auto'`
+ *    兜底：那会把「设置未知」谎报成「与 auto 不同」（Tom P2-5）；
+ *  - 行上 asr_language / asr_provider 的过滤（wire 串/未知值 ⇒ 不参与该维比较）
+ *    与提示措辞全在纯函数内；legacy 行仍由既有 forceResubmit 确认承担。
+ */
+const languageMismatchNotice = computed<string | null>(() => {
+  const r = row.value;
+  const s = store.state?.settings;
+  if (!r || !s) return null;
+  return asrSettingsMismatchNotice({
+    rowLanguage: r.asr_language,
+    rowProvider: r.asr_provider,
+    currentLanguage: s.asrLanguage,
+    currentProvider: s.asrProvider,
+  });
+});
 const canTranscribe = computed(() => {
   const r = row.value;
   // M2（2026-11-13）：MIUI 导入件已接通 MP3 帧切片转写（asrQueue 按 audio_source 分派），

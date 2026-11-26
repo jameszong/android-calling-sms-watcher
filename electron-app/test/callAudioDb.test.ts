@@ -1454,9 +1454,16 @@ describe('回填幂等与 recording_file 护栏（真库）', () => {
     const { callId, t } = makeCallRow();
     const id = insertCapturing({ device_serial: 'dev-A', call_start_ms: t, raw_path: 'X:/b.raw.wav' }, dbFile);
     finalizeRecording(id, { status: 'finalized', master_path: 'X:/b.wav', call_id: callId, bill_duration_sec: 33, number: '10086' }, dbFile);
-    const before = JSON.stringify(getCallRecording(id, dbFile));
+    const before = getCallRecording(id, dbFile)!;
     finalizeRecording(id, { status: 'finalized', master_path: 'X:/b.wav' }, dbFile);
-    expect(JSON.stringify(getCallRecording(id, dbFile))).toBe(before);   // 部分补丁不会动到已正确的关联
+    const after = getCallRecording(id, dbFile)!;
+    // updated_at 由生产 SQL 以 datetime('now','localtime') **秒级**写入且 finalizeRecording
+    // 每次必刷；两次调用跨秒即变化（2026-11-26 复现：10 轮第 2 轮 18:08:52→18:08:53）。
+    // 本用例守的是「重复关联结果不变」，时间戳不是关联结果 ⇒ 对比时剔除该列；
+    // 其余所有字段必须逐字不变（只改测试，不改生产 SQL/时间戳语义）。
+    const { updated_at: _beforeAt, ...beforeRest } = before;
+    const { updated_at: _afterAt, ...afterRest } = after;
+    expect(afterRest).toEqual(beforeRest);   // 部分补丁不会动到已正确的关联
     expect(linkedCallIds(-1, dbFile)).toContain(callId);
     // 本行自己的话单不在“排除”名单里（允许重挂回同一行），但新行必须拿不到了
     expect(linkedCallIds(id, dbFile)).not.toContain(callId);

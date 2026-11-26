@@ -17,6 +17,8 @@
  *
  * 本文件零依赖：主进程与渲染层共用同一份规则（渲染层不 import wavUtil）。
  */
+// P2 类型收编：只借 asrLanguage 的语种联合类型（type-only，运行时零依赖、不成环）。
+import type { AsrLanguageSetting } from './asrLanguage';
 
 /** 一个说话片段：ch 0=物理左声道(本端)、1=物理右声道(对端)，时间相对主档起点 */
 export interface DialogueWord {
@@ -74,7 +76,7 @@ export interface DialogueTranscript {
    */
   runKey?: string;
   /** 生成本条时**实际生效**的设置语种（auto/zh/en，审计用；与 runKey 同写） */
-  language?: 'auto' | 'zh' | 'en';
+  language?: AsrLanguageSetting;
   /**
    * 说话人归属诚实度（P0-5，仅豆包单声道写入）：
    *  - full/partial/none = 已请求说话人分离时，服务端对非空句的返回覆盖度；

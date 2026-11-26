@@ -305,6 +305,11 @@
               <el-switch v-model="form.asrEnableItn" /> <span>数字规整（ITN）</span>
               <el-switch v-model="form.asrEnableDdc" /> <span>顺滑（去嗯啊重复）</span>
             </div>
+            <!-- P2-4：DDC 提示——用户打开开关且 asrDdcHint(form.asrProvider, form.asrLanguage) 非 null
+                 （豆包+auto）时显示；判定只在有效值上做，invalid 的语种状态横幅另行承担。 -->
+            <div v-if="form.asrEnableDdc && ddcHint" class="crs-sub" style="color: var(--el-color-warning)">
+              {{ ddcHint }}
+            </div>
           </el-form-item>
         </template>
 
@@ -484,11 +489,13 @@ import CallRecordingCalibrationDialog from './CallRecordingCalibrationDialog.vue
 // T15c：mb 收编进 rendererUtil/format（与 CallRecordingsPage 曾是守卫不一致的两份）
 import { formatMb, formatDateTime, asrErrorDisplay } from '../rendererUtil/format';
 // P0-5：语种域单一出处（选项表/默认值/提示/无效文案全部来自 asrLanguage，组件零本地映射）
+// P2-4：DDC 提示文案唯一出处 = asrDdcHint（豆包 + auto 才提示；zh/en/MiMo 返回 null）
 import {
   ASR_GLOBAL_LANGUAGE_OPTIONS,
   DEFAULT_ASR_LANGUAGE,
   ASR_LANGUAGE_INVALID_MESSAGE,
   asrLanguageHint,
+  asrDdcHint,
   isAsrLanguageSetting,
 } from '../callAudio/asrLanguage';
 // L-C：MIUI 导入卡片的能力视图与文案唯一出处（组件零本地措辞）
@@ -789,6 +796,11 @@ const dirty = computed(() => {
 
 /** 卡片标题与短提示用的供应商名（旧固定「云端转写（MiMo ASR）」对豆包用户说谎） */
 const providerDisplayName = computed(() => (form.asrProvider === 'doubao' ? '豆包 ASR' : 'MiMo ASR'));
+
+/** P2-4：DDC 方言边界提示（asrDdcHint 单源转发；豆包 + auto → 文案，其余 → null 不显示） */
+// P2-6（Tom）：provider 传真实表单值——目前模板里 DDC 区在 doubao-only 分支内，
+// 但 helper 对 mimo 返回 null，即使未来块被移动也仍正确（单源判定不复制进组件）。
+const ddcHint = computed(() => asrDdcHint(form.asrProvider, form.asrLanguage));
 
 const mb = formatMb;
 

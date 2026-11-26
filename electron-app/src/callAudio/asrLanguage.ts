@@ -35,6 +35,14 @@ export const ASR_LANGUAGE_GATE_ERROR = `门禁未通过：${ASR_LANGUAGE_INVALID
 /** 面向用户的无效值文案（设置页/提示共用） */
 export const ASR_LANGUAGE_INVALID_MESSAGE = '语种设置无效，请重新选择';
 
+/**
+ * DDC（语义顺滑）在方言/自动场景的能力边界提示（**唯一文案出处**，P2）：
+ * 官方只保证中英文 DDC 语义顺滑；auto 承诺的正是不指定语种（含方言/官话），
+ * 所以此时开关可以开、但不得暗示效果有保证。**设置页只调 asrDdcHint**；
+ * 复核工作区没有 DDC 控件（不提供开关、也不展示该提示），不要为它接一份。
+ */
+export const ASR_DDC_DIALECT_HINT = '方言/自动场景官方未保证语义顺滑（仅中英文有官方支持）';
+
 export interface AsrLanguageOption {
   value: AsrLanguageSetting;
   label: string;
@@ -52,6 +60,30 @@ export const ASR_GLOBAL_LANGUAGE_OPTIONS: readonly AsrLanguageOption[] = [
 
 export function isAsrLanguageSetting(v: unknown): v is AsrLanguageSetting {
   return v === 'auto' || v === 'zh' || v === 'en';
+}
+
+/** 供应商基础显示名唯一出处（差异提示句/工作区共用）。设置页卡片标题另有带 ASR 后缀的展示形态（如「豆包 ASR」），不在本映射范围。 */
+export const ASR_PROVIDER_LABELS: Record<AsrProviderId, string> = {
+  doubao: '豆包',
+  mimo: 'MiMo',
+};
+
+export function asrProviderLabel(provider: AsrProviderId): string {
+  return ASR_PROVIDER_LABELS[provider];
+}
+
+function isAsrProviderId(v: unknown): v is AsrProviderId {
+  return v === 'doubao' || v === 'mimo';
+}
+
+/**
+ * 行上记录的语种值 → 显示文案（唯一出处）：**仅精确** auto|zh|en 命中选项 label；
+ * null/空/历史 wire 串（zh-CN、en-US 等）与任何未知值一律「未记录」——
+ * 不 trim、不做别名归一，避免把未知渲染成已知。
+ */
+export function asrLanguageLabel(value: string | null | undefined): string {
+  const opt = ASR_GLOBAL_LANGUAGE_OPTIONS.find((o) => o.value === value);
+  return opt ? opt.label : '未记录';
 }
 
 /**
@@ -73,7 +105,6 @@ function normalizeResolution(
   return typeof setting === 'string' ? parseAsrLanguageSetting(setting) : setting;
 }
 
-export type AsrPlanWarning = typeof ASR_LANGUAGE_INVALID_REASON | 'ddcDialectUnsupported';
 export type AsrWireLanguage = AsrLanguageSetting | 'zh-CN' | 'en-US';
 
 export interface AsrRequestPlanOptions {
@@ -106,7 +137,6 @@ export interface AsrRequestPlan {
   ddc: boolean;
   /** 官方取 speaker/utterances 的前提；恒 true */
   showUtterances: true;
-  warning?: AsrPlanWarning;
 }
 
 /**
@@ -136,7 +166,6 @@ export function resolveAsrRequestPlan(
         supported: false,
         speakerInfoEffective: false,
         ddc: false,
-        warning: ASR_LANGUAGE_INVALID_REASON,
       };
     }
     return {
@@ -148,7 +177,7 @@ export function resolveAsrRequestPlan(
     };
   }
 
-  /* 豆包：auto 省略字段；zh/en 显式映射。invalid 按 auto 提交但带 warning。 */
+  /* 豆包：auto 省略字段；zh/en 显式映射。invalid 按 auto 提交，invalid 只由 status 表达。 */
   const wireLanguage: AsrWireLanguage | undefined =
     res.value === 'auto' ? undefined : res.value === 'zh' ? 'zh-CN' : 'en-US';
   // 脏值（invalid）不推测说话人能力：§4 矩阵明确「未知/脏值 → speaker/ssd 都不发」。
@@ -158,12 +187,6 @@ export function resolveAsrRequestPlan(
     speakerInfoRequested &&
     (res.value === 'auto' || res.value === 'zh');
   const ddc = opts.ddc === true;
-  const warning: AsrPlanWarning | undefined =
-    res.status === 'invalid'
-      ? ASR_LANGUAGE_INVALID_REASON
-      : res.value === 'auto' && ddc
-        ? 'ddcDialectUnsupported'
-        : undefined;
 
   return {
     ...base,
@@ -172,7 +195,6 @@ export function resolveAsrRequestPlan(
     speakerInfoEffective,
     ssdVersion: speakerInfoEffective ? '200' : undefined,
     ddc,
-    ...(warning ? { warning } : {}),
   };
 }
 
@@ -210,4 +232,50 @@ export function asrLanguageHint(
   }
   if (res.value === 'zh') return '中文（普通话）：豆包发送 zh-CN；MiMo 发送 zh。';
   return '英文：豆包发送 en-US；MiMo 发送 en。';
+}
+
+/**
+ * 工作区「本条记录 vs 当前设置」差异提示（P2，**唯一文案出处**，零 IO）：
+ *  - 行上只有精确 auto|zh|en / doubao|mimo 才参与比较；null、空、历史 wire 串
+ *    （zh-CN 等）与未知值一律视为「未记录」⇒ 不产生该维度提示；
+ *  - 与当前设置不同的维度各出一句「本条提交时使用语种/供应商「X」；当前设置为「Y」。」，
+ *    两句用空格连接；末尾追加「重新转写将按当前设置提交。」；
+ *  - 无差异或无任何有效行值 ⇒ null（组件不显示提示）。
+ * 用「本条提交时使用…」而非「按…转写」：行可能是 skipped/failed，从未真正按该设置转写。
+ */
+export function asrSettingsMismatchNotice(input: {
+  rowLanguage?: string | null;
+  rowProvider?: string | null;
+  currentLanguage: AsrLanguageSetting;
+  currentProvider: AsrProviderId;
+}): string | null {
+  const parts: string[] = [];
+  const rowLanguage = input.rowLanguage;
+  if (isAsrLanguageSetting(rowLanguage) && rowLanguage !== input.currentLanguage) {
+    parts.push(
+      `本条提交时使用语种「${asrLanguageLabel(rowLanguage)}」；当前设置为「${asrLanguageLabel(input.currentLanguage)}」。`,
+    );
+  }
+  const rowProvider = input.rowProvider;
+  if (isAsrProviderId(rowProvider) && rowProvider !== input.currentProvider) {
+    parts.push(
+      `本条提交时使用供应商「${asrProviderLabel(rowProvider)}」；当前设置为「${asrProviderLabel(input.currentProvider)}」。`,
+    );
+  }
+  return parts.length ? `${parts.join(' ')} 重新转写将按当前设置提交。` : null;
+}
+
+/**
+ * DDC 提示单一出处（P2，**设置页只调**；复核工作区无 DDC 控件，不消费本函数）：
+ *  - 豆包 + 有效值 auto（含 invalid 解析为 auto、缺失 default）⇒ 返回方言边界提示；
+ *  - 豆包 zh/en（官方支持 DDC）与 MiMo（无 DDC 能力）⇒ null（不提示）。
+ * 判定只在有效值上做：invalid 的 wire 语义就是 auto，不另造第二种分支。
+ */
+export function asrDdcHint(
+  provider: AsrProviderId,
+  setting: AsrLanguageSetting | AsrLanguageResolution,
+): string | null {
+  if (provider !== 'doubao') return null;
+  const res = normalizeResolution(setting);
+  return res.value === 'auto' ? ASR_DDC_DIALECT_HINT : null;
 }

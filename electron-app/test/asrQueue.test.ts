@@ -1316,11 +1316,10 @@ describe('P0-3 队列语种映射（唯一出处 asrLanguage）', () => {
     expect(body.request?.ssd_version).toBeUndefined();
   });
 
-  it('豆包 invalid：按 auto 提交（无 language、无 speaker/ssd），并把 warning 交回调用方', async () => {
+  it('豆包 invalid：按 auto 提交（无 language、无 speaker/ssd）', async () => {
     const h = makeDoubaoPorts({ settings: { asrLanguageRaw: 'zh-CN' } });
     const out = await transcribeOne(row(), h.ports);
     expect(out.ok).toBe(true);
-    expect(out.warning).toBe('invalidLanguageSetting');
     const body = bodyOf(h.submitSpecs[0]);
     expect(body.audio).not.toHaveProperty('language');
     // §4 脏值矩阵：未知值不推测能力面——即使 asrSpeakerInfo 默认开也不发 speaker/ssd
@@ -1668,10 +1667,10 @@ describe('P0-5 豆包 done 快照的 speakerAttribution（先统计、后回填�
     expect(t.segments.map((s) => s.rawSpeaker)).toEqual(['1', '1']);
   });
 
-  it('说话人开关关 ⇒ not-requested，且不写 speakerCount', async () => {
+  it('说话人开关关 + 响应无 speaker ⇒ not-requested，且不写 speakerCount', async () => {
     const h = makeDoubaoPorts({
       settings: { asrSpeakerInfo: false },
-      query: async () => queryDone([utt('甲', '1')]),
+      query: async () => queryDone([utt('甲')]),
     });
     await transcribeOne(row(), h.ports);
     const t = metaOf(h);
@@ -1679,10 +1678,27 @@ describe('P0-5 豆包 done 快照的 speakerAttribution（先统计、后回填�
     expect('speakerCount' in t).toBe(false);
   });
 
-  it('en（说话人能力面不生效）⇒ not-requested', async () => {
+  it.each([
+    ['全部句子返回', [utt('甲', '1'), utt('乙', '2')], 'full', 2],
+    ['部分句子返回', [utt('甲', '1'), utt('乙')], 'partial', 1],
+  ] as Array<[string, DoubaoUtteranceInput[], string, number]>)(
+    '说话人开关关、但服务端实际返回 speaker（%s）⇒ 按实际结果写归属与人数（不再按当前 plan 误判 not-requested）',
+    async (_name, utterances, attribution, count) => {
+      const h = makeDoubaoPorts({
+        settings: { asrSpeakerInfo: false },
+        query: async () => queryDone(utterances),
+      });
+      await transcribeOne(row(), h.ports);
+      const t = metaOf(h);
+      expect(t.speakerAttribution).toBe(attribution);
+      expect(t.speakerCount).toBe(count);
+    },
+  );
+
+  it('en（说话人能力面不生效）+ 响应无 speaker ⇒ not-requested', async () => {
     const h = makeDoubaoPorts({
       settings: { asrLanguage: 'en', asrSpeakerInfo: true },
-      query: async () => queryDone([utt('a', '1')]),
+      query: async () => queryDone([utt('a')]),
     });
     await transcribeOne(row(), h.ports);
     expect(metaOf(h).speakerAttribution).toBe('not-requested');
