@@ -19,6 +19,9 @@ import { adbCommandHead } from './adbPath';
 import { isCanonicalId } from './deviceIdentity/identity';
 import { SYNC_DATA_TYPES, SYNC_CURSOR_OVERLAP_MS } from './deviceIdentity/syncWatermark';
 import { classifyContentQueryFailure } from './deviceCompat';
+// 2026-11-27 长短信修复/复审收口：content query 解析与投影串唯一出处
+// （与 deviceMonitor.parseSmsLog 共用；投影 body 必须末列）。
+import { parseSmsContentQuery, SMS_CONTENT_QUERY_PROJECTION } from './smsContentQuery';
 
 const execAsync = promisify(exec);
 
@@ -515,7 +518,7 @@ class SyncManager extends EventEmitter {
     const cmd = this._contentQueryCommand(
       serial,
       'content://sms',
-      '_id:date:type:address:body',
+      SMS_CONTENT_QUERY_PROJECTION,
       this._queryExtra('sms'),
     );
 
@@ -1115,87 +1118,50 @@ class SyncManager extends EventEmitter {
   /**
    * Parse ALL SMS rows from content query output.
    * serial / canonical 含义同 parseCallLogs（同源写入）。
+   *
+   * 2026-11-27 长短信：解析下沉到 smsContentQuery（唯一出处），本方法只做
+   * record 形状映射。旧实现按 \n 逐行切 + 第二套 `', '` fallback 会截断
+   * body 内真实换行与正文逗号；现按行首 `Row: N ` 分块，全部块（含多行 body）
+   * 完整返回。缺字段的通用恢复已收编进共享解析器（不再保留第二套切分）。
+   *
+   * 复审 P2 语义分工（有意不同）：历史同步保持旧 fallback 口径——缺 `body=`
+   * 字段仍收行、content 记 ''（不改变历史同步行为）；实时监控
+   * deviceMonitor.parseSmsLog 则返回 null 等下轮重试（防空正文被 android_id
+   * 去重锁死）。
    */
   parseSmsLogs(output, serial = this._resolveSerial(), canonical = this._canonicalColumns()) {
     if (!output) return [];
     const records = [];
 
-    for (const line of output.split('\n')) {
-      if (!line.startsWith('Row:')) continue;
+    for (const row of parseSmsContentQuery(output)) {
+      // 与旧口径一致：date/address 是入库必需（旧 fallback 也以此为前提）。
+      // 缺 type 的行仍映射（旧 fallback 可解析 ⇒ 收编后不丢行）。
+      if (row.date === null || row.address === null) continue;
 
-      const dataStr = line.replace(/^Row: \d+ /, '');
-      const match = dataStr.match(/date=(.*?), type=(.*?), address=(.*?), body=(.*)/);
-
-      if (match) {
-        const logData = {
-          date: match[1].trim(),
-          type: match[2].trim(),
-          number: match[3].trim(),
-          body: match[4].trim(),
-        };
-
-        // Also try to extract _id from the original data string
-        const idMatch = dataStr.match(/_id=(\d+)/);
-        logData._id = idMatch ? idMatch[1] : null;
-
-        // Format time（_rawDate 语义同 parseCallLogs：内部字段，供阶段 maxDate）
-        let formattedTime = '';
-        let rawDate = null;
-        const timestamp = parseInt(logData.date, 10);
-        if (!isNaN(timestamp)) {
-          rawDate = timestamp;
-          formattedTime = new Date(timestamp).toISOString();
-        }
-
-        // Format direction
-        const typeMap = { '1': '接收', '2': '发送' };
-        const direction = typeMap[logData.type] || `其他(${logData.type})`;
-
-        records.push({
-          ...(canonical || {}),
-          time: formattedTime || new Date().toISOString(),
-          direction,
-          number: logData.number || '未知',
-          content: logData.body || '',
-          device_id: serial,
-          android_id: logData._id || null,
-          _rawDate: rawDate,
-        });
-      } else {
-        // Fallback: try to parse key=value pairs generically
-        const data = {};
-        const parts = dataStr.split(', ');
-        for (const p of parts) {
-          const eqIdx = p.indexOf('=');
-          if (eqIdx > 0) {
-            data[p.slice(0, eqIdx).trim()] = p.slice(eqIdx + 1).trim();
-          }
-        }
-
-        if (data.date && data.address) {
-          let formattedTime = '';
-          let rawDate = null;
-          const timestamp = parseInt(data.date, 10);
-          if (!isNaN(timestamp)) {
-            rawDate = timestamp;
-            formattedTime = new Date(timestamp).toISOString();
-          }
-
-          const typeMap = { '1': '接收', '2': '发送' };
-          const direction = typeMap[data.type] || `其他(${data.type})`;
-
-          records.push({
-            ...(canonical || {}),
-            time: formattedTime || new Date().toISOString(),
-            direction,
-            number: data.address || '未知',
-            content: data.body || '',
-            device_id: serial,
-            android_id: data._id || null,
-            _rawDate: rawDate,
-          });
-        }
+      // Format time（_rawDate 语义同 parseCallLogs：内部字段，供阶段 maxDate）
+      let formattedTime = '';
+      let rawDate = null;
+      const timestamp = parseInt(row.date, 10);
+      if (!isNaN(timestamp)) {
+        rawDate = timestamp;
+        formattedTime = new Date(timestamp).toISOString();
       }
+
+      // Format direction（type 缺失时与旧 fallback 同呈现：其他(undefined)）
+      const type = row.type === null ? undefined : row.type;
+      const typeMap = { '1': '接收', '2': '发送' };
+      const direction = typeMap[type] || `其他(${type})`;
+
+      records.push({
+        ...(canonical || {}),
+        time: formattedTime || new Date().toISOString(),
+        direction,
+        number: row.address || '未知',
+        content: row.body || '',
+        device_id: serial,
+        android_id: row._id || null,
+        _rawDate: rawDate,
+      });
     }
 
     return records;

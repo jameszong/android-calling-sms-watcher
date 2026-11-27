@@ -19,6 +19,8 @@ import {
   HELPER_SMS_URI,
   HELPER_CALLLOG_URI,
   HELPER_STATUS_URI,
+  HELPER_SMS_COLUMNS,
+  HELPER_CALLLOG_COLUMNS,
   HELPER_PAGE_LIMIT,
   parseHelperStatus,
   parseHelperRows,
@@ -159,19 +161,96 @@ describe('parseHelperRows：content query 格式解析（值内逗号/空值/脏
     expect(parseHelperRows('Row: 0 _id=99\nRow: 1 _id=98\n', ['_id']))
       .toEqual([{ _id: '99' }, { _id: '98' }]);
   });
-  it('回落解析：标记不齐的行按 , 分段保已知键；无任何 kv 的脏行跳过且永不抛', () => {
+  it('缺列行：已知列保留、缺列给空串；无签名/脏行跳过且永不抛（P1 收编后口径）', () => {
     const rows = parseHelperRows([
-      'Row: 0 _id=1, extra=abc, body', // marker 不齐（无 date= 锚）→ 回落：_id/extra 保住，'body' 无=被弃
-      'Row: 1 完全脏的一行',
+      'Row: 0 _id=1, date=2, extra=abc', // 已知 _id/date 保留；未知列 extra 收编后不再透传
+      'Row: 1 完全脏的一行', // 同行无 _id=/date= ⇒ 不是块首（并入上一块或忽略）
       'not a row line',
       '',
     ].join('\n'), ['_id', 'date', 'type', 'address', 'body']);
     expect(rows.length).toBe(1);
-    expect(rows[0]).toEqual({ _id: '1', extra: 'abc' });
+    expect(rows[0]).toEqual({ _id: '1', date: '2', type: '', address: '', body: '' });
+    // 纯脏块（无任何可识别字段）⇒ 空数组
+    expect(parseHelperRows('Row: 0 完全脏的一行\nnot a row\n', ['_id', 'date'])).toEqual([]);
   });
   it('CRLF 值尾不残留', () => {
     const rows = parseHelperRows('Row: 0 _id=5, date=9\r\n', ['_id', 'date']);
     expect(rows[0].date).toBe('9');
+  });
+});
+
+/* ===========================================================================
+ * 2026-11-27 复审收口（P1 helper APK 链同型截断）
+ *  - 共享分块核心列感知、多行 body 全文；calllog 列不变；
+ *  - 正文里的「Row: 9 用户正文」伪行不切块。
+ * ========================================================================= */
+
+describe('parseHelperRows：SMS 多行 body（P1 helper APK 链同型截断）', () => {
+  it('SMS 多行 body（CRLF、4 段）⇒ 全文，不再只取首行', () => {
+    const paragraphs = ['第一段', '第二段', '第三段', '第四段'];
+    const out = [
+      `Row: 0 _id=42, date=1700000000000, type=1, address=106865254005794, body=${paragraphs[0]}`,
+      ...paragraphs.slice(1),
+    ].join('\r\n') + '\r\n';
+
+    const rows = parseHelperRows(out, HELPER_SMS_COLUMNS);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].body).toBe(paragraphs.join('\n'));
+    expect(rows[0].body).not.toContain('\r');
+    expect(rows[0]._id).toBe('42');
+    expect(rows[0].address).toBe('106865254005794');
+  });
+
+  it('body 内含「Row: 9 用户正文」行：不切块（同行缺 _id=/date= 签名）', () => {
+    const out = [
+      'Row: 0 _id=7, date=1700000000000, type=1, address=10086, body=甲',
+      'Row: 9 用户正文',
+      '下一行',
+    ].join('\n');
+
+    const rows = parseHelperRows(out, HELPER_SMS_COLUMNS);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].body).toBe('甲\nRow: 9 用户正文\n下一行');
+  });
+
+  it('多块多行：边界不串，各块 body 全文（CRLF）', () => {
+    const out = [
+      'Row: 0 _id=11, date=1700000000000, type=1, address=10086, body=甲一',
+      '甲二',
+      'Row: 1 _id=12, date=1700000001000, type=2, address=10010, body=乙一',
+      '乙二',
+      '乙三',
+    ].join('\r\n');
+
+    const rows = parseHelperRows(out, HELPER_SMS_COLUMNS);
+    expect(rows.map((r) => r.body)).toEqual(['甲一\n甲二', '乙一\n乙二\n乙三']);
+    expect(rows.map((r) => r._id)).toEqual(['11', '12']);
+  });
+
+  it('calllog 六列不受影响（列序/空串/字面 NULL 与旧口径一致）', () => {
+    const out = [
+      'Row: 0 _id=1, date=1700000000000, type=3, number=13900000000, duration=12, name=张三',
+      'Row: 1 _id=2, date=1700000001000, type=1, number=10086, duration=0, name=NULL',
+    ].join('\n');
+
+    expect(parseHelperRows(out, HELPER_CALLLOG_COLUMNS)).toEqual([
+      { _id: '1', date: '1700000000000', type: '3', number: '13900000000', duration: '12', name: '张三' },
+      { _id: '2', date: '1700000001000', type: '1', number: '10086', duration: '0', name: 'NULL' },
+    ]);
+  });
+
+  it('queryHelperSms 接线：多行 body 经 mapSmsRow 全文返回', async () => {
+    const fixedRows = [
+      'Row: 0 _id=42, date=1700000000000, type=1, address=106865254005794, body=第一段',
+      '第二段',
+      '第三段',
+      '第四段',
+    ].join('\r\n') + '\r\n';
+    const { runAdb } = fakePagedProvider(0, { fixedRows });
+    const r = await queryHelperSms('S', 0, runAdb);
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0]._id).toBe('42');
+    expect(r.rows[0].body).toBe('第一段\n第二段\n第三段\n第四段');
   });
 });
 
@@ -593,10 +672,12 @@ describe('queryHelperCalls / queryHelperMaxId', () => {
   it('DESC max 查询：投影 _id + --sort，取全页最大值（不信排序）', async () => {
     const runAdb: HelperRunAdb = async (_s, args) => ({
       ok: true,
+      // 真机 provider 无视 --projection、恒回完整投影（2026-11-13 实证）：
+      // 新分块签名要求 Row 行同带 _id= 与 date=，夹具按真实形态给全。
       output: [
-        'Row: 0 _id=57',
-        'Row: 1 _id=99', // 故意乱序：实现必须取 max 而非首行
-        'Row: 2 _id=12',
+        'Row: 0 _id=57, date=1700000000057',
+        'Row: 1 _id=99, date=1700000000099', // 故意乱序：实现必须取 max 而非首行
+        'Row: 2 _id=12, date=1700000000012',
       ].join('\n'),
     });
     const max = await queryHelperSmsMaxId('S', runAdb);

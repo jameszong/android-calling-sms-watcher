@@ -51,6 +51,9 @@ import {
 import { dedupeHelperFallbacks } from './db/helperDedup';
 // EC20 P1-D2：新短信三连（push/forward/court）抽为共享管线，ADB 链与 EC20 链同一出处。
 import { afterNewSms } from './smsPipeline';
+// 2026-11-27 长短信修复/复审收口：content query 解析与投影串唯一出处
+// （body 含真实换行时不再按 \n 截断；投影 body 必须末列）。
+import { parseSmsContentQuery, SMS_CONTENT_QUERY_PROJECTION } from './smsContentQuery';
 
 /**
  * 生产环境的 device_sync_state 端口（短连接，与 deviceRepository 其余函数一致）。
@@ -2620,7 +2623,7 @@ class DeviceMonitor extends EventEmitter {
     // device_id NULL 的溯源行（与 downloadMmsAttachment 的守卫口径一致）。
     if (!this._hasSerial(serial)) return false;
     const cmd = this.buildContentQueryCommand(
-      'content://sms', '_id:date:type:address:body', "--sort 'date DESC'", serial,
+      'content://sms', SMS_CONTENT_QUERY_PROJECTION, "--sort 'date DESC'", serial,
     );
 
     const { success, output } = await this.runShellCommand(cmd);
@@ -2746,45 +2749,48 @@ class DeviceMonitor extends EventEmitter {
 
   /**
    * Parse SMS log from content query output
+   *
+   * 2026-11-27 长短信：解析下沉到 smsContentQuery（唯一出处），本方法只做
+   * 「取首个块 + 旧字段形/时间/方向格式化」的薄映射。旧实现按 \n 逐行切，
+   * body 含真实换行时只取首句；现按行首 `Row: N ` 分块，多行正文完整保留。
+   * 返回形状保持不变（fetchAndSaveSmsLog 依赖 date/number/body/_id/
+   * formatted_time/formatted_display_time）。
+   *
+   * 复审 P2：date/type/address 齐全但**缺 body= 字段**时返回 null（旧正则整体
+   * 不匹配语义）——绝不能写空正文后被 android_id 去重锁死，交给下轮重试。
+   * （`body=` 空值与缺字段不同：hasBody=true，仍按 '' 返回。）
    */
   parseSmsLog(output) {
-    for (const line of output.split('\n')) {
-      if (line.startsWith('Row: 0')) {
-        const dataStr = line.replace('Row: 0 ', '');
+    const rows = parseSmsContentQuery(output);
+    if (rows.length === 0) return null;
+    const row = rows[0];
+    // 兼容旧口径：date/type/address 任一字段缺失时旧正则整体不匹配 ⇒ 返回 null。
+    if (row.date === null || row.type === null || row.address === null) return null;
+    // 缺 body 字段 ⇒ 下轮重试（不落空正文）。
+    if (!row.hasBody) return null;
 
-        // Extract _id for android_id dedup (Root Cause 1 fix)
-        const idMatch = dataStr.match(/_id=(\d+)/);
-        const _id = idMatch ? idMatch[1] : null;
+    const logData = {
+      _id: row._id,
+      date: row.date,
+      type: row.type,
+      number: row.address,
+      body: row.body
+    };
 
-        const match = dataStr.match(/date=(.*?), type=(.*?), address=(.*?), body=(.*)/);
-
-        if (match) {
-          const logData = {
-            _id,
-            date: match[1].trim(),
-            type: match[2].trim(),
-            number: match[3].trim(),
-            body: match[4].trim()
-          };
-
-          // Format time
-          const timestamp = parseInt(logData.date, 10);
-          if (!isNaN(timestamp)) {
-            const date = new Date(timestamp);
-            logData.formatted_time = date.toISOString();
-            // Local time for push notification display (fixes UTC+8 timezone offset)
-            logData.formatted_display_time = date.toLocaleString('zh-CN');
-          }
-
-          // Format direction
-          const typeMap = { '1': '接收', '2': '发送' };
-          logData.direction = typeMap[logData.type] || `其他(${logData.type})`;
-
-          return logData;
-        }
-      }
+    // Format time
+    const timestamp = parseInt(logData.date, 10);
+    if (!isNaN(timestamp)) {
+      const date = new Date(timestamp);
+      logData.formatted_time = date.toISOString();
+      // Local time for push notification display (fixes UTC+8 timezone offset)
+      logData.formatted_display_time = date.toLocaleString('zh-CN');
     }
-    return null;
+
+    // Format direction
+    const typeMap = { '1': '接收', '2': '发送' };
+    logData.direction = typeMap[logData.type] || `其他(${logData.type})`;
+
+    return logData;
   }
 }
 

@@ -943,6 +943,54 @@ describe('fetchAndSave* 通道同源守卫', () => {
     );
   });
 
+  // 2026-11-27 长短信缺陷回归：body 含真实换行时，旧 parseSmsLog 按 \n 切行只取
+  // `Row: 0` 那一行（首句）。改走共享解析器后，落库与法院后处理必须拿到全文。
+  it('sms log：多行长短信 body 全文入 addSms 与法院后处理（不截断在首换行）', async () => {
+    const longBody = [
+      '尊敬的律师：',
+      '您有一份新的法院文书，请及时查收。',
+      '案号：（2026）京01民初123号',
+      '点击链接查看。',
+    ].join('\n');
+    adbState.rowsByUri.set(
+      'content://sms',
+      `Row: 0 _id=9, date=1764210600000, type=1, address=106865254005794, body=尊敬的律师：\n您有一份新的法院文书，请及时查收。\n案号：（2026）京01民初123号\n点击链接查看。\nRow: 1 _id=8, date=1764210000000, type=1, address=10086, body=上一条短行`,
+    );
+    const ctx = makeCanonicalMonitor();
+    ctx.setActive(WIFI);
+
+    expect(await ctx.monitor.fetchAndSaveSmsLog()).toBe(true);
+    expect(dbSpy.addSms).toHaveBeenCalledTimes(1);
+    const arg = dbSpy.addSms.mock.calls[0][0];
+    expect(arg.content).toBe(longBody);
+    expect(arg.android_id).toBe('9');
+    expect(arg.number).toBe('106865254005794');
+
+    await vi.waitFor(() =>
+      expect(courtSpy.processSmsCourtLinks).toHaveBeenCalledWith(
+        1,
+        longBody,
+        WIFI,
+        expect.any(Function),
+      ),
+    );
+  });
+
+  // 2026-11-27 复审收口 P2：date/type/address 齐全但缺 body= —— 旧正则整体不匹配
+  // 返回 null（下轮重试）；若按共享解析器写空正文，android_id 去重会把这条永久锁死。
+  it('sms log：缺 body= ⇒ parseSmsLog null、fetch false 且不写库（下轮重试不被去重锁死）', async () => {
+    const noBody = 'Row: 0 _id=9, date=1764210600000, type=1, address=106865254005794';
+    adbState.rowsByUri.set('content://sms', noBody);
+    const ctx = makeCanonicalMonitor();
+    ctx.setActive(WIFI);
+
+    // parseSmsLog 未列入 deviceMonitor.d.ts 公共面（本卡禁改 types/声明文件），
+    // 单测按 any 直取实现方法；生产调用方是同类内部 fetchAndSaveSmsLog。
+    expect((ctx.monitor as any).parseSmsLog(noBody)).toBeNull();
+    expect(await ctx.monitor.fetchAndSaveSmsLog()).toBe(false);
+    expect(dbSpy.addSms).not.toHaveBeenCalled();
+  });
+
   // 修复前真实缺陷：serial=null 时命令退化成裸 `adb shell`（另一台设备正连着
   // 会把别人的话单/短信拉回来），且写入 device_id NULL（或构造期旧 serial）。
   it('保活态（currentSerial=null）：call/sms fetch 直接返回，不发 adb、不写库（与 downloadMmsAttachment 同口径）', async () => {

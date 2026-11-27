@@ -330,6 +330,8 @@ describe('SyncManager 游标查询（真 SyncManager + 假 exec）', () => {
 
     const smsCmd = adbState.commands.find((c) => c.includes('--uri content://sms '))!;
     expect(smsCmd).toContain(`--where 'date > ${D1 - SYNC_CURSOR_OVERLAP_MS}'`);
+    // P2 投影单源：真 sync 命令串逐字不变（常量替换不改输出；body 必为末列）。
+    expect(smsCmd).toContain('--projection _id:date:type:address:body');
     const callCmd = adbState.commands.find((c) => c.includes('content://call_log/calls'))!;
     expect(callCmd).not.toContain('--where');
 
@@ -352,5 +354,80 @@ describe('SyncManager 游标查询（真 SyncManager + 假 exec）', () => {
     } finally {
       db.close();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// d) 2026-11-27 长短信：parseSmsLogs 改走共享解析器的接线（多块/多行 body）
+// ---------------------------------------------------------------------------
+describe('SyncManager.parseSmsLogs 多行 body（共享解析器接线）', () => {
+  it('多块多行 CRLF：全部块映射，content 保留内部换行且归一 LF', () => {
+    const rows = [
+      `Row: 0 _id=7, date=${D1}, type=1, address=13800000001, body=甲一`,
+      '甲二',
+      `Row: 1 _id=8, date=${D2}, type=2, address=13800000002, body=乙一`,
+      '乙二',
+      '乙三',
+    ].join('\r\n');
+    const records = cursorManager().parseSmsLogs(rows, USB);
+
+    expect(records).toHaveLength(2);
+    expect(records[0]).toMatchObject({
+      time: new Date(D1).toISOString(),
+      direction: '接收',
+      number: '13800000001',
+      content: '甲一\n甲二',
+      device_id: USB,
+      android_id: '7',
+      _rawDate: D1,
+    });
+    expect(records[1]).toMatchObject({
+      direction: '发送',
+      number: '13800000002',
+      content: '乙一\n乙二\n乙三',
+      android_id: '8',
+      _rawDate: D2,
+    });
+  });
+
+  it('缺 type 的块仍映射（旧 fallback 口径收编）；缺 date/address 的脏块跳过', () => {
+    // P2 边界签名（2026-11-27）：行首 Row: N 必须同带 _id= 与 date= 才是新块。
+    // 缺 date 的伪行放在**首个真块之前** ⇒ 不成立块首、整体忽略（若放在真块之后，
+    // 会被按契约并入前一块的 body —— 这是「正文里的 Row: 9 伪行不切块」的代价，
+    // 真实 provider 输出 date 恒在，不会触达该退化路径）。
+    const rows = [
+      `Row: 0 _id=10, type=1, address=13800000002, body=缺日期`,
+      `Row: 1 _id=9, date=${D1}, address=13800000001, body=无类型`,
+      `Row: 2 _id=11, date=${D2}, type=1, body=缺号码`,
+    ].join('\n');
+    const records = cursorManager().parseSmsLogs(rows, USB);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      number: '13800000001',
+      content: '无类型',
+      android_id: '9',
+      _rawDate: D1,
+    });
+  });
+
+  it('旧单行夹具 @SMS_ROWS 形状零变化（2 条、正文原样、_rawDate 正确）', () => {
+    const records = cursorManager().parseSmsLogs(SMS_ROWS, USB);
+    expect(records.map((r: any) => r.content)).toEqual(['第一条', '第二条']);
+    expect(records.map((r: any) => r._rawDate)).toEqual([D1, D2]);
+    expect(records.map((r: any) => r.direction)).toEqual(['接收', '接收']);
+  });
+
+  // 2026-11-27 复审收口 P2：历史同步保持旧 fallback 口径——缺 body= 不丢行，content ''。
+  // （实时监控 parseSmsLog 相反：缺 body ⇒ null 下轮重试，两者语义有意不同。）
+  it('缺 body= ⇒ content ""（不丢行）；有 body 的块不受影响', () => {
+    const rows = [
+      `Row: 0 _id=21, date=${D1}, type=1, address=13800000001`,
+      `Row: 1 _id=22, date=${D2}, type=1, address=13800000002, body=有正文`,
+    ].join('\n');
+    const records = cursorManager().parseSmsLogs(rows, USB);
+    expect(records).toHaveLength(2);
+    expect(records[0].content).toBe('');
+    expect(records[0].android_id).toBe('21');
+    expect(records[1].content).toBe('有正文');
   });
 });

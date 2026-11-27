@@ -44,6 +44,8 @@ import {
   type HelperProbeResult,
 } from '../deviceCompat';
 import { quoteShellArg, looksDeviceError } from '../callAudio/miuiRecorder';
+// 2026-11-27 长短信复审 P1：分块解析唯一出处（系统 sms provider 链与 B2 helper 链共用）。
+import { parseContentQueryRows } from '../smsContentQuery';
 
 /* ==================== 常量（与 B1 APK 契约逐字对齐） ==================== */
 
@@ -130,52 +132,30 @@ function firstRowLine(output: string | null | undefined): string | null {
   return null;
 }
 
-/** 列名进正则前转义（列名来自本模块常量，仍按不可信输入处理） */
-function escapeRe(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 /**
  * 解析分页数据行（content query `Row:N key=value, key=value, …` 形态）。
- * 值可为空（`body=`）；值内可含逗号——按投影列序锚定「下一个 `, <col>=` 标记」切分
- * （与既有 parseSmsLogs 的 `date=… type=… address=… body=…` 正则同一思路，泛化到
- * 任意列序；末列贪婪到行尾）。标记不齐 ⇒ 回落 `', '` 分段 key=value 部分解析
- * （宁要部分值不丢行）；整行没有任何 kv ⇒ 脏行跳过。**永不抛**。
+ *
+ * 2026-11-27 长短信复审 P1：分块解析收编到 `smsContentQuery.parseContentQueryRows`
+ * **唯一出处**（与系统 sms provider 链同一实现），本函数只做「按 columns 补空 +
+ * 值 trim」的映射：
+ *  - body 可以是多行（`\n`/CRLF/逗号/等号/空行），不再在首个换行处截断（B2
+ *    Android 9/MIUI 同型缺陷）；CRLF 归一为 LF；
+ *  - 分块边界 = 行首 `Row: N ` 且同行含首列 `=` 与（列含 date 时）`date=`；
+ *    正文里的 `Row: 9 用户正文` 不切块。残余风险：正文若出现完整伪行
+ *    `Row: 9 _id=99, date=…`（adb 文本无转义）仍会被当块首——不为它引入状态机。
+ *  - 缺列/空值给 ''（helper 旧口径）；未知列不再透传（旧 fallback 的通用
+ *    key=value 收编进共享解析器，消费方只读固定列）；无任何可识别字段的脏块
+ *    跳过。**永不抛**。
  */
 export function parseHelperRows(
   output: string | null | undefined,
   columns: readonly string[],
 ): HelperRowMap[] {
-  const out: HelperRowMap[] = [];
-  if (typeof output !== 'string' || !output || columns.length === 0) return out;
-  const marker = new RegExp(
-    columns
-      .map((c, i) => (i < columns.length - 1
-        ? `${escapeRe(c)}=([\\s\\S]*?),\\s`
-        : `${escapeRe(c)}=([\\s\\S]*)$`))
-      .join(''),
-  );
-  for (const raw of output.split('\n')) {
-    const body = rowBody(raw);
-    if (body === null) continue;
-    const m = marker.exec(body);
-    if (m) {
-      const row: HelperRowMap = {};
-      columns.forEach((col, i) => {
-        row[col] = (m[i + 1] ?? '').trim();
-      });
-      out.push(row);
-      continue;
-    }
-    // 回落：', ' 分段（值里的 ', ' 会被切碎，但缺列/异形行至少保住已知键）
+  return parseContentQueryRows(output, columns).map(({ values }) => {
     const row: HelperRowMap = {};
-    for (const piece of body.split(', ')) {
-      const eq = piece.indexOf('=');
-      if (eq > 0) row[piece.slice(0, eq).trim()] = piece.slice(eq + 1).trim();
-    }
-    if (Object.keys(row).length > 0) out.push(row);
-  }
-  return out;
+    for (const col of columns) row[col] = values[col] ?? '';
+    return row;
+  });
 }
 
 /** `content query` 对 NULL 列打出的字面 'null'/缺失 ⇒ 空串（与既有 'null' 处理同口径） */
