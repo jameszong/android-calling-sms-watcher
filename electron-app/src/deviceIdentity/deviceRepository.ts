@@ -26,6 +26,9 @@ import {
   type IdentityConfidence,
   type TransportKind,
 } from './identity';
+// 2026-12-01 法院签收回执卡：本机号码归一/手机号形态判定单一出处。
+// 法院身份核验（checkSdryxx）用接收设备真实号码后 4 位，serial 必须被拒绝。
+import { looksLikeMobile, normalizeOwnPhone } from '../phoneNumber';
 
 // ---------------------------------------------------------------------------
 // 行类型与对外接口
@@ -363,6 +366,136 @@ export function setDisplayName(
     return db
       .prepare('UPDATE devices SET display_name = ?, updated_at = ? WHERE canonical_id = ?')
       .run(name, nowIso(), id).changes > 0;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 设置/清空设备本机号码（2026-12-01 法院签收回执卡；任务书 §3.2）。
+ *
+ * `key` 可为 canonical id（android:/anon:）或 transport serial（sms.device_id 的
+ * 实际形态）——serial 先经 device_transports 映射到 canonical。只写
+ * `devices.own_number`；不新增号码表、不写 settings KV（单一落点）。
+ *
+ *  - `rawPhone` 为空串/null/undefined → **清空**（UI「清空」入口）；
+ *  - 非空值必须过 normalizeOwnPhone（字符集 + 3–20 位），否则结构化错误；
+ *  - 未映射到 canonical / 设备行不存在 → 结构化错误，绝不静默失败。
+ * DB 异常沿用本文件既有写操作风格向上抛（由 IPC 层隔离）。
+ */
+export type SetOwnNumberResult =
+  | { ok: true; canonicalId: string; phone: string | null }
+  | { ok: false; error: string };
+
+export function setOwnNumber(
+  key: string,
+  rawPhone: string | null | undefined,
+  dbPath?: string,
+): SetOwnNumberResult {
+  const input = cleanText(key);
+  if (!input) return { ok: false, error: '设备标识不能为空' };
+
+  let canonicalId = isCanonicalId(input) ? input : null;
+  if (!canonicalId) {
+    canonicalId = getCanonicalByTransport(input, dbPath)?.canonicalId ?? null;
+  }
+  if (!canonicalId) return { ok: false, error: `未找到设备：${input}` };
+
+  let phone: string | null = null;
+  if (rawPhone !== null && rawPhone !== undefined && String(rawPhone).trim() !== '') {
+    if (typeof rawPhone !== 'string') {
+      return { ok: false, error: '本机号码必须是字符串' };
+    }
+    phone = normalizeOwnPhone(rawPhone);
+    if (!phone) {
+      return {
+        ok: false,
+        error: '本机号码格式不正确（允许数字、开头的 +、空格/横线/括号，3–20 位）',
+      };
+    }
+  }
+
+  const db = openDb(dbPath);
+  try {
+    const changes = db
+      .prepare('UPDATE devices SET own_number = ?, updated_at = ? WHERE canonical_id = ?')
+      .run(phone, nowIso(), canonicalId).changes;
+    if (changes === 0) return { ok: false, error: `设备行不存在：${canonicalId}` };
+    return { ok: true, canonicalId, phone };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 取任意一个已配置且形态合法的本机号码设备（手动补签「sms 行取不到 device_id」
+ * 时的兜底）。没有 → null；own_number 脏值（serial/非法串）跳过，绝不返回。
+ */
+export function findDeviceWithOwnNumber(dbPath?: string): DeviceRow | null {
+  const db = openDb(dbPath);
+  try {
+    const rows = db
+      .prepare(
+        `SELECT * FROM devices
+          WHERE own_number IS NOT NULL AND TRIM(own_number) <> ''
+          ORDER BY (last_seen_at IS NULL), last_seen_at DESC, canonical_id ASC`,
+      )
+      .all() as DeviceRow[];
+    for (const row of rows) {
+      if (normalizeOwnPhone(row.own_number)) return row;
+    }
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 启动回填（幂等，2026-12-01 卡；任务书 §3.2）：
+ * 遍历旧 `device_names`，若 display_name 通过手机号形态校验（looksLikeMobile），
+ * 且其 transport 映射到的 canonical 的 `devices.own_number` 为空，则回填。
+ *
+ * 三星当前唯一候选 `15580082668` 由此进入 devices.own_number；之后用户改名也不丢
+ * （own_number 与 display_name 解耦）。回填只填空值，绝不覆盖用户已配置号码。
+ * 放在 runPostSchemaMigrations（窗口创建后）而非 initDb 重 IO 段。
+ * 返回实际更新行数（首跑后恒 0）。
+ */
+export function backfillOwnNumbersFromDisplayNames(dbPath?: string): number {
+  const db = openDb(dbPath);
+  try {
+    const rows = db
+      .prepare(
+        `SELECT dn.serial AS serial, dn.display_name AS display_name,
+                dt.canonical_id AS canonical_id, d.own_number AS own_number
+           FROM device_names dn
+           JOIN device_transports dt ON dt.transport_serial = dn.serial
+           JOIN devices d ON d.canonical_id = dt.canonical_id`,
+      )
+      .all() as Array<{
+      serial: string;
+      display_name: string | null;
+      canonical_id: string;
+      own_number: string | null;
+    }>;
+    const update = db.prepare(
+      `UPDATE devices SET own_number = ?, updated_at = ?
+        WHERE canonical_id = ? AND (own_number IS NULL OR TRIM(own_number) = '')`,
+    );
+    let changed = 0;
+    const tx = db.transaction(() => {
+      for (const row of rows) {
+        if (normalizeOwnPhone(row.own_number)) continue;
+        if (!looksLikeMobile(row.display_name)) continue;
+        const phone = normalizeOwnPhone(row.display_name);
+        if (!phone) continue;
+        changed += update.run(phone, nowIso(), row.canonical_id).changes;
+      }
+    });
+    tx();
+    if (changed > 0) {
+      console.log(`[DB] devices.own_number 回填：${changed} 台（来源 device_names 手机号形态别名）`);
+    }
+    return changed;
   } finally {
     db.close();
   }

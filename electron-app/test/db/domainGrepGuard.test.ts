@@ -40,6 +40,10 @@ const TABLES = [
   // ⑩c-1（2026-09-21 设计 §5.3 态 2）：court_numbers 并入（14→15）；
   // 读写唯一出处仍是 caseDomain.ts + DDL 出处 schema.ts/domainMigration.ts——白名单不扩。
   'court_numbers',
+  // 2026-12-01 法院签收回执卡：court_receipts 并入（15→16）；
+  // DDL 出处 schema.ts（DOMAIN_CREATE_STATEMENTS），读写唯一出处
+  // db/courtReceiptService.ts（白名单新增一处）。
+  'court_receipts',
 ];
 /** 白名单 = DDL 三处 + M2 起案件域读写服务（第四出处）+ 卡⑨ 法院回填（第五出处，§4-4 预裁） */
 const WHITELIST = new Set([
@@ -57,6 +61,9 @@ const WHITELIST = new Set([
   // 边界：D14-3 的自动提取写路径仍归 documentService→caseDomain.bindCourtNumber，
   // 本文件不接管提取口径；IPC 注册点（main.js）仍是薄转发，不摸表。
   path.join('db', 'courtPhoneService.ts'),
+  // 2026-12-01 法院签收回执卡：court_receipts 的 SQL 唯一出口（get/upsert/mark/查找 sms）。
+  // 编排层 courtReceipt.ts 不写 SQL；main.js 仍零逻辑薄转发。
+  path.join('db', 'courtReceiptService.ts'),
 ]);
 
 function walk(dir: string): string[] {

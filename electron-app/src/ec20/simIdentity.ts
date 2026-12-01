@@ -12,6 +12,9 @@
  */
 
 import { normalizePhoneNumber } from '../db/partyContact';
+// 本机号码归一唯一出处上移至 src/phoneNumber.ts（2026-12-01 法院签收卡）：
+// EC20 原有实现原样搬走，这里只转发，禁止在本文件复制第二份。
+import { normalizeOwnPhone } from '../phoneNumber';
 
 /* ============================== 闭集 ============================== */
 
@@ -203,19 +206,10 @@ export function resolveEffectivePhone(input: {
 /* ============================== 手工本机号码校验 ============================== */
 
 /**
- * 本机号码（own number）归一：允许开头 +、数字、空格、横线、括号；
- * 其余字符（字母、分号、星号、井号等）一律拒绝——不是拨号目的地，**不套紧急号码限制**，
- * 因此 110/119/120 这类短号只要形态合理就接受。
- * 空串返回 null（调用方用 null 表示“清空”，不把空串落库）。
+ * 本机号码归一（转发 src/phoneNumber.ts 的单一出处，实现与 JSDoc 见彼处）。
+ * 保留本导出名/签名：ec20/service.ts 与既有测试的 import 路径不动。
  */
-export function normalizeOwnPhone(raw: unknown): string | null {
-  const s = typeof raw === 'string' ? raw.trim() : '';
-  if (!s) return null;
-  if (!/^\+?[0-9()\-\s]+$/.test(s)) return null;
-  const normalized = normalizePhoneNumber(s);
-  // 3–20 位：覆盖短号/座机/带区号/国际号；E.164 最长 15 位，留出分机余量。
-  return /^\+?\d{3,20}$/.test(normalized) ? normalized : null;
-}
+export { normalizeOwnPhone };
 
 /** 面向 IPC 的校验信封（错误文案可展示；空串由服务层按“清空”处理，不走这里）。 */
 export function validateOwnPhone(

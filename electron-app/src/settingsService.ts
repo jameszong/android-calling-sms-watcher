@@ -13,7 +13,7 @@
  *  4. （⑤a 收编）`SETTING_SAVABLE_KEYS` / `saveSettingsKv()` —— `settings:save` 的
  *     保存键白名单唯一出处 + 整批校验写入（旧 `saveSettings` 无键校验的洞就此封死）。
  *     ⑤a 收口 F-1：读写键集合合一——`SETTING_SAVABLE_KEYS ≡ SETTINGS_PLAIN_WHITELIST`
- *     （14 键，见下），不再各自维护一份键清单。
+ *     （15 键，见下），不再各自维护一份键清单。
  *
  * 依赖注入（同 quitCleanup/syncStartFlow 既有口径，main.js 启动时接线一次）：
  * 本模块**不 import database.js / electron**——
@@ -146,6 +146,9 @@ export const SETTINGS_PLAIN_WHITELIST: readonly string[] = [
   'tg_chat_id',
   'court_enabled',
   'court_download_dir',
+  // 2026-12-01 法院签收回执卡：下载后向法院确认开关（默认开；仅显式 'false' 关）。
+  // 表单绑定由前端 Mary 后续在 SettingsPage.vue 的「文书下载与存储」仓接线。
+  'court_receipt_enabled',
   'wecom_smartsheet_webhook',
   'ai_api_url',
   'ai_api_key',
@@ -158,10 +161,26 @@ export const SETTINGS_PLAIN_WHITELIST: readonly string[] = [
 
 /* ---------- ⑤a settings:save 白名单（P 裁决，保存键集唯一出处） ---------- */
 
+/** 法院文书签收回执开关键（2026-12-01 卡；默认开） */
+export const COURT_RECEIPT_ENABLED_KEY = 'court_receipt_enabled';
+
+/**
+ * 读取口径（任务书 §3.1）：缺省/空/未知值均视为**开**，仅显式 `'false'` 关。
+ * 单一出处——courtReceipt 编排只调本函数，不得各自拼 `getSetting(...) !== 'false'`。
+ * 未接线（纯 Node 测试库未 init）按关处理：宁可不签收，也不在配置面失效时写法院端点。
+ */
+export function isCourtReceiptEnabled(): boolean {
+  try {
+    return getSetting(COURT_RECEIPT_ENABLED_KEY, 'true') !== 'false';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * `settings:save` 允许写入的键（保存白名单唯一出处 = 本数组；旧 `saveSettings`
  * 可写任意键——含 `ios_password_*`——的洞就此封死，安全改进 P 裁决）。
- * ⑤a 收口 F-1（读写键集合合一，单一出处）：**14 键读写同集** =
+ * ⑤a 收口 F-1（读写键集合合一，单一出处）：**15 键读写同集** =
  * `[...SETTINGS_PLAIN_WHITELIST]`，不再独立追加键——能回显原值的键即可保存，
  * 反之掩码键不可保存（保存 `'••••'` 即腐蚀数据，正是 F-1 要封的回路）。
  * **`hearing_reminder_last_fired` 绝不在内**（当日幂等内部键，仅主进程

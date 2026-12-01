@@ -306,7 +306,9 @@ describe('CMTI → CMGR → 入库 → 删除', () => {
       },
     ]);
     expect(h.pipeline.forward).toEqual([[LABEL, '13900000000', 'Hello']]);
-    expect(h.pipeline.court).toEqual([[1, 'Hello', LABEL]]);
+    // 2026-12-01 签收回执卡：实时来源通过 meta.source='live' 透传（主进程适配器据此
+    // 决定是否自动签收；drain 为 'drain' 不签收）。
+    expect(h.pipeline.court).toEqual([[1, 'Hello', LABEL, { source: 'live', direction: '接收' }]]);
     expect(h.log.error).not.toHaveBeenCalled();
   });
 
@@ -447,6 +449,7 @@ describe('多段短信：按 SCTS/from/ref/total 重组', () => {
     expect(h.pipeline.push).toEqual([]);
     expect(h.pipeline.forward).toEqual([]);
     expect(h.pipeline.court).toHaveLength(1);
+    expect(h.pipeline.court[0][3]).toEqual({ source: 'drain', direction: '接收' });
   });
 
   it('CMGL=4 里的设备侧已发/未发记录（stat 2/3）不属于入站，不落库也不删除', async () => {
@@ -463,6 +466,7 @@ describe('多段短信：按 SCTS/from/ref/total 重组', () => {
     expect(h.pipeline.push).toEqual([]);
     expect(h.pipeline.forward).toEqual([]);
     expect(h.pipeline.court).toHaveLength(1);
+    expect(h.pipeline.court[0][3]).toEqual({ source: 'drain', direction: '接收' });
   });
 
   it('只到一段：不落库、不删除（留待后续分片/重启后重组）', async () => {

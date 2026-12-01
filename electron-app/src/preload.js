@@ -20,6 +20,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // T11-B1：设置/清空设备别名（displayName=null 恢复型号兜底）
   deviceSetDisplayName: (canonicalId, displayName) =>
     ipcRenderer.invoke('device:setDisplayName', canonicalId, displayName),
+  // 2026-12-01 法院签收回执卡：设备本机号码编辑/清空（input {deviceId, phoneNumber}）→
+  // { ok:true, canonicalId, phone } | { ok:false, error }。用于法院身份核验后 4 位。
+  deviceOwnNumberSet: (input) => ipcRenderer.invoke('device:ownNumberSet', input),
   // T2-adb-rescan：ADB 服务诊断快照（null=正常）与手动「重启 ADB 服务」
   deviceAdbStatus: () => ipcRenderer.invoke('device:adbStatus'),
   deviceAdbRescan: () => ipcRenderer.invoke('device:adbRescan'),
@@ -355,6 +358,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   courtAddPhone: (input) => ipcRenderer.invoke('court:addPhone', input),
   courtUpdatePhone: (phoneId, updates) => ipcRenderer.invoke('court:updatePhone', phoneId, updates),
   courtDeletePhone: (phoneId) => ipcRenderer.invoke('court:deletePhone', phoneId),
+  // 2026-12-01 法院签收回执卡：手动补签（input {url}）→ {ok,status,verify,message,sdbh?}。
+  // 仅支持 wssd 送达链接；dxqm/未知链接在主进程返回明确错误，绝不调用写端点。
+  courtReceiptSend: (input) => ipcRenderer.invoke('court:receiptSend', input),
 
   // M4 工作台待办中心（五切片②a）：待办流（派生+手动）/ 手动 CRUD / 忽略延后 / 建议采纳忽略
   todoList: (opts) => ipcRenderer.invoke('todo:list', opts),

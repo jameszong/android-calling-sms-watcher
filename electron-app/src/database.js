@@ -796,6 +796,21 @@ async function runPostSchemaMigrations() {
     report.errors.push('case court backfill: ' + (e && e.message ? e.message : String(e)));
     console.error('[DB] case court backfill failed:', e && e.message ? e.message : e);
   }
+  // 2026-12-01 法院签收回执卡：devices.own_number 启动回填（幂等）。
+  // 遍历旧 device_names：display_name 通过手机号形态校验（looksLikeMobile）且
+  // 对应 canonical 的 own_number 为空 ⇒ 回填（三星 15580082668 由此进入设备库）。
+  // 只填空值，绝不覆盖用户配置；首跑后恒 0 行。放在窗口创建后的本函数（非 initDb 重 IO 段）。
+  try {
+    const { backfillOwnNumbersFromDisplayNames } = await import('./deviceIdentity/deviceRepository');
+    const ownNumbersBackfilled = backfillOwnNumbersFromDisplayNames();
+    report.ownNumbersBackfilled = ownNumbersBackfilled;
+    if (ownNumbersBackfilled > 0) {
+      console.log(`[DB] own_number 回填：${ownNumbersBackfilled} 台（来源设备别名里的手机号）`);
+    }
+  } catch (e) {
+    report.errors.push('own number backfill: ' + (e && e.message ? e.message : String(e)));
+    console.error('[DB] own number backfill failed:', e && e.message ? e.message : e);
+  }
   return report;
 }
 

@@ -21,6 +21,8 @@ import {
   SETTINGS_PLAIN_WHITELIST,
   SETTING_SAVABLE_KEYS,
   saveSettingsKv,
+  isCourtReceiptEnabled,
+  COURT_RECEIPT_ENABLED_KEY,
 } from '../src/settingsService';
 // 既有掩码实现（被逐字照搬的出处），用于等价性对照
 import { maskKey } from '../src/callAudio/mimoAsr';
@@ -194,6 +196,37 @@ describe('maskSettings（默认 masked + 白名单透传）', () => {
   });
 });
 
+/* ---------------- ③b 法院签收回执开关读取口径（2026-12-01） ---------------- */
+
+describe('isCourtReceiptEnabled（默认开；仅显式 false 关）', () => {
+  const TABLE: Array<[string | undefined, boolean, string]> = [
+    [undefined, true, '键不存在 → 默认开'],
+    ['', true, '空串 → 开'],
+    ['true', true, '显式 true'],
+    ['TRUE', true, '未知形态（大小写）→ 开'],
+    ['garbage', true, '未知值 → 开'],
+    ['false', false, '仅显式 false 关闭'],
+  ];
+
+  it.each(TABLE)('%s → %s（%s）', (value, expected) => {
+    wire({ values: { [COURT_RECEIPT_ENABLED_KEY]: value } });
+    expect(isCourtReceiptEnabled()).toBe(expected);
+  });
+
+  it('未接线（纯 Node 环境未 init）→ false，绝不因配置面异常写法院端点', () => {
+    // 直接构造一个未初始化的模块实例不可行（模块级单例已 wire），
+    // 因此以「getSetting 抛错」模拟接线失效。
+    initSettingsService({
+      getSetting: () => {
+        throw new Error('not initialized');
+      },
+      getAllSettings: () => ({}),
+      userDataDir: () => USER_DATA,
+    });
+    expect(isCourtReceiptEnabled()).toBe(false);
+  });
+});
+
 /* ---------------- ③ apiConfig 组装 ---------------- */
 
 describe('loadVisionApiConfig（#94/#95 重复段收敛）', () => {
@@ -262,7 +295,7 @@ describe('SETTINGS_PLAIN_WHITELIST 与 SettingsPage 设置区三表单键一一�
   const courtKeys = [...settingsVue.matchAll(/v-model="courtForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
   const aiFormKeys = [...settingsVue.matchAll(/v-model="aiConfigForm\.([a-zA-Z0-9_]+)"/g)].map((m) => m[1]);
 
-  it('三个表单键集合钉死：push 6 键 / court 2 键 / ai 4 键（增删键必须同步本守卫与白名单）', () => {
+  it('三个表单键集合钉死：push 6 键 / court 3 键 / ai 4 键（增删键必须同步本守卫与白名单）', () => {
     expect([...new Set(pushKeys)].sort()).toEqual([
       'hearing_reminder_enabled',
       'local_notification_enabled',
@@ -271,7 +304,7 @@ describe('SETTINGS_PLAIN_WHITELIST 与 SettingsPage 设置区三表单键一一�
       'tg_chat_id',
       'wecom_webhook',
     ]);
-    expect([...new Set(courtKeys)].sort()).toEqual(['court_download_dir', 'court_enabled']);
+    expect([...new Set(courtKeys)].sort()).toEqual(['court_download_dir', 'court_enabled', 'court_receipt_enabled']);
     expect([...new Set(aiFormKeys)].sort()).toEqual([
       'api_key',
       'api_url',
@@ -308,8 +341,10 @@ describe('SETTINGS_PLAIN_WHITELIST 与 SettingsPage 设置区三表单键一一�
   // 故显式并入推导集合，并反向钉死它们不得出现在设置页三表单。
   // ec20_phone_number 已废弃：本机号码迁 SIM 档案（ec20:simPhoneSet），绝不入 settings 白名单。
   const EC20_PREF_KEYS = ['ec20_host_mic', 'ec20_host_speaker'] as const;
-
-  it('白名单恰好 = 三表单键推导集合 + EC20-U2 宿主音频两键（无表单绑定）', () => {
+  // 2026-12-01 法院签收回执卡：Mary 已把 court_receipt_enabled 接入 courtForm
+  // （SettingsPage.vue「文书下载与存储」仓 v-model）。推导集合改从 courtKeys 取，
+  // 不再作为「待接线」键单列。
+  it('白名单恰好 = 三表单键推导集合 + EC20-U2 宿主音频两键', () => {
     const derived = new Set([
       ...pushKeys,
       ...courtKeys,
@@ -321,17 +356,24 @@ describe('SETTINGS_PLAIN_WHITELIST 与 SettingsPage 设置区三表单键一一�
     ]);
     expect(new Set(SETTINGS_PLAIN_WHITELIST)).toEqual(derived);
     expect(SETTINGS_PLAIN_WHITELIST.length).toBe(new Set(SETTINGS_PLAIN_WHITELIST).size);
-    expect(SETTINGS_PLAIN_WHITELIST.length).toBe(14);
+    expect(SETTINGS_PLAIN_WHITELIST.length).toBe(15);
     expect(SETTINGS_PLAIN_WHITELIST).toContain('hearing_reminder_enabled');
     // 废弃键不得借白名单复活（本机号码唯一落点 = ec20_sim_profiles）
     expect(SETTINGS_PLAIN_WHITELIST).not.toContain('ec20_phone_number');
     expect(SETTING_SAVABLE_KEYS).not.toContain('ec20_phone_number');
   });
 
-  it('⑤a F-1 SETTING_SAVABLE_KEYS ≡ SETTINGS_PLAIN_WHITELIST（14 键读写同集，单一出处）', () => {
+  it('⑤a F-1 SETTING_SAVABLE_KEYS ≡ SETTINGS_PLAIN_WHITELIST（15 键读写同集，单一出处）', () => {
     expect([...SETTING_SAVABLE_KEYS].sort()).toEqual([...SETTINGS_PLAIN_WHITELIST].sort());
-    expect(SETTING_SAVABLE_KEYS.length).toBe(14);
-    expect(new Set(SETTING_SAVABLE_KEYS).size).toBe(14);
+    expect(SETTING_SAVABLE_KEYS.length).toBe(15);
+    expect(new Set(SETTING_SAVABLE_KEYS).size).toBe(15);
+  });
+
+  it('签收开关可保存可回显，已接入 courtForm（Mary 2026-12-01 接线完成）', () => {
+    expect(SETTINGS_PLAIN_WHITELIST).toContain('court_receipt_enabled');
+    expect(SETTING_SAVABLE_KEYS).toContain('court_receipt_enabled');
+    // 已接入 courtForm：v-model 键集必须含本键
+    expect(courtKeys).toContain('court_receipt_enabled');
   });
 
   it('EC20-U2 宿主音频两键可保存可回显（本卡无 UI 表单：不得混入设置页三表单 v-model）', () => {

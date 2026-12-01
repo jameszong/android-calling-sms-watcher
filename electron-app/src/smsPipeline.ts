@@ -25,6 +25,9 @@ export interface ForwardRuleResultRow {
   message?: string;
 }
 
+/** 法院链来源：live = 实时接收（新到短信）；drain = 历史补收/排空（EC20 CMGL、重连 backlog） */
+export type SmsPipelineSource = 'live' | 'drain';
+
 /** 一条刚入库短信的后处理输入（字段口径与 DeviceMonitor._afterNewSms 第二参相同） */
 export interface NewSmsRow {
   /** sms 表行 id（法院文书链入参） */
@@ -34,6 +37,10 @@ export interface NewSmsRow {
   content?: string | null;
   /** 展示时间；缺省沿用 new Date().toLocaleString()（旧 provider 链兜底口径） */
   displayTime?: string | null;
+  /**
+   * 短信方向（`'接收' | '发送' | ...`，与 sms.direction 同源）。2026-12-01 收口 P1-1 起
+   * 随 meta 透传给法院链：发送方向只关闭自动签收，既有下载行为不变。
+   */
   direction?: string | null;
   /** 推送射程；缺省 true。历史补收（drain/backlog）传 false，避免逐条刷屏 */
   push?: boolean;
@@ -41,6 +48,11 @@ export interface NewSmsRow {
   forward?: boolean;
   /** 法院文书链射程；缺省 true。发送方向传 false */
   court?: boolean;
+  /**
+   * 法院链来源（2026-12-01 签收回执卡）：透传给 processCourtLinks 第 4 参。
+   * 主进程适配器据此决定是否自动签收（仅 live）；缺省 undefined 按非实时处理。
+   */
+  source?: SmsPipelineSource;
 }
 
 /** 日志小口（默认 console；单测注入假件断言文案） */
@@ -64,6 +76,7 @@ export interface SmsPipelineDeps {
     smsId: number,
     smsContent: string,
     serial: string,
+    meta?: { source?: SmsPipelineSource; direction?: string },
   ) => Promise<unknown> | unknown;
   /** 设备展示别名；缺省/返回空 ⇒ 回落 serial（旧实现 resolveDeviceLabel(serial) || serial） */
   resolveDeviceLabel?: (serial: string) => string | null | undefined;
@@ -164,9 +177,15 @@ export function afterNewSms(serial: string, row: NewSmsRow, deps: SmsPipelineDep
   }
 
   // Process court PDF links in SMS content（fire-and-forget, non-blocking）
+  // 2026-12-01 收口 P1-1：direction 与 source 一并透传——provider 链不区分方向，
+  // 发送方向的短信（含转发的历史法院短信）也会进法院链；适配器据此只关闭自动签收，
+  // 既有下载行为保持不变。
   if (runCourt) {
     schedule(
-      () => processCourtLinks(row.id, row.content || '', serial),
+      () => processCourtLinks(row.id, row.content || '', serial, {
+        source: row.source,
+        direction: row.direction ?? undefined,
+      }),
       (e) => log.error(`[${logSerial}] Court PDF processing error:`, messageOf(e)),
     );
   }

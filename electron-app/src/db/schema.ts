@@ -283,6 +283,35 @@ export const CASES_M1_INDEXES: string[] = [
   IDX_CASES_CASE_NUMBER,
 ];
 
+/**
+ * 法院文书签收回执（2026-12-01，任务书《法院文书签收回执》§3.4）。
+ *
+ * 一个 sdbh（送达批次号）一行；只记录**实际进入回执编排**的批次：
+ * 设置关闭/非实时/dxqm 不落行（不产生噪音）；部分文件下载失败落 skipped_partial。
+ *  - status：pending|sent|failed|skipped_partial
+ *  - verify_result：ok|fail|no_phone|not_required|check_error
+ *  - jyz_last4：只存核验用的后 4 位，绝不存完整号码
+ * 读写唯一出处 = src/db/courtReceiptService.ts（本文件只出 DDL）。
+ */
+export const CREATE_COURT_RECEIPTS_TABLE = `
+CREATE TABLE IF NOT EXISTS court_receipts (
+  sdbh TEXT PRIMARY KEY,
+  qdbh TEXT,
+  sdsin TEXT,
+  sms_id INTEGER,
+  device_id TEXT,
+  case_number TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  verify_method TEXT,
+  verify_result TEXT,
+  jyz_last4 TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  attempted_at TEXT,
+  sent_at TEXT
+)`;
+
 /** 领域 13 表的幂等建表 + 索引（部分唯一索引全部带 WHERE 子句，D1/D7/D8 口径） */
 export const DOMAIN_CREATE_STATEMENTS: string[] = [
   // —— party：未验证主体 kind=NULL 可多个同名；(kind, 归一证件号) 部分唯一 ——
@@ -460,6 +489,9 @@ export const DOMAIN_CREATE_STATEMENTS: string[] = [
     note TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`,
+  // —— 法院文书签收回执（2026-12-01 卡）：DDL 单一出处；读写唯一出处
+  //    src/db/courtReceiptService.ts（模板常量见上）——
+  CREATE_COURT_RECEIPTS_TABLE,
 ];
 
 /** court_documents / court_hearings 挂程序案号的外键列（幂等 ALTER，逐条 try/catch） */

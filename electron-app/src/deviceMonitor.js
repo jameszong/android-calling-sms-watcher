@@ -117,6 +117,15 @@ class DeviceMonitor extends EventEmitter {
     this.canonicalId = null;
     /** 执行瞬间返回当前 active transport serial（null = 该物理机无可用通道） */
     this.getActiveTransportSerial = null;
+    /**
+     * 2026-12-01 法院签收回执卡：本机号码解析注入位（主进程 = main.js
+     * resolveDeviceOwnNumber；单测可注入假件/不注入）。仅实时法院链传 receipt:true，
+     * 取不到号仍继续签收并记 no_phone，绝不阻断下载。
+     * @type {((serial: string) => string|null|Promise<string|null>) | null}
+     */
+    this.resolveReceiptPhone = (options && typeof options.resolveReceiptPhone === 'function')
+      ? options.resolveReceiptPhone
+      : null;
     /** 执行瞬间返回当前 identity_epoch（devices.identity_epoch 快照） */
     this.getEpoch = null;
     if (options) {
@@ -1083,11 +1092,11 @@ class DeviceMonitor extends EventEmitter {
   _afterNewSms(serial, { id, number, content, displayTime, direction, forward = true, court = true } = {}) {
     // EC20 P1-D2：三连本体、射程与失败隔离唯一出处 = src/smsPipeline.ts（行为逐字等价）。
     // 日志前缀沿用 this.serial（与抽取前一致）；动作入参沿用本轮 serial（与 addSms 同源）。
-    afterNewSms(serial, { id, number, content, displayTime, direction, forward, court }, {
+    afterNewSms(serial, { id, number, content, displayTime, direction, forward, court, source: 'live' }, {
       pushNotification,
       forwardSmsViaRules,
-      processCourtLinks: (smsId, smsContent, deviceSerial) =>
-        this.processCourtLinks(smsId, smsContent, deviceSerial),
+      processCourtLinks: (smsId, smsContent, deviceSerial, meta) =>
+        this.processCourtLinks(smsId, smsContent, deviceSerial, meta),
       resolveDeviceLabel,
       emitError: (error) => this.emit('error', error),
       logSerial: this.serial,
@@ -2683,15 +2692,26 @@ class DeviceMonitor extends EventEmitter {
    * @param {string} smsContent - SMS text content
    * @param {string} serial - Device serial number
    */
-  async processCourtLinks(smsId, smsContent, serial) {
+  async processCourtLinks(smsId, smsContent, serial, meta) {
     // Delegated to the shared pipeline so the iOS backup importer uses
     // identical court-link handling (download / record / notify / subpoena).
     const { processSmsCourtLinks } = await import('./courtPdfDownloader.js');
+    // 2026-12-01 签收回执卡：Android 实时链传 receipt:true + 主进程注入的号码解析器。
+    // 设备监控实例触发的法院链均为实时新短信（同步/iOS/手动测试下载不经本方法）。
+    // P1-1（2026-12-01 收口）：provider 链（content://sms）不区分方向，发送方向的短信
+    // （含转发的历史法院短信）也会进法院链；此处只关闭**自动签收**——下载行为保持
+    // 不变（该对齐另记 P2），避免替用户签收历史批次。
     return processSmsCourtLinks(
       smsId,
       smsContent,
       serial,
       (evt) => this.emit('courtDocsArrived', evt),
+      {
+        receipt: meta?.source === 'live' && meta?.direction !== '发送',
+        resolveReceiptPhone: this.resolveReceiptPhone
+          ? () => this.resolveReceiptPhone(serial)
+          : undefined,
+      },
     );
   }
 
@@ -2857,6 +2877,10 @@ class DeviceMonitorManager extends EventEmitter {
       if (typeof options.capabilityProbe === 'function') {
         existing.capabilityProbe = options.capabilityProbe;
       }
+      // 2026-12-01 签收回执卡：重复 start 也刷新号码解析端口（幂等）。
+      if (typeof options.resolveReceiptPhone === 'function') {
+        existing.resolveReceiptPhone = options.resolveReceiptPhone;
+      }
       // B2：helper 读取端口同样重复刷新（main.js 每次带同一组装，幂等）
       if (options.helperQueries && typeof options.helperQueries === 'object') {
         existing.helperQueries = options.helperQueries;
@@ -2872,6 +2896,8 @@ class DeviceMonitorManager extends EventEmitter {
       getEpoch: options.getEpoch,
       capabilityProbe: options.capabilityProbe,
       helperQueries: options.helperQueries,
+      // 2026-12-01 法院签收回执卡：本机号码解析端口（主进程注入）
+      resolveReceiptPhone: options.resolveReceiptPhone,
     });
     this.wireMonitorEvents(monitor, canonicalId);
     this.physicalMonitors.set(canonicalId, monitor);
@@ -2947,14 +2973,19 @@ class DeviceMonitorManager extends EventEmitter {
 
   /**
    * Start monitoring a device (legacy 裸 serial，供原始调试表格)
+   * @param {string} serial
+   * @param {{ resolveReceiptPhone?: (serial: string) => string|null|Promise<string|null> }} [options]
    */
-  startDevice(serial) {
+  startDevice(serial, options = {}) {
     if (this.monitors.has(serial)) {
       console.log(`[${serial}] Already monitoring`);
       return;
     }
 
     const monitor = new DeviceMonitor(serial);
+    if (typeof options.resolveReceiptPhone === 'function') {
+      monitor.resolveReceiptPhone = options.resolveReceiptPhone;
+    }
     this.wireMonitorEvents(monitor, null);
 
     this.monitors.set(serial, monitor);

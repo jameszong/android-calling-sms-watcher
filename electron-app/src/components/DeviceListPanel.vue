@@ -158,6 +158,18 @@
         </template>
       </el-table-column>
 
+      <!-- 2026-12-01 法院签收回执卡：本机号码（ownNumber）显示 + 编辑/清空。
+           数据来自 device:list 新增的 ownNumber；编辑调 store.setOwnNumber。
+           说明：法院身份核验用；留空则自动读取，读不到仍会尝试签收。 -->
+      <el-table-column label="本机号码" min-width="160">
+        <template #default="{ row }">
+          <span>{{ row.ownNumber ?? '未设置' }}</span>
+          <el-button link size="small" class="own-number-btn" @click="editOwnNumber(row)">
+            {{ row.ownNumber ? '编辑' : '设置' }}
+          </el-button>
+        </template>
+      </el-table-column>
+
       <el-table-column label="监控" width="80" align="center">
         <template #default="{ row }">
           <el-switch
@@ -215,6 +227,11 @@
         </template>
       </el-table-column>
     </el-table>
+
+    <!-- 2026-12-01：本机号码用途说明（法院签收回执卡） -->
+    <div class="own-number-note muted">
+      「本机号码」用于法院身份核验（签收送达文书时验证后 4 位）；留空则自动读取，读不到仍会尝试签收。
+    </div>
 
     <!-- 待授权 / 身份冲突：见得到但不可用的 transport，灰显区 -->
     <div v-if="store.pending.length > 0" class="pending-zone">
@@ -335,6 +352,39 @@ async function renameDevice(row: PhysicalDeviceView): Promise<void> {
     return;
   }
   ElMessage.success(input ? `已改名为「${input}」` : '已恢复默认名');
+}
+
+/**
+ * 2026-12-01 法院签收回执卡：本机号码编辑/清空（唯一写口 store.setOwnNumber）。
+ * ElMessageBox.prompt 取消=放弃；留空确认=清空（phoneNumber=null）。
+ * 说明文案在模板底部 own-number-note 行。
+ */
+async function editOwnNumber(row: PhysicalDeviceView): Promise<void> {
+  const current = row.ownNumber ?? '';
+  const label = row.displayName || shortCanonicalLabel(row.canonicalId);
+  let input: string | null;
+  try {
+    const res = await ElMessageBox.prompt(
+      `设置「${label}」的本机号码（法院身份核验用，留空则自动读取）`,
+      `本机号码 · ${label}`,
+      {
+        inputValue: current,
+        inputPlaceholder: '留空 = 清空/自动读取',
+        confirmButtonText: '保存',
+        cancelButtonText: '取消',
+        closeOnClickModal: false,
+      },
+    );
+    input = String(res.value ?? '').trim() || null;
+  } catch {
+    return; // cancel / close：放弃
+  }
+  const r = await store.setOwnNumber(row.canonicalId, input);
+  if (!r.ok) {
+    ElMessage.error(r.error || '本机号码保存失败');
+    return;
+  }
+  ElMessage.success(input ? `已设置本机号码 ${input}` : '已清空本机号码');
 }
 
 /** ⑤b（屏 8）：断开当前 active transport（成功判定在主进程，envelope.ok 直用） */
@@ -547,5 +597,15 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   cursor: default;
+}
+/* 2026-12-01：本机号码列与说明行 */
+.own-number-btn {
+  margin-left: 6px;
+  vertical-align: baseline;
+}
+.own-number-note {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
 }
 </style>

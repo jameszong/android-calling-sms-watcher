@@ -13,6 +13,51 @@ export function isSubpoenaFile(filename: string | null | undefined): boolean;
 /** 从文本抽取标准案号子串（CASE_NUMBER_REGEX 组 1，去【】外壳；无命中 null。卡⑧ batchCaseNumber 消费，口径唯一出处仍是 .js 本体） */
 export function extractCaseNumber(text: string | null | undefined): string | null;
 
+/** 法院送达链接参数（2026-12-01 起含 mm；mm 仅出现在新链接形态） */
+export interface CourtUrlParams {
+  sdbh: string;
+  qdbh: string;
+  sdsin: string;
+  mm: string | null;
+}
+
+/** 解析 sdbh/qdbh/sdsin（+可选 mm）——普通 query 与 SPA hash 路由双形态；缺参 → null */
+export function extractUrlParams(url: string): CourtUrlParams | null;
+
+/**
+ * 日志脱敏（P1-2，2026-12-01）：只保留 `protocol//host/pathname`，丢弃 search/hash
+ * （sdsin 与 SPA hash 路由、OSS 签名参数都在其中）；解析失败 → '[invalid-url]'。
+ * 所有打印 URL 的日志必须经此函数（禁止直接拼接完整 URL）。
+ */
+export function redactCourtUrl(url: string): string;
+
+/** 单链接 detailed 结果（2026-12-01 回执卡：给回执编排 expected/downloaded） */
+export interface DetailedLinkResult {
+  files: Array<{ name: string; filePath: string; fileSize: number; originalUrl: string }>;
+  originalUrl: string;
+  kind: 'wssd' | 'dxqm' | 'unknown';
+  params: CourtUrlParams | null;
+  expected: number;
+  downloaded: number;
+  complete: boolean;
+}
+
+/** 单链接 detailed 层（旧 processCourtLink 为其 files 薄包装） */
+export function processCourtLinkDetailed(
+  url: string,
+  downloadDir: string,
+  caseNumber?: string | null,
+  smsId?: number | null,
+): Promise<DetailedLinkResult>;
+
+/** 多链接 detailed 层（旧 checkAndProcessCourtLinks 为 files 薄包装） */
+export function checkAndProcessCourtLinksDetailed(
+  smsContent: string,
+  downloadDir: string,
+  caseNumber?: string | null,
+  smsId?: number | null,
+): Promise<{ files: DetailedLinkResult['files']; links: DetailedLinkResult[] }>;
+
 /** 从下载文件列表中筛出传票文件项 */
 export function findSubpoenaFiles(
   files: Array<{ name: string; filePath: string }>,
@@ -39,6 +84,7 @@ export function fetchDocumentList(params: {
   sdbh: string;
   qdbh: string;
   sdsin: string;
+  mm?: string | null;
 }): Promise<Array<{ name: string; url: string; wsbh?: string }>>;
 
 /** 单文件下载（落盘经 ensureUniqueFilePath 防覆盖，返回实际路径；失败 null） */
@@ -62,6 +108,10 @@ export interface SmsCourtLinkOpts {
   notify?: boolean;
   /** 短信时间原样透传（不归一）；缺省/不可解析 = 管线内视为新鲜 fail-open */
   smsTime?: string | null;
+  /** 2026-12-01 签收回执卡：仅实时链路传 true；缺省 false（同步/iOS/手动不自动签收） */
+  receipt?: boolean;
+  /** 本机号码解析注入（每批只调一次并缓存；抛错按 null，继续签收并记 no_phone） */
+  resolveReceiptPhone?: () => string | null | Promise<string | null>;
 }
 
 /**

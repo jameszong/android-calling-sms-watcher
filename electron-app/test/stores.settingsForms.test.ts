@@ -72,7 +72,7 @@ describe('settingsForms store（⑤b）', () => {
       'tg_chat_id',
       'wecom_webhook',
     ]);
-    expect(COURT_SETTING_KEYS).toEqual(['court_enabled', 'court_download_dir']);
+    expect(COURT_SETTING_KEYS).toEqual(['court_enabled', 'court_download_dir', 'court_receipt_enabled']);
     expect([...AI_SETTING_KEYS].sort()).toEqual([
       'ai_api_key',
       'ai_api_url',
@@ -108,8 +108,8 @@ describe('settingsForms store（⑤b）', () => {
   });
 
   it('courtFormToKv / aiConfigFormToKv：恰为本域键（AI 域表单短名映射 settings 全名）', () => {
-    expect(Object.keys(courtFormToKv({ court_enabled: 'true', court_download_dir: 'D:\\x' })).sort())
-      .toEqual(['court_download_dir', 'court_enabled']);
+    expect(Object.keys(courtFormToKv({ court_enabled: 'true', court_download_dir: 'D:\\x', court_receipt_enabled: 'true' })).sort())
+      .toEqual(['court_download_dir', 'court_enabled', 'court_receipt_enabled']);
     expect(aiConfigFormToKv({
       api_url: 'https://a', api_key: 'k', model: 'm', wecom_smartsheet_webhook: 'https://s',
     })).toEqual({
@@ -132,7 +132,7 @@ describe('settingsForms store（⑤b）', () => {
       tg_bot_token: '',
       tg_chat_id: '',
     });
-    expect(store.courtForm).toEqual({ court_enabled: 'false', court_download_dir: '' });
+    expect(store.courtForm).toEqual({ court_enabled: 'false', court_download_dir: '', court_receipt_enabled: 'true' });
     expect(store.aiConfigForm).toMatchObject({ api_url: VOLCANO_API_URL, model: VOLCANO_MODEL, wecom_smartsheet_webhook: '' });
   });
 
@@ -146,6 +146,7 @@ describe('settingsForms store（⑤b）', () => {
       hearing_reminder_enabled: 'true',
       court_enabled: 'true',
       court_download_dir: 'D:\\法院文书',
+      court_receipt_enabled: 'false',
       ai_api_url: 'https://my/api',
       ai_api_key: 'sk-k',
       ai_model: 'my-vision',
@@ -157,6 +158,7 @@ describe('settingsForms store（⑤b）', () => {
       notification_type: 'Telegram', hearing_reminder_enabled: 'true', tg_chat_id: '42',
     });
     expect(store.courtForm.court_download_dir).toBe('D:\\法院文书');
+    expect(store.courtForm.court_receipt_enabled).toBe('false');
     expect(store.aiConfigForm.wecom_smartsheet_webhook).toBe('https://s/y');
   });
 
@@ -218,6 +220,57 @@ describe('settingsForms store（⑤b）', () => {
     await store.init();
     expect(gets).toBe(2);
     expect(store.courtForm.court_download_dir).toBe('D:\\second');
+  });
+
+  /* ---------------- ②c court_receipt_enabled（2026-12-01 签收开关：默认开，仅显式 false 关） ---------------- */
+
+  it('默认态（库中无该键）→ court_receipt_enabled=\'true\'（默认开）', async () => {
+    mockElectronAPI({ settingsGet: getOk({}) });
+    const store = useSettingsFormsStore();
+    await store.init();
+    expect(store.courtForm.court_receipt_enabled).toBe('true');
+  });
+
+  it('库中仅显式 \'false\' 显示关；空串/未知值均显示开', async () => {
+    const CASES: Array<[string | undefined, string]> = [
+      [undefined, 'true'],   // 缺省
+      ['', 'true'],          // 空串
+      ['true', 'true'],      // 显式 true
+      ['TRUE', 'true'],      // 未知形态（大小写）→ 开
+      ['garbage', 'true'],   // 未知值 → 开
+      ['false', 'false'],    // 仅显式 false 关闭
+    ];
+    for (const [value, expected] of CASES) {
+      mockElectronAPI({
+        settingsGet: getOk(
+          value === undefined ? {} : { court_receipt_enabled: value },
+        ),
+      });
+      const store = useSettingsFormsStore();
+      await store.init();
+      expect(store.courtForm.court_receipt_enabled).toBe(expected);
+    }
+  });
+
+  it('courtFormToKv：含 court_receipt_enabled 键', () => {
+    const kv = courtFormToKv({
+      court_enabled: 'true',
+      court_download_dir: 'D:\\x',
+      court_receipt_enabled: 'false',
+    });
+    expect(kv.court_receipt_enabled).toBe('false');
+    expect(Object.keys(kv).sort()).toEqual(['court_download_dir', 'court_enabled', 'court_receipt_enabled']);
+  });
+
+  it('saveCourtForm：载荷含 court_receipt_enabled（签收开关经本仓保存）', async () => {
+    let payload: Record<string, string> | null = null;
+    mockElectronAPI({
+      settingsSave: async (p: { kv: Record<string, string> }) => { payload = p.kv; return { ok: true, saved: 0 }; },
+    });
+    const store = useSettingsFormsStore();
+    store.courtForm.court_receipt_enabled = 'false';
+    await store.saveCourtForm();
+    expect(payload).toHaveProperty('court_receipt_enabled', 'false');
   });
 
   /* ---------------- ③ DeepSeek→Volcano 归一（表驱动） ---------------- */
@@ -300,7 +353,7 @@ describe('settingsForms store（⑤b）', () => {
     const store = useSettingsFormsStore();
     await store.saveCourtForm();
     await store.saveAiConfigForm();
-    expect(payloads[0]).toEqual({ court_enabled: 'false', court_download_dir: '' });
+    expect(payloads[0]).toEqual({ court_enabled: 'false', court_download_dir: '', court_receipt_enabled: 'true' });
     expect(payloads[1]).toEqual({
       ai_api_url: VOLCANO_API_URL, ai_api_key: '', ai_model: VOLCANO_MODEL, wecom_smartsheet_webhook: '',
     });
@@ -436,5 +489,39 @@ describe('settingsForms store（⑤b）', () => {
     expect(r.ok).toBe(false);
     expect(r.error).toBeTruthy();
     expect(store.appInfo && store.appInfo.ok).toBe(false);
+  });
+
+  /* ---------------- 手动补签（2026-12-01 court:receiptSend 转发） ---------------- */
+
+  it('receiptSend：成功信封透传 {ok,status,verify,message,sdbh}', async () => {
+    let seen = '';
+    mockElectronAPI({
+      courtReceiptSend: async (input: { url: string }) => {
+        seen = input.url;
+        return { ok: true, status: 'sent', verify: 'ok', message: '签收成功', sdbh: 'abc123' };
+      },
+    });
+    const store = useSettingsFormsStore();
+    const r = await store.receiptSend('https://zxfw.court.gov.cn/xx');
+    expect(seen).toBe('https://zxfw.court.gov.cn/xx');
+    expect(r).toEqual({ ok: true, status: 'sent', verify: 'ok', message: '签收成功', sdbh: 'abc123' });
+  });
+
+  it('receiptSend：失败信封原样透传 {ok:false,status,message}；rejection 归并 {ok:false,error}', async () => {
+    mockElectronAPI({
+      courtReceiptSend: async () => ({ ok: false, status: 'error', message: 'dxqm 链接不支持' }),
+    });
+    const store = useSettingsFormsStore();
+    const r = await store.receiptSend('https://zxfw.court.gov.cn/dxqm');
+    expect(r.ok).toBe(false);
+    expect(r.status).toBe('error');
+    expect(r.message).toContain('dxqm');
+    // rejection 归并
+    mockElectronAPI({
+      courtReceiptSend: async () => { throw new Error('ipc dead'); },
+    });
+    const r2 = await store.receiptSend('https://zxfw.court.gov.cn/x');
+    expect(r2.ok).toBe(false);
+    expect(r2.error).toContain('ipc dead');
   });
 });

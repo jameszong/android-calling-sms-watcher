@@ -711,6 +711,18 @@ interface ElectronAPI {
     },
   ) => Promise<CourtPhoneWriteResult>;
   courtDeletePhone: (phoneId: number) => Promise<CourtPhoneWriteResult>;
+  /**
+   * 2026-12-01 法院签收回执卡：手动补签（应用内 E2E / 历史批次 / 失败重试唯一入口）。
+   * 仅支持 wssd 送达链接；dxqm/未知链接返回明确错误，绝不调用写端点。
+   * 前置确认弹窗由前端负责（ElMessageBox.confirm）。
+   */
+  courtReceiptSend: (input: { url: string }) => Promise<{
+    ok: boolean;
+    status?: string;
+    verify?: string;
+    message: string;
+    sdbh?: string;
+  }>;
   // D14-4：objectType 白名单与后端 TimelineEventV2['kind'] 同步扩 'court_phone'
   // （只做契约声明；筛选下拉/图标等 UI 面归 D14-5）。
   // N1（2026-10-28）：再同步扩 'recording'（归案录音上轴）与 'case_created'（建案事件）。
@@ -978,6 +990,18 @@ interface ElectronAPI {
     canonicalId: string,
     displayName: string | null,
   ) => Promise<{ ok: boolean; error?: string }>;
+  /**
+   * 2026-12-01 法院签收回执卡：设备本机号码编辑/清空（唯一落点 devices.own_number）。
+   * deviceId 可为 canonical id 或 transport serial；phoneNumber=null/'' 清空。
+   * 号码用于法院身份核验后 4 位；留空则自动读取/继续签收。
+   */
+  deviceOwnNumberSet: (input: {
+    deviceId: string;
+    phoneNumber: string | null;
+  }) => Promise<
+    | { ok: true; canonicalId: string; phone: string | null }
+    | { ok: false; error: string }
+  >;
   /** registry 全事件（载荷自带 type 自分发）；返回反订阅函数 */
   onDeviceEvent: (callback: (event: DiRegistryEvent) => void) => () => void;
   /** T2-adb-rescan：ADB 服务诊断快照（diagnostic=null 表示一切正常） */

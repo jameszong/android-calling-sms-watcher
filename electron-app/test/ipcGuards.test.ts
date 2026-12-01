@@ -341,6 +341,8 @@ const SELECT_STAR_SOURCE_WHITELIST: Readonly<Record<string, readonly string[]>> 
   cases: ['src/db/caseService.ts'],
   court_documents: ['src/database.js', 'src/db/documentService.ts'],
   court_hearings: ['src/database.js'],
+  // 2026-12-01 法院签收回执卡：court_receipts 的 SELECT * 唯一出处（getReceiptBySdbh）
+  court_receipts: ['src/db/courtReceiptService.ts'],
   device_sync_state: ['src/deviceIdentity/deviceRepository.ts'],
   device_transports: ['src/deviceIdentity/deviceRepository.ts'],
   devices: ['src/deviceIdentity/deviceRepository.ts'],

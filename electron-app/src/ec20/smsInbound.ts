@@ -483,6 +483,8 @@ export function createSmsInboundController(deps: SmsInboundControllerDeps): SmsI
           push: live,
           forward: live && forwardEnabled,
           court: true,
+          // 2026-12-01 签收回执卡：来源透传给法院链（仅 live 自动签收，drain 不签收）。
+          source,
         },
         {
           pushNotification: deps.pushNotification,

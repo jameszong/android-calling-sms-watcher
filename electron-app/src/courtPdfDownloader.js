@@ -18,6 +18,9 @@ import { sanitizePathSegment } from './pathUtil';
 // 2026-11-20 同名覆盖修复：同批文书名消歧（_1/_2）与写盘防覆盖（_2/_3）单一出处；
 // 命名面替代旧的「smsId/msgIdx 后缀 + writeFileSync 覆盖」事故组合（任务书 §1.1）。
 import { assignCourtFileNames, ensureUniqueFilePath } from './courtFileName.ts';
+// 2026-12-01 签收回执卡：API_HEADERS / postCourtJson 单一出处（courtReceipt.ts 共用，
+// 禁止在本文件再抄一份浏览器头）。
+import { API_HEADERS, postCourtJson } from './courtApi';
 
 // API Endpoint for fetching document list
 const API_ENDPOINT_URL = 'https://zxfw.court.gov.cn/yzw/yzw-zxfw-sdfw/api/v1/sdfw/getWsListBySdbhNew';
@@ -33,24 +36,6 @@ const COURT_URL_PATTERN = /(https?:\/\/zxfw\.court\.gov\.cn\/[^\s]+)/g;
 // Procedure type chars include: 初(first) 终(final) 申(appeal) 再(retrial) 撤(withdraw) 赔(compensation) 恢(recover) 保(preservation) 异(objection)
 // Procedure type is optional ({0,2}) because enforcement (执) cases often omit it, e.g. （2026）黔0221执225号
 const CASE_NUMBER_REGEX = /【?(（\d{4}）[京津沪渝蒙晋冀辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川黔云滇藏陕甘宁青新]\d{4}[民行刑执][初终申再撤赔恢保异]{0,2}\d+号)】?/;
-
-// Headers to mimic browser
-const API_HEADERS = {
-  'Accept': '*/*',
-  'Accept-Language': 'zh-CN,zh;q=0.9',
-  'Connection': 'keep-alive',
-  'Content-Type': 'application/json',
-  'DNT': '1',
-  'Origin': 'https://zxfw.court.gov.cn',
-  'Referer': 'https://zxfw.court.gov.cn/zxfw/',
-  'Sec-Fetch-Dest': 'empty',
-  'Sec-Fetch-Mode': 'cors',
-  'Sec-Fetch-Site': 'same-origin',
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36',
-  'sec-ch-ua': '"Google Chrome";v="135", "Not-A.Brand";v="8", "Chromium";v="135"',
-  'sec-ch-ua-mobile': '?0',
-  'sec-ch-ua-platform': '"Windows"'
-};
 
 /**
  * Make an HTTPS request and return the response.
@@ -78,36 +63,6 @@ function httpsRequest(urlObj, options = {}) {
 }
 
 /**
- * POST JSON data via HTTPS.
- * @param {string} urlStr - Full URL
- * @param {string|Buffer} body - Request body
- * @param {object} headers - Custom headers
- * @param {number} timeout - Timeout in ms
- * @returns {Promise<{statusCode: number, data: Buffer}>}
- */
-function httpsPost(urlStr, body, headers = {}, timeout = 30000) {
-  return new Promise((resolve, reject) => {
-    const urlObj = new URL(urlStr);
-    const options = {
-      method: 'POST',
-      headers: { ...headers },
-      timeout,
-    };
-    const req = https.request(urlObj, options, (res) => {
-      const chunks = [];
-      res.on('data', chunk => chunks.push(chunk));
-      res.on('end', () => {
-        resolve({ statusCode: res.statusCode, data: Buffer.concat(chunks) });
-      });
-    });
-    req.on('error', (e) => reject(e));
-    req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
-    req.write(body);
-    req.end();
-  });
-}
-
-/**
  * Extract court URLs from text content.
  * @param {string} text - SMS content text
  * @returns {string[]} Array of court.gov.cn URLs found
@@ -121,6 +76,22 @@ function extractCourtUrls(text) {
     urls.push(match[1]);
   }
   return urls;
+}
+
+/**
+ * 日志脱敏：只保留 `protocol//host/pathname`，**丢弃 search 与 hash**（P1-2，2026-12-01）。
+ * 法院短信链接的 sdbh/qdbh/sdsin 与 SPA hash 路由、OSS 文件签名参数全部在 query/hash 里，
+ * 完整 URL 一旦进 console 就随日志落盘；本函数是日志面唯一 URL 出口（禁止再直接拼接 url）。
+ * @param {string} url - 任意 URL（可为 null/undefined/非法串）
+ * @returns {string} 仅 `https://host/path`；解析失败 → '[invalid-url]'
+ */
+function redactCourtUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return '[invalid-url]';
+  }
 }
 
 /**
@@ -165,6 +136,8 @@ function extractUrlParams(url) {
     let sdbh = searchParams.get('sdbh');
     let qdbh = searchParams.get('qdbh');
     let sdsin = searchParams.get('sdsin');
+    // 2026-12-01 签收回执卡：新链接形态带 mm（原三参契约保留，mm 缺省 null）。
+    let mm = searchParams.get('mm');
 
     // Fallback: if URL had no normal query but has '?' in the full URL string
     if (!sdbh || !qdbh || !sdsin) {
@@ -175,18 +148,21 @@ function extractUrlParams(url) {
         sdbh = sdbh || sp.get('sdbh');
         qdbh = qdbh || sp.get('qdbh');
         sdsin = sdsin || sp.get('sdsin');
+        mm = mm || sp.get('mm');
       }
     }
 
     if (sdbh && qdbh && sdsin) {
-      console.log(`[CourtPDF] Extracted params: sdbh=${sdbh}, qdbh=${qdbh}, sdsin=${sdsin}`);
-      return { sdbh, qdbh, sdsin };
+      // 2026-12-01 签收回执卡隐私口径（任务书 §3.7）：日志不带 sdsin；
+      // 号码解析日志同理只留来源、不留完整号码。
+      console.log(`[CourtPDF] Extracted params: sdbh=${sdbh}, qdbh=${qdbh}`);
+      return { sdbh, qdbh, sdsin, mm: mm || null };
     } else {
-      console.warn(`[CourtPDF] Could not extract all required params from URL: ${url}`);
+      console.warn(`[CourtPDF] Could not extract all required params from URL: ${redactCourtUrl(url)}`);
       return null;
     }
   } catch (e) {
-    console.error(`[CourtPDF] Error parsing URL params from ${url}:`, e.message);
+    console.error(`[CourtPDF] Error parsing URL params from ${redactCourtUrl(url)}:`, e.message);
     return null;
   }
 }
@@ -237,30 +213,32 @@ function extractDxqmParams(url) {
     if (!cleanId) return null;
     return { id: cleanId };
   } catch (e) {
-    console.warn(`[CourtPDF] Error parsing dxqm params from ${url}:`, e.message);
+    console.warn(`[CourtPDF] Error parsing dxqm params from ${redactCourtUrl(url)}:`, e.message);
     return null;
   }
 }
 
 /**
  * Fetch document list from court API.
- * @param {{ sdbh: string, qdbh: string, sdsin: string }} params - URL parameters
+ * @param {{ sdbh: string, qdbh: string, sdsin: string, mm?: string|null }} params - URL parameters
  * @returns {Promise<Array<{ name: string, url: string }>>} Array of documents
  */
 async function fetchDocumentList(params) {
   const documents = [];
-  const payload = JSON.stringify({
+  // 2026-12-01 签收回执卡：新链接形态带 mm；仅非空时进 body（无 mm 行为不变）。
+  const payloadObj = {
     sdbh: params.sdbh,
     qdbh: params.qdbh,
     sdsin: params.sdsin
-  });
+  };
+  if (params.mm) payloadObj.mm = params.mm;
+  const payload = JSON.stringify(payloadObj);
 
   console.log(`[CourtPDF] Calling API: ${API_ENDPOINT_URL} with params: sdbh=${params.sdbh}`);
 
   try {
-    const response = await httpsPost(API_ENDPOINT_URL, payload, API_HEADERS);
-    const responseText = response.data.toString('utf-8');
-    const apiData = JSON.parse(responseText);
+    const response = await postCourtJson(API_ENDPOINT_URL, payload, 30000);
+    const apiData = response.json;
 
     if (apiData && apiData.code === 200 && apiData.data && Array.isArray(apiData.data)) {
       console.log(`[CourtPDF] Found ${apiData.data.length} documents in API response`);
@@ -273,9 +251,13 @@ async function fetchDocumentList(params) {
         const wsbh = doc.c_wsbh;
         if (name && url) {
           documents.push({ name, url, wsbh });
-          console.log(`[CourtPDF] Document: ${name} -> ${url}`);
+          console.log(`[CourtPDF] Document: ${name} -> ${redactCourtUrl(url)}`);
         } else {
-          console.warn(`[CourtPDF] Skipping document entry missing name/url:`, JSON.stringify(doc).slice(0, 200));
+          // P1-2：不 dump 原始 doc（wjlj 是带签名的 OSS URL）——只留字段存在性与文书名。
+          console.warn(
+            '[CourtPDF] Skipping document entry missing name/url:',
+            JSON.stringify({ name: name ?? null, hasUrl: Boolean(url), wsbh: wsbh ?? null }).slice(0, 200),
+          );
         }
       }
     } else {
@@ -325,13 +307,13 @@ async function downloadPdf(pdfUrl, filename, downloadDir) {
         // Follow redirects (301, 302)
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           const redirectUrl = res.headers.location;
-          console.log(`[CourtPDF] Redirecting to: ${redirectUrl}`);
+          console.log(`[CourtPDF] Redirecting to: ${redactCourtUrl(redirectUrl)}`);
           downloadPdf(redirectUrl, filename, downloadDir).then(resolve);
           return;
         }
 
         if (res.statusCode !== 200) {
-          console.error(`[CourtPDF] HTTP ${res.statusCode} when downloading: ${pdfUrl}`);
+          console.error(`[CourtPDF] HTTP ${res.statusCode} when downloading: ${redactCourtUrl(pdfUrl)}`);
           resolve(null);
           return;
         }
@@ -356,17 +338,17 @@ async function downloadPdf(pdfUrl, filename, downloadDir) {
       });
 
       req.on('error', (e) => {
-        console.error(`[CourtPDF] Error downloading ${pdfUrl}:`, e.message);
+        console.error(`[CourtPDF] Error downloading ${redactCourtUrl(pdfUrl)}:`, e.message);
         resolve(null);
       });
       req.on('timeout', () => {
         req.destroy();
-        console.error(`[CourtPDF] Timeout downloading: ${pdfUrl}`);
+        console.error(`[CourtPDF] Timeout downloading: ${redactCourtUrl(pdfUrl)}`);
         resolve(null);
       });
       req.end();
     } catch (e) {
-      console.error(`[CourtPDF] Error setting up download for ${pdfUrl}:`, e.message);
+      console.error(`[CourtPDF] Error setting up download for ${redactCourtUrl(pdfUrl)}:`, e.message);
       resolve(null);
     }
   });
@@ -399,34 +381,67 @@ function splitIntoSmsMessages(text) {
 }
 
 /**
- * Process a single court link through the full download pipeline.
+ * Process a single court link through the full download pipeline — **detailed 层**
+ * （2026-12-01 签收回执卡）。旧 `processCourtLink` 是本函数的 files 薄包装。
+ *
  * @param {string} url - Court URL
  * @param {string} downloadDir - Base directory to save downloaded files
- * @param {string|null} [caseNumber=null] - Optional case number for subfolder; files saved to
- *   downloadDir/[案号消毒]/[归档项]/（与 legalDocUpload.js 同口径；无案号时落 downloadDir/未识别案号/[归档项]/）
- * @param {number|null} [smsId=null] - 保留入参（调用方签名兼容），2026-11-20 起
- *   不再用于文件名后缀：同名消歧归 assignCourtFileNames（_1/_2）+ 落盘 _2 防覆盖。
- * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
+ * @param {string|null} [caseNumber=null] - Optional case number for subfolder
+ * @param {number|null} [smsId=null] - 保留入参（调用方签名兼容）
+ * @returns {Promise<{
+ *   files: Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>,
+ *   originalUrl: string,
+ *   kind: 'wssd'|'dxqm'|'unknown',
+ *   params: { sdbh: string, qdbh: string, sdsin: string, mm: string|null } | null,
+ *   expected: number,
+ *   downloaded: number,
+ *   complete: boolean
+ * }>}
  */
-async function processCourtLink(url, downloadDir, caseNumber = null, smsId = null) {
+async function processCourtLinkDetailed(url, downloadDir, caseNumber = null, smsId = null) {
   // dxqm（短信签名/签字确认）是单文件两步取件的另一条链路，与 sdbh/qdbh/sdsin
-  // 列表链路无关：命中即整条走专用实现，列表逻辑零改动。
+  // 列表链路无关：命中即整条走专用实现，列表逻辑零改动。dxqm 永不产生回执。
   void smsId; // 签名兼容占位（不再参与文件名后缀，2026-11-20）
   const dxqm = extractDxqmParams(url);
   if (dxqm) {
-    return processDxqmLink(url, downloadDir, caseNumber, smsId, dxqm.id);
+    const files = await processDxqmLink(url, downloadDir, caseNumber, smsId, dxqm.id);
+    return {
+      files,
+      originalUrl: url,
+      kind: 'dxqm',
+      params: null,
+      expected: 1,
+      downloaded: files.length,
+      complete: files.length === 1,
+    };
   }
 
   const params = extractUrlParams(url);
   if (!params) {
-    console.error(`[CourtPDF] Failed to extract parameters from URL: ${url}`);
-    return [];
+    console.error(`[CourtPDF] Failed to extract parameters from URL: ${redactCourtUrl(url)}`);
+    return {
+      files: [],
+      originalUrl: url,
+      kind: 'unknown',
+      params: null,
+      expected: 0,
+      downloaded: 0,
+      complete: false,
+    };
   }
 
   const documents = await fetchDocumentList(params);
   if (!documents || documents.length === 0) {
-    console.warn(`[CourtPDF] No documents found for URL: ${url}`);
-    return [];
+    console.warn(`[CourtPDF] No documents found for URL: ${redactCourtUrl(url)}`);
+    return {
+      files: [],
+      originalUrl: url,
+      kind: 'wssd',
+      params,
+      expected: 0,
+      downloaded: 0,
+      complete: false,
+    };
   }
 
   // 同名覆盖修复（任务书 §1.1）：同批文件名由 assignCourtFileNames 统一消歧
@@ -469,7 +484,28 @@ async function processCourtLink(url, downloadDir, caseNumber = null, smsId = nul
   }
 
   console.log(`[CourtPDF] Downloaded ${downloadedFiles.length} of ${documents.length} documents`);
-  return downloadedFiles;
+  return {
+    files: downloadedFiles,
+    originalUrl: url,
+    kind: 'wssd',
+    params,
+    expected: documents.length,
+    downloaded: downloadedFiles.length,
+    complete: downloadedFiles.length === documents.length,
+  };
+}
+
+/**
+ * 旧导出（手动测试下载/批量/修复路径）：返回 detailed.files，签名与行为不变。
+ * @param {string} url - Court URL
+ * @param {string} downloadDir - Base directory to save downloaded files
+ * @param {string|null} [caseNumber=null] - Optional case number for subfolder
+ * @param {number|null} [smsId=null] - 保留入参（调用方签名兼容）
+ * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
+ */
+async function processCourtLink(url, downloadDir, caseNumber = null, smsId = null) {
+  const detailed = await processCourtLinkDetailed(url, downloadDir, caseNumber, smsId);
+  return detailed.files;
 }
 
 /**
@@ -489,7 +525,7 @@ async function processCourtLink(url, downloadDir, caseNumber = null, smsId = nul
 async function processDxqmLink(url, downloadDir, caseNumber = null, smsId = null, id) {
   void smsId; // 签名兼容占位（不再参与文件名后缀，2026-11-20）
   if (!id) {
-    console.error(`[CourtPDF] processDxqmLink called without dsrid: ${url}`);
+    console.error(`[CourtPDF] processDxqmLink called without dsrid: ${redactCourtUrl(url)}`);
     return [];
   }
 
@@ -498,19 +534,19 @@ async function processDxqmLink(url, downloadDir, caseNumber = null, smsId = null
   try {
     const response = await httpsRequest(new URL(detailUrl), { headers: API_HEADERS, timeout: 30000 });
     if (response.statusCode !== 200) {
-      console.warn(`[CourtPDF] dxqm getDxqmData HTTP ${response.statusCode} for ${url}`);
+      console.warn(`[CourtPDF] dxqm getDxqmData HTTP ${response.statusCode} for ${redactCourtUrl(url)}`);
       return [];
     }
     data = JSON.parse(response.data.toString('utf-8'));
   } catch (e) {
-    console.warn(`[CourtPDF] dxqm getDxqmData failed for ${url}:`, e.message);
+    console.warn(`[CourtPDF] dxqm getDxqmData failed for ${redactCourtUrl(url)}:`, e.message);
     return [];
   }
 
   if (!data || !data.success || !data.createId) {
     // 窗口已关/链接失效的正常路径：message 是法院侧原因，如实记日志
     console.warn(
-      `[CourtPDF] dxqm link not retrievable for ${url}: success=${data ? data.success : 'n/a'}` +
+      `[CourtPDF] dxqm link not retrievable for ${redactCourtUrl(url)}: success=${data ? data.success : 'n/a'}` +
         (data && data.message ? `, message=${data.message}` : ''),
     );
     return [];
@@ -544,7 +580,7 @@ async function processDxqmLink(url, downloadDir, caseNumber = null, smsId = null
   }
   if (notPdf) {
     console.warn(
-      `[CourtPDF] dxqm download is not a PDF (missing %PDF magic) for ${url} — discarding ${filepath}`,
+      `[CourtPDF] dxqm download is not a PDF (missing %PDF magic) for ${redactCourtUrl(url)} — discarding ${filepath}`,
     );
     try {
       fs.unlinkSync(filepath);
@@ -565,8 +601,38 @@ async function processDxqmLink(url, downloadDir, caseNumber = null, smsId = null
 }
 
 /**
+ * Check SMS content for court links and process all found links — **detailed 层**
+ * （2026-12-01 签收回执卡：给回执编排 expected/downloaded/kind/params）。
+ * 旧 `checkAndProcessCourtLinks` 是本函数的 files 薄包装。
+ * @param {string} smsContent - SMS text content
+ * @param {string} downloadDir - Directory to save downloaded files
+ * @param {string|null} [caseNumber=null] - Optional case number
+ * @param {number|null} [smsId=null] - 透传保留（签名兼容）
+ * @returns {Promise<{ files: Array<object>, links: Array<object> }>}
+ */
+async function checkAndProcessCourtLinksDetailed(smsContent, downloadDir, caseNumber = null, smsId = null) {
+  const urls = extractCourtUrls(smsContent);
+  if (!urls || urls.length === 0) {
+    return { files: [], links: [] };
+  }
+
+  console.log(`[CourtPDF] Found ${urls.length} court link(s) in SMS` + (caseNumber ? ` (case: ${caseNumber})` : ''));
+
+  const files = [];
+  const links = [];
+  for (const url of urls) {
+    console.log(`[CourtPDF] Processing court link: ${redactCourtUrl(url)}`);
+    const detailed = await processCourtLinkDetailed(url, downloadDir, caseNumber, smsId);
+    files.push(...detailed.files);
+    links.push(detailed);
+  }
+
+  return { files, links };
+}
+
+/**
  * Check SMS content for court links and process all found links.
- * This is the main entry point called from deviceMonitor.js.
+ * This is the main entry point called from deviceMonitor.js（及同步/iOS 导入）。
  * @param {string} smsContent - SMS text content
  * @param {string} downloadDir - Directory to save downloaded files
  * @param {string|null} [caseNumber=null] - Optional case number; if provided, files saved to
@@ -575,21 +641,8 @@ async function processDxqmLink(url, downloadDir, caseNumber = null, smsId = null
  * @returns {Promise<Array<{ name: string, filePath: string, fileSize: number, originalUrl: string }>>}
  */
 async function checkAndProcessCourtLinks(smsContent, downloadDir, caseNumber = null, smsId = null) {
-  const urls = extractCourtUrls(smsContent);
-  if (!urls || urls.length === 0) {
-    return [];
-  }
-
-  console.log(`[CourtPDF] Found ${urls.length} court link(s) in SMS` + (caseNumber ? ` (case: ${caseNumber})` : ''));
-
-  const allFiles = [];
-  for (const url of urls) {
-    console.log(`[CourtPDF] Processing court link: ${url}`);
-    const files = await processCourtLink(url, downloadDir, caseNumber, smsId);
-    allFiles.push(...files);
-  }
-
-  return allFiles;
+  const detailed = await checkAndProcessCourtLinksDetailed(smsContent, downloadDir, caseNumber, smsId);
+  return detailed.files;
 }
 
 /**
@@ -619,11 +672,14 @@ export {
   splitIntoSmsMessages,
   extractUrlParams,
   extractDxqmParams,
+  redactCourtUrl,
   fetchDocumentList,
   downloadPdf,
   processCourtLink,
+  processCourtLinkDetailed,
   processDxqmLink,
   checkAndProcessCourtLinks,
+  checkAndProcessCourtLinksDetailed,
   shouldTrackDownloadFailure,
   FAILURE_TRACK_MAX_AGE_DAYS,
   isSubpoenaFile,
@@ -666,10 +722,13 @@ function shouldTrackDownloadFailure(smsTime, nowMs = Date.now()) {
  * @param {string} smsContent - SMS text content
  * @param {string} deviceId - serial (Android) or UDID (iOS) for logs
  * @param {(event: object) => void} [onCourtDocsArrived] - optional UI event sink
- * @param {{ notify?: boolean, smsTime?: string|null }} [opts] - P1-1 门控参数：
+ * @param {{ notify?: boolean, smsTime?: string|null, receipt?: boolean,
+ *   resolveReceiptPhone?: () => string|null|Promise<string|null> }} [opts] - P1-1 门控参数：
  *   `smsTime` = 短信时间（缺省/不可解析 = 视为新鲜）；仅时效内才落失败占位行。
  *   `notify` = 本地通知开关（缺省开）；批量路径（同步增量/iOS 导入）传
  *   `{ notify: false, smsTime }`——失败静默回落旧行为（仅 console log）。
+ *   `receipt` = 2026-12-01 签收回执卡：仅**实时**链路传 true；缺省 false（同步/iOS/
+ *   手动测试下载不自动签收）。`resolveReceiptPhone` = 本机号码解析注入（每批只调一次）。
  */
 export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtDocsArrived, opts = {}) {
   const { getSetting, addCourtDocument, addFailedCourtDocument } = await import('./database.js');
@@ -699,7 +758,14 @@ export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtD
   }
   console.log(`[${deviceId}] Checking for court PDF links in SMS #${smsId}...`);
   try {
-    const downloadedFiles = await checkAndProcessCourtLinks(smsContent, downloadDir, caseNumber, smsId);
+    // 2026-12-01：detailed 层同时给出每个链接的 kind/expected/downloaded，
+    // 供回执编排判定「该送达批次是否全部落盘」；旧文件数组语义不变。
+    const { files: downloadedFiles, links } = await checkAndProcessCourtLinksDetailed(
+      smsContent,
+      downloadDir,
+      caseNumber,
+      smsId,
+    );
     // 失败兜底：链接没产出任何文件（链接过期/72h 窗口关闭/端点变更）时落一条
     // status='failed' 占位行——用户可见（文书库红 tag）+ 派生待办 doc_download_failed。
     // addFailedCourtDocument 自身幂等（同 sms_id+url），重复同步不重复占位。
@@ -812,6 +878,24 @@ export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtD
         hasSubpoena: subpoenaFiles.length > 0,
         subpoenaFiles: subpoenaFiles.map(f => ({ name: f.name, filePath: f.filePath })),
       });
+    }
+    // 2026-12-01 签收回执（任务书 §3.3.3）：放在成功分支末尾——文件已落盘、
+    // addCourtDocument 已执行、flushEnrichQueue 已完成、通知/事件已发出之后。
+    // 仅 opts.receipt === true（实时链路）会真正进入编排；模块内部全 try/catch，
+    // 此处再兜一层：回执失败绝不阻断下载、入库、事件或推送。
+    // resolveReceiptPhone 由主进程注入（Android 设备号码 / EC20 effectivePhone）。
+    try {
+      const { runAutoReceipts } = await import('./courtReceipt');
+      await runAutoReceipts({
+        links,
+        smsId,
+        deviceId,
+        caseNumber,
+        enabled: opts.receipt === true,
+        resolvePhone: opts.resolveReceiptPhone,
+      });
+    } catch (e) {
+      console.error(`[${deviceId}] Court receipt error:`, e.message);
     }
   } catch (e) {
     console.error(`[${deviceId}] Error processing court PDFs:`, e.message);

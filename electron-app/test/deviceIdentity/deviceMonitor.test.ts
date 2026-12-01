@@ -939,6 +939,7 @@ describe('fetchAndSave* 通道同源守卫', () => {
         'hi',
         WIFI,
         expect.any(Function),
+        expect.objectContaining({ receipt: true }),
       ),
     );
   });
@@ -972,6 +973,33 @@ describe('fetchAndSave* 通道同源守卫', () => {
         longBody,
         WIFI,
         expect.any(Function),
+        expect.objectContaining({ receipt: true }),
+      ),
+    );
+  });
+
+  // P1-1（2026-12-01 收口）：provider 链不区分方向，发送方向（type=2）也会进法院链；
+  // 既有下载行为不变（仍调用 processSmsCourtLinks），但自动签收必须关闭——
+  // 否则转发历史法院短信会替用户签收历史批次。
+  it('sms log：发送方向（type=2）仍跑法院链，但 opts.receipt=false（不自动签收）', async () => {
+    adbState.rowsByUri.set(
+      'content://sms',
+      'Row: 0 _id=9, date=1767323045000, type=2, address=13800000000, body=hi',
+    );
+    const ctx = makeCanonicalMonitor();
+    ctx.setActive(WIFI);
+
+    expect(await ctx.monitor.fetchAndSaveSmsLog()).toBe(true);
+    const arg = dbSpy.addSms.mock.calls[0][0];
+    expect(arg.direction).toBe('发送');
+
+    await vi.waitFor(() =>
+      expect(courtSpy.processSmsCourtLinks).toHaveBeenCalledWith(
+        1,
+        'hi',
+        WIFI,
+        expect.any(Function),
+        expect.objectContaining({ receipt: false }),
       ),
     );
   });

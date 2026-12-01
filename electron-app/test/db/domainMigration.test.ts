@@ -87,6 +87,8 @@ describe('空库：三张老表 + 13 新表 + 新列就位，migrate 全零', ()
       'link_suggestion',
       'merge_log',
       'related_case',
+      // 2026-12-01 法院签收回执卡：DDL 并入 DOMAIN_CREATE_STATEMENTS
+      'court_receipts',
     ]) {
       expect(names).toContain(t);
     }

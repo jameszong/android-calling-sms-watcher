@@ -595,6 +595,26 @@ export const useDevicesStore = defineStore('devices', () => {
   }
 
   /**
+   * 2026-12-01 法院签收回执卡：设备本机号码编辑/清空（device:ownNumberSet）。
+   * deviceId 可为 canonicalId 或 transport serial；phoneNumber=null/'' 清空。
+   * 号码用于法院身份核验后 4 位；留空则自动读取/继续签收。
+   * 成功后刷新设备列表（ownNumber 回填到行视图）；失败返回 {ok:false,error}。
+   */
+  async function setOwnNumber(
+    deviceId: string,
+    phoneNumber: string | null,
+  ): Promise<{ ok: boolean; canonicalId?: string; phone?: string | null; error?: string }> {
+    try {
+      const r = await window.electronAPI.deviceOwnNumberSet({ deviceId, phoneNumber });
+      if (!r.ok) return { ok: false, error: r.error ?? '保存失败' };
+      await refreshList();
+      return { ok: true, canonicalId: r.canonicalId, phone: r.phone };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
    * T1：启动（并等待）一轮历史同步。target = canonicalId（物理设备行）|
    * legacy 裸 serial（旧裸表行），主进程 resolveSyncMonitor 双支持。
    * promise 在同步完成后才 resolve：终态以事件写入为准（单窗口 IPC 保序，
@@ -783,6 +803,7 @@ export const useDevicesStore = defineStore('devices', () => {
     pairAndConnect,
     disconnect,
     renameDevice,
+    setOwnNumber,
     events,
     addEvent,
     clearEvents,

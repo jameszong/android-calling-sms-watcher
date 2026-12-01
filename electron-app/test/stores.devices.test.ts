@@ -244,6 +244,55 @@ describe('devices store（⑤b）', () => {
     expect(store.monitoredPhysical.get('cid-b')).toBe(false);
   });
 
+  /* ---------------- ⑤ setOwnNumber（2026-12-01 法院签收回执卡：本机号码编辑/清空） ---------------- */
+
+  it('setOwnNumber：成功走 deviceOwnNumberSet 并刷新列表；返回 {ok:true, canonicalId, phone}', async () => {
+    const calls: { list?: number } = {};
+    const seen: Array<{ deviceId: string; phoneNumber: string | null }> = [];
+    mockElectronAPI({
+      deviceList: async () => { calls.list = (calls.list ?? 0) + 1; return { ok: true, devices: [], pending: [] }; },
+      deviceOwnNumberSet: async (input: { deviceId: string; phoneNumber: string | null }) => {
+        seen.push(input);
+        return input.deviceId === 'bad'
+          ? { ok: false, error: '设备不存在' }
+          : { ok: true, canonicalId: input.deviceId, phone: input.phoneNumber };
+      },
+    });
+    const store = useDevicesStore();
+    const r = await store.setOwnNumber('cid-1', '15580082668');
+    expect(r).toEqual({ ok: true, canonicalId: 'cid-1', phone: '15580082668' });
+    expect(seen).toEqual([{ deviceId: 'cid-1', phoneNumber: '15580082668' }]);
+    expect(calls.list).toBe(1); // 成功刷新
+  });
+
+  it('setOwnNumber：清空（phoneNumber=null）同桥；失败 {ok:false,error} 不刷新列表', async () => {
+    const calls: { list?: number } = {};
+    mockElectronAPI({
+      deviceList: async () => { calls.list = (calls.list ?? 0) + 1; return { ok: true, devices: [], pending: [] }; },
+      deviceOwnNumberSet: async (input: { deviceId: string; phoneNumber: string | null }) =>
+        input.deviceId === 'bad'
+          ? { ok: false, error: '设备不存在' }
+          : { ok: true, canonicalId: input.deviceId, phone: input.phoneNumber },
+    });
+    const store = useDevicesStore();
+    const ok = await store.setOwnNumber('cid-1', null);
+    expect(ok).toEqual({ ok: true, canonicalId: 'cid-1', phone: null });
+    const bad = await store.setOwnNumber('bad', 'x');
+    expect(bad).toEqual({ ok: false, error: '设备不存在' });
+    expect(calls.list).toBe(1); // 失败不刷新
+  });
+
+  it('setOwnNumber：rejection 归并 {ok:false,error}，不冒出', async () => {
+    mockElectronAPI({
+      deviceOwnNumberSet: async () => { throw new Error('ipc dead'); },
+      deviceList: async () => ({ ok: true, devices: [], pending: [] }),
+    });
+    const store = useDevicesStore();
+    const r = await store.setOwnNumber('cid-1', '1');
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('ipc dead');
+  });
+
   it('startMonitoring/stopMonitoring：device:monitor* 换名后 envelope/兜底文案不变', async () => {
     const stopped: string[] = [];
     mockElectronAPI({

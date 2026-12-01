@@ -54,8 +54,8 @@ export const PUSH_SETTING_KEYS = [
   'tg_chat_id',
   'hearing_reminder_enabled',
 ] as const;
-/** 法院电子送达域写回键集合 */
-export const COURT_SETTING_KEYS = ['court_enabled', 'court_download_dir'] as const;
+/** 法院电子送达域写回键集合（2026-12-01 +court_receipt_enabled：下载后向法院确认开关） */
+export const COURT_SETTING_KEYS = ['court_enabled', 'court_download_dir', 'court_receipt_enabled'] as const;
 /** AI 模型与识别域写回键集合（G 裁决：smartsheet 属本域） */
 export const AI_SETTING_KEYS = [
   'ai_api_url',
@@ -78,6 +78,8 @@ export interface PushFormState {
 export interface CourtFormState {
   court_enabled: string;
   court_download_dir: string;
+  /** 'true'|'false'；默认 'true'（仅显式 'false' 关闭自动签收） */
+  court_receipt_enabled: string;
 }
 
 export interface AiConfigFormState {
@@ -119,6 +121,7 @@ export function courtFormToKv(form: CourtFormState): FormKv {
   return {
     court_enabled: form.court_enabled,
     court_download_dir: form.court_download_dir,
+    court_receipt_enabled: form.court_receipt_enabled,
   };
 }
 
@@ -177,6 +180,7 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
   const courtForm = reactive<CourtFormState>({
     court_enabled: 'false',
     court_download_dir: '',
+    court_receipt_enabled: 'true', // 默认开（任务书 §0.2：用户裁决默认开）
   });
   const aiConfigForm = reactive<AiConfigFormState>({
     api_url: VOLCANO_API_URL,
@@ -215,6 +219,8 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
     pushForm.hearing_reminder_enabled = s.hearing_reminder_enabled || 'false';
     courtForm.court_enabled = s.court_enabled || 'false';
     courtForm.court_download_dir = s.court_download_dir || '';
+    // 签收开关：仅显式 'false' 显示关；缺省/空/未知值均显示开（默认开口径）
+    courtForm.court_receipt_enabled = s.court_receipt_enabled === 'false' ? 'false' : 'true';
     const ai = normalizeAiConfig(s);
     aiConfigForm.api_url = ai.api_url;
     aiConfigForm.api_key = ai.api_key;
@@ -334,6 +340,27 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
     }
   }
 
+  /**
+   * 2026-12-01 法院签收回执卡：手动补签（court:receiptSend）。
+   * 输入框当前值直传；envelope {ok,status,verify,message,sdbh?} 原样透传；
+   * rejection 归并 {ok:false,error}（不抛出）。
+   */
+  async function receiptSend(url: string): Promise<{
+    ok: boolean;
+    status?: string;
+    verify?: string;
+    message?: string;
+    sdbh?: string;
+    error?: string;
+  }> {
+    try {
+      const res = await window.electronAPI.courtReceiptSend({ url });
+      return res;
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
   /** ⑤a K 裁决：立即同步全部开庭到企微（hearing:pushNow envelope 原样透传） */
   async function pushNow(): Promise<{
     ok: boolean;
@@ -409,6 +436,7 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
     selectCourtDownloadDir,
     testCourtDownload,
     repairMissingCourtDocuments,
+    receiptSend,
     pushNow,
   };
 });

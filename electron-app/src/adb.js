@@ -274,7 +274,8 @@ async function getDevicePhoneNumber(serial) {
         if (match) {
           const phoneNum = match[1].trim().replace(/ /g, '').replace(/-/g, '');
           if (phoneNum && phoneNum.length >= 10) {
-            console.log(`[${serial}] Got phone number from telephony.registry: ${phoneNum}`);
+            // 2026-12-01 法院签收回执卡：日志不得出现完整号码（任务书 §3.7），只记来源。
+            console.log(`[${serial}] Got phone number from telephony.registry`);
             return phoneNum;
           }
         }
@@ -293,7 +294,7 @@ async function getDevicePhoneNumber(serial) {
     if (match) {
       const phoneNum = match[1];
       if (phoneNum.length >= 10) {
-        console.log(`[${serial}] Got phone number from iphonesubinfo: ${phoneNum}`);
+        console.log(`[${serial}] Got phone number from iphonesubinfo`);
         return phoneNum;
       }
     }
@@ -301,7 +302,7 @@ async function getDevicePhoneNumber(serial) {
     // Alternative parsing
     const nums = result2.output.match(/[0-9\+]{10,15}/g);
     if (nums && nums.length > 0) {
-      console.log(`[${serial}] Got phone number from iphonesubinfo (alt): ${nums[0]}`);
+      console.log(`[${serial}] Got phone number from iphonesubinfo (alt)`);
       return nums[0];
     }
   }
@@ -315,7 +316,7 @@ async function getDevicePhoneNumber(serial) {
   if (result3.success && result3.output.trim() && result3.output.trim() !== 'null') {
     const phoneNum = result3.output.trim();
     if (phoneNum.length >= 10) {
-      console.log(`[${serial}] Got phone number from settings: ${phoneNum}`);
+      console.log(`[${serial}] Got phone number from settings`);
       return phoneNum;
     }
   }

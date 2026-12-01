@@ -102,7 +102,42 @@ describe('EC20 P1-D2 共享短信后处理管线：三连射程与调用顺序',
       '时间': '2026-11-23 10:00:00',
     });
     expect(h.forwardSmsViaRules).toHaveBeenCalledWith(SERIAL, '13900001111', '短信正文');
-    expect(h.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL);
+    expect(h.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL, {
+      source: undefined,
+      direction: '接收',
+    });
+    await flush();
+  });
+
+  // 2026-12-01 签收回执卡：来源标记透传给法院链（EC20 live/drain 与 Android 实时适配器
+  // 据此决定 receipt 开关；sync/iOS/手动不经过本管线）。
+  it('meta.source 透传：live 与 drain 原样传给 processCourtLinks', async () => {
+    const live = makeHarness();
+    afterNewSms(SERIAL, baseRow({ source: 'live' }), live.deps);
+    expect(live.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL, {
+      source: 'live',
+      direction: '接收',
+    });
+    await flush();
+
+    const drain = makeHarness();
+    afterNewSms(SERIAL, baseRow({ source: 'drain' }), drain.deps);
+    expect(drain.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL, {
+      source: 'drain',
+      direction: '接收',
+    });
+    await flush();
+  });
+
+  // P1-1（2026-12-01 收口）：provider 链不区分方向，发送方向也会进法院链；
+  // direction 必须原样透传，主进程适配器据此关闭自动签收（下载行为不变）。
+  it('meta.direction 透传：发送方向原样传给 processCourtLinks', async () => {
+    const h = makeHarness();
+    afterNewSms(SERIAL, baseRow({ source: 'live', direction: '发送' }), h.deps);
+    expect(h.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL, {
+      source: 'live',
+      direction: '发送',
+    });
     await flush();
   });
 
@@ -154,7 +189,10 @@ describe('EC20 P1-D2 共享短信后处理管线：三连射程与调用顺序',
     expect(h.order).toEqual(['forward', 'court']);
     expect(h.pushNotification).not.toHaveBeenCalled();
     expect(h.forwardSmsViaRules).toHaveBeenCalledWith(SERIAL, '13900001111', '短信正文');
-    expect(h.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL);
+    expect(h.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL, {
+      source: undefined,
+      direction: '接收',
+    });
     await flush();
   });
 
@@ -190,7 +228,10 @@ describe('EC20 P1-D2 共享短信后处理管线：三连射程与调用顺序',
         expect(dict['方向']).toBe('接收');
         expect(dict['短信内容']).toBe('');
         expect(h.forwardSmsViaRules).toHaveBeenCalledWith(SERIAL, '', '');
-        expect(h.processCourtLinks).toHaveBeenCalledWith(21, '', SERIAL);
+        expect(h.processCourtLinks).toHaveBeenCalledWith(21, '', SERIAL, {
+          source: undefined,
+          direction: '接收',
+        });
         await flush();
       }
     }
@@ -330,7 +371,10 @@ describe('EC20 P1-D2 共享短信后处理管线：失败隔离与 emitError', (
     expect(h.log.error).toHaveBeenCalledWith('[THIS-SERIAL] Push SMS notification error:', 'down');
     expect((h.pushNotification.mock.calls[0][1] as Record<string, unknown>)['设备']).toBe(SERIAL);
     expect(h.forwardSmsViaRules).toHaveBeenCalledWith(SERIAL, '13900001111', '短信正文');
-    expect(h.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL);
+    expect(h.processCourtLinks).toHaveBeenCalledWith(21, '短信正文', SERIAL, {
+      source: undefined,
+      direction: '接收',
+    });
   });
 });
 
