@@ -340,27 +340,6 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
     }
   }
 
-  /**
-   * 2026-12-01 法院签收回执卡：手动补签（court:receiptSend）。
-   * 输入框当前值直传；envelope {ok,status,verify,message,sdbh?} 原样透传；
-   * rejection 归并 {ok:false,error}（不抛出）。
-   */
-  async function receiptSend(url: string): Promise<{
-    ok: boolean;
-    status?: string;
-    verify?: string;
-    message?: string;
-    sdbh?: string;
-    error?: string;
-  }> {
-    try {
-      const res = await window.electronAPI.courtReceiptSend({ url });
-      return res;
-    } catch (err) {
-      return { ok: false, error: String((err as Error)?.message ?? err) };
-    }
-  }
-
   /** ⑤a K 裁决：立即同步全部开庭到企微（hearing:pushNow envelope 原样透传） */
   async function pushNow(): Promise<{
     ok: boolean;
@@ -436,7 +415,6 @@ export const useSettingsFormsStore = defineStore('settingsForms', () => {
     selectCourtDownloadDir,
     testCourtDownload,
     repairMissingCourtDocuments,
-    receiptSend,
     pushNow,
   };
 });

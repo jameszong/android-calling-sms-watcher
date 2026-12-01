@@ -3,6 +3,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import {
+  idLast4,
   isServiceNumber,
   normalizeIdNumber,
   normalizePhoneNumber,
@@ -36,6 +37,38 @@ describe('normalizeIdNumber（PRD §2.3 D1）', () => {
     [undefined],
   ] as Array<[string | null | undefined]>)('非法 → null 不抛：%s', (raw) => {
     expect(normalizeIdNumber(raw)).toBeNull();
+  });
+});
+
+/* ===== A2（2026-12-01 v2 §3.3）：证件号后 4 位（法院 checkSdryxx 的 zjhm 兜底） ===== */
+
+describe('idLast4（证件号归一后末 4 位；字母允许，不走手机号口径）', () => {
+  it.each([
+    // 身份证 18 位：取末 4 位（含 X）
+    ['530111199001011234', '1234'],
+    ['53011119900101123X', '123X'],
+    ['53011119900101123x', '123X'],
+    // 统一社会信用代码：末 4 位可含字母（生产 party.id=1 尾 4U2Q）
+    ['91310000MA1FL04U2Q', '4U2Q'],
+    ['91310000ma1fl04u2q', '4U2Q'],
+    // 全角/空白混输 → 归一后取末 4 位
+    ['９１３１００００ＭＡ１ＦＬ０４Ｕ２Ｑ', '4U2Q'],
+    [' 530111 19900101 1234 ', '1234'],
+  ])('合法：%s → %s', (raw, want) => {
+    expect(idLast4(raw)).toBe(want);
+  });
+
+  it.each([
+    [null],
+    [undefined],
+    [''],
+    ['   '],
+    ['123'], // 不足 4 位（也不是合法 18 位证件号）
+    ['5301111990010112'], // 16 位
+    ['13800138000'], // 11 位手机号：绝不因是号码而取后 4 位
+    ['not-an-id-number'],
+  ] as Array<[string | null | undefined]>)('非法 → null 不抛：%s', (raw) => {
+    expect(idLast4(raw)).toBeNull();
   });
 });
 

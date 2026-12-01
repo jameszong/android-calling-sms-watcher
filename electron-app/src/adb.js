@@ -1,6 +1,12 @@
 import { spawn, exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { getAdbPathSync, initAdbPath } from './adbPath';
+// 2026-12-01 法院签收回执 v2（A1）：双卡号码解析/解码/清洗的纯函数单一出处。
+import {
+  collectOwnPhoneNumbers,
+  decodeIphonesubinfoParcel,
+  parseIsubSubscriptions,
+} from './devicePhoneNumbers';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -255,14 +261,112 @@ async function disconnectDevice(target) {
   return await runAdbCommand(['disconnect', target], { timeout: 5 });
 }
 
+/* ---------------------------------------------------------------------------
+ * 2026-12-01 法院签收回执 v2（A1）：设备本机号码自动读取（双卡）。
+ *
+ * 取证（SM-G9880 / Android 13）：`dumpsys isub` 的 ActiveSubInfoList 给出
+ * {id(subId), simSlotIndex}；`service call iphonesubinfo 16 i32 <subId> s16
+ * com.android.shell` 返回 UTF-16 Parcel 串（实测 +8615580082668）。旧 code 1 在
+ * Android 13 返回空 Parcel，故按「16 → 1 → settings line1_number」降级。
+ *
+ * 红线：全失败返回 []，绝不回退 serial（serial 末 4 位不是号码）；日志只记来源
+ * 与 subId，绝不打完整号码（任务书 §3.2）。runAdb 可注入，单测零真实设备。
+ * ------------------------------------------------------------------------- */
+
+/** 读单个 subId 的号码（iphonesubinfo 16；失败/乱码 → null） */
+async function readIphonesubinfo16Number(serial, subId, runAdb) {
+  const { success, output } = await runAdb(
+    ['shell', 'service', 'call', 'iphonesubinfo', '16', 'i32', String(subId), 's16', 'com.android.shell'],
+    { serial, timeout: 5 },
+  );
+  if (!success) return null;
+  const decoded = decodeIphonesubinfoParcel(output);
+  const [phone] = collectOwnPhoneNumbers([decoded], 1);
+  return phone ?? null;
+}
+
+/** 旧版降级链：code 1（Android 4-9）→ settings secure line1_number；无效 → null */
+async function readLegacyPhoneNumber(serial, runAdb) {
+  const code1 = await runAdb(['shell', 'service', 'call', 'iphonesubinfo', '1'], {
+    serial,
+    timeout: 5,
+  });
+  if (code1.success) {
+    const decoded = decodeIphonesubinfoParcel(code1.output);
+    const [phone] = collectOwnPhoneNumbers([decoded], 1);
+    if (phone) return phone;
+  }
+
+  const line1 = await runAdb(['shell', 'settings', 'get', 'secure', 'line1_number'], {
+    serial,
+    timeout: 5,
+  });
+  if (line1.success) {
+    const raw = String(line1.output ?? '').trim();
+    if (raw && raw !== 'null') {
+      const [phone] = collectOwnPhoneNumbers([raw], 1);
+      if (phone) return phone;
+    }
+  }
+  return null;
+}
+
 /**
- * Get device phone number
+ * 读取设备当前 SIM 的号码（A1，只读；按 subId 逐卡）。
+ * @param {string} serial - adb transport serial
+ * @param {Function} [runAdb] 可注入执行器（单测用；缺省 = runAdbCommand）
+ * @returns {Promise<Array<{subId:number, slotIndex:number, number:string}>>}
+ *   全失败/无 ActiveSubInfoList → []（绝不回退 serial）；同号去重留首条。
+ */
+async function getDevicePhoneNumbers(serial, runAdb = runAdbCommand) {
+  const target = typeof serial === 'string' ? serial.trim() : '';
+  if (!target) return [];
+
+  let subscriptions = [];
+  try {
+    const dumpsys = await runAdb(['shell', 'dumpsys', 'isub'], { serial: target, timeout: 8 });
+    if (dumpsys.success) subscriptions = parseIsubSubscriptions(dumpsys.output);
+  } catch {
+    subscriptions = [];
+  }
+  if (subscriptions.length === 0) return [];
+
+  const out = [];
+  const seen = new Set();
+  for (const sub of subscriptions) {
+    let number = null;
+    try {
+      number = await readIphonesubinfo16Number(target, sub.subId, runAdb);
+    } catch {
+      number = null;
+    }
+    if (!number) {
+      try {
+        number = await readLegacyPhoneNumber(target, runAdb);
+      } catch {
+        number = null;
+      }
+    }
+    if (!number || seen.has(number)) continue;
+    seen.add(number);
+    out.push({ subId: sub.subId, slotIndex: sub.slotIndex, number });
+    console.log(`[${target}] Got phone number from iphonesubinfo (subId=${sub.subId})`);
+  }
+  return out;
+}
+
+/**
+ * Get device phone number（旧单号调用方兼容；2026-12-01 A1 增 code 16 通路）。
+ *
+ * 顺序：telephony.registry → iphonesubinfo 16（首个合法号）→ code 1 →
+ * settings line1_number → **serial 回退**（旧语义原样保留，调用方仍须校验）。
  * @param {string} serial - Device serial number
+ * @param {Function} [runAdb] 可注入执行器（单测用）
  * @returns {Promise<string>} - Phone number or serial as fallback
  */
-async function getDevicePhoneNumber(serial) {
+async function getDevicePhoneNumber(serial, runAdb = runAdbCommand) {
   // Method 1: Try using dumpsys to get phone number from telephony registry
-  const { success, output } = await runAdbCommand(
+  const { success, output } = await runAdb(
     ['shell', 'dumpsys', 'telephony.registry'],
     { serial, timeout: 5 }
   );
@@ -283,9 +387,20 @@ async function getDevicePhoneNumber(serial) {
     }
   }
   
-  // Method 2: Try service call iphonesubinfo (Android 4-9)
-  const result2 = await runAdbCommand(
-    ['shell', 'service call iphonesubinfo 1'],
+  // Method 2（A1）：现代 per-SIM 通路（Android 10+）。取首个合法号；全失败继续旧链。
+  try {
+    const numbers = await getDevicePhoneNumbers(serial, runAdb);
+    if (numbers.length > 0) {
+      console.log(`[${serial}] Got phone number from iphonesubinfo16`);
+      return numbers[0].number;
+    }
+  } catch {
+    /* 自动读取失败 → 旧链继续 */
+  }
+
+  // Method 3: Try service call iphonesubinfo (Android 4-9)
+  const result2 = await runAdb(
+    ['shell', 'service', 'call', 'iphonesubinfo', '1'],
     { serial, timeout: 5 }
   );
   
@@ -307,9 +422,9 @@ async function getDevicePhoneNumber(serial) {
     }
   }
   
-  // Method 3: Try settings get for line1 number
-  const result3 = await runAdbCommand(
-    ['shell', 'settings get secure line1_number'],
+  // Method 4: Try settings get for line1 number
+  const result3 = await runAdb(
+    ['shell', 'settings', 'get', 'secure', 'line1_number'],
     { serial, timeout: 5 }
   );
   
@@ -336,4 +451,5 @@ export {
   connectDevice,
   disconnectDevice,
   getDevicePhoneNumber,
+  getDevicePhoneNumbers,
 };

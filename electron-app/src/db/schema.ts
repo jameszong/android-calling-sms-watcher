@@ -289,7 +289,9 @@ export const CASES_M1_INDEXES: string[] = [
  * 一个 sdbh（送达批次号）一行；只记录**实际进入回执编排**的批次：
  * 设置关闭/非实时/dxqm 不落行（不产生噪音）；部分文件下载失败落 skipped_partial。
  *  - status：pending|sent|failed|skipped_partial
- *  - verify_result：ok|fail|no_phone|not_required|check_error
+ *  - verify_result：ok|fail|no_credential|not_required|check_error
+ *    （历史 `no_phone` 仅只读兼容：v2 起由 no_credential 取代，不再写入）
+ *  - verify_method：sjhm|zjhm（核验方式；未核验为 NULL）
  *  - jyz_last4：只存核验用的后 4 位，绝不存完整号码
  * 读写唯一出处 = src/db/courtReceiptService.ts（本文件只出 DDL）。
  */

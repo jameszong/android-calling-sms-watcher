@@ -323,3 +323,33 @@ export function formatRelativeSeenAt(iso: string | null, nowMs: number = Date.no
   // 超出相对口径，退回日期，避免“300 天前”这类不直观输出
   return iso.slice(0, 10);
 }
+
+// ---------------------------------------------------------------------------
+// 2026-12-01 法院签收回执 v2 / A1：双卡本机号码列显示与自动读取失败文案
+// ---------------------------------------------------------------------------
+
+/**
+ * 「本机号码」列双号显示（ownNumber=卡1 / ownNumber2=卡2，缺省兜底「未设置」）。
+ * 全角/半角空白按未设置处理（trim 判空）；只显示卡位前缀，不做脱敏
+ * （本机号码是本机持有者的合法数据，旧单号版同样明文展示）。
+ */
+export function ownNumbersLabel(row: {
+  ownNumber?: string | null;
+  ownNumber2?: string | null;
+}): string {
+  const primary = (row.ownNumber ?? '').trim();
+  const secondary = (row.ownNumber2 ?? '').trim();
+  const parts: string[] = [];
+  if (primary) parts.push(`卡1 ${primary}`);
+  if (secondary) parts.push(`卡2 ${secondary}`);
+  return parts.length ? parts.join(' / ') : '未设置';
+}
+
+/**
+ * 「自动读取」失败/空结果提示文案（唯一出口）。
+ * err 为空（设备在线但未读到号码）时引导手填；err 为具体错误原样带出。
+ */
+export function autoReadFailLabel(err: string | null | undefined): string {
+  const e = (err ?? '').trim();
+  return e ? `自动读取失败：${e}` : '自动读取未获得号码，请手动填写';
+}

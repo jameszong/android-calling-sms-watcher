@@ -723,12 +723,13 @@ function shouldTrackDownloadFailure(smsTime, nowMs = Date.now()) {
  * @param {string} deviceId - serial (Android) or UDID (iOS) for logs
  * @param {(event: object) => void} [onCourtDocsArrived] - optional UI event sink
  * @param {{ notify?: boolean, smsTime?: string|null, receipt?: boolean,
- *   resolveReceiptPhone?: () => string|null|Promise<string|null> }} [opts] - P1-1 门控参数：
+ *   resolveReceiptPhones?: () => string[]|Promise<string[]> }} [opts] - P1-1 门控参数：
  *   `smsTime` = 短信时间（缺省/不可解析 = 视为新鲜）；仅时效内才落失败占位行。
  *   `notify` = 本地通知开关（缺省开）；批量路径（同步增量/iOS 导入）传
  *   `{ notify: false, smsTime }`——失败静默回落旧行为（仅 console log）。
  *   `receipt` = 2026-12-01 签收回执卡：仅**实时**链路传 true；缺省 false（同步/iOS/
- *   手动测试下载不自动签收）。`resolveReceiptPhone` = 本机号码解析注入（每批只调一次）。
+ *   手动测试下载不自动签收）。`resolveReceiptPhones` = 双卡号码候选注入（复数，
+ *   每批只调一次）。
  */
 export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtDocsArrived, opts = {}) {
   const { getSetting, addCourtDocument, addFailedCourtDocument } = await import('./database.js');
@@ -883,16 +884,19 @@ export async function processSmsCourtLinks(smsId, smsContent, deviceId, onCourtD
     // addCourtDocument 已执行、flushEnrichQueue 已完成、通知/事件已发出之后。
     // 仅 opts.receipt === true（实时链路）会真正进入编排；模块内部全 try/catch，
     // 此处再兜一层：回执失败绝不阻断下载、入库、事件或推送。
-    // resolveReceiptPhone 由主进程注入（Android 设备号码 / EC20 effectivePhone）。
+    // v2/A2：号码注入为复数（主进程 = resolveDeviceOwnNumbers，双卡候选 ≤2）。
+    // smsContent 供证件号断链兜底做原告抬头唯一匹配。
     try {
       const { runAutoReceipts } = await import('./courtReceipt');
+      const resolvePhones = opts.resolveReceiptPhones;
       await runAutoReceipts({
         links,
         smsId,
         deviceId,
         caseNumber,
+        smsContent,
         enabled: opts.receipt === true,
-        resolvePhone: opts.resolveReceiptPhone,
+        resolvePhones,
       });
     } catch (e) {
       console.error(`[${deviceId}] Court receipt error:`, e.message);

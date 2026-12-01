@@ -428,7 +428,32 @@ interface ElectronAPI {
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   testCourtDownload: (url: string) => Promise<{ success: boolean; count?: number; files?: Array<{name: string; size: number}>; hasSubpoena?: boolean; message?: string }>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
-  batchDownloadCourtPdfs: (text: string) => Promise<{ success: boolean; urlCount?: number; pdfCount?: number; caseNumber?: string | null; files?: Array<{name: string; size: number; path: string}>; hasSubpoena?: boolean; errors?: Array<{url: string; error: string}>; message?: string }>;
+  batchDownloadCourtPdfs: (text: string) => Promise<{
+    success: boolean;
+    urlCount?: number;
+    pdfCount?: number;
+    caseNumber?: string | null;
+    files?: Array<{ name: string; size: number; path: string }>;
+    hasSubpoena?: boolean;
+    errors?: Array<{ url: string; error: string }>;
+    /**
+     * 批量补签收结果（2026-12-01 法院签收回执 v2 / B 卡，任务书 §3.5）：
+     * 开关关 / 无 wssd 链接时为空数组；`skipped` 表示库内已 sent 的幂等跳过。
+     */
+    receipts?: Array<{
+      sdbh: string;
+      status: 'sent' | 'failed' | 'skipped_partial';
+      verify?: string | null;
+      /**
+       * 本次/库内核验方式（2026-12-01 P2 收口）：sjhm=手机号后 4 位，
+       * zjhm=原告证件号后 4 位；未核验（partial/无候选等）时缺省。
+       */
+      verifyMethod?: 'sjhm' | 'zjhm' | null;
+      lastError?: string;
+      skipped?: boolean;
+    }>;
+    message?: string;
+  }>;
   /** @deprecated 旧通道（T12 守卫标注）：新代码请用 domain:action 通道；本通道由后续卡片逐个换薄转发或摘除 */
   repairMissingCourtDocuments: () => Promise<{
     success: boolean;
@@ -711,18 +736,6 @@ interface ElectronAPI {
     },
   ) => Promise<CourtPhoneWriteResult>;
   courtDeletePhone: (phoneId: number) => Promise<CourtPhoneWriteResult>;
-  /**
-   * 2026-12-01 法院签收回执卡：手动补签（应用内 E2E / 历史批次 / 失败重试唯一入口）。
-   * 仅支持 wssd 送达链接；dxqm/未知链接返回明确错误，绝不调用写端点。
-   * 前置确认弹窗由前端负责（ElMessageBox.confirm）。
-   */
-  courtReceiptSend: (input: { url: string }) => Promise<{
-    ok: boolean;
-    status?: string;
-    verify?: string;
-    message: string;
-    sdbh?: string;
-  }>;
   // D14-4：objectType 白名单与后端 TimelineEventV2['kind'] 同步扩 'court_phone'
   // （只做契约声明；筛选下拉/图标等 UI 面归 D14-5）。
   // N1（2026-10-28）：再同步扩 'recording'（归案录音上轴）与 'case_created'（建案事件）。
@@ -991,15 +1004,28 @@ interface ElectronAPI {
     displayName: string | null,
   ) => Promise<{ ok: boolean; error?: string }>;
   /**
-   * 2026-12-01 法院签收回执卡：设备本机号码编辑/清空（唯一落点 devices.own_number）。
-   * deviceId 可为 canonical id 或 transport serial；phoneNumber=null/'' 清空。
-   * 号码用于法院身份核验后 4 位；留空则自动读取/继续签收。
+   * 2026-12-01 法院签收回执 v2 / A1：设备双卡本机号码编辑/清空
+   * （唯一落点 devices.own_number / own_number2）。
+   * deviceId 可为 canonical id 或 transport serial；primary/secondary：
+   * 字符串（归一后落库）、null/''（清空）、undefined（本次不改该号）。
+   * 返回写后回读的两号（主/副均可能为 null）。
    */
-  deviceOwnNumberSet: (input: {
+  deviceOwnNumbersSet: (input: {
     deviceId: string;
-    phoneNumber: string | null;
+    primary?: string | null;
+    secondary?: string | null;
   }) => Promise<
-    | { ok: true; canonicalId: string; phone: string | null }
+    | { ok: true; canonicalId: string; primary: string | null; secondary: string | null }
+    | { ok: false; error: string }
+  >;
+  /**
+   * 2026-12-01 法院签收回执 v2 / A1：自动读取设备当前 SIM 号码（只读）。
+   * 数据源 dumpsys isub + `service call iphonesubinfo 16`（失败降级 code 1 /
+   * settings line1_number）；全失败 numbers=[]，绝不回退 serial。
+   * deviceId = canonical id 或 transport serial（ec20: 设备走状态机，返回 []）。
+   */
+  deviceAutoPhoneNumbers: (input: { deviceId: string }) => Promise<
+    | { ok: true; numbers: Array<{ subId: number; slotIndex: number; number: string }> }
     | { ok: false; error: string }
   >;
   /** registry 全事件（载荷自带 type 自分发）；返回反订阅函数 */

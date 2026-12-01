@@ -396,6 +396,7 @@ function initDb() {
       canonical_id      TEXT PRIMARY KEY,
       display_name      TEXT,
       own_number        TEXT,
+      own_number2       TEXT,
       identity_source   TEXT,
       confidence        TEXT,
       fingerprint_json  TEXT,
@@ -437,6 +438,14 @@ function initDb() {
   // 幂等 ALTER（只吞 duplicate column，真错误照抛），与 T5A_ADD_COLUMNS 同模式。
   try {
     db.exec('ALTER TABLE device_sync_state ADD COLUMN last_max_date INTEGER');
+  } catch (e) {
+    if (!/duplicate column name|already exists/i.test(e.message || '')) throw e;
+  }
+  // 2026-12-01 法院签收回执 v2（A1）：devices.own_number2（双卡副号）。
+  // 幂等 ALTER（只吞 duplicate column，真错误照抛），与 T5A_ADD_COLUMNS 同模式；
+  // 写面唯一出处 = deviceRepository.setOwnNumbers（回填只写主号 own_number）。
+  try {
+    db.exec('ALTER TABLE devices ADD COLUMN own_number2 TEXT');
   } catch (e) {
     if (!/duplicate column name|already exists/i.test(e.message || '')) throw e;
   }

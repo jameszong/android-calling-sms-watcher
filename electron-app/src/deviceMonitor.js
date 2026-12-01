@@ -118,13 +118,15 @@ class DeviceMonitor extends EventEmitter {
     /** 执行瞬间返回当前 active transport serial（null = 该物理机无可用通道） */
     this.getActiveTransportSerial = null;
     /**
-     * 2026-12-01 法院签收回执卡：本机号码解析注入位（主进程 = main.js
-     * resolveDeviceOwnNumber；单测可注入假件/不注入）。仅实时法院链传 receipt:true，
-     * 取不到号仍继续签收并记 no_phone，绝不阻断下载。
-     * @type {((serial: string) => string|null|Promise<string|null>) | null}
+     * 2026-12-01 法院签收回执卡（v2/A2 改复数）：本机号码候选解析注入位
+     * （主进程 = main.js resolveDeviceOwnNumbers，双卡 ≤2；单测可注入假件/不注入）。
+     * 仅实时法院链传 receipt:true；取不到号仍继续签收（与证件号兜底解耦），
+     * 绝不阻断下载。
+     * @type {((serial: string) => string[]|Promise<string[]>) | null}
      */
-    this.resolveReceiptPhone = (options && typeof options.resolveReceiptPhone === 'function')
-      ? options.resolveReceiptPhone
+    const resolveReceiptPhones = options ? options.resolveReceiptPhones : null;
+    this.resolveReceiptPhones = typeof resolveReceiptPhones === 'function'
+      ? resolveReceiptPhones
       : null;
     /** 执行瞬间返回当前 identity_epoch（devices.identity_epoch 快照） */
     this.getEpoch = null;
@@ -2708,8 +2710,8 @@ class DeviceMonitor extends EventEmitter {
       (evt) => this.emit('courtDocsArrived', evt),
       {
         receipt: meta?.source === 'live' && meta?.direction !== '发送',
-        resolveReceiptPhone: this.resolveReceiptPhone
-          ? () => this.resolveReceiptPhone(serial)
+        resolveReceiptPhones: this.resolveReceiptPhones
+          ? () => this.resolveReceiptPhones(serial)
           : undefined,
       },
     );
@@ -2877,9 +2879,9 @@ class DeviceMonitorManager extends EventEmitter {
       if (typeof options.capabilityProbe === 'function') {
         existing.capabilityProbe = options.capabilityProbe;
       }
-      // 2026-12-01 签收回执卡：重复 start 也刷新号码解析端口（幂等）。
-      if (typeof options.resolveReceiptPhone === 'function') {
-        existing.resolveReceiptPhone = options.resolveReceiptPhone;
+      // 2026-12-01 签收回执卡（v2/A2 复数）：重复 start 也刷新号码解析端口（幂等）。
+      if (typeof options.resolveReceiptPhones === 'function') {
+        existing.resolveReceiptPhones = options.resolveReceiptPhones;
       }
       // B2：helper 读取端口同样重复刷新（main.js 每次带同一组装，幂等）
       if (options.helperQueries && typeof options.helperQueries === 'object') {
@@ -2896,8 +2898,8 @@ class DeviceMonitorManager extends EventEmitter {
       getEpoch: options.getEpoch,
       capabilityProbe: options.capabilityProbe,
       helperQueries: options.helperQueries,
-      // 2026-12-01 法院签收回执卡：本机号码解析端口（主进程注入）
-      resolveReceiptPhone: options.resolveReceiptPhone,
+      // 2026-12-01 法院签收回执卡（v2/A2 复数）：本机号码候选端口（主进程注入）
+      resolveReceiptPhones: options.resolveReceiptPhones,
     });
     this.wireMonitorEvents(monitor, canonicalId);
     this.physicalMonitors.set(canonicalId, monitor);
@@ -2974,7 +2976,7 @@ class DeviceMonitorManager extends EventEmitter {
   /**
    * Start monitoring a device (legacy 裸 serial，供原始调试表格)
    * @param {string} serial
-   * @param {{ resolveReceiptPhone?: (serial: string) => string|null|Promise<string|null> }} [options]
+   * @param {{ resolveReceiptPhones?: (serial: string) => string[]|Promise<string[]> }} [options]
    */
   startDevice(serial, options = {}) {
     if (this.monitors.has(serial)) {
@@ -2983,8 +2985,8 @@ class DeviceMonitorManager extends EventEmitter {
     }
 
     const monitor = new DeviceMonitor(serial);
-    if (typeof options.resolveReceiptPhone === 'function') {
-      monitor.resolveReceiptPhone = options.resolveReceiptPhone;
+    if (typeof options.resolveReceiptPhones === 'function') {
+      monitor.resolveReceiptPhones = options.resolveReceiptPhones;
     }
     this.wireMonitorEvents(monitor, null);
 

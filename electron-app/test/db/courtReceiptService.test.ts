@@ -25,6 +25,7 @@ import {
   markReceiptFailed,
   markReceiptSkippedPartial,
   findLatestSmsDeviceIdBySdbh,
+  getSmsContentById,
 } from '../../src/db/courtReceiptService';
 
 let tmpDir = '';
@@ -280,11 +281,11 @@ describe('状态机：sent / failed / skipped_partial', () => {
 });
 
 describe('findLatestSmsDeviceIdBySdbh（手动补签取接收设备）', () => {
-  it('取最新一条包含 sdbh 的 sms 行（time DESC, id DESC）', () => {
+  it('取最新一条包含 sdbh 的 sms 行（time DESC, id DESC），并带正文', () => {
     insertSms('2026-11-01 10:00:00', '正文含 S1', 'DEV-OLD');
-    const latest = insertSms('2026-12-01 10:00:00', '正文含 S1', 'DEV-NEW');
+    const latest = insertSms('2026-12-01 10:00:00', '正文含 S1 与公司抬头', 'DEV-NEW');
     const hit = findLatestSmsDeviceIdBySdbh('S1');
-    expect(hit).toEqual({ smsId: latest, deviceId: 'DEV-NEW' });
+    expect(hit).toEqual({ smsId: latest, deviceId: 'DEV-NEW', smsContent: '正文含 S1 与公司抬头' });
   });
 
   it('无命中 → null', () => {
@@ -294,7 +295,7 @@ describe('findLatestSmsDeviceIdBySdbh（手动补签取接收设备）', () => {
 
   it('device_id 为空也返回该行（调用方据此走回退）', () => {
     const id = insertSms('2026-12-01 10:00:00', '含 S1', null);
-    expect(findLatestSmsDeviceIdBySdbh('S1')).toEqual({ smsId: id, deviceId: null });
+    expect(findLatestSmsDeviceIdBySdbh('S1')).toEqual({ smsId: id, deviceId: null, smsContent: '含 S1' });
   });
 
   // P1-1（2026-12-01 收口）：接收方向优先——转发/外发短信正文可能自带历史法院链接，
@@ -305,6 +306,7 @@ describe('findLatestSmsDeviceIdBySdbh（手动补签取接收设备）', () => {
     expect(findLatestSmsDeviceIdBySdbh('S1')).toEqual({
       smsId: receivedId,
       deviceId: 'DEV-RECEIVED',
+      smsContent: '正文含 S1',
     });
   });
 
@@ -314,6 +316,28 @@ describe('findLatestSmsDeviceIdBySdbh（手动补签取接收设备）', () => {
     expect(findLatestSmsDeviceIdBySdbh('S1')).toEqual({
       smsId: latest,
       deviceId: 'DEV-SENT-NEW',
+      smsContent: '转发：正文含 S1',
     });
+  });
+});
+
+/* ===== A2（2026-12-01 v2 §3.3）：按 smsId 取正文（证件号断链兜底的同一条短信） ===== */
+
+describe('getSmsContentById（短信正文单一读口）', () => {
+  it('命中 → 返回 content；不存在 → null', () => {
+    const id = insertSms('2026-12-01 10:00:00', '【清镇市人民法院】上海金锜镒信息服务有限公司', 'DEV');
+    expect(getSmsContentById(id)).toBe('【清镇市人民法院】上海金锜镒信息服务有限公司');
+    expect(getSmsContentById(id + 999)).toBeNull();
+  });
+
+  it('content 为 NULL → null（不抛）', () => {
+    const id = insertSms('2026-12-01 10:00:00', '', 'DEV');
+    const db = rawDb();
+    try {
+      db.prepare('UPDATE sms SET content = NULL WHERE id = ?').run(id);
+    } finally {
+      db.close();
+    }
+    expect(getSmsContentById(id)).toBeNull();
   });
 });

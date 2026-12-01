@@ -37,6 +37,11 @@ import {
   typeArchiveLines,
   uploadItemsFromPending,
   verifySummary,
+  batchReceiptSummaryText,
+  receiptItemLabel,
+  receiptStatusLabel,
+  receiptTagType,
+  summarizeBatchReceipts,
   type DocFilterState,
   type PendingDocRow,
 } from '../src/components/documentsDisplay';
@@ -312,5 +317,79 @@ describe('documentsDisplay · 组头辅助（lastDocNameOf/docDirOf）', () => {
   ];
   it.each(dirCases)('docDirOf %s', (_name, fp, want) => {
     expect(docDirOf(fp)).toBe(want);
+  });
+});
+
+/* ==================== 批量下载「签收」结果摘要（2026-12-01 v2 / B 卡） ==================== */
+
+describe('documentsDisplay · 批量签收摘要（batchReceiptSummaryText 等）', () => {
+  it('receipts 未返回（旧后端）⇒ null（组件隐藏行）', () => {
+    expect(batchReceiptSummaryText(undefined)).toBeNull();
+    expect(batchReceiptSummaryText(null)).toBeNull();
+    expect(summarizeBatchReceipts(undefined)).toBeNull();
+  });
+
+  it('空数组（开关关闭或无送达链接）⇒「开关关闭未签」口径', () => {
+    expect(batchReceiptSummaryText([])).toContain('开关关闭');
+    expect(batchReceiptSummaryText([])).toContain('签收');
+  });
+
+  it('三态计数：已签收 N / 失败 M / 部分未签 K；skipped 计入 sent 并附注', () => {
+    const receipts = [
+      { sdbh: 'A1', status: 'sent' as const, verify: 'ok' },
+      { sdbh: 'A2', status: 'sent' as const, verify: 'ok', skipped: true },
+      { sdbh: 'B1', status: 'failed' as const, lastError: '核验失败' },
+      { sdbh: 'C1', status: 'skipped_partial' as const },
+    ];
+    const s = summarizeBatchReceipts(receipts);
+    expect(s).not.toBeNull();
+    expect(s!.sent).toBe(2);
+    expect(s!.failed).toBe(1);
+    expect(s!.partial).toBe(1);
+    expect(s!.skipped).toBe(1);
+    const text = batchReceiptSummaryText(receipts);
+    expect(text).toContain('已签收 2');
+    expect(text).toContain('失败 1');
+    expect(text).toContain('部分未签 1');
+    expect(text).toContain('已签跳过 1');
+  });
+
+  it('receiptStatusLabel / receiptTagType 三态映射', () => {
+    expect(receiptStatusLabel('sent')).toBe('已签收');
+    expect(receiptStatusLabel('failed')).toBe('签收失败');
+    expect(receiptStatusLabel('skipped_partial')).toBe('部分未签');
+    expect(receiptTagType('sent')).toBe('success');
+    expect(receiptTagType('failed')).toBe('danger');
+    expect(receiptTagType('skipped_partial')).toBe('warning');
+  });
+
+  it('receiptItemLabel：sdbh + 状态 + 核验方式附注（Tom P2：面板须体现 sjhm/zjhm）', () => {
+    // verifyMethod=sjhm：附注显核验方式（sjhm=手机号后 4 位），不掺 verify_result 裸码
+    expect(receiptItemLabel({ sdbh: 'S1', status: 'sent', verify: 'ok', verifyMethod: 'sjhm' }))
+      .toBe('S1 已签收 核验:sjhm');
+    // verifyMethod=zjhm（含库内已 sent 幂等跳过条目）：证件号方式可见
+    expect(receiptItemLabel({ sdbh: 'S2', status: 'sent', verify: 'ok', verifyMethod: 'zjhm', skipped: true }))
+      .toBe('S2 已签收 核验:zjhm');
+    // 有 verifyMethod 时不得再重复拼 verify_result（防「核验:sjhm ok」双尾巴）
+    const withMethod = receiptItemLabel({ sdbh: 'S6', status: 'sent', verify: 'ok', verifyMethod: 'zjhm' });
+    expect(withMethod).toBe('S6 已签收 核验:zjhm');
+    expect(withMethod).not.toContain('ok');
+    // 核验失败条目也显本次试用的方式
+    expect(receiptItemLabel({ sdbh: 'S7', status: 'failed', verify: 'fail', verifyMethod: 'zjhm' }))
+      .toBe('S7 签收失败 核验:zjhm');
+    // verifyMethod=null（未核验，如 not_required/no_credential）：回退显 verify 结果原值
+    expect(receiptItemLabel({ sdbh: 'S3', status: 'sent', verify: 'not_required', verifyMethod: null }))
+      .toBe('S3 已签收 核验:not_required');
+    // verifyMethod 字段缺失（旧后端未透传）：verify 原值照显，不虚构方式
+    expect(receiptItemLabel({ sdbh: 'S4', status: 'sent', verify: 'ok' }))
+      .toBe('S4 已签收 核验:ok');
+    // 显式 undefined 同缺失语义（钉住 ?? 行为：防被误改成 || 或 falsy 短路）
+    expect(receiptItemLabel({ sdbh: 'S4b', status: 'sent', verify: 'ok', verifyMethod: undefined }))
+      .toBe('S4b 已签收 核验:ok');
+    // 两者皆无：只显 sdbh + 状态
+    expect(receiptItemLabel({ sdbh: 'S5', status: 'failed', verify: null, verifyMethod: null }))
+      .toBe('S5 签收失败');
+    expect(receiptItemLabel({ sdbh: 'S8', status: 'skipped_partial' }))
+      .toBe('S8 部分未签');
   });
 });

@@ -71,3 +71,42 @@ export function getHealthCheckTimeoutMs(serial: string | null | undefined): numb
  * 空 serial 直接 false；任何失败/超时/异常都 resolve false，绝不 reject。
  */
 export function pingAdbDevice(serial: string | null | undefined): Promise<boolean>;
+
+/* ---------------------------------------------------------------------------
+ * 2026-12-01 法院签收回执 v2（A1）：双卡本机号码自动读取。
+ * 纯解析/解码在 src/devicePhoneNumbers.ts；此处只声明 adb 执行面。
+ * ------------------------------------------------------------------------- */
+
+/** 可注入的 adb 执行器（单测传假件；与 runAdbCommand 同签名） */
+export type RunAdbCommandLike = (
+  cmdArgs: string[],
+  options?: RunAdbCommandOptions,
+) => Promise<RunAdbCommandResult>;
+
+/** 一张 SIM 的号码读取结果（subId/slotIndex 来自 dumpsys isub） */
+export interface DevicePhoneNumberEntry {
+  subId: number;
+  slotIndex: number;
+  /** 已 normalizeOwnPhone 清洗；绝不为 serial */
+  number: string;
+}
+
+/**
+ * 读取设备当前 SIM 号码（A1）：`dumpsys isub` → 逐 subId
+ * `service call iphonesubinfo 16 i32 <subId> s16 com.android.shell` →
+ * code 1 → settings line1_number。全失败 / 无 ActiveSubInfoList → []，
+ * **绝不回退 serial**；同号去重留首条。日志只记来源，不含完整号码。
+ */
+export function getDevicePhoneNumbers(
+  serial: string,
+  runAdb?: RunAdbCommandLike,
+): Promise<DevicePhoneNumberEntry[]>;
+
+/**
+ * 旧单号 API（保留 serial 回退语义，调用方仍须校验）：telephony.registry →
+ * iphonesubinfo 16（首个合法号）→ code 1 → settings line1_number → serial。
+ */
+export function getDevicePhoneNumber(
+  serial: string,
+  runAdb?: RunAdbCommandLike,
+): Promise<string>;

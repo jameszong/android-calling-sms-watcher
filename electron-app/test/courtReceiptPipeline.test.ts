@@ -6,7 +6,8 @@
  *  - 同步/iOS/手动（不传 receipt）→ 零回执、零写端点；
  *  - 设置关闭 → 零回执；
  *  - 部分下载 → skipped_partial、零写端点；
- *  - 取号抛错 → no_phone 仍签收，下载/入库/事件不受影响；
+ *  - 取号抛错 → no_credential 仍签收，下载/入库/事件不受影响；
+ *  - 无手机号 + 原告证件号命中（真实 SQL 抬头兜底）→ zjhm 4U2Q；
  *  - dxqm 实时 → 永不签收。
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
@@ -120,6 +121,7 @@ function receiptRow(sdbh = 'S1') {
       | {
           sdbh: string;
           status: string;
+          verify_method: string | null;
           verify_result: string | null;
           jyz_last4: string | null;
           attempt_count: number;
@@ -144,6 +146,26 @@ function insertSms(content: string): number {
         )
         .run(content).lastInsertRowid,
     );
+  } finally {
+    db.close();
+  }
+}
+
+/** 原告公司（USCC 尾 4U2Q）在另案有活跃 plaintiff membership（目标案无 membership 的生产同构）。 */
+function insertPlaintiffWithUscc(): void {
+  const db = open();
+  try {
+    const info = db
+      .prepare(
+        `INSERT INTO party (kind, name, id_kind, id_number, normalized_id_number, created_source)
+         VALUES ('org', '上海金锜镒信息服务有限公司', '统一社会信用代码',
+                 '91310000MA1FL04U2Q', '91310000MA1FL04U2Q', 'manual')`,
+      )
+      .run();
+    db.prepare(
+      `INSERT INTO party_membership (case_id, party_id, side, side_index, exit_status)
+       VALUES (999, ?, 'plaintiff', 1, NULL)`,
+    ).run(Number(info.lastInsertRowid));
   } finally {
     db.close();
   }
@@ -205,6 +227,8 @@ beforeEach(() => {
       'court_documents',
       'todo',
       'link_suggestion',
+      'party_membership',
+      'party',
       'case_number',
       'cases',
       'sms',
@@ -239,7 +263,7 @@ describe('实时 + 全部下载成功 → 自动签收', () => {
       SMS_WSSD,
       'R5CN90784DH',
       (evt) => events.push(evt),
-      { receipt: true, resolveReceiptPhone: () => '15580082668' },
+      { receipt: true, resolveReceiptPhones: () => ['15580082668'] },
     );
 
     const row = receiptRow();
@@ -264,7 +288,7 @@ describe('非实时/设置关闭 → 零回执', () => {
     const smsId = insertSms(SMS_WSSD);
 
     await processSmsCourtLinks(smsId, SMS_WSSD, 'R5CN90784DH', undefined, {
-      resolveReceiptPhone: () => '15580082668',
+      resolveReceiptPhones: () => ['15580082668'],
     });
 
     expect(count('SELECT COUNT(*) AS n FROM court_receipts')).toBe(0);
@@ -279,7 +303,7 @@ describe('非实时/设置关闭 → 零回执', () => {
 
     await processSmsCourtLinks(smsId, SMS_WSSD, 'R5CN90784DH', undefined, {
       receipt: true,
-      resolveReceiptPhone: () => '15580082668',
+      resolveReceiptPhones: () => ['15580082668'],
     });
 
     expect(count('SELECT COUNT(*) AS n FROM court_receipts')).toBe(0);
@@ -304,7 +328,7 @@ describe('部分下载 → skipped_partial 零写调用', () => {
 
     await processSmsCourtLinks(smsId, SMS_WSSD, 'R5CN90784DH', () => undefined, {
       receipt: true,
-      resolveReceiptPhone: () => '15580082668',
+      resolveReceiptPhones: () => ['15580082668'],
     });
 
     const row = receiptRow();
@@ -317,7 +341,7 @@ describe('部分下载 → skipped_partial 零写调用', () => {
 });
 
 describe('取号失败不阻断签收与下载', () => {
-  it('resolveReceiptPhone 抛错 → verify=no_phone，仍调 update 并 sent', async () => {
+  it('resolveReceiptPhones 抛错 → verify=no_credential，仍调 update 并 sent', async () => {
     installHappyCourt([{ c_wsmc: '受理通知书', wjlj: 'https://zxfw.court.gov.cn/f/1.pdf', c_wsbh: 'W1' }]);
     const smsId = insertSms(SMS_WSSD);
     const events: unknown[] = [];
@@ -329,7 +353,7 @@ describe('取号失败不阻断签收与下载', () => {
       (evt) => events.push(evt),
       {
         receipt: true,
-        resolveReceiptPhone: () => {
+        resolveReceiptPhones: () => {
           throw new Error('adb 取号失败');
         },
       },
@@ -337,11 +361,36 @@ describe('取号失败不阻断签收与下载', () => {
 
     const row = receiptRow();
     expect(row?.status).toBe('sent');
-    expect(row?.verify_result).toBe('no_phone');
+    expect(row?.verify_result).toBe('no_credential');
     expect(checkCalls()).toHaveLength(0);
     expect(updateCalls()).toHaveLength(1);
     expect(count(`SELECT COUNT(*) AS n FROM court_documents WHERE status = 'completed'`)).toBe(1);
     expect(events).toHaveLength(1);
+  });
+});
+
+describe('无手机号 → 原告证件号 zjhm 兜底（真实 SQL 抬头唯一匹配）', () => {
+  it('正文含原告公司名 + 号码候选为空 → checkSdryxx(zjhm,4U2Q) → update sent', async () => {
+    installHappyCourt([{ c_wsmc: '受理通知书', wjlj: 'https://zxfw.court.gov.cn/f/1.pdf', c_wsbh: 'W1' }]);
+    insertPlaintiffWithUscc();
+    const smsContent = `【清镇市人民法院】上海金锜镒信息服务有限公司：电子送达文书 ${WSSD_LINK}`;
+    const smsId = insertSms(smsContent);
+
+    await processSmsCourtLinks(smsId, smsContent, 'R5CN90784DH', () => undefined, {
+      receipt: true,
+      resolveReceiptPhones: () => [],
+    });
+
+    const row = receiptRow();
+    expect(row?.status).toBe('sent');
+    expect(row?.verify_result).toBe('ok');
+    expect(row?.verify_method).toBe('zjhm');
+    expect(row?.jyz_last4).toBe('4U2Q');
+    expect(checkCalls()).toHaveLength(1);
+    const body = JSON.parse(checkCalls()[0].body) as { jylx: string; jyz: string };
+    expect(body.jylx).toBe('zjhm');
+    expect(body.jyz).toBe('4U2Q');
+    expect(updateCalls()).toHaveLength(1);
   });
 });
 
@@ -352,7 +401,7 @@ describe('dxqm 红线：实时收到也永不签收', () => {
 
     await processSmsCourtLinks(smsId, SMS_DXQM, 'R5CN90784DH', () => undefined, {
       receipt: true,
-      resolveReceiptPhone: () => '15580082668',
+      resolveReceiptPhones: () => ['15580082668'],
     });
 
     expect(count('SELECT COUNT(*) AS n FROM court_receipts')).toBe(0);

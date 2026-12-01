@@ -35,6 +35,20 @@ export function normalizeIdNumber(raw: string | null | undefined): string | null
   return null;
 }
 
+/**
+ * 证件号末尾 4 位（法院 `checkSdryxx` 的 `zjhm` 兜底值；2026-12-01 v2 §3.3）。
+ *
+ * 口径：先过 `normalizeIdNumber`（全角/空白归一 + 18 位身份证/USCC 校验），
+ * 再取末 4 位。统一社会信用代码允许字母（生产 `4U2Q`），**绝不**套
+ * `normalizeOwnPhone`/纯数字校验——那会把合法 USCC 尾段拒掉。
+ * 归一失败/不足 4 位 → null（不抛）。
+ */
+export function idLast4(raw: string | null | undefined): string | null {
+  const normalized = normalizeIdNumber(raw);
+  if (!normalized || normalized.length < 4) return null;
+  return normalized.slice(-4);
+}
+
 /* ========================= 电话号码（PRD §2.4） ========================= */
 
 /**

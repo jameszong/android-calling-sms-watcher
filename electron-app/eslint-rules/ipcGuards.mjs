@@ -105,7 +105,9 @@ export const MEMORY_QUERY_GRANDFATHER = Object.freeze({
   // ⑤a（K 裁决，2026-09-19）：pushAllHearingsToWecom 两条 .filter 计数随实现体抽为
   // 模块级 pushAllHearingsCore（循环内累加，注册点零内存查询形态），grandfather 登记摘除。
   testCourtDownload: { count: 2, removalCard: '待裁决' }, // main.js:1369/1372 .map(
-  batchDownloadCourtPdfs: { count: 3, removalCard: '待裁决' }, // main.js:1408 new Set( + 1446/1455 .map(
+  // B 卡（2026-12-01 法院签收回执 v2）：batchDownloadCourtPdfs 的下载/入库/回执
+  // 编排整体下沉 src/batchCourtDownload.ts，main.js handler 仅装配依赖 + 发事件，
+  // handler 体已零内存查询形态；登记随实现摘除（勿再往 handler 体写 .map/.filter）。
   'ios:listBackupRoots': { count: 1, removalCard: '待裁决' }, // main.js:1466 .map(（备份根目录整形）
 });
 

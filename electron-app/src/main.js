@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import dgram from 'node:dgram';
 import started from 'electron-squirrel-startup';
 // ⑤ parity：getAdbDevices 随旧 getDevices 通道摘除（device:list / device:refresh 走 registryHost 读口）。
-import { runAdbCommand, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber } from './adb.js';
+import { runAdbCommand, pairDevice, connectDevice, disconnectDevice, getDevicePhoneNumber, getDevicePhoneNumbers } from './adb.js';
 import { DeviceMonitorManager } from './deviceMonitor.js';
 // L-A（老机型兼容，2026-11-12）：设备能力探测与共享缓存接线。判定/模型在 deviceCompat.ts、
 // IO 在 deviceCompatProbe.ts、缓存在 deviceCompatCache.ts，本文件只做注入与 IPC 注册（第 5 条纪律）。
@@ -108,7 +108,9 @@ import { runManualSync } from './syncStartFlow';
 import * as deviceRepository from './deviceIdentity/deviceRepository';
 // 2026-12-01 法院签收回执卡：本机号码解析唯一出处（纯函数）+ canonical 形态判定。
 import { isCanonicalId } from './deviceIdentity/identity';
-import { looksLikeMobile, normalizeOwnPhone } from './phoneNumber';
+import { looksLikeMobile } from './phoneNumber';
+// 2026-12-01 法院签收回执 v2（A1）：双号候选清洗/去重/上限 2 的唯一纯函数出处。
+import { collectOwnPhoneNumbers } from './devicePhoneNumbers';
 // T11-D：推送/toast 展示文本的别名单一出处（null ⇒ 调用方退 serial）。
 // T9a：getAllDeviceNames IPC 读侧收敛到 resolveAllDeviceLabels（同模块同链条）。
 import { resolveDeviceLabel, resolveAllDeviceLabels } from './deviceIdentity/deviceLabels';
@@ -849,27 +851,31 @@ async function devicePhoneNumberChannel(input) {
 }
 
 /**
- * 解析接收设备本机号码（2026-12-01 法院签收回执卡；任务书 §3.2 单一出处）。
+ * 解析接收设备的本机号码候选（2026-12-01 法院签收回执 v2 / A1；任务书 §3.2）。
  *
- * 顺序：EC20 设备 → devices.own_number（用户配置/启动回填）→ Android
- * getDevicePhoneNumber → display_name 兜底。**全部**经 normalizeOwnPhone 校验：
- * serial/设备名/座机一律拒绝，绝不取 serial 末 4 位。任何失败返回 null（调用方
- * 记 no_phone 仍继续签收）。号码只在本机流转，完整值绝不进日志/回执行。
+ * 顺序（去重保序、最多 2 个）：EC20 status.phone → devices.own_number/own_number2
+ * → Android getDevicePhoneNumbers（按 subId 逐卡；为空时回落 getDevicePhoneNumber
+ * 的 code1/settings 旧链，兼容老 ROM）→ display_name 仅手机号形态。**全部**经
+ * normalizeOwnPhone/collectOwnPhoneNumbers 校验：serial/设备名/座机一律拒绝，
+ * 绝不取 serial 末 4 位。号码只在本机流转，完整值绝不进日志/回执行。
+ * 任何失败返回 []（调用方记 no_credential 仍继续签收）。
  *
  * @param {string|null|undefined} deviceId - transport serial / canonical id / ec20:<IMEI>
- * @returns {Promise<string|null>}
+ * @returns {Promise<string[]>}
  */
-async function resolveDeviceOwnNumber(deviceId) {
+async function resolveDeviceOwnNumbers(deviceId) {
   const raw = typeof deviceId === 'string' ? deviceId.trim() : '';
-  if (!raw) return null;
+  if (!raw) return [];
+
+  const candidates = [];
 
   // EC20：sms.device_id = ec20:<IMEI>；号码唯一来源 = service.getStatus().phone
   // （CNUM 优先 / SIM 手工档案兜底），绝不经过 ADB。
   if (raw.startsWith('ec20:')) {
     try {
-      return normalizeOwnPhone(ec20Service?.getStatus()?.phone ?? null);
+      candidates.push(ec20Service?.getStatus()?.phone ?? null);
     } catch {
-      return null;
+      /* 读 EC20 状态失败 → 继续其他来源 */
     }
   }
 
@@ -882,17 +888,17 @@ async function resolveDeviceOwnNumber(deviceId) {
     canonicalId = null;
   }
 
-  // 1) 用户配置 / 启动回填的 devices.own_number（第一优先级）
+  // 1) 用户配置 / 启动回填的两号（第一优先级；主号在前）
   if (canonicalId) {
     try {
-      const own = normalizeOwnPhone(deviceRepository.getDevice(canonicalId)?.own_number ?? null);
-      if (own) return own;
+      const device = deviceRepository.getDevice(canonicalId);
+      candidates.push(device?.own_number ?? null, device?.own_number2 ?? null);
     } catch {
       /* 读库失败 → 继续自动读取 */
     }
   }
 
-  // 2) Android 自动读取；getDevicePhoneNumber 取不到时回退返回 serial 本身，必须剔除。
+  // 2) Android 自动读取（按 subId 逐卡）；复数读取为空 → 老 ROM 单号旧链回落
   let serial = null;
   if (!isCanonicalId(raw)) {
     serial = raw;
@@ -906,22 +912,55 @@ async function resolveDeviceOwnNumber(deviceId) {
     }
   }
   if (serial) {
+    let numbers = [];
     try {
-      const got = normalizeOwnPhone(await getDevicePhoneNumber(serial));
-      if (got && got !== normalizeOwnPhone(serial)) return got;
+      numbers = await getDevicePhoneNumbers(serial);
     } catch {
-      /* 自动读取失败 → 兜底链继续 */
+      numbers = [];
+    }
+    if (numbers.length > 0) {
+      for (const item of numbers) candidates.push(item?.number ?? null);
+    } else {
+      // isub 无 ActiveSubInfoList 的旧 ROM（MIUI/Android 9 等）：code1 → settings line1。
+      // getDevicePhoneNumber 可能回退 serial 本身，故只交给最终 collectOwnPhoneNumbers
+      // 校验（serial/非手机号形态一律拒绝），本处不做形态判断。
+      try {
+        candidates.push(await getDevicePhoneNumber(serial));
+      } catch {
+        /* 旧链也失败 → 继续 display_name 兜底 */
+      }
     }
   }
 
   // 3) display_name / 旧 device_names 兜底：仅手机号形态（防设备名/serial 冒充）
   try {
     const label = resolveDeviceLabel(raw);
-    if (looksLikeMobile(label)) return normalizeOwnPhone(label);
+    if (looksLikeMobile(label)) candidates.push(label);
   } catch {
-    /* fail closed → null */
+    /* fail closed */
   }
-  return null;
+
+  return collectOwnPhoneNumbers(candidates, 2);
+}
+
+/**
+ * 自动取号 IPC 的通道解析（A1）：裸 serial 原样；canonical → 当前在线 transport。
+ * ec20: 设备不走 ADB（号码来自 EC20 状态机）；无法解析/离线 → null。
+ * 放在注册点外，保持 ipcMain.handle 体内零逻辑。
+ */
+function resolvePhoneReadSerial(deviceId) {
+  const raw = typeof deviceId === 'string' ? deviceId.trim() : '';
+  if (!raw || raw.startsWith('ec20:')) return null;
+  if (!isCanonicalId(raw)) return raw;
+  try {
+    return (
+      deviceRepository
+        .listTransports(raw)
+        .find((t) => t.state === 'online')?.transport_serial ?? null
+    );
+  } catch {
+    return null;
+  }
 }
 
 // 注：device:pair 只承载「配对」一步（对 ip:port 执行 adb pair）；旧 UI 的
@@ -997,18 +1036,40 @@ ipcMain.handle('device:setDisplayName', async (_event, canonicalId, displayName)
   }
 });
 
-// 2026-12-01 法院签收回执卡：设备本机号码编辑/清空（device:list 行内 ownNumber 的回写口）。
-// input { deviceId: canonical|transport serial, phoneNumber: string|null }；
-// 校验/映射/写库全部在 deviceRepository.setOwnNumber（单一出处），本处只做结构兜底。
-ipcMain.handle('device:ownNumberSet', async (_event, input = {}) => {
+// 2026-12-01 法院签收回执 v2 / A1：设备双卡本机号码写口（device:list 行内
+// ownNumber/ownNumber2 的回写口）。input { deviceId, primary, secondary }；
+// 校验/映射/写库全部在 deviceRepository.setOwnNumbers（单一出处），本处只做结构兜底。
+// primary/secondary：字符串（归一后落库）、null/''（清空）、undefined（本次不改该号）。
+ipcMain.handle('device:ownNumbersSet', async (_event, input = {}) => {
   try {
     const deviceId = typeof input?.deviceId === 'string' ? input.deviceId.trim() : '';
     if (!deviceId) return { ok: false, error: 'deviceId 不能为空' };
-    const raw = input?.phoneNumber;
-    if (raw !== null && raw !== undefined && typeof raw !== 'string') {
-      return { ok: false, error: 'phoneNumber 必须是字符串或 null' };
+    const primary = input?.primary;
+    const secondary = input?.secondary;
+    if (primary !== null && primary !== undefined && typeof primary !== 'string') {
+      return { ok: false, error: 'primary 必须是字符串或 null' };
     }
-    return deviceRepository.setOwnNumber(deviceId, raw ?? null);
+    if (secondary !== null && secondary !== undefined && typeof secondary !== 'string') {
+      return { ok: false, error: 'secondary 必须是字符串或 null' };
+    }
+    return deviceRepository.setOwnNumbers(deviceId, primary, secondary);
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) };
+  }
+});
+
+// 2026-12-01 法院签收回执 v2 / A1：自动读取设备当前 SIM 号码（只读）。
+// input { deviceId }；返回 { ok:true, numbers:[{subId,slotIndex,number}] } 或
+// { ok:false, error }。号码只在本地流转；adb 侧日志已脱敏（只记来源/subId）。
+ipcMain.handle('device:autoPhoneNumbers', async (_event, input = {}) => {
+  await whenDeferredServicesReady();
+  try {
+    const deviceId = typeof input?.deviceId === 'string' ? input.deviceId.trim() : '';
+    if (!deviceId) return { ok: false, error: 'deviceId 不能为空' };
+    if (deviceId.startsWith('ec20:')) return { ok: true, numbers: [] };
+    const serial = resolvePhoneReadSerial(deviceId);
+    if (!serial) return { ok: false, error: '设备不在线或无法解析 ADB 通道' };
+    return { ok: true, numbers: await getDevicePhoneNumbers(serial) };
   } catch (error) {
     return { ok: false, error: String(error?.message ?? error) };
   }
@@ -1069,8 +1130,8 @@ function startMonitoringInternal(target) {
         // B2：辅助 APK 读取端口（仅当能力快照判定系统通道不可读且 helper providerOk
         // 时被消费；capabilityProbe 已在探测里带出 helper 证据，此处只提供查询通道）
         helperQueries,
-        // 2026-12-01 法院签收回执卡：实时法院链的本机号码解析端口（单一出处）
-        resolveReceiptPhone: (serial) => resolveDeviceOwnNumber(serial),
+        // 2026-12-01 法院签收回执 v2/A2：实时法院链的双卡号码候选端口（单一出处）
+        resolveReceiptPhones: (serial) => resolveDeviceOwnNumbers(serial),
         getEpoch: () => {
           try {
             return deviceRepository.getDevice(target)?.identity_epoch ?? 0;
@@ -1100,8 +1161,8 @@ function startMonitoringInternal(target) {
 
   // legacy 裸 serial 分支（原始调试表格）
   monitorManager.startDevice(target, {
-    // 2026-12-01 法院签收回执卡：同 canonical 分支，实时法院链号码解析端口
-    resolveReceiptPhone: (serial) => resolveDeviceOwnNumber(serial),
+    // 2026-12-01 法院签收回执 v2/A2：同 canonical 分支，双卡号码候选端口
+    resolveReceiptPhones: (serial) => resolveDeviceOwnNumbers(serial),
   });
   // 通话录音：接入即纳入轮询；本机号码拿不到不影响录音
   try {
@@ -1905,13 +1966,14 @@ function startEc20Service() {
         forwardEnabled: getSetting('ec20_forward_enabled', 'false') === 'true',
         processCourtLinks: async (smsId, smsContent, serial, meta) => {
           const { processSmsCourtLinks } = await import('./courtPdfDownloader.js');
-          // 2026-12-01 法院签收回执卡：仅 live 自动签收（drain 历史补收不签收）；
-          // 号码用 EC20 现有 effectivePhone 投影（CNUM 优先 / SIM 手工档案兜底）。
+          // 2026-12-01 法院签收回执 v2/A2：仅 live 自动签收（drain 历史补收不签收）；
+          // 号码候选走 EC20 现有 effectivePhone 投影（resolveDeviceOwnNumbers 的
+          // ec20: 分支，CNUM 优先 / SIM 手工档案兜底）。
           // P1-1 收口：EC20 入站 PDU 恒为接收，但仍与 Android 适配器同口径防御性
           // 排除发送方向（direction 由 smsPipeline 的 meta 透传）。
           return processSmsCourtLinks(smsId, smsContent, serial, undefined, {
             receipt: meta?.source === 'live' && meta?.direction !== '发送',
-            resolveReceiptPhone: () => resolveDeviceOwnNumber(`ec20:${ctx.imei}`),
+            resolveReceiptPhones: () => resolveDeviceOwnNumbers(`ec20:${ctx.imei}`),
           });
         },
         // P1-S2c：全局新短信事件（任意页面横幅的数据源）。控制器保证：只在完整
@@ -2957,94 +3019,62 @@ ipcMain.handle('testCourtDownload', async (_event, url) => {
   }
 });
 
-// IPC: Batch download court PDFs from pasted SMS content
-ipcMain.handle('batchDownloadCourtPdfs', async (_event, textContent) => {
-  const { extractCourtUrls, extractCaseNumber, splitIntoSmsMessages, processCourtLink, findSubpoenaFiles } = await import('./courtPdfDownloader.js');
-  const downloadDir = resolveCourtDownloadDir();
-
-  if (!textContent || !textContent.trim()) {
-    return { success: false, message: '请输入短信内容' };
-  }
-
-  // Split into individual SMS messages — each may have its own case number
-  const messages = splitIntoSmsMessages(textContent);
-  console.log(`[BatchDownload] Split into ${messages.length} SMS message(s)`);
-
-  const allFiles = [];
-  const errors = [];
-  let totalUrls = 0;
-  const caseNumbers = [];
-
-  for (const [msgIdx, smsText] of messages.entries()) {
-    const urls = extractCourtUrls(smsText);
-    if (urls.length === 0) continue;
-
-    // Extract case number from THIS specific SMS
-    const caseNumber = extractCaseNumber(smsText);
-    if (caseNumber) caseNumbers.push(caseNumber);
-
-    console.log(`[BatchDownload] SMS #${msgIdx} with ${urls.length} URL(s), caseNumber=${caseNumber || '(none)'}`);
-    totalUrls += urls.length;
-
-    // Process each URL, deduped within this batch
-    const seenUrls = new Set();
-    for (const url of urls) {
-      if (seenUrls.has(url)) continue;
-      seenUrls.add(url);
-
-      try {
-        console.log(`[BatchDownload] Processing: ${url}`);
-        // 2026-11-20 同名覆盖修复：msgIdx 曾被当 smsId 传 → 整批 _0 后缀
-        // + writeFileSync 覆盖丢页。文件名消歧现在归 assignCourtFileNames
-        // （同名 _1/_2）与 downloadPdf 落盘防覆盖，这里不再传序号。
-        const files = await processCourtLink(url, downloadDir, caseNumber);
-        allFiles.push(...files);
-      } catch (e) {
-        errors.push({ url, error: e.message });
-      }
-    }
-  }
-
-  if (totalUrls === 0) {
-    return { success: false, message: '未找到法院文书链接' };
-  }
-
-  // Record in DB
-  const now = new Date().toISOString();
-  for (const file of allFiles) {
-    addCourtDocument({
-      sms_id: null,
-      original_url: file.originalUrl,
-      document_name: file.name,
-      file_path: file.filePath,
-      file_size: file.fileSize,
-      download_time: now,
-      status: 'completed',
-      source_type: 'batch_download',
-    });
-  }
-
-  // Check for subpoena files and notify renderer
-  // D15：同上（testCourtDownload）——事件发出前把异步富化排空，保持"返回即已分类/已关联"的旧语义。
+/**
+ * IPC: Batch download court PDFs from pasted SMS content
+ * （2026-12-01 法院签收回执 v2 / B 卡）。
+ *
+ * 业务全部下沉 `src/batchCourtDownload.ts`（逐消息逐链接下载、入库、flush、回执
+ * 编排、D5 文件面过滤），全部 IO/SQL/回执依赖由本函数注入——本函数只装配生产
+ * 依赖、发既有 subpoena-downloaded 事件、返回 envelope。handler 体零
+ * `.filter/.map/new Set` 内存查询形态（T12-C 已摘除本通道 grandfather）。
+ */
+async function batchDownloadCourtPdfs(_event, textContent) {
+  const {
+    splitIntoSmsMessages,
+    extractCourtUrls,
+    extractCaseNumber,
+    processCourtLinkDetailed,
+    isSubpoenaFile,
+  } = await import('./courtPdfDownloader.js');
+  const { runBatchCourtDownload } = await import('./batchCourtDownload');
   const { flushEnrichQueue } = await import('./db/documentService');
-  await flushEnrichQueue();
-  const subpoenaFiles = findSubpoenaFiles(allFiles);
+  const {
+    getReceiptBySdbh,
+    markReceiptSkippedPartial,
+    findLatestSmsDeviceIdBySdbh,
+  } = await import('./db/courtReceiptService');
+  const { sendReceiptForSdbh } = await import('./courtReceipt');
+  const { isCourtReceiptEnabled } = await import('./settingsService');
+
+  const { envelope, subpoenaFiles } = await runBatchCourtDownload(
+    textContent,
+    resolveCourtDownloadDir(),
+    {
+      splitIntoSmsMessages,
+      extractCourtUrls,
+      extractCaseNumber,
+      processCourtLinkDetailed,
+      addCourtDocument,
+      flushEnrichQueue,
+      isReceiptEnabled: isCourtReceiptEnabled,
+      getReceiptBySdbh,
+      markReceiptSkippedPartial,
+      findLatestSmsDeviceIdBySdbh,
+      sendReceipt: sendReceiptForSdbh,
+      resolveDeviceOwnNumbers,
+      isSubpoenaFile,
+      fileExists: (filePath) => fs.existsSync(filePath),
+      now: () => new Date().toISOString(),
+    },
+  );
+
   if (subpoenaFiles.length > 0 && mainWindow) {
-    mainWindow.webContents.send('subpoena-downloaded', {
-      files: subpoenaFiles.map(f => ({ name: f.name, filePath: f.filePath })),
-    });
+    mainWindow.webContents.send('subpoena-downloaded', { files: subpoenaFiles });
   }
 
-  return {
-    success: true,
-    urlCount: totalUrls,
-    pdfCount: allFiles.length,
-    caseNumber: caseNumbers.join(', ') || null,
-    files: allFiles.map(f => ({ name: f.name, size: f.fileSize, path: f.filePath })),
-    hasSubpoena: subpoenaFiles.length > 0,
-    errors: errors.length > 0 ? errors : undefined,
-  };
-});
+  return envelope;
+}
+ipcMain.handle('batchDownloadCourtPdfs', batchDownloadCourtPdfs);
 
 // ==================== iOS (iPhone) backup import ====================
 
@@ -3308,20 +3338,6 @@ ipcMain.handle('court:updatePhone', async (_e, phoneId, updates = {}) => {
 ipcMain.handle('court:deletePhone', async (_e, phoneId) => {
   const { deleteCourtPhone } = await import('./db/courtPhoneService');
   return deleteCourtPhone(Number(phoneId));
-});
-
-// 2026-12-01 法院签收回执卡：手动补签（应用内 E2E / 历史批次 / 失败重试的**唯一**入口）。
-// input { url }；编排/门控/落库全部在 courtReceipt.sendManualReceipt（单一出处），
-// 本处只把号码解析（resolveDeviceOwnNumber）注入，零 HTTP 零 SQL。前端负责确认弹窗。
-ipcMain.handle('court:receiptSend', async (_e, input = {}) => {
-  const url = typeof input?.url === 'string' ? input.url.trim() : '';
-  if (!url) return { ok: false, status: 'error', message: 'url 不能为空' };
-  try {
-    const { sendManualReceipt } = await import('./courtReceipt');
-    return await sendManualReceipt({ url, resolvePhone: resolveDeviceOwnNumber });
-  } catch (error) {
-    return { ok: false, status: 'error', message: String(error?.message ?? error) };
-  }
 });
 
 // ---- 读投影（时间线 V2 / 通信 / 历次开庭）----

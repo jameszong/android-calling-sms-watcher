@@ -110,8 +110,11 @@ export interface SmsCourtLinkOpts {
   smsTime?: string | null;
   /** 2026-12-01 签收回执卡：仅实时链路传 true；缺省 false（同步/iOS/手动不自动签收） */
   receipt?: boolean;
-  /** 本机号码解析注入（每批只调一次并缓存；抛错按 null，继续签收并记 no_phone） */
-  resolveReceiptPhone?: () => string | null | Promise<string | null>;
+  /**
+   * 双卡号码候选注入（v2/A2；每批只调一次并缓存；抛错按空数组，继续签收）。
+   * 候选 ≤2、按主→副顺序；未配置时改尝试原告证件号后 4 位。
+   */
+  resolveReceiptPhones?: () => string[] | Promise<string[]>;
 }
 
 /**

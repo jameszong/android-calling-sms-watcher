@@ -595,20 +595,37 @@ export const useDevicesStore = defineStore('devices', () => {
   }
 
   /**
-   * 2026-12-01 法院签收回执卡：设备本机号码编辑/清空（device:ownNumberSet）。
-   * deviceId 可为 canonicalId 或 transport serial；phoneNumber=null/'' 清空。
-   * 号码用于法院身份核验后 4 位；留空则自动读取/继续签收。
-   * 成功后刷新设备列表（ownNumber 回填到行视图）；失败返回 {ok:false,error}。
+   * 2026-12-01 法院签收回执 v2 / A1：双卡本机号码编辑/清空（device:ownNumbersSet）。
+   * primary/secondary：字符串=归一后落库、null/''=清空；成功后刷新设备列表
+   * （ownNumber/ownNumber2 回填到行视图）；失败返回 {ok:false,error}。
    */
-  async function setOwnNumber(
+  async function setOwnNumbers(
     deviceId: string,
-    phoneNumber: string | null,
-  ): Promise<{ ok: boolean; canonicalId?: string; phone?: string | null; error?: string }> {
+    primary: string | null,
+    secondary: string | null,
+  ): Promise<{ ok: boolean; canonicalId?: string; primary?: string | null; secondary?: string | null; error?: string }> {
     try {
-      const r = await window.electronAPI.deviceOwnNumberSet({ deviceId, phoneNumber });
+      const r = await window.electronAPI.deviceOwnNumbersSet({ deviceId, primary, secondary });
       if (!r.ok) return { ok: false, error: r.error ?? '保存失败' };
       await refreshList();
-      return { ok: true, canonicalId: r.canonicalId, phone: r.phone };
+      return { ok: true, canonicalId: r.canonicalId, primary: r.primary, secondary: r.secondary };
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  /**
+   * 2026-12-01 法院签收回执 v2 / A1：自动读取设备当前 SIM 号码（device:autoPhoneNumbers，只读）。
+   * 成功返回 [{subId, slotIndex, number}]（可空数组）；失败 {ok:false,error}；
+   * 不触发列表刷新（读取≠写库，组件自行决定是否回填编辑框）。
+   */
+  async function autoPhoneNumbers(
+    deviceId: string,
+  ): Promise<{ ok: boolean; numbers?: Array<{ subId: number; slotIndex: number; number: string }>; error?: string }> {
+    try {
+      const r = await window.electronAPI.deviceAutoPhoneNumbers({ deviceId });
+      if (!r.ok) return { ok: false, error: r.error ?? '读取失败' };
+      return { ok: true, numbers: r.numbers };
     } catch (err) {
       return { ok: false, error: String((err as Error)?.message ?? err) };
     }
@@ -803,7 +820,8 @@ export const useDevicesStore = defineStore('devices', () => {
     pairAndConnect,
     disconnect,
     renameDevice,
-    setOwnNumber,
+    setOwnNumbers,
+    autoPhoneNumbers,
     events,
     addEvent,
     clearEvents,

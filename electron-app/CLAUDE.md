@@ -1,6 +1,6 @@
 # 项目架构（CLAUDE.md）
 
-> 最近更新：2026-12-01（法院文书下载后自动签收：wssd 实时链路经用户授权调用 updateSdxxBySdzt；dxqm 红线不变。本文件其余节仍滞后于 M4/⑩/D7-D10 各波次，接手前先读对应 docs/ 交接文档）。本文件是给 AI 编码助手的事实基线，描述代码**现状与强制规范**；与代码冲突时以代码为准并顺手更新本文件。
+> 最近更新：2026-12-01（法院文书自动签收 v1+v2：实时接收与文书库批量重新下载成功后，经手机号≤2 → 原告证件号后 4 位核验，用户授权调用 updateSdxxBySdzt；dxqm 红线不变。本文件其余节仍滞后于 M4/⑩/D7-D10 各波次，接手前先读对应 docs/ 交接文档）。本文件是给 AI 编码助手的事实基线，描述代码**现状与强制规范**；与代码冲突时以代码为准并顺手更新本文件。
 
 ## 1. 产品定位与不可违反的架构宪法
 
@@ -42,6 +42,7 @@
 - `deviceMonitor.js` — 多设备轮询引擎（3s）：通话状态 / SMS Content Provider（Android 7 回退通知栏）/ MMS 及附件
 - `syncManager.js` — 首次连接的历史数据分批同步（按 android_id 去重，可取消）
 - `iosImporter.js` + `ios/` — iTunes/Finder 加密备份解析（SQLCipher，密码经 safeStorage/DPAPI），复用 Android 的法院文书后处理管线
+- `deviceIdentity/` — 设备身份/别名/本机号码：`devices.own_number` + `own_number2`（双卡两号）、`device:ownNumbersSet` / `device:autoPhoneNumbers`、DeviceListPanel SIM1/SIM2 编辑 + 自动读取；`resolveDeviceOwnNumbers`（EC20 → 配置两号 → `adb.getDevicePhoneNumbers` 自动读取 → display_name，去重 ≤2）；启动从手机号形态设备名回填主号。
 
 ### 数据层
 - `database.js` — SQLite 建表与**幂等迁移**（`ALTER TABLE` + try/catch）、全部既有查询。表：
@@ -58,8 +59,11 @@
 - `db/types.ts` — 数据库行类型与共享接口（`CallRecordingRow` = 完整行；`CallRecordingListRow` = 列表投影行）
 
 ### 法院文书与 AI
-- `courtPdfDownloader.js` — zxfw.court.gov.cn 直连 API 下载（无需鉴权）、案号正则、SPA hash 参数解析、传票文件名检测、`processSmsCourtLinks` 共享后处理（Android 实时/同步/iOS 导入共用）。**两类链接**：① 文书送达列表（`sdbh/qdbh/sdsin` → `getWsListBySdbhNew` POST，多文件）；② 签字确认 `#/pagesOther/pc/dxqm/index?id=`（2026-10-12 D11）→ 两步取件 `getDxqmData?dsrid=`（换 `createId`）→ `downloadDxqmPdf?id=createId`（整份 PDF）——**红线：只许这两个只读 GET，严禁 submitDxqm/signPdf* 等变更/签署端点**；PDF 仅 72h 签字窗口内可取（`sfyqm=true` 已签照取）；`extractDxqmParams` 纯函数，id 尾部标点剥离（中文短信「。」紧贴链接），不做 hex 白名单（服务端权威，剥空→null fail-loud）。**下载失败兜底（D11）**：链接未产出文件 → `court_documents` 占位行（`status='failed'`、`file_path=''`、`addFailedCourtDocument` 幂等 `sms_id IS ?`，占位行豁免到达窗与 `doc_unlinked` 互斥）→ 派生待办 `doc_download_failed`（`todoRules` 注册、文案单源；前端 `workbenchDisplay.todoNavTarget` → 文书库、`documentsDisplay.isFailedPlaceholder` 门控无文件操作）；占位行按短信时效门控 `shouldTrackDownloadFailure`（≤7 天与待办到达窗同参，缺失/不可解析 fail-open，四路统一；同步/iOS 路径 `notify:false` 仅实时弹本地通知＝syncManager:407「历史批量不刷屏」先例继承）；**建案不受时效门控**（案号+有链接即 `upsertCaseFromCaseNumber` 唯一建档入口，与下载成败解耦）；`%PDF` 魔数校验仅 dxqm 分支（肯定非 PDF 才删文件走占位）；`repairMissingCourtDocuments`/归档取料均排除 failed 行（占位＝从未下载到，非文件丢失）。**2026-12-01 起（用户授权）wssd 链路在全部文书下载成功后自动签收**：仅实时接收（`source==='live' && direction!=='发送'`）、设置 `court_receipt_enabled` 默认开 → `getSfhyKg`（需要核验时 `checkSdryxx` 用接收设备本机号码后 4 位）→ `updateSdxxBySdzt`，按 `sdbh` 幂等落 `court_receipts`（部分/在途/已签不重复写）；手动补签 `court:receiptSend`；**dxqm 红线不变（仍只许两 GET，禁 submitDxqm/signPdf* 等签署端点）**。
-- `courtReceipt.ts` — 2026-12-01 签收回执编排（仅 wssd、仅实时、全文件成功；`getSfhyKg`→`checkSdryxx`→`updateSdxxBySdzt` 三端点；号码只发后 4 位、只存 `jyz_last4`；失败不阻断下载/入库/事件）。
+- `courtPdfDownloader.js` — zxfw.court.gov.cn 直连 API 下载（无需鉴权）、案号正则、SPA hash 参数解析、传票文件名检测、`processSmsCourtLinks` 共享后处理（Android 实时/同步/iOS 导入共用）。**两类链接**：① 文书送达列表（`sdbh/qdbh/sdsin` → `getWsListBySdbhNew` POST，多文件）；② 签字确认 `#/pagesOther/pc/dxqm/index?id=`（2026-10-12 D11）→ 两步取件 `getDxqmData?dsrid=`（换 `createId`）→ `downloadDxqmPdf?id=createId`（整份 PDF）——**红线：只许这两个只读 GET，严禁 submitDxqm/signPdf* 等变更/签署端点**；PDF 仅 72h 签字窗口内可取（`sfyqm=true` 已签照取）；`extractDxqmParams` 纯函数，id 尾部标点剥离（中文短信「。」紧贴链接），不做 hex 白名单（服务端权威，剥空→null fail-loud）。**下载失败兜底（D11）**：链接未产出文件 → `court_documents` 占位行（`status='failed'`、`file_path=''`、`addFailedCourtDocument` 幂等 `sms_id IS ?`，占位行豁免到达窗与 `doc_unlinked` 互斥）→ 派生待办 `doc_download_failed`（`todoRules` 注册、文案单源；前端 `workbenchDisplay.todoNavTarget` → 文书库、`documentsDisplay.isFailedPlaceholder` 门控无文件操作）；占位行按短信时效门控 `shouldTrackDownloadFailure`（≤7 天与待办到达窗同参，缺失/不可解析 fail-open，四路统一；同步/iOS 路径 `notify:false` 仅实时弹本地通知＝syncManager:407「历史批量不刷屏」先例继承）；**建案不受时效门控**（案号+有链接即 `upsertCaseFromCaseNumber` 唯一建档入口，与下载成败解耦）；`%PDF` 魔数校验仅 dxqm 分支（肯定非 PDF 才删文件走占位）；`repairMissingCourtDocuments`/归档取料均排除 failed 行（占位＝从未下载到，非文件丢失）。**2026-12-01 起（用户授权）wssd 链路在全部文书下载成功后自动签收（v2）**：仅实时接收（`source==='live' && direction!=='发送'`）与**文书库批量下载工具重新下载**；设置 `court_receipt_enabled` 默认开 → `getSfhyKg`（需要核验时依次 `checkSdryxx` 手机号后 4 位，最多 2 个；全失败/无号再用原告证件号后 4 位 `jylx='zjhm'`，4 位字母数字允许）→ `updateSdxxBySdzt`，按 `sdbh` 幂等落 `court_receipts`（`verify_method`/`jyz_last4`；部分/在途/已签不重复写）；设置页独立补签收已移除（旧 `court:receiptSend` 删除）；**dxqm 红线不变（仍只许两 GET，禁 submitDxqm/signPdf* 等签署端点）**。
+- `courtReceipt.ts` — 2026-12-01 签收回执内核（自动 + 批量共用）：候选核验（2xx+code=200 成功；业务失败换候选；429/5xx/网络 `check_error` 停止）、`sjhm`≤2 → `zjhm`、`no_credential`、`sendReceiptForSdbh`/`runAutoReceipts`；只发后 4 位、只存 `jyz_last4`/`verify_method`；失败不阻断下载/入库/事件。
+- `batchCourtDownload.ts` — 文书库批量下载 + 批量补签服务（detailed links → 签收 `receipts`；开关关零回执；sent 幂等 / partial 零 HTTP / dxqm 跳过；文件存在性过滤；`lastError` 脱敏）；main.js 薄转发。
+- `db/partyQuery.ts` — 原告证件号后 4 位查询（案号 `case_number`/`cases` 双路 + 活跃 plaintiff + 终态 party；断链时短信抬头与 `party.name` 唯一完全匹配；禁止全库唯一自动）；`idLast4` 在 `db/partyContact.ts`。
+- `devicePhoneNumbers.ts` — `dumpsys isub` 订阅解析 + `iphonesubinfo 16` Parcel UTF-16 解码；`adb.getDevicePhoneNumbers` 逐 subId 取号（code16 → code1 → line1；失败 [] 不回退 serial）。
 - `legalDocUpload.js` — 手动上传（拖拽/选择/批量）、按案号归档、未识别案号目录
 - `pdfKit.ts` — 纯 JS/WASM PDF 能力：首页渲染 PNG（供视觉模型）、文本提取、页数、合并与页码、文件 SHA-256
 - `aiPdf.ts` — 豆包/OpenAI 兼容视觉模型调用（开庭四要素、案号、文书标题）；配置全部来自 settings 中用户自填的 key（替代旧的 `aiPdfExtractor.js` Python 方案）

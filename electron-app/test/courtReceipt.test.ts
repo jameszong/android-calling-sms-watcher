@@ -1,14 +1,17 @@
 /**
- * 法院文书签收回执编排测试（法院签收回执卡，2026-12-01；任务书 §3.3 / §5.1 / §5.2）。
+ * 法院文书签收回执编排测试（2026-12-01 v1；2026-12-01 v2/A2 双卡 + 证件号兜底）。
  *
- * 零真实网络/零真机：HTTP 端点为注入假件（记录 url/body/timeout），数据层为内存假 store。
- * 钉死：
- *  - 触发门（设置开/实时/wssd/全下载/未 sent）；
- *  - getSfhyKg true/false/异常 → 核验/跳过/继续签收；
- *  - checkSdryxx 成功/失败/无号码 → ok/fail/no_phone，且三种情况都调用 updateSdxxBySdzt；
- *  - updateSdxxBySdzt 成功/失败/超时 → sent/failed，永不抛；
- *  - dxqm 永不回执；部分下载 skipped_partial 且零写调用；
- *  - 隐私：只把后 4 位发给法院，任何请求体不含完整号码。
+ * 零真实网络/零真机：HTTP 端点为注入假件（记录 url/body/timeout），数据层为内存假 store，
+ * 原告证件号查询为注入假件。
+ *
+ * 钉死（任务书 v2 §3.4 / §5）：
+ *  - 核验候选显式序列：手机号（≤2，sjhm）→ 原告证件号后 4 位（zjhm，可含字母）；
+ *  - 2xx+code===200 成功；2xx+code!==200 业务失败试下一候选；非 2xx/网络异常
+ *    → check_error 并停止（429/5xx 不得当业务失败）；
+ *  - 无手机号仍试证件号；两者皆无 → no_credential；全部业务失败 → fail；
+ *  - **无论核验结果**都调用 updateSdxxBySdzt；
+ *  - 共享内核：sent 幂等、进程内守卫、最新短信归属、deviceId 非 null 不跨设备兜底；
+ *  - 隐私：只发后 4 位，请求体不含完整手机号/证件号。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
@@ -17,8 +20,10 @@ import {
   UPDATE_SDXX_BY_SDZT_URL,
   shouldAutoReceipt,
   isReceiptSuccess,
+  isCheckSuccess,
+  buildVerifyCandidates,
   runAutoReceipts,
-  sendManualReceipt,
+  sendReceiptForSdbh,
   __resetReceiptGuardsForTest,
   type CourtReceiptDeps,
 } from '../src/courtReceipt';
@@ -61,7 +66,7 @@ describe('shouldAutoReceipt（触发条件表驱动，任务书 §3.3.1）', () 
   });
 });
 
-describe('isReceiptSuccess（回执结果判定，任务书 §3.3.2）', () => {
+describe('isReceiptSuccess（签收结果判定，任务书 §3.3.2）', () => {
   const TABLE: Array<[string, number, unknown, boolean]> = [
     ['HTTP 200 + code=200', 200, { code: 200 }, true],
     ['HTTP 200 + success=true', 200, { success: true }, true],
@@ -75,6 +80,58 @@ describe('isReceiptSuccess（回执结果判定，任务书 §3.3.2）', () => {
 
   it.each(TABLE)('%s', (_name, status, json, expected) => {
     expect(isReceiptSuccess(status, json)).toBe(expected);
+  });
+});
+
+describe('isCheckSuccess（核验判据：2xx 且 code===200，v2 §3.4）', () => {
+  it.each([
+    ['HTTP 200 + code=200', 200, { code: 200 }, true],
+    ['HTTP 204 + code=200', 204, { code: 200 }, true],
+    ['HTTP 200 + code!==200（业务失败）', 200, { code: 500 }, false],
+    ['HTTP 200 + 仅 success=true（不冒充）', 200, { success: true }, false],
+    ['HTTP 429 + code=200', 429, { code: 200 }, false],
+    ['HTTP 500 + code=200', 500, { code: 200 }, false],
+    ['null', 200, null, false],
+  ])('%s', (_name, status, json, expected) => {
+    expect(isCheckSuccess(status, json)).toBe(expected);
+  });
+});
+
+describe('buildVerifyCandidates（显式候选序列，v2 §3.4）', () => {
+  it.each([
+    [
+      '两手机 + 证件号 → 按序 3 个候选',
+      { phones: ['15580082668', '13900001234'], idLast4: '4U2Q' },
+      [
+        { method: 'sjhm', jyz: '2668' },
+        { method: 'sjhm', jyz: '1234' },
+        { method: 'zjhm', jyz: '4U2Q' },
+      ],
+    ],
+    [
+      '同一手机号去重',
+      { phones: ['15580082668', '15580082668'], idLast4: null },
+      [{ method: 'sjhm', jyz: '2668' }],
+    ],
+    [
+      '非法手机号（serial/短号）跳过',
+      { phones: ['R5CN90784DH', '110', '15580082668'], idLast4: null },
+      [{ method: 'sjhm', jyz: '2668' }],
+    ],
+    [
+      '最多 2 个手机候选（第 3 个忽略）',
+      { phones: ['15580082668', '13900001234', '13700005678'], idLast4: null },
+      [
+        { method: 'sjhm', jyz: '2668' },
+        { method: 'sjhm', jyz: '1234' },
+      ],
+    ],
+    ['无手机 → 仅证件号', { phones: [], idLast4: '4U2Q' }, [{ method: 'zjhm', jyz: '4U2Q' }]],
+    ['证件号字母原样保留（4U2Q）', { phones: [], idLast4: '4U2Q' }, [{ method: 'zjhm', jyz: '4U2Q' }]],
+    ['无任何凭据 → 空序列', { phones: [], idLast4: null }, []],
+    ['空白证件号忽略', { phones: [], idLast4: '   ' }, []],
+  ])('%s', (_name, input, expected) => {
+    expect(buildVerifyCandidates(input)).toEqual(expected);
   });
 });
 
@@ -98,11 +155,17 @@ type Row = {
   sent_at: string | null;
 };
 
+interface SmsHit {
+  smsId: number;
+  deviceId: string | null;
+  smsContent: string | null;
+}
+
 class FakeStore {
   rows = new Map<string, Row>();
   events: string[] = [];
-  smsHit: { smsId: number; deviceId: string | null } | null = null;
-  fallbackOwnNumber: string | null = null;
+  smsHit: SmsHit | null = null;
+  fallbackOwnNumbers: string[] = [];
 
   getReceiptBySdbh(sdbh: string): Row | null {
     return this.rows.get(sdbh) ?? null;
@@ -206,13 +269,12 @@ class FakeStore {
     } as Row);
   }
 
-  findLatestSmsDeviceIdBySdbh(): { smsId: number; deviceId: string | null } | null {
-    this.events.push('smsLookup');
+  findLatestSmsDeviceIdBySdbh(): SmsHit | null {
     return this.smsHit;
   }
 
-  findFallbackOwnNumber(): string | null {
-    return this.fallbackOwnNumber;
+  findFallbackOwnNumbers(): string[] {
+    return this.fallbackOwnNumbers;
   }
 }
 
@@ -228,34 +290,52 @@ interface HttpCall {
   timeout: number;
 }
 
-function makeHttp(replies: { kg?: Reply; check?: Reply; update?: Reply }) {
+function makeHttp(replies: { kg?: Reply; check?: Reply | Reply[]; update?: Reply }) {
   const calls: HttpCall[] = [];
+  let checkIndex = 0;
   const request = async (url: string, body: string, timeout: number) => {
     const parsed = JSON.parse(body) as Record<string, unknown>;
     calls.push({ url, body: parsed, timeout });
-    const reply =
-      url === GET_SFHY_KG_URL ? replies.kg
-        : url === CHECK_SDRYXX_URL ? replies.check
-          : url === UPDATE_SDXX_BY_SDZT_URL ? replies.update
-            : undefined;
+    let reply: Reply | undefined;
+    if (url === GET_SFHY_KG_URL) reply = replies.kg;
+    else if (url === CHECK_SDRYXX_URL) {
+      const seq = Array.isArray(replies.check) ? replies.check : [replies.check];
+      reply = seq[Math.min(checkIndex, seq.length - 1)];
+      checkIndex += 1;
+    } else if (url === UPDATE_SDXX_BY_SDZT_URL) reply = replies.update;
     if (!reply) throw new Error(`unexpected url: ${url}`);
     if (reply.throws) throw new Error('network boom');
-    return { statusCode: reply.status ?? 200, json: reply.json ?? null, raw: JSON.stringify(reply.json ?? null) };
+    return {
+      statusCode: reply.status ?? 200,
+      json: reply.json ?? null,
+      raw: JSON.stringify(reply.json ?? null),
+    };
   };
   return { request, calls };
 }
 
-function makeDeps(http: ReturnType<typeof makeHttp>, store: FakeStore, settingEnabled = true): CourtReceiptDeps {
+function makeDeps(
+  http: ReturnType<typeof makeHttp>,
+  store: FakeStore,
+  opts: {
+    settingEnabled?: boolean;
+    idLast4?: string | null;
+    findPlaintiffIdLast4?: CourtReceiptDeps['findPlaintiffIdLast4'];
+  } = {},
+): CourtReceiptDeps {
   return {
     request: http.request,
     store,
-    isSettingEnabled: () => settingEnabled,
+    isSettingEnabled: () => opts.settingEnabled !== false,
     now: () => '2026-12-01T00:00:00.000Z',
-    findFallbackOwnNumber: () => store.findFallbackOwnNumber(),
+    findFallbackOwnNumbers: () => store.findFallbackOwnNumbers(),
+    findPlaintiffIdLast4:
+      opts.findPlaintiffIdLast4 ?? (() => (opts.idLast4 === undefined ? null : opts.idLast4)),
   };
 }
 
 const PHONE = '15580082668';
+const PHONE2 = '13900001234';
 
 function wssdLink(over: Record<string, unknown> = {}) {
   return {
@@ -274,17 +354,21 @@ const AUTO_INPUT = {
   smsId: 5,
   deviceId: 'R5CN90784DH',
   caseNumber: '（2026）云2504民初1号',
+  smsContent: '【某某人民法院】上海金锜镒信息服务有限公司：……',
   enabled: true,
-  resolvePhone: () => PHONE,
+  resolvePhones: () => [PHONE],
 };
 
-/* ============================ 自动回执编排 ============================ */
+const checkBodies = (http: ReturnType<typeof makeHttp>) =>
+  http.calls.filter((c) => c.url === CHECK_SDRYXX_URL).map((c) => c.body);
+
+/* ============================ 自动回执门控 ============================ */
 
 describe('runAutoReceipts：设置/实时门控（不满足零建行零调用）', () => {
   it('设置关闭 → 零 store 事件、零 HTTP', async () => {
     const store = new FakeStore();
     const http = makeHttp({});
-    await runAutoReceipts(AUTO_INPUT, makeDeps(http, store, false));
+    await runAutoReceipts(AUTO_INPUT, makeDeps(http, store, { settingEnabled: false }));
     expect(store.events).toEqual([]);
     expect(http.calls).toEqual([]);
   });
@@ -309,10 +393,8 @@ describe('runAutoReceipts：设置/实时门控（不满足零建行零调用）
     expect(store.events).toEqual([]);
     expect(http.calls).toEqual([]);
   });
-});
 
-describe('runAutoReceipts：部分下载 → skipped_partial 零写调用', () => {
-  it('downloaded < expected：落 skipped_partial，不调任何端点', async () => {
+  it('部分下载 → skipped_partial，零 HTTP', async () => {
     const store = new FakeStore();
     const http = makeHttp({});
     await runAutoReceipts(
@@ -326,8 +408,10 @@ describe('runAutoReceipts：部分下载 → skipped_partial 零写调用', () =
   });
 });
 
-describe('runAutoReceipts：核验与签收顺序', () => {
-  it('需要核验 + 有号码：kg → check(jyz=后4位) → update，sent', async () => {
+/* ============================ 核验候选矩阵 ============================ */
+
+describe('runAutoReceipts：核验候选序列（v2 §3.4）', () => {
+  it('手机1成功：kg → check(sjhm/2668) → update，sent', async () => {
     const store = new FakeStore();
     const http = makeHttp({
       kg: { json: { data: true } },
@@ -336,16 +420,16 @@ describe('runAutoReceipts：核验与签收顺序', () => {
     });
     const results = await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
 
-    expect(http.calls.map((c) => c.url)).toEqual([GET_SFHY_KG_URL, CHECK_SDRYXX_URL, UPDATE_SDXX_BY_SDZT_URL]);
+    expect(http.calls.map((c) => c.url)).toEqual([
+      GET_SFHY_KG_URL,
+      CHECK_SDRYXX_URL,
+      UPDATE_SDXX_BY_SDZT_URL,
+    ]);
     expect(http.calls.map((c) => c.timeout)).toEqual([10000, 10000, 15000]);
     expect(http.calls[0].body).toEqual({ sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1' });
-    expect(http.calls[1].body).toEqual({
-      sdbh: 'S1',
-      qdbh: 'Q1',
-      sdsin: 'I1',
-      jylx: 'sjhm',
-      jyz: '2668',
-    });
+    expect(checkBodies(http)).toEqual([
+      { sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', jylx: 'sjhm', jyz: '2668' },
+    ]);
     expect(http.calls[2].body).toEqual({ sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1' });
     expect(store.events).toEqual(['attempt:S1', 'sent:S1']);
     const row = store.rows.get('S1')!;
@@ -353,21 +437,206 @@ describe('runAutoReceipts：核验与签收顺序', () => {
     expect(row.verify_method).toBe('sjhm');
     expect(row.verify_result).toBe('ok');
     expect(row.jyz_last4).toBe('2668');
-    expect(results).toEqual([{ sdbh: 'S1', status: 'sent', verify: 'ok' }]);
+    // P2 收口（2026-12-01）：核验方式随结果透传（面板据此显示 sjhm/zjhm）
+    expect(results).toEqual([
+      { sdbh: 'S1', status: 'sent', verify: 'ok', verifyMethod: 'sjhm' },
+    ]);
   });
 
-  it('成功判据 success=true（无 code）也记 sent', async () => {
+  it('手机1业务失败（2xx+code!=200）→ 手机2成功', async () => {
     const store = new FakeStore();
     const http = makeHttp({
-      kg: { json: { data: false } },
-      update: { json: { success: true } },
+      kg: { json: { data: true } },
+      check: [{ json: { code: 500 } }, { json: { code: 200 } }],
+      update: { json: { code: 200 } },
     });
-    await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
-    expect(store.rows.get('S1')?.status).toBe('sent');
-    expect(store.rows.get('S1')?.verify_result).toBe('not_required');
+    await runAutoReceipts(
+      { ...AUTO_INPUT, resolvePhones: () => [PHONE, PHONE2] },
+      makeDeps(http, store),
+    );
+
+    expect(checkBodies(http).map((b) => b.jyz)).toEqual(['2668', '1234']);
+    expect(checkBodies(http).every((b) => b.jylx === 'sjhm')).toBe(true);
+    const row = store.rows.get('S1')!;
+    expect(row.verify_method).toBe('sjhm');
+    expect(row.verify_result).toBe('ok');
+    expect(row.jyz_last4).toBe('1234');
+    expect(http.calls.filter((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toHaveLength(1);
   });
 
-  it('mm 非空时透传到三个端点 body', async () => {
+  it('两手机全业务失败 → 证件号 zjhm 成功（字母 4U2Q 原样提交）', async () => {
+    const store = new FakeStore();
+    const http = makeHttp({
+      kg: { json: { data: true } },
+      check: [{ json: { code: 500 } }, { json: { code: 500 } }, { json: { code: 200 } }],
+      update: { json: { code: 200 } },
+    });
+    const results = await runAutoReceipts(
+      { ...AUTO_INPUT, resolvePhones: () => [PHONE, PHONE2] },
+      makeDeps(http, store, { idLast4: '4U2Q' }),
+    );
+
+    const bodies = checkBodies(http);
+    expect(bodies.map((b) => `${String(b.jylx)}:${String(b.jyz)}`)).toEqual([
+      'sjhm:2668',
+      'sjhm:1234',
+      'zjhm:4U2Q',
+    ]);
+    const row = store.rows.get('S1')!;
+    expect(row.verify_method).toBe('zjhm');
+    expect(row.verify_result).toBe('ok');
+    expect(row.jyz_last4).toBe('4U2Q');
+    expect(row.status).toBe('sent');
+    // 最终成功的是证件号候选 → 结果透传 zjhm（不因前两个手机候选而误报 sjhm）
+    expect(results).toEqual([
+      { sdbh: 'S1', status: 'sent', verify: 'ok', verifyMethod: 'zjhm' },
+    ]);
+  });
+
+  it('无手机号 → 直接 zjhm 成功（无 phone 仍试证件号）', async () => {
+    const store = new FakeStore();
+    const http = makeHttp({
+      kg: { json: { data: true } },
+      check: { json: { code: 200 } },
+      update: { json: { code: 200 } },
+    });
+    await runAutoReceipts(
+      { ...AUTO_INPUT, resolvePhones: () => [] },
+      makeDeps(http, store, { idLast4: '4U2Q' }),
+    );
+
+    expect(checkBodies(http)).toEqual([
+      { sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', jylx: 'zjhm', jyz: '4U2Q' },
+    ]);
+    expect(store.rows.get('S1')?.verify_method).toBe('zjhm');
+    expect(store.rows.get('S1')?.status).toBe('sent');
+  });
+
+  it('全候选业务失败 → fail（更新仍调用）', async () => {
+    const store = new FakeStore();
+    const http = makeHttp({
+      kg: { json: { data: true } },
+      check: [{ json: { code: 500 } }, { json: { code: 500 } }, { json: { code: 501 } }],
+      update: { json: { code: 200 } },
+    });
+    await runAutoReceipts(
+      { ...AUTO_INPUT, resolvePhones: () => [PHONE, PHONE2] },
+      makeDeps(http, store, { idLast4: '4U2Q' }),
+    );
+
+    expect(checkBodies(http)).toHaveLength(3);
+    const row = store.rows.get('S1')!;
+    expect(row.verify_result).toBe('fail');
+    expect(row.verify_method).toBe('zjhm');
+    expect(row.jyz_last4).toBe('4U2Q');
+    expect(http.calls.some((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toBe(true);
+    expect(row.status).toBe('sent');
+  });
+
+  it.each([
+    ['HTTP 500', { status: 500, json: { code: 500 } }],
+    ['HTTP 429', { status: 429, json: { code: 429 } }],
+  ])('%s → check_error 且不再试下一候选/证件号', async (_name, firstReply) => {
+    const store = new FakeStore();
+    const http = makeHttp({
+      kg: { json: { data: true } },
+      check: [firstReply, { json: { code: 200 } }],
+      update: { json: { code: 200 } },
+    });
+    const results = await runAutoReceipts(
+      { ...AUTO_INPUT, resolvePhones: () => [PHONE, PHONE2] },
+      makeDeps(http, store, { idLast4: '4U2Q' }),
+    );
+
+    expect(checkBodies(http)).toHaveLength(1);
+    const row = store.rows.get('S1')!;
+    expect(row.verify_result).toBe('check_error');
+    expect(row.verify_method).toBe('sjhm');
+    expect(row.jyz_last4).toBe('2668');
+    expect(http.calls.some((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toBe(true);
+    expect(row.status).toBe('sent');
+    // check_error 也透传“最后尝试的方式”，但 verify 仍是 check_error（不冒充成功）
+    expect(results).toEqual([
+      { sdbh: 'S1', status: 'sent', verify: 'check_error', verifyMethod: 'sjhm' },
+    ]);
+  });
+
+  it('手机2 HTTP 500（手机1业务失败后）→ check_error，不再试证件号', async () => {
+    const store = new FakeStore();
+    const http = makeHttp({
+      kg: { json: { data: true } },
+      check: [{ json: { code: 500 } }, { status: 500, json: { code: 500 } }],
+      update: { json: { code: 200 } },
+    });
+    await runAutoReceipts(
+      { ...AUTO_INPUT, resolvePhones: () => [PHONE, PHONE2] },
+      makeDeps(http, store, { idLast4: '4U2Q' }),
+    );
+
+    expect(checkBodies(http).map((b) => b.jyz)).toEqual(['2668', '1234']);
+    expect(store.rows.get('S1')?.verify_result).toBe('check_error');
+    expect(store.rows.get('S1')?.jyz_last4).toBe('1234');
+  });
+
+  it('核验网络异常 → check_error，不换候选，仍签收', async () => {
+    const store = new FakeStore();
+    const http = makeHttp({
+      kg: { json: { data: true } },
+      check: { throws: true },
+      update: { json: { code: 200 } },
+    });
+    await runAutoReceipts(
+      { ...AUTO_INPUT, resolvePhones: () => [PHONE, PHONE2] },
+      makeDeps(http, store, { idLast4: '4U2Q' }),
+    );
+
+    expect(checkBodies(http)).toHaveLength(1);
+    expect(store.rows.get('S1')?.verify_result).toBe('check_error');
+    expect(store.rows.get('S1')?.status).toBe('sent');
+  });
+
+  it('无手机号且无证件号 → no_credential，零 check，仍 update 并 sent', async () => {
+    const store = new FakeStore();
+    const http = makeHttp({
+      kg: { json: { data: true } },
+      update: { json: { code: 200 } },
+    });
+    await runAutoReceipts(
+      { ...AUTO_INPUT, resolvePhones: () => [] },
+      makeDeps(http, store, { idLast4: null }),
+    );
+
+    expect(http.calls.map((c) => c.url)).toEqual([GET_SFHY_KG_URL, UPDATE_SDXX_BY_SDZT_URL]);
+    expect(store.rows.get('S1')?.verify_result).toBe('no_credential');
+    expect(store.rows.get('S1')?.verify_method).toBeNull();
+    expect(store.rows.get('S1')?.jyz_last4).toBeNull();
+    expect(store.rows.get('S1')?.status).toBe('sent');
+  });
+
+  it.each<[string, string[], string | null, Reply]>([
+    ['ok', [PHONE], '4U2Q', { json: { code: 200 } }],
+    ['fail（业务失败）', [PHONE], null, { json: { code: 500 } }],
+    ['no_credential（无凭据）', [], null, { json: { code: 200 } }],
+    ['check_error（非 2xx）', [PHONE], null, { status: 500, json: { code: 500 } }],
+  ])(
+    '核验结果 %s 都调用 updateSdxxBySdzt',
+    async (_name, phones, idLast4, checkReply) => {
+      const store = new FakeStore();
+      const http = makeHttp({
+        kg: { json: { data: true } },
+        check: checkReply,
+        update: { json: { code: 200 } },
+      });
+      await runAutoReceipts(
+        { ...AUTO_INPUT, resolvePhones: () => phones },
+        makeDeps(http, store, { idLast4 }),
+      );
+      expect(http.calls.filter((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toHaveLength(1);
+      expect(store.rows.get('S1')?.status).toBe('sent');
+    },
+  );
+
+  it('取号函数抛错 → 按空候选处理，仍尝试签收', async () => {
     const store = new FakeStore();
     const http = makeHttp({
       kg: { json: { data: true } },
@@ -377,47 +646,42 @@ describe('runAutoReceipts：核验与签收顺序', () => {
     await runAutoReceipts(
       {
         ...AUTO_INPUT,
-        links: [wssdLink({ params: { sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', mm: 'M1' } })],
-      },
-      makeDeps(http, store),
-    );
-    for (const call of http.calls) expect(call.body.mm).toBe('M1');
-  });
-
-  it('取不到号码 → no_phone，跳过 check 但仍调用 update 并 sent', async () => {
-    const store = new FakeStore();
-    const http = makeHttp({
-      kg: { json: { data: true } },
-      update: { json: { code: 200 } },
-    });
-    await runAutoReceipts({ ...AUTO_INPUT, resolvePhone: () => null }, makeDeps(http, store));
-    expect(http.calls.map((c) => c.url)).toEqual([GET_SFHY_KG_URL, UPDATE_SDXX_BY_SDZT_URL]);
-    expect(store.rows.get('S1')?.verify_result).toBe('no_phone');
-    expect(store.rows.get('S1')?.status).toBe('sent');
-  });
-
-  it('取号函数抛错 → 按 null 处理（no_phone），仍尝试签收', async () => {
-    const store = new FakeStore();
-    const http = makeHttp({ kg: { json: { data: true } }, update: { json: { code: 200 } } });
-    await runAutoReceipts(
-      {
-        ...AUTO_INPUT,
-        resolvePhone: () => {
+        resolvePhones: () => {
           throw new Error('adb down');
         },
       },
-      makeDeps(http, store),
+      makeDeps(http, store, { idLast4: '4U2Q' }),
     );
-    expect(store.rows.get('S1')?.verify_result).toBe('no_phone');
-    expect(http.calls.map((c) => c.url)).toContain(UPDATE_SDXX_BY_SDZT_URL);
+    expect(checkBodies(http)).toEqual([
+      { sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', jylx: 'zjhm', jyz: '4U2Q' },
+    ]);
+    expect(store.rows.get('S1')?.status).toBe('sent');
   });
 
-  it('getSfhyKg data!==true → not_required，不调 check，仍签收', async () => {
+  it('getSfhyKg 字符串 "true" → 进入核验', async () => {
     const store = new FakeStore();
-    const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 200 } } });
+    const http = makeHttp({
+      kg: { json: { data: 'true' } },
+      check: { json: { code: 200 } },
+      update: { json: { code: 200 } },
+    });
     await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
-    expect(http.calls.map((c) => c.url)).toEqual([GET_SFHY_KG_URL, UPDATE_SDXX_BY_SDZT_URL]);
-    expect(store.rows.get('S1')?.verify_result).toBe('not_required');
+    expect(store.rows.get('S1')?.verify_result).toBe('ok');
+  });
+
+  it.each([
+    ['false', { json: { data: false } }, 'not_required', false],
+    ['非 200', { status: 500, json: { data: true } }, 'not_required', false],
+  ] as const)('getSfhyKg %s → not_required，不调 check，仍签收', async (_n, kgReply, verifyResult, checkCalled) => {
+    const store = new FakeStore();
+    const http = makeHttp({ kg: kgReply, update: { json: { code: 200 } } });
+    const results = await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
+    expect(store.rows.get('S1')?.verify_result).toBe(verifyResult);
+    expect(http.calls.some((c) => c.url === CHECK_SDRYXX_URL)).toBe(checkCalled);
+    expect(http.calls.some((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toBe(true);
+    expect(store.rows.get('S1')?.status).toBe('sent');
+    // 未进入核验（not_required）→ 结果不带 verifyMethod（面板不显示伪方式）
+    expect(results).toEqual([{ sdbh: 'S1', status: 'sent', verify: verifyResult }]);
   });
 
   it('getSfhyKg 网络异常 → check_error，仍继续签收', async () => {
@@ -429,61 +693,25 @@ describe('runAutoReceipts：核验与签收顺序', () => {
     expect(store.rows.get('S1')?.status).toBe('sent');
   });
 
-  // P2-1（2026-12-01 收口）：官方 bundle 同时接受 boolean true 与字符串 'true'；
-  // 只有 HTTP 200 且二者之一才进入核验，其余（false/非 200）记 not_required 但照常签收。
-  it.each([
-    ['boolean true → 进入核验', { json: { data: true } }, 'ok', true],
-    ['字符串 "true" → 进入核验', { json: { data: 'true' } }, 'ok', true],
-    ['false → not_required，不调 check', { json: { data: false } }, 'not_required', false],
-    [
-      '非 200 → not_required，不调 check',
-      { status: 500, json: { data: true } },
-      'not_required',
-      false,
-    ],
-  ] as const)('%s', async (_name, kgReply, verifyResult, checkCalled) => {
+  it('隐私：请求体只含后 4 位，不含完整手机号/证件号', async () => {
     const store = new FakeStore();
     const http = makeHttp({
-      kg: kgReply,
+      kg: { json: { data: true } },
       check: { json: { code: 200 } },
       update: { json: { code: 200 } },
     });
-    await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
-
-    const row = store.rows.get('S1')!;
-    expect(row.verify_result).toBe(verifyResult);
-    expect(http.calls.some((c) => c.url === CHECK_SDRYXX_URL)).toBe(checkCalled);
-    // 用户裁决：核验问题绝不阻断签收
-    expect(http.calls.some((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toBe(true);
-    expect(row.status).toBe('sent');
+    await runAutoReceipts(AUTO_INPUT, makeDeps(http, store, { idLast4: '4U2Q' }));
+    const dumped = JSON.stringify(http.calls);
+    expect(dumped).not.toContain(PHONE);
+    expect(dumped).not.toContain('91310000MA1FL04U2Q');
+    expect(checkBodies(http)[0].jyz).toBe('2668');
   });
+});
 
-  it('checkSdryxx 业务失败 → fail，仍调用 update', async () => {
-    const store = new FakeStore();
-    const http = makeHttp({
-      kg: { json: { data: true } },
-      check: { status: 500, json: { code: 500 } },
-      update: { json: { code: 200 } },
-    });
-    await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
-    expect(store.rows.get('S1')?.verify_result).toBe('fail');
-    expect(store.rows.get('S1')?.status).toBe('sent');
-    expect(http.calls.map((c) => c.url)).toEqual([GET_SFHY_KG_URL, CHECK_SDRYXX_URL, UPDATE_SDXX_BY_SDZT_URL]);
-  });
+/* ============================ 签收判定与幂等 ============================ */
 
-  it('checkSdryxx 网络异常 → check_error，仍调用 update', async () => {
-    const store = new FakeStore();
-    const http = makeHttp({
-      kg: { json: { data: true } },
-      check: { throws: true },
-      update: { json: { code: 200 } },
-    });
-    await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
-    expect(store.rows.get('S1')?.verify_result).toBe('check_error');
-    expect(store.rows.get('S1')?.status).toBe('sent');
-  });
-
-  it('checkSdryxx 成功但 update 失败 → failed（核验痕迹保留）', async () => {
+describe('runAutoReceipts：签收结果与幂等', () => {
+  it('update 失败（HTTP 500）→ failed，核验痕迹保留', async () => {
     const store = new FakeStore();
     const http = makeHttp({
       kg: { json: { data: true } },
@@ -500,10 +728,7 @@ describe('runAutoReceipts：核验与签收顺序', () => {
 
   it('update 业务失败（HTTP 200 code!=200）→ failed', async () => {
     const store = new FakeStore();
-    const http = makeHttp({
-      kg: { json: { data: false } },
-      update: { json: { code: 500 } },
-    });
+    const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 500 } } });
     await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
     expect(store.rows.get('S1')?.status).toBe('failed');
     expect(store.rows.get('S1')?.last_error).toContain('业务');
@@ -519,12 +744,9 @@ describe('runAutoReceipts：核验与签收顺序', () => {
   it('已 sent → 幂等跳过（零 HTTP、零 attempt）', async () => {
     const store = new FakeStore();
     store.rows.set('S1', {
-      ...({
-        sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', sms_id: 1, device_id: 'D', case_number: null,
-        verify_method: 'sjhm', verify_result: 'ok', jyz_last4: '2668',
-        attempt_count: 1, last_error: null, created_at: 't', attempted_at: 't', sent_at: 't',
-      } as Row),
-      status: 'sent',
+      sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', sms_id: 1, device_id: 'D', case_number: null,
+      status: 'sent', verify_method: 'sjhm', verify_result: 'ok', jyz_last4: '2668',
+      attempt_count: 1, last_error: null, created_at: 't', attempted_at: 't', sent_at: 't',
     });
     const http = makeHttp({});
     await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
@@ -536,7 +758,7 @@ describe('runAutoReceipts：核验与签收顺序', () => {
     const store = new FakeStore();
     store.rows.set('S1', {
       sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', sms_id: 1, device_id: 'D', case_number: null,
-      status: 'failed', verify_method: null, verify_result: 'no_phone', jyz_last4: null,
+      status: 'failed', verify_method: null, verify_result: 'no_credential', jyz_last4: null,
       attempt_count: 1, last_error: 'HTTP 500', created_at: 't', attempted_at: 't', sent_at: null,
     });
     const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 200 } } });
@@ -558,7 +780,7 @@ describe('runAutoReceipts：核验与签收顺序', () => {
 
   it('号码解析每批只调一次并缓存（两个批次）', async () => {
     const store = new FakeStore();
-    const resolvePhone = vi.fn(() => PHONE);
+    const resolvePhones = vi.fn(() => [PHONE]);
     const http = makeHttp({
       kg: { json: { data: true } },
       check: { json: { code: 200 } },
@@ -566,185 +788,126 @@ describe('runAutoReceipts：核验与签收顺序', () => {
     });
     const link2 = wssdLink({ params: { sdbh: 'S2', qdbh: 'Q2', sdsin: 'I2', mm: null } });
     await runAutoReceipts(
-      { ...AUTO_INPUT, links: [wssdLink(), link2], resolvePhone },
+      { ...AUTO_INPUT, links: [wssdLink(), link2], resolvePhones },
       makeDeps(http, store),
     );
-    expect(resolvePhone).toHaveBeenCalledTimes(1);
+    expect(resolvePhones).toHaveBeenCalledTimes(1);
     expect(store.rows.get('S1')?.status).toBe('sent');
     expect(store.rows.get('S2')?.status).toBe('sent');
   });
 
-  it('隐私：请求体只含后 4 位，不含完整号码', async () => {
+  it('upsertReceiptAttempt 抛错 → 零 update、返回 failed（DB 记账失败不签收）', async () => {
     const store = new FakeStore();
-    const http = makeHttp({
-      kg: { json: { data: true } },
-      check: { json: { code: 200 } },
-      update: { json: { code: 200 } },
-    });
-    await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
-    const dumped = JSON.stringify(http.calls);
-    expect(dumped).not.toContain(PHONE);
-    expect(http.calls[1].body.jyz).toBe('2668');
+    store.upsertReceiptAttempt = () => {
+      throw new Error('db down');
+    };
+    const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 200 } } });
+    const results = await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
+    expect(results).toEqual([
+      { sdbh: 'S1', status: 'failed', verify: null, lastError: '记录回执失败' },
+    ]);
+    expect(http.calls).toEqual([]);
   });
 });
 
-/* ============================ 手动补签 ============================ */
+/* ============================ 共享内核 ============================ */
 
-const WSSD_URL =
-  'https://zxfw.court.gov.cn/zxfw/index.html#/pagesAjkj/app/wssd/index?qdbh=Q1&sdbh=S1&sdsin=I1';
-const DXQM_URL =
-  'https://zxfw.court.gov.cn/zxfw/index.html#/pagesOther/pc/dxqm/index?id=abc123';
-const UNKNOWN_URL = 'https://zxfw.court.gov.cn/zxfw/index.html#/pagesAjkj/app/other/index?x=1';
+describe('sendReceiptForSdbh（共享内核，v2 §3.4 D4）', () => {
+  const params = { sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', mm: null };
 
-describe('sendManualReceipt（手动补签，任务书 §3.3.4）', () => {
-  it('dxqm 链接 → 明确错误，零 HTTP、零写', async () => {
+  it('deviceId 非 null + resolvePhones 空 → 不用兜底号码（不跨设备）', async () => {
     const store = new FakeStore();
-    const http = makeHttp({});
-    const res = await sendManualReceipt({ url: DXQM_URL }, makeDeps(http, store));
-    expect(res.ok).toBe(false);
-    expect(res.message).toContain('dxqm');
-    expect(http.calls).toEqual([]);
-    expect(store.events).toEqual([]);
+    store.fallbackOwnNumbers = [PHONE];
+    const fallbackSpy = vi.spyOn(store, 'findFallbackOwnNumbers');
+    const resolvePhones = vi.fn(() => []);
+    const http = makeHttp({
+      kg: { json: { data: true } },
+      update: { json: { code: 200 } },
+    });
+    const outcome = await sendReceiptForSdbh(
+      params,
+      { deviceId: 'DEV-A', smsId: 1, resolvePhones },
+      makeDeps(http, store),
+    );
+    expect(outcome.outcome).toBe('done');
+    expect(resolvePhones).toHaveBeenCalledWith('DEV-A');
+    expect(fallbackSpy).not.toHaveBeenCalled();
+    expect(store.rows.get('S1')?.verify_result).toBe('no_credential');
   });
 
-  it('未知链接（非 wssd）→ 明确错误，零 HTTP', async () => {
+  it('deviceId 为 null + 无号码 → 用主/副号兜底（最多 2）', async () => {
     const store = new FakeStore();
-    const http = makeHttp({});
-    const res = await sendManualReceipt({ url: UNKNOWN_URL }, makeDeps(http, store));
-    expect(res.ok).toBe(false);
-    expect(http.calls).toEqual([]);
+    store.fallbackOwnNumbers = [PHONE, PHONE2, '13700005678'];
+    const http = makeHttp({
+      kg: { json: { data: true } },
+      check: [{ json: { code: 500 } }, { json: { code: 200 } }],
+      update: { json: { code: 200 } },
+    });
+    const outcome = await sendReceiptForSdbh(
+      params,
+      { deviceId: null, smsId: 1, resolvePhones: () => [] },
+      makeDeps(http, store),
+    );
+    expect(outcome.outcome).toBe('done');
+    expect(checkBodies(http).map((b) => b.jyz)).toEqual(['2668', '1234']);
   });
 
-  it('空 url → 明确错误', async () => {
+  it('sourceText 缺省时用最新短信正文查证件号；caseNumber/smsId 一并透传', async () => {
     const store = new FakeStore();
-    const http = makeHttp({});
-    const res = await sendManualReceipt({ url: '   ' }, makeDeps(http, store));
-    expect(res.ok).toBe(false);
-    expect(http.calls).toEqual([]);
-  });
-
-  // P2-2（2026-12-01 收口）：手动补签是唯一显式写入口，解析前先校验官方域，
-  // 非 zxfw.court.gov.cn 的 host 一律拒绝（含仿冒后缀），零 HTTP、零建行。
-  it.each([
-    ['非法院域', 'https://evil.example.com/zxfw/index.html#/pagesAjkj/app/wssd/index?qdbh=Q1&sdbh=S1&sdsin=I1'],
-    ['仿冒后缀域', 'https://zxfw.court.gov.cn.evil.com/zxfw/index.html#/pagesAjkj/app/wssd/index?qdbh=Q1&sdbh=S1&sdsin=I1'],
-    ['不可解析 URL', 'not a url'],
-  ])('%s → 拒绝且零 HTTP/零 store', async (_name, url) => {
-    const store = new FakeStore();
-    const http = makeHttp({});
-    const res = await sendManualReceipt({ url }, makeDeps(http, store));
-    expect(res.ok).toBe(false);
-    expect(res.status).toBe('error');
-    expect(res.message).toContain('zxfw.court.gov.cn');
-    expect(http.calls).toEqual([]);
-    expect(store.events).toEqual([]);
-  });
-
-  it('host 大小写不敏感：ZXFW.COURT.GOV.CN 视为官方域并正常处理', async () => {
-    const store = new FakeStore();
-    store.smsHit = { smsId: 1, deviceId: 'DEV' };
+    store.smsHit = { smsId: 77, deviceId: 'DEV-HIT', smsContent: '【法院】原告公司……' };
+    const query = vi.fn(() => null);
     const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 200 } } });
-    const url = WSSD_URL.replace('zxfw.court.gov.cn', 'ZXFW.COURT.GOV.CN');
-    const res = await sendManualReceipt({ url, resolvePhone: () => PHONE }, makeDeps(http, store));
-    expect(res).toMatchObject({ ok: true, status: 'sent', sdbh: 'S1' });
+    await sendReceiptForSdbh(
+      params,
+      { caseNumber: '（2026）云2504民初1号' },
+      makeDeps(http, store, { findPlaintiffIdLast4: query }),
+    );
+    expect(query).toHaveBeenCalledWith({
+      caseNumber: '（2026）云2504民初1号',
+      smsId: 77,
+      sourceText: '【法院】原告公司……',
+    });
+    expect(store.rows.get('S1')?.sms_id).toBe(77);
+    expect(store.rows.get('S1')?.device_id).toBe('DEV-HIT');
   });
 
-  it('wssd：从最新 sms 取设备并解析号码 → 走同一编排，返回 sent/ok', async () => {
+  it('证件号查询抛错 → 按 null 继续签收（不阻断）', async () => {
     const store = new FakeStore();
-    store.smsHit = { smsId: 77, deviceId: 'R5CN90784DH' };
     const http = makeHttp({
       kg: { json: { data: true } },
       check: { json: { code: 200 } },
       update: { json: { code: 200 } },
     });
-    const resolvePhone = vi.fn(() => PHONE);
-    const res = await sendManualReceipt(
-      { url: WSSD_URL, resolvePhone },
-      makeDeps(http, store),
+    const outcome = await sendReceiptForSdbh(
+      params,
+      { deviceId: 'DEV', smsId: 1, resolvePhones: () => [PHONE] },
+      makeDeps(http, store, {
+        findPlaintiffIdLast4: () => {
+          throw new Error('db down');
+        },
+      }),
     );
-    expect(res).toMatchObject({ ok: true, status: 'sent', verify: 'ok', sdbh: 'S1' });
-    expect(resolvePhone).toHaveBeenCalledWith('R5CN90784DH');
-    expect(store.rows.get('S1')?.sms_id).toBe(77);
-    expect(store.rows.get('S1')?.device_id).toBe('R5CN90784DH');
-    expect(http.calls.map((c) => c.url)).toEqual([GET_SFHY_KG_URL, CHECK_SDRYXX_URL, UPDATE_SDXX_BY_SDZT_URL]);
+    expect(outcome.outcome).toBe('done');
+    if (outcome.outcome === 'done') expect(outcome.result.status).toBe('sent');
+    expect(store.rows.get('S1')?.verify_result).toBe('ok');
   });
 
-  it('已 sent → 直接返回已签收（零 HTTP、零 attempt）', async () => {
+  it('库内已 sent → skipped_sent，零 HTTP', async () => {
     const store = new FakeStore();
     store.rows.set('S1', {
       sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', sms_id: 1, device_id: 'D', case_number: null,
-      status: 'sent', verify_method: 'sjhm', verify_result: 'ok', jyz_last4: '2668',
+      status: 'sent', verify_method: 'zjhm', verify_result: 'ok', jyz_last4: '4U2Q',
       attempt_count: 1, last_error: null, created_at: 't', attempted_at: 't', sent_at: 't',
     });
     const http = makeHttp({});
-    const res = await sendManualReceipt({ url: WSSD_URL }, makeDeps(http, store));
-    expect(res).toMatchObject({ ok: true, status: 'sent', verify: 'ok', sdbh: 'S1' });
-    expect(store.events).toEqual([]);
+    const outcome = await sendReceiptForSdbh(params, {}, makeDeps(http, store));
+    // 幂等跳过同样透传库内核验方式（面板对已签收条目也能显示 sjhm/zjhm）
+    expect(outcome).toEqual({ outcome: 'skipped_sent', verify: 'ok', verifyMethod: 'zjhm' });
     expect(http.calls).toEqual([]);
-  });
-
-  it('failed 可重试（attempt_count 递增）', async () => {
-    const store = new FakeStore();
-    store.rows.set('S1', {
-      sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1', sms_id: 1, device_id: 'D', case_number: null,
-      status: 'failed', verify_method: null, verify_result: 'no_phone', jyz_last4: null,
-      attempt_count: 1, last_error: 'HTTP 500', created_at: 't', attempted_at: 't', sent_at: null,
-    });
-    const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 200 } } });
-    const res = await sendManualReceipt(
-      { url: WSSD_URL, resolvePhone: () => PHONE },
-      makeDeps(http, store),
-    );
-    expect(res.ok).toBe(true);
-    expect(store.rows.get('S1')?.attempt_count).toBe(2);
-  });
-
-  it('设置关闭也允许手动补签（用户显式动作）', async () => {
-    const store = new FakeStore();
-    store.smsHit = { smsId: 1, deviceId: 'DEV' };
-    const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 200 } } });
-    const res = await sendManualReceipt(
-      { url: WSSD_URL, resolvePhone: () => PHONE },
-      makeDeps(http, store, false),
-    );
-    expect(res.ok).toBe(true);
-    expect(http.calls.length).toBeGreaterThan(0);
-  });
-
-  it('无 sms 命中 → 用任意已配置 own_number 的设备号码', async () => {
-    const store = new FakeStore();
-    store.smsHit = null;
-    store.fallbackOwnNumber = PHONE;
-    const http = makeHttp({
-      kg: { json: { data: true } },
-      check: { json: { code: 200 } },
-      update: { json: { code: 200 } },
-    });
-    const resolvePhone = vi.fn(() => null);
-    const res = await sendManualReceipt(
-      { url: WSSD_URL, resolvePhone },
-      makeDeps(http, store),
-    );
-    expect(res.ok).toBe(true);
-    expect(resolvePhone).toHaveBeenCalledWith(null);
-    expect(http.calls[1].body.jyz).toBe('2668');
-  });
-
-  it('签收失败 → ok:false,status=failed，message 带原因', async () => {
-    const store = new FakeStore();
-    store.smsHit = { smsId: 1, deviceId: 'DEV' };
-    const http = makeHttp({ kg: { json: { data: false } }, update: { status: 500, json: { code: 500 } } });
-    const res = await sendManualReceipt(
-      { url: WSSD_URL, resolvePhone: () => PHONE },
-      makeDeps(http, store),
-    );
-    expect(res.ok).toBe(false);
-    expect(res.status).toBe('failed');
-    expect(res.message).toContain('HTTP 500');
   });
 });
 
-/* ===================== P2-3：同 sdbh 进程内重复写守卫 ===================== */
+/* ============================ 进程内守卫 ============================ */
 
 describe('P2-3 进程内守卫：同 sdbh 只写一次', () => {
   it('并发两次自动回执：只发生一次 attempt 与一次 update', async () => {
@@ -759,7 +922,6 @@ describe('P2-3 进程内守卫：同 sdbh 只写一次', () => {
 
     expect(store.events).toEqual(['attempt:S1', 'sent:S1']);
     expect(http.calls.filter((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toHaveLength(1);
-    // 只有首个调用产出结果；后来者静默跳过（自动路径无 skip 结果形状）
     expect([...a, ...b]).toHaveLength(1);
   });
 
@@ -774,7 +936,6 @@ describe('P2-3 进程内守卫：同 sdbh 只写一次', () => {
     const first = await runAutoReceipts(AUTO_INPUT, deps);
     expect(first).toHaveLength(1);
     expect(first[0].status).toBe('sent');
-    // 落库失败 ⇒ 库内仍是 pending，若只看库会再写一次；进程内 sent 守卫必须拦住
     expect(store.rows.get('S1')?.status).toBe('pending');
 
     const second = await runAutoReceipts(AUTO_INPUT, deps);
@@ -782,81 +943,40 @@ describe('P2-3 进程内守卫：同 sdbh 只写一次', () => {
     expect(http.calls.filter((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toHaveLength(1);
   });
 
-  it('手动并发：第二次返回「正在签收」且不调写端点', async () => {
+  it('并发两次 sendReceiptForSdbh：第二次 in_flight 且不调写端点', async () => {
     const store = new FakeStore();
-    store.smsHit = { smsId: 1, deviceId: 'DEV' };
+    store.smsHit = { smsId: 1, deviceId: 'DEV', smsContent: null };
     const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 200 } } });
     const deps = makeDeps(http, store);
+    const params = { sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1' };
 
-    const first = sendManualReceipt({ url: WSSD_URL, resolvePhone: () => PHONE }, deps);
-    const second = await sendManualReceipt({ url: WSSD_URL, resolvePhone: () => PHONE }, deps);
+    const first = sendReceiptForSdbh(params, { resolvePhones: () => [PHONE] }, deps);
+    const second = await sendReceiptForSdbh(params, { resolvePhones: () => [PHONE] }, deps);
     const firstRes = await first;
 
-    expect(firstRes).toMatchObject({ ok: true, status: 'sent' });
-    expect(second.ok).toBe(false);
-    expect(second.status).toBe('pending');
-    expect(second.message).toContain('正在签收');
+    expect(firstRes.outcome).toBe('done');
+    if (firstRes.outcome === 'done') expect(firstRes.result.status).toBe('sent');
+    expect(second).toEqual({ outcome: 'in_flight' });
     expect(http.calls.filter((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toHaveLength(1);
   });
 
-  it('签收成功但落库失败：手动第二次直接返回已签收且不调写端点', async () => {
+  it('签收成功但落库失败：第二次直接返回 sent_in_process 且不调写端点', async () => {
     const store = new FakeStore();
-    store.smsHit = { smsId: 1, deviceId: 'DEV' };
+    store.smsHit = { smsId: 1, deviceId: 'DEV', smsContent: null };
     store.markReceiptSent = () => {
       throw new Error('db down');
     };
     const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 200 } } });
     const deps = makeDeps(http, store);
+    const params = { sdbh: 'S1', qdbh: 'Q1', sdsin: 'I1' };
 
-    const first = await sendManualReceipt({ url: WSSD_URL, resolvePhone: () => PHONE }, deps);
-    expect(first).toMatchObject({ ok: true, status: 'sent', sdbh: 'S1' });
+    const first = await sendReceiptForSdbh(params, { resolvePhones: () => [PHONE] }, deps);
+    expect(first.outcome).toBe('done');
+    if (first.outcome === 'done') expect(first.result.status).toBe('sent');
 
-    const second = await sendManualReceipt({ url: WSSD_URL, resolvePhone: () => PHONE }, deps);
-    expect(second).toMatchObject({ ok: true, status: 'sent', sdbh: 'S1' });
-    expect(second.message).toContain('已签收');
+    const second = await sendReceiptForSdbh(params, { resolvePhones: () => [PHONE] }, deps);
+    expect(second).toEqual({ outcome: 'sent_in_process' });
     expect(http.calls.filter((c) => c.url === UPDATE_SDXX_BY_SDZT_URL)).toHaveLength(1);
   });
 });
 
-/* ===================== P2-4：钉住两个已裁决行为 ===================== */
-
-describe('P2-4 已裁决行为', () => {
-  it('upsertReceiptAttempt 抛错 → 零 update、返回 failed（DB 记账失败不签收）', async () => {
-    const store = new FakeStore();
-    store.upsertReceiptAttempt = () => {
-      throw new Error('db down');
-    };
-    const http = makeHttp({ kg: { json: { data: false } }, update: { json: { code: 200 } } });
-
-    const results = await runAutoReceipts(AUTO_INPUT, makeDeps(http, store));
-
-    expect(results).toEqual([
-      { sdbh: 'S1', status: 'failed', verify: null, lastError: '记录回执失败' },
-    ]);
-    expect(http.calls).toEqual([]);
-  });
-
-  it('手动：deviceId 非 null 且 resolvePhone 返回 null → 不用兜底号码，no_phone 仍尝试签收', async () => {
-    const store = new FakeStore();
-    store.smsHit = { smsId: 77, deviceId: 'R5CN90784DH' };
-    store.fallbackOwnNumber = PHONE;
-    const fallbackSpy = vi.spyOn(store, 'findFallbackOwnNumber');
-    const http = makeHttp({
-      kg: { json: { data: true } },
-      check: { json: { code: 200 } },
-      update: { json: { code: 200 } },
-    });
-
-    const res = await sendManualReceipt(
-      { url: WSSD_URL, resolvePhone: () => null },
-      makeDeps(http, store),
-    );
-
-    // 裁决：严格使用接收设备号码——设备已知但取不到号，不得拿别的设备号码顶替
-    expect(fallbackSpy).not.toHaveBeenCalled();
-    expect(res).toMatchObject({ ok: true, status: 'sent', verify: 'no_phone', sdbh: 'S1' });
-    expect(http.calls.map((c) => c.url)).toEqual([GET_SFHY_KG_URL, UPDATE_SDXX_BY_SDZT_URL]);
-    expect(store.rows.get('S1')?.verify_result).toBe('no_phone');
-    expect(store.rows.get('S1')?.status).toBe('sent');
-  });
-});

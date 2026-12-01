@@ -54,9 +54,21 @@ export interface ReceiptAttemptInput {
   now?: string;
 }
 
+/**
+ * `court_receipts.verify_result` 取值域（列 TEXT，无 DDL 变更）：
+ *  - v1：ok / fail / check_error / not_required（另有历史 no_phone，只读兼容）；
+ *  - v2/A2：no_credential 取代 no_phone（既无手机号也无原告证件号）。
+ */
+export type ReceiptVerifyResult =
+  | 'ok'
+  | 'fail'
+  | 'no_credential'
+  | 'not_required'
+  | 'check_error';
+
 export interface ReceiptVerifyFields {
   verifyMethod?: string | null;
-  verifyResult?: string | null;
+  verifyResult?: ReceiptVerifyResult | null;
   jyzLast4?: string | null;
 }
 
@@ -86,6 +98,11 @@ export interface ReceiptSkippedPartialInput {
 export interface LatestSmsDeviceHit {
   smsId: number;
   deviceId: string | null;
+  /**
+   * 命中的短信正文（2026-12-01 v2 §3.3）：证件号断链兜底用它做原告抬头
+   * `sourceText.includes(party.name)` 匹配，避免编排层再发一条 sms 查询。
+   */
+  smsContent: string | null;
 }
 
 /** 按 sdbh 取回执行（不存在 → null；绝不抛给编排层以外的地方） */
@@ -231,15 +248,39 @@ export function findLatestSmsDeviceIdBySdbh(
   try {
     const row = db
       .prepare(
-        `SELECT id, device_id FROM sms
+        `SELECT id, device_id, content FROM sms
           WHERE content LIKE ?
           ORDER BY CASE WHEN direction IN ('接收','received','incoming') THEN 0 ELSE 1 END,
                    time DESC, id DESC
           LIMIT 1`,
       )
-      .get(`%${sdbh}%`) as { id: number; device_id: string | null } | undefined;
+      .get(`%${sdbh}%`) as
+      | { id: number; device_id: string | null; content: string | null }
+      | undefined;
     if (!row) return null;
-    return { smsId: row.id, deviceId: row.device_id ?? null };
+    return {
+      smsId: row.id,
+      deviceId: row.device_id ?? null,
+      smsContent: row.content ?? null,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 按短信 id 取正文（2026-12-01 v2 §3.3）：partyQuery 的断链兜底用它，
+ * 不把 sms 表查询散落到第二个模块（本文件已是 sms 非星号查询的既有出处）。
+ * 行不存在 / content 为 NULL → null（不抛）。
+ */
+export function getSmsContentById(smsId: number, dbPath?: string): string | null {
+  if (!Number.isInteger(smsId) || smsId <= 0) return null;
+  const db = openDb(dbPath);
+  try {
+    const row = db.prepare('SELECT content FROM sms WHERE id = ?').get(smsId) as
+      | { content: string | null }
+      | undefined;
+    return row?.content ?? null;
   } finally {
     db.close();
   }

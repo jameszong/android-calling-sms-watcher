@@ -22,6 +22,8 @@ import {
   adbFailureReasonLabel,
   adbDiagnosticTitle,
   adbRescanResultLabel,
+  ownNumbersLabel,
+  autoReadFailLabel,
 } from '../../src/deviceIdentity/display';
 import { CANONICAL_ID_RE } from '../../src/deviceIdentity/identity';
 import type { PhysicalDeviceView } from '../../src/deviceIdentity/transportRegistry';
@@ -379,6 +381,39 @@ describe('adbRescanResultLabel 结果提示', () => {
     [{ ok: false, blocked: false, blockedBy: null }, 'ADB 服务重启失败：未知原因'],
   ])('%j → %s', (outcome, expected) => {
     expect(adbRescanResultLabel(outcome)).toBe(expected);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2026-12-01 法院签收回执 v2 / A1：双卡本机号码列显示与自动读取失败文案（唯一出口）
+// ---------------------------------------------------------------------------
+
+describe('ownNumbersLabel 双卡号码列显示（v2 A1）', () => {
+  it.each([
+    [{ ownNumber: '15580082668', ownNumber2: '13800000000' }, '卡1 15580082668 / 卡2 13800000000'],
+    [{ ownNumber: '15580082668', ownNumber2: null }, '卡1 15580082668'],
+    [{ ownNumber: null, ownNumber2: '13800000000' }, '卡2 13800000000'],
+    [{ ownNumber: null, ownNumber2: null }, '未设置'],
+    [{ ownNumber: '', ownNumber2: '' }, '未设置'],
+    [{}, '未设置'],
+  ])('%j → %j', (row, expected) => {
+    expect(ownNumbersLabel(row as { ownNumber?: string | null; ownNumber2?: string | null })).toBe(expected);
+  });
+
+  it('空白/仅空白字符串按未设置处理（trim 判空，不显示裸空白）', () => {
+    expect(ownNumbersLabel({ ownNumber: '  ', ownNumber2: null })).toBe('未设置');
+  });
+});
+
+describe('autoReadFailLabel 自动读取失败提示（v2 A1：唯一出口）', () => {
+  it.each([
+    ['设备离线', '自动读取失败：设备离线'],
+    ['adb 未连接', '自动读取失败：adb 未连接'],
+    ['', '自动读取未获得号码，请手动填写'],
+    [null, '自动读取未获得号码，请手动填写'],
+    [undefined, '自动读取未获得号码，请手动填写'],
+  ])('%j → %j', (err, expected) => {
+    expect(autoReadFailLabel(err)).toBe(expected);
   });
 });
 

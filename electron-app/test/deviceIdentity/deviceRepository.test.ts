@@ -37,8 +37,8 @@ import {
   upsertSyncState,
   mergeDevices,
   splitDevice,
-  setOwnNumber,
-  findDeviceWithOwnNumber,
+  setOwnNumbers,
+  findDeviceWithOwnNumbers,
   backfillOwnNumbersFromDisplayNames,
 } from '../../src/deviceIdentity/deviceRepository.js';
 
@@ -419,7 +419,7 @@ describe('splitDevice', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2026-12-01 法院签收回执卡：devices.own_number（setOwnNumber / 回填 / 手动兜底）
+// 2026-12-01 法院签收回执卡：devices.own_number（setOwnNumbers / 回填 / 手动兜底）
 // ---------------------------------------------------------------------------
 
 describe('本机号码 own_number（法院签收回执用）', () => {
@@ -450,37 +450,42 @@ describe('本机号码 own_number（法院签收回执用）', () => {
 
   it('canonical 写入：归一后落 devices.own_number', () => {
     upsertDevice(DEV_A);
-    const res = setOwnNumber(DEV_A, '+86 155-8008-2668');
-    expect(res).toEqual({ ok: true, canonicalId: DEV_A, phone: '15580082668' });
+    const res = setOwnNumbers(DEV_A, '+86 155-8008-2668', undefined);
+    expect(res).toEqual({
+      ok: true,
+      canonicalId: DEV_A,
+      primary: '15580082668',
+      secondary: null,
+    });
     expect(getDevice(DEV_A)?.own_number).toBe('15580082668');
   });
 
   it('transport serial（sms.device_id 形态）→ 映射到 canonical 写入', () => {
     upsertDevice(DEV_A);
     upsertTransport('R5CN90784DH', DEV_A, 'usb', null, 'online');
-    const res = setOwnNumber('R5CN90784DH', '15580082668');
+    const res = setOwnNumbers('R5CN90784DH', '15580082668', undefined);
     expect(res.ok).toBe(true);
     expect(getDevice(DEV_A)?.own_number).toBe('15580082668');
   });
 
   it('非法号码（serial/字母）→ 结构化拒绝，不写入', () => {
     upsertDevice(DEV_A);
-    const res = setOwnNumber(DEV_A, 'R5CN90784DH');
+    const res = setOwnNumbers(DEV_A, 'R5CN90784DH', undefined);
     expect(res.ok).toBe(false);
     expect(getDevice(DEV_A)?.own_number).toBeNull();
   });
 
   it('空串/null → 清空', () => {
     upsertDevice(DEV_A, { ownNumber: '15580082668' });
-    expect(setOwnNumber(DEV_A, '').ok).toBe(true);
+    expect(setOwnNumbers(DEV_A, '', undefined).ok).toBe(true);
     expect(getDevice(DEV_A)?.own_number).toBeNull();
     upsertDevice(DEV_A, { ownNumber: '15580082668' });
-    expect(setOwnNumber(DEV_A, null).ok).toBe(true);
+    expect(setOwnNumbers(DEV_A, null, undefined).ok).toBe(true);
     expect(getDevice(DEV_A)?.own_number).toBeNull();
   });
 
   it('未知设备 → {ok:false,error}', () => {
-    const res = setOwnNumber('android:NOT_EXIST', '15580082668');
+    const res = setOwnNumbers('android:NOT_EXIST', '15580082668', undefined);
     expect(res.ok).toBe(false);
   });
 
@@ -517,15 +522,162 @@ describe('本机号码 own_number（法院签收回执用）', () => {
     expect(backfillOwnNumbersFromDisplayNames()).toBe(0);
     expect(getDevice(DEV_A)?.own_number).toBe('13900001111');
   });
+});
 
-  it('findDeviceWithOwnNumber：返回已配置且形态合法的设备；脏值跳过', () => {
-    upsertDevice(DEV_A, { ownNumber: 'R5CN90784DH' }); // 脏值（历史/异常），必须跳过
-    upsertDevice(DEV_B, { ownNumber: '15580082668' });
-    expect(findDeviceWithOwnNumber()?.canonical_id).toBe(DEV_B);
+// ---------------------------------------------------------------------------
+// 2026-12-01 v2/A1：devices.own_number2（双卡）与 setOwnNumbers 双号写口
+// ---------------------------------------------------------------------------
+
+describe('双卡本机号码 own_number2（法院签收回执 v2 / A1）', () => {
+  function clearOwnNumberFixtures() {
+    const db = openDb();
+    try {
+      db.exec('DELETE FROM device_names; DELETE FROM device_transports; DELETE FROM devices;');
+    } finally {
+      db.close();
+    }
+  }
+
+  beforeEach(() => {
+    clearOwnNumberFixtures();
   });
 
-  it('findDeviceWithOwnNumber：无配置 → null', () => {
+  it('initDb 建出 own_number2 列（幂等 CREATE + ALTER 后形状）', () => {
+    const db = openDb();
+    try {
+      const cols = (db.prepare('PRAGMA table_info(devices)').all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      expect(cols).toContain('own_number');
+      expect(cols).toContain('own_number2');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('canonical 写入两号：分别归一后落 own_number / own_number2', () => {
     upsertDevice(DEV_A);
-    expect(findDeviceWithOwnNumber()).toBeNull();
+    const res = setOwnNumbers(DEV_A, '+86 155-8008-2668', '138-0013-8000');
+    expect(res).toEqual({
+      ok: true,
+      canonicalId: DEV_A,
+      primary: '15580082668',
+      secondary: '13800138000',
+    });
+    const d = getDevice(DEV_A)!;
+    expect(d.own_number).toBe('15580082668');
+    expect(d.own_number2).toBe('13800138000');
+  });
+
+  it('transport serial（sms.device_id 形态）→ 映射到 canonical 双号写入', () => {
+    upsertDevice(DEV_A);
+    upsertTransport('R5CN90784DH', DEV_A, 'usb', null, 'online');
+    const res = setOwnNumbers('R5CN90784DH', '15580082668', '13800138000');
+    expect(res.ok).toBe(true);
+    expect(getDevice(DEV_A)?.own_number2).toBe('13800138000');
+  });
+
+  it('undefined = 不改该号：只写主号保留副号，只写副号保留主号', () => {
+    upsertDevice(DEV_A);
+    setOwnNumbers(DEV_A, '15580082668', '13800138000');
+
+    expect(setOwnNumbers(DEV_A, '13900139000', undefined).ok).toBe(true);
+    expect(getDevice(DEV_A)?.own_number).toBe('13900139000');
+    expect(getDevice(DEV_A)?.own_number2).toBe('13800138000');
+
+    expect(setOwnNumbers(DEV_A, undefined, '13700137000').ok).toBe(true);
+    expect(getDevice(DEV_A)?.own_number).toBe('13900139000');
+    expect(getDevice(DEV_A)?.own_number2).toBe('13700137000');
+  });
+
+  it('空串/null = 清空对应号（两号都可清空）', () => {
+    upsertDevice(DEV_A);
+    setOwnNumbers(DEV_A, '15580082668', '13800138000');
+
+    expect(setOwnNumbers(DEV_A, '', null).ok).toBe(true);
+    expect(getDevice(DEV_A)?.own_number).toBeNull();
+    expect(getDevice(DEV_A)?.own_number2).toBeNull();
+  });
+
+  it('任一号码非法 → 结构化拒绝且两号都不写（先校验后落库）', () => {
+    upsertDevice(DEV_A);
+    setOwnNumbers(DEV_A, '15580082668', '13800138000');
+
+    const badPrimary = setOwnNumbers(DEV_A, 'R5CN90784DH', '13900139000');
+    expect(badPrimary.ok).toBe(false);
+    expect(getDevice(DEV_A)?.own_number).toBe('15580082668');
+    expect(getDevice(DEV_A)?.own_number2).toBe('13800138000');
+
+    const badSecondary = setOwnNumbers(DEV_A, '13900139000', '****');
+    expect(badSecondary.ok).toBe(false);
+    expect(getDevice(DEV_A)?.own_number).toBe('15580082668');
+    expect(getDevice(DEV_A)?.own_number2).toBe('13800138000');
+  });
+
+  it('未知设备 / 空 key → {ok:false,error}', () => {
+    expect(setOwnNumbers('android:NOT_EXIST', '15580082668', null).ok).toBe(false);
+    expect(setOwnNumbers('', '15580082668', null).ok).toBe(false);
+  });
+
+  it('只写主号（secondary=undefined）保留副号', () => {
+    upsertDevice(DEV_A);
+    setOwnNumbers(DEV_A, '15580082668', '13800138000');
+
+    expect(setOwnNumbers(DEV_A, '13900139000', undefined)).toEqual({
+      ok: true,
+      canonicalId: DEV_A,
+      primary: '13900139000',
+      secondary: '13800138000',
+    });
+    expect(getDevice(DEV_A)?.own_number).toBe('13900139000');
+    expect(getDevice(DEV_A)?.own_number2).toBe('13800138000');
+
+    expect(setOwnNumbers(DEV_A, '', undefined).ok).toBe(true);
+    expect(getDevice(DEV_A)?.own_number).toBeNull();
+    expect(getDevice(DEV_A)?.own_number2).toBe('13800138000');
+  });
+
+  it('findDeviceWithOwnNumbers：主号脏时返回副号（首个合法号）', () => {
+    upsertDevice(DEV_A, { ownNumber: 'R5CN90784DH' }); // 主号脏（历史/异常）
+    setOwnNumbers(DEV_A, undefined, '13800138000');
+
+    const found = findDeviceWithOwnNumbers();
+    expect(found).not.toBeNull();
+    expect(found!.device.canonical_id).toBe(DEV_A);
+    expect(found!.numbers).toEqual(['13800138000']);
+  });
+
+  it('findDeviceWithOwnNumbers：两号齐全时按主→副返回', () => {
+    upsertDevice(DEV_A);
+    setOwnNumbers(DEV_A, '15580082668', '13900139000');
+
+    const found = findDeviceWithOwnNumbers();
+    expect(found!.device.canonical_id).toBe(DEV_A);
+    expect(found!.numbers).toEqual(['15580082668', '13900139000']);
+  });
+
+  it('findDeviceWithOwnNumbers：无任何合法号 → null', () => {
+    upsertDevice(DEV_A, { ownNumber: 'R5CN90784DH' });
+    expect(findDeviceWithOwnNumbers()).toBeNull();
+  });
+
+  it('mergeDevices 保留副号（COALESCE 不覆盖目标已有值）', () => {
+    upsertDevice(DEV_A);
+    setOwnNumbers(DEV_A, '15580082668', '13800138000');
+    upsertDevice(DEV_B);
+    setOwnNumbers(DEV_B, '13900139000', '13700137000');
+
+    mergeDevices(DEV_B, DEV_A);
+    const d = getDevice(DEV_A)!;
+    expect(d.own_number).toBe('15580082668');
+    expect(d.own_number2).toBe('13800138000');
+
+    // 目标副号为空时承接源副号
+    const DEV_C = 'android:SMISOL99999';
+    upsertDevice(DEV_C);
+    upsertDevice(DEV_B);
+    setOwnNumbers(DEV_B, '13900139000', '13700137000');
+    mergeDevices(DEV_B, DEV_C);
+    expect(getDevice(DEV_C)?.own_number2).toBe('13700137000');
   });
 });

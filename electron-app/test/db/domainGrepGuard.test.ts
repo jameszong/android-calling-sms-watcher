@@ -64,6 +64,9 @@ const WHITELIST = new Set([
   // 2026-12-01 法院签收回执卡：court_receipts 的 SQL 唯一出口（get/upsert/mark/查找 sms）。
   // 编排层 courtReceipt.ts 不写 SQL；main.js 仍零逻辑薄转发。
   path.join('db', 'courtReceiptService.ts'),
+  // 2026-12-01 法院签收回执 v2 / A2：原告证件号后 4 位查询（案号双路 + 短信抬头唯一兜底）。
+  // 只读 party/party_membership/case_number/cases；sms 正文复用 courtReceiptService。
+  path.join('db', 'partyQuery.ts'),
 ]);
 
 function walk(dir: string): string[] {

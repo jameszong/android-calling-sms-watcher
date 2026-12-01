@@ -202,6 +202,11 @@ export interface PhysicalDeviceView {
    * 仅本地存储；设备页可编辑/清空。null = 未配置（法院核验时回退自动读取）。
    */
   ownNumber?: string | null;
+  /**
+   * 第二张 SIM 的本机号码（devices.own_number2；2026-12-01 法院签收回执 v2 / A1）。
+   * 仅本地存储；设备页可编辑/清空。null = 未配置（核对时只用主号/自动读取）。
+   */
+  ownNumber2?: string | null;
   confidence: IdentityConfidence | null;
   online: boolean;
   activeTransportSerial: string | null;
@@ -1360,6 +1365,7 @@ export class TransportRegistry {
         canonicalId: device.canonical_id,
         displayName: displayNameOf(device),
         ownNumber: device.own_number ?? null,
+        ownNumber2: device.own_number2 ?? null,
         confidence: device.confidence,
         online,
         activeTransportSerial: online ? this.activeByDevice.get(device.canonical_id) ?? null : null,

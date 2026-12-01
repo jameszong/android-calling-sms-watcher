@@ -183,7 +183,7 @@
               <div style="display:flex;align-items:center;gap:8px;">
                 <el-switch v-model="courtForm.court_receipt_enabled" active-value="true" inactive-value="false" />
                 <span style="font-size:12px;color:#909399;">
-                  全部文书下载成功后，自动向法院送达系统标记已查阅（等同打开短信链接）；仅实时接收的短信自动执行；需要身份核验时将用本机号码后 4 位。
+                  实时接收的法院短信，以及文书库批量重新下载成功后，自动向法院送达系统标记已查阅（等同打开短信链接）；需要身份核验时依次尝试本机号码后 4 位与原告证件号后 4 位。
                 </span>
               </div>
             </el-form-item>
@@ -197,23 +197,6 @@
               <div style="display:flex;flex-direction:column;gap:8px;width:100%;">
                 <el-input v-model="testCourtUrl" placeholder="输入法院 URL 测试下载" />
                 <el-button size="small" type="primary" @click="onTestCourtDownload" :loading="courtTesting">测试下载</el-button>
-              </div>
-            </el-form-item>
-            <el-form-item label="补签收">
-              <div style="display:flex;flex-direction:column;gap:8px;width:100%;">
-                <div style="font-size:12px;color:#909399;line-height:1.5;">
-                  粘贴法院短信链接，对已下载的送达批次手动标记已查阅/已签收（等同打开短信链接）。
-                  用于历史批次、验收与失败重试；dxqm 签字确认链接不支持。
-                </div>
-                <el-input v-model="receiptUrl" placeholder="法院短信链接" />
-                <el-button size="small" type="warning" :loading="receiptSending" @click="onReceiptSend">
-                  补签收（仅对已下载文书）
-                </el-button>
-                <div v-if="receiptResult" class="receipt-result" :class="{ 'is-error': !receiptResult.ok }">
-                  <div v-if="receiptResult.status">状态: <b>{{ receiptResult.status }}</b></div>
-                  <div v-if="receiptResult.verify">核验: <b>{{ receiptResult.verify }}</b></div>
-                  <div>{{ receiptResult.message || receiptResult.error }}</div>
-                </div>
               </div>
             </el-form-item>
             <el-form-item label="修复历史文件">
@@ -436,38 +419,6 @@ const courtRepairing = ref(false);
 const courtRepairResult = ref<Awaited<ReturnType<typeof settingsStore.repairMissingCourtDocuments>>['result'] | null>(null);
 const showRepairDetail = ref(false);
 
-// ===== 补签收（2026-12-01 法院签收回执卡：手动补签已下载送达批次） =====
-const receiptUrl = ref('');
-const receiptSending = ref(false);
-const receiptResult = ref<{ ok: boolean; status?: string; verify?: string; message?: string; error?: string } | null>(null);
-
-async function onReceiptSend(): Promise<void> {
-  const url = receiptUrl.value.trim();
-  if (!url) {
-    ElMessage.warning('请输入法院短信链接');
-    return;
-  }
-  try {
-    await ElMessageBox.confirm(
-      '将向法院侧标记该送达批次为已查阅/已签收，等同打开短信链接。\n\n请确认文书已下载，且仅对已下载的送达批次操作。\n是否继续？',
-      '补签收确认',
-      { confirmButtonText: '确认补签收', cancelButtonText: '取消', type: 'warning' },
-    );
-  } catch {
-    return; // user cancelled — 不发请求
-  }
-  receiptSending.value = true;
-  receiptResult.value = null;
-  const r = await settingsStore.receiptSend(url);
-  receiptResult.value = r;
-  if (r.ok) {
-    ElMessage.success(r.message || '签收成功');
-  } else {
-    ElMessage.error(r.message || r.error || '签收失败');
-  }
-  receiptSending.value = false;
-}
-
 async function onBrowseCourtDir(): Promise<void> {
   const r = await settingsStore.selectCourtDownloadDir();
   if (!r.ok && r.error) ElMessage.error(r.error);
@@ -634,21 +585,6 @@ onBeforeUnmount(() => {
   color: #67c23a;
   font-size: 11px;
   white-space: nowrap;
-}
-
-/* ===== 补签收结果（2026-12-01） ===== */
-.receipt-result {
-  background: #f5f7fa;
-  border: 1px solid #e4e7ed;
-  border-radius: 4px;
-  padding: 8px 12px;
-  font-size: 12px;
-  line-height: 1.6;
-  color: #606266;
-}
-.receipt-result.is-error {
-  border-color: #f56c6c;
-  background: #fef0f0;
 }
 
 /* ===== 内部版本底行（小号灰字，常显） ===== */

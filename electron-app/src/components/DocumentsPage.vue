@@ -30,6 +30,7 @@ import {
   FAILED_PLACEHOLDER_TIP,
   SOURCE_OPTIONS,
   UNLINKED_GROUP_KEY,
+  batchReceiptSummaryText,
   caseCellText,
   docCellTitle,
   docDirOf,
@@ -44,6 +45,8 @@ import {
   linkStateRadioLabel,
   pagerSummary,
   pendingRowClass,
+  receiptItemLabel,
+  receiptTagType,
   ruleScopeLabel,
   sourceTagLabel,
   splitGroups,
@@ -387,6 +390,13 @@ const batchText = ref('');
 const batchDownloading = ref(false);
 const batchResult = ref<Awaited<ReturnType<typeof store.batchDownload>>['res'] | null>(null);
 const downloadDir = computed(() => settingsForms.courtForm.court_download_dir || '');
+
+/* 2026-12-01 法院签收回执 v2 / B 卡：批量结果「签收」摘要行。
+   receipts 由后端随 batchDownloadCourtPdfs 返回（开关关/无 wssd 链接=空数组）；
+   文案唯一出处 documentsDisplay 的 batchReceiptSummaryText/receiptItemLabel
+   （组件零判定）；不新增按钮/对话框。 */
+const batchReceiptText = computed(() => batchReceiptSummaryText(batchResult.value?.receipts));
+const batchReceiptRows = computed(() => batchResult.value?.receipts ?? []);
 
 async function doBatchDownload(): Promise<void> {
   if (!batchText.value.trim()) return;
@@ -1030,6 +1040,18 @@ onMounted(() => {
           <el-descriptions-item label="案号">{{ batchResult.caseNumber || '未识别' }}</el-descriptions-item>
           <el-descriptions-item label="保存位置">{{ downloadDir || '(默认)' }}</el-descriptions-item>
         </el-descriptions>
+        <!-- 2026-12-01 v2 / B 卡：批量签收摘要（receipts 由后端随批量结果返回；
+             无返回=旧后端隐藏行；空数组=开关关闭或无送达链接） -->
+        <div v-if="batchReceiptText" class="batch-receipt-summary">
+          <div class="batch-receipt-line">{{ batchReceiptText }}</div>
+          <el-tag
+            v-for="r in batchReceiptRows"
+            :key="r.sdbh"
+            size="small"
+            :type="receiptTagType(r.status)"
+            class="batch-receipt-tag"
+          >{{ receiptItemLabel(r) }}</el-tag>
+        </div>
         <el-table :data="batchResult.files" stripe size="small" style="width:100%" v-if="(batchResult.files?.length ?? 0) > 0">
           <el-table-column prop="name" label="文件名" min-width="250" show-overflow-tooltip />
           <el-table-column label="大小" width="100">
@@ -1342,5 +1364,24 @@ onMounted(() => {
   display: flex;
   gap: 8px;
   flex-shrink: 0;
+}
+
+/* ===== 批量下载「签收」摘要（2026-12-01 v2 / B 卡） ===== */
+.batch-receipt-summary {
+  margin: -4px 0 12px;
+  padding: 8px 12px;
+  background: #f5f7fa;
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.8;
+}
+.batch-receipt-line {
+  color: #606266;
+  margin-bottom: 4px;
+}
+.batch-receipt-tag {
+  margin-right: 6px;
+  margin-bottom: 4px;
 }
 </style>

@@ -348,3 +348,114 @@ export function verifySummary(s: VerifyPathsSummary): string {
 export function ruleScopeLabel(scope: string): string {
   return scope === '*' ? '通用' : scope;
 }
+
+/* ==================== 批量下载「签收」结果摘要（2026-12-01 法院签收回执 v2 / B 卡） ==================== */
+
+/**
+ * types.d.ts `batchDownloadCourtPdfs.receipts[]` 的最小投影（只读呈现，不手抄 IPC 壳）。
+ * status 三态：sent（已签收）/ failed（签收失败）/ skipped_partial（部分未签）；
+ * skipped=true 表示库内已 sent 的幂等跳过（仍计入「已签收」，附注明）。
+ */
+export interface BatchReceiptItem {
+  sdbh: string;
+  status: 'sent' | 'failed' | 'skipped_partial';
+  /** verify_result 原值（ok/fail/not_required/check_error/no_credential） */
+  verify?: string | null;
+  /**
+   * 本次/库内核验方式（2026-12-01 P2 收口）：sjhm=手机号后 4 位，
+   * zjhm=原告证件号后 4 位；未核验（partial/无候选等）时缺省。
+   */
+  verifyMethod?: 'sjhm' | 'zjhm' | null;
+  lastError?: string;
+  skipped?: boolean;
+}
+
+export interface BatchReceiptSummary {
+  /** 已签收（含库内已 sent 的幂等跳过） */
+  sent: number;
+  /** 签收失败 */
+  failed: number;
+  /** 部分未签（送达批次未全下载成功） */
+  partial: number;
+  /** 幂等跳过条数（subset of sent） */
+  skipped: number;
+  /** 明细条目（原序透传，组件逐条渲染 tag） */
+  items: BatchReceiptItem[];
+}
+
+/** receipts → 三态计数（skipped 记入 sent 并单独计数附注） */
+export function summarizeBatchReceipts(
+  receipts: readonly BatchReceiptItem[] | null | undefined,
+): BatchReceiptSummary | null {
+  if (receipts == null) return null;
+  const items = [...receipts];
+  let sent = 0;
+  let failed = 0;
+  let partial = 0;
+  let skipped = 0;
+  for (const it of items) {
+    if (it.status === 'sent') {
+      sent += 1;
+      if (it.skipped === true) skipped += 1;
+    } else if (it.status === 'skipped_partial') {
+      partial += 1;
+    } else {
+      failed += 1;
+    }
+  }
+  return { sent, failed, partial, skipped, items };
+}
+
+/**
+ * 「签收」摘要行文案。receipts 未返回（旧后端）⇒ null（组件隐藏行）；
+ * 空数组 ⇒ 「开关关闭未签（或无送达链接）」；否则「已签收 N / 失败 M / 部分未签 K」，
+ * 幂等跳过附注「（含已签跳过 X）」。
+ */
+export function batchReceiptSummaryText(
+  receipts: readonly BatchReceiptItem[] | null | undefined,
+): string | null {
+  const s = summarizeBatchReceipts(receipts);
+  if (s == null) return null;
+  if (s.items.length === 0) return '签收：开关关闭未签（或无送达链接）';
+  const skipNote = s.skipped > 0 ? `（含已签跳过 ${s.skipped}）` : '';
+  return `签收：已签收 ${s.sent}${skipNote} / 失败 ${s.failed} / 部分未签 ${s.partial}`;
+}
+
+/** status → 中文短文案（逐条 tag 内联显示） */
+export function receiptStatusLabel(status: BatchReceiptItem['status']): string {
+  switch (status) {
+    case 'sent':
+      return '已签收';
+    case 'skipped_partial':
+      return '部分未签';
+    default:
+      return '签收失败';
+  }
+}
+
+/** status → Element Plus tag type */
+export function receiptTagType(
+  status: BatchReceiptItem['status'],
+): 'success' | 'warning' | 'danger' {
+  switch (status) {
+    case 'sent':
+      return 'success';
+    case 'skipped_partial':
+      return 'warning';
+    default:
+      return 'danger';
+  }
+}
+
+/**
+ * 逐条明细 tag 文本：sdbh + 状态 + 核验附注（2026-12-01 P2 收口）。
+ * 附注优先显核验方式 verifyMethod（核验:sjhm / 核验:zjhm，面板须体现本次是
+ * 手机号还是证件号核验）；verifyMethod 缺省/null（未核验或旧后端未透传）时
+ * 回退显 verify 结果原值，不虚构方式；两者皆无则只显 sdbh + 状态。
+ */
+export function receiptItemLabel(it: BatchReceiptItem): string {
+  const parts = [it.sdbh, receiptStatusLabel(it.status)];
+  const verifyNote = it.verifyMethod ?? it.verify;
+  if (verifyNote) parts.push(`核验:${verifyNote}`);
+  return parts.join(' ');
+}

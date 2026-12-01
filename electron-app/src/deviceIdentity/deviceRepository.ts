@@ -29,6 +29,9 @@ import {
 // 2026-12-01 法院签收回执卡：本机号码归一/手机号形态判定单一出处。
 // 法院身份核验（checkSdryxx）用接收设备真实号码后 4 位，serial 必须被拒绝。
 import { looksLikeMobile, normalizeOwnPhone } from '../phoneNumber';
+// 2026-12-01 法院签收回执 v2（A1）：双号清洗/去重/上限的唯一纯函数出处
+// （normalizeOwnPhone 之上再按输入序去重，最多 2 个）。
+import { collectOwnPhoneNumbers } from '../devicePhoneNumbers';
 
 // ---------------------------------------------------------------------------
 // 行类型与对外接口
@@ -42,6 +45,8 @@ export interface DeviceRow {
   canonical_id: string;
   display_name: string | null;
   own_number: string | null;
+  /** 2026-12-01 v2：第二张 SIM 的本机号码（A1；写面 setOwnNumbers）。 */
+  own_number2: string | null;
   identity_source: IdentitySource | null;
   confidence: IdentityConfidence | null;
   fingerprint_json: string | null;
@@ -372,26 +377,53 @@ export function setDisplayName(
 }
 
 /**
- * 设置/清空设备本机号码（2026-12-01 法院签收回执卡；任务书 §3.2）。
+ * 本机号码写入结果（2026-12-01 法院签收回执 v2；任务书 §3.2）：
+ * primary = own_number，secondary = own_number2。写口不新增号码表、
+ * 不写 settings KV（单一落点 devices）。
+ */
+export type SetOwnNumbersResult =
+  | { ok: true; canonicalId: string; primary: string | null; secondary: string | null }
+  | { ok: false; error: string };
+
+/**
+ * 归一单个可选号码：null/undefined/空白 → null；非字符串或非法形态 → 结构化错误。
+ * 校验与落库分离：setOwnNumbers 先校验两号再写，任一非法两号都不动。
+ */
+function normalizeOptionalOwnPhone(
+  raw: unknown,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false, error: '本机号码必须是字符串' };
+  if (raw.trim() === '') return { ok: true, value: null };
+  const phone = normalizeOwnPhone(raw);
+  if (!phone) {
+    return {
+      ok: false,
+      error: '本机号码格式不正确（允许数字、开头的 +、空格/横线/括号，3–20 位）',
+    };
+  }
+  return { ok: true, value: phone };
+}
+
+/**
+ * 设置/清空设备双卡本机号码（2026-12-01 法院签收回执 v2 / A1；任务书 §3.2）。
  *
  * `key` 可为 canonical id（android:/anon:）或 transport serial（sms.device_id 的
  * 实际形态）——serial 先经 device_transports 映射到 canonical。只写
- * `devices.own_number`；不新增号码表、不写 settings KV（单一落点）。
+ * `devices.own_number` / `devices.own_number2`；不新增号码表、不写 settings KV。
  *
- *  - `rawPhone` 为空串/null/undefined → **清空**（UI「清空」入口）；
- *  - 非空值必须过 normalizeOwnPhone（字符集 + 3–20 位），否则结构化错误；
+ *  - `primary/secondary = null | ''` → **清空**对应号（UI「清空」入口）；
+ *  - `undefined` → 本次不改该号；
+ *  - 非空值必须过 normalizeOwnPhone，任一非法 → 结构化错误且**两号都不写**；
  *  - 未映射到 canonical / 设备行不存在 → 结构化错误，绝不静默失败。
  * DB 异常沿用本文件既有写操作风格向上抛（由 IPC 层隔离）。
  */
-export type SetOwnNumberResult =
-  | { ok: true; canonicalId: string; phone: string | null }
-  | { ok: false; error: string };
-
-export function setOwnNumber(
+export function setOwnNumbers(
   key: string,
-  rawPhone: string | null | undefined,
+  primary: string | null | undefined,
+  secondary: string | null | undefined,
   dbPath?: string,
-): SetOwnNumberResult {
+): SetOwnNumbersResult {
   const input = cleanText(key);
   if (!input) return { ok: false, error: '设备标识不能为空' };
 
@@ -401,48 +433,68 @@ export function setOwnNumber(
   }
   if (!canonicalId) return { ok: false, error: `未找到设备：${input}` };
 
-  let phone: string | null = null;
-  if (rawPhone !== null && rawPhone !== undefined && String(rawPhone).trim() !== '') {
-    if (typeof rawPhone !== 'string') {
-      return { ok: false, error: '本机号码必须是字符串' };
-    }
-    phone = normalizeOwnPhone(rawPhone);
-    if (!phone) {
-      return {
-        ok: false,
-        error: '本机号码格式不正确（允许数字、开头的 +、空格/横线/括号，3–20 位）',
-      };
-    }
+  const primaryCheck = normalizeOptionalOwnPhone(primary);
+  if (!primaryCheck.ok) return { ok: false, error: `主号：${primaryCheck.error}` };
+  const secondaryCheck = normalizeOptionalOwnPhone(secondary);
+  if (!secondaryCheck.ok) return { ok: false, error: `副号：${secondaryCheck.error}` };
+
+  const sets: string[] = ['updated_at = ?'];
+  const params: Array<string | null> = [nowIso()];
+  if (primary !== undefined) {
+    sets.push('own_number = ?');
+    params.push(primaryCheck.value);
   }
+  if (secondary !== undefined) {
+    sets.push('own_number2 = ?');
+    params.push(secondaryCheck.value);
+  }
+  params.push(canonicalId);
 
   const db = openDb(dbPath);
   try {
     const changes = db
-      .prepare('UPDATE devices SET own_number = ?, updated_at = ? WHERE canonical_id = ?')
-      .run(phone, nowIso(), canonicalId).changes;
+      .prepare(`UPDATE devices SET ${sets.join(', ')} WHERE canonical_id = ?`)
+      .run(...params).changes;
     if (changes === 0) return { ok: false, error: `设备行不存在：${canonicalId}` };
-    return { ok: true, canonicalId, phone };
+    const row = db
+      .prepare('SELECT own_number, own_number2 FROM devices WHERE canonical_id = ?')
+      .get(canonicalId) as Pick<DeviceRow, 'own_number' | 'own_number2'> | undefined;
+    return {
+      ok: true,
+      canonicalId,
+      primary: row?.own_number ?? null,
+      secondary: row?.own_number2 ?? null,
+    };
   } finally {
     db.close();
   }
 }
 
+/** 双号兜底结果：device = 命中的设备行；numbers = 主→副顺序的合法号码（≤2）。 */
+export interface DeviceWithOwnNumbers {
+  device: DeviceRow;
+  numbers: string[];
+}
+
 /**
- * 取任意一个已配置且形态合法的本机号码设备（手动补签「sms 行取不到 device_id」
- * 时的兜底）。没有 → null；own_number 脏值（serial/非法串）跳过，绝不返回。
+ * 取首个「主号或副号至少一个合法」的设备（A1 双号兜底；批量无 sms 设备时用）。
+ * 号码按主→副顺序清洗去重（collectOwnPhoneNumbers，最多 2 个）；脏值跳过；
+ * 设备行顺序按最近见到的优先。没有可用设备 → null。
  */
-export function findDeviceWithOwnNumber(dbPath?: string): DeviceRow | null {
+export function findDeviceWithOwnNumbers(dbPath?: string): DeviceWithOwnNumbers | null {
   const db = openDb(dbPath);
   try {
     const rows = db
       .prepare(
         `SELECT * FROM devices
-          WHERE own_number IS NOT NULL AND TRIM(own_number) <> ''
+          WHERE (own_number IS NOT NULL AND TRIM(own_number) <> '')
+             OR (own_number2 IS NOT NULL AND TRIM(own_number2) <> '')
           ORDER BY (last_seen_at IS NULL), last_seen_at DESC, canonical_id ASC`,
       )
       .all() as DeviceRow[];
     for (const row of rows) {
-      if (normalizeOwnPhone(row.own_number)) return row;
+      const numbers = collectOwnPhoneNumbers([row.own_number, row.own_number2], 2);
+      if (numbers.length > 0) return { device: row, numbers };
     }
     return null;
   } finally {
@@ -958,6 +1010,7 @@ export function mergeDevices(sourceId: string, targetId: string, dbPath?: string
         `UPDATE devices SET
            display_name    = COALESCE(display_name, ?),
            own_number      = COALESCE(own_number, ?),
+           own_number2     = COALESCE(own_number2, ?),
            identity_source = COALESCE(identity_source, ?),
            confidence      = COALESCE(confidence, ?),
            fingerprint_json = ?,
@@ -967,6 +1020,7 @@ export function mergeDevices(sourceId: string, targetId: string, dbPath?: string
       ).run(
         src.display_name,
         src.own_number,
+        src.own_number2,
         src.identity_source,
         src.confidence,
         JSON.stringify(unionFp),

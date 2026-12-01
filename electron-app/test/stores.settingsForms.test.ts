@@ -491,37 +491,10 @@ describe('settingsForms store（⑤b）', () => {
     expect(store.appInfo && store.appInfo.ok).toBe(false);
   });
 
-  /* ---------------- 手动补签（2026-12-01 court:receiptSend 转发） ---------------- */
+  /* ---------------- 手动补签已移除（v2 D1：并入批量下载，旧桥仅 preload 暂留） ---------------- */
 
-  it('receiptSend：成功信封透传 {ok,status,verify,message,sdbh}', async () => {
-    let seen = '';
-    mockElectronAPI({
-      courtReceiptSend: async (input: { url: string }) => {
-        seen = input.url;
-        return { ok: true, status: 'sent', verify: 'ok', message: '签收成功', sdbh: 'abc123' };
-      },
-    });
+  it('store 无 receiptSend 动作（补签唯一入口=批量下载）', () => {
     const store = useSettingsFormsStore();
-    const r = await store.receiptSend('https://zxfw.court.gov.cn/xx');
-    expect(seen).toBe('https://zxfw.court.gov.cn/xx');
-    expect(r).toEqual({ ok: true, status: 'sent', verify: 'ok', message: '签收成功', sdbh: 'abc123' });
-  });
-
-  it('receiptSend：失败信封原样透传 {ok:false,status,message}；rejection 归并 {ok:false,error}', async () => {
-    mockElectronAPI({
-      courtReceiptSend: async () => ({ ok: false, status: 'error', message: 'dxqm 链接不支持' }),
-    });
-    const store = useSettingsFormsStore();
-    const r = await store.receiptSend('https://zxfw.court.gov.cn/dxqm');
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe('error');
-    expect(r.message).toContain('dxqm');
-    // rejection 归并
-    mockElectronAPI({
-      courtReceiptSend: async () => { throw new Error('ipc dead'); },
-    });
-    const r2 = await store.receiptSend('https://zxfw.court.gov.cn/x');
-    expect(r2.ok).toBe(false);
-    expect(r2.error).toContain('ipc dead');
+    expect((store as unknown as Record<string, unknown>).receiptSend).toBeUndefined();
   });
 });

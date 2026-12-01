@@ -1264,3 +1264,25 @@ describe('T2 start 首帧与发现预算、tick 观测', () => {
     expect(obs[2]).toMatchObject({ devicesOk: true, deviceCount: 0, mdnsCount: 0, onlineCount: 0 });
   });
 });
+
+// ---------------------------------------------------------------------------
+// 2026-12-01 v2/A1：物理设备视图映射 devices.own_number2（设备页双号回显）
+// ---------------------------------------------------------------------------
+
+describe('T4 物理设备视图：双卡号码 ownNumber / ownNumber2', () => {
+  it('listPhysicalDevices 映射两号；未配置为 null，写入后即时可见', async () => {
+    const h = makeHarness();
+    h.fake.setTransports([raw(USB_A)]);
+    h.fake.setFingerprints({ [USB_A]: FP_A });
+    await h.tick();
+
+    const before = h.registry.listPhysicalDevices()[0];
+    expect(before.ownNumber).toBeNull();
+    expect(before.ownNumber2).toBeNull();
+
+    repository.setOwnNumbers('android:R5CN90784DH', '15580082668', '13800138000');
+    const after = h.registry.listPhysicalDevices()[0];
+    expect(after.ownNumber).toBe('15580082668');
+    expect(after.ownNumber2).toBe('13800138000');
+  });
+});

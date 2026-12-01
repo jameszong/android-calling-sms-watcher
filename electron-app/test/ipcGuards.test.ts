@@ -261,8 +261,9 @@ describe('T12-C · no-handler-memory-query 规则', () => {
   });
 
   it('grandfather 通道超过登记数 → exceeds 必报（防增量核心语义）', () => {
-    // batchDownloadCourtPdfs 登记 count=3；合成 4 个形态 → 第 4 个报 exceeds
-    const code = `ipcMain.handle('batchDownloadCourtPdfs', async () => {
+    // updateCourtHearing 登记 count=2；合成 4 个形态 → 第 3、4 个报 exceeds
+    // （B 卡已把 batchDownloadCourtPdfs 的编排整体下沉 service，登记摘除。）
+    const code = `ipcMain.handle('updateCourtHearing', async () => {
       const s = new Set();
       const a = x.map(f);
       const b = y.map(g);
@@ -270,7 +271,7 @@ describe('T12-C · no-handler-memory-query 规则', () => {
       return [s, a, b, c];
     });`;
     const msgs = onlyRule(lintCode(code, { [R]: 'error' }), R);
-    expect(msgs.length).toBe(1);
+    expect(msgs.length).toBe(2); // 第 3、4 个形态各报一次 exceeds
     expect(msgs[0].messageId).toBe('exceeds');
   });
 
