@@ -29,7 +29,8 @@ import {
 } from './asrQueue';
 import { SummaryQueue, createDefaultSummaryDeps, type SummaryRefineResult } from './summaryQueue';
 import { resolveScrcpy, type ScrcpyResolution } from './paths';
-import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren, probeScrcpyVersion } from './scrcpyRunner';
+import { startCapture, stopCapture, startMirror, isChildAlive, killAllLiveChildren, probeScrcpyVersion, MIN_MEANINGFUL_BYTES } from './scrcpyRunner';
+import { waitProducingOrExit } from './produceWait';
 import type { AsrParsed } from './mimoAsr';
 import { loadVisionApiConfig } from '../settingsService';
 import { applyCorrections, correctionsAuditNote, parseDialogue } from './dialogue';
@@ -520,17 +521,16 @@ function buildDeps(host: HostAdapters, asr: AsrQueue): CallAudioDeps {
      *  1) 错开两路启动（同刻并发 spawn 实测会有一条 Server connection failed）；
      *  2) 识别“进程活着但零字节”的静默失败（实测 1/5），以便重试。
      */
-    async waitProducing(_session, outPath: string, timeoutMs: number): Promise<boolean> {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        try {
-          if (fs.existsSync(outPath) && fs.statSync(outPath).size > 44) return true;
-        } catch {
-          /* 文件还没建，继续等 */
-        }
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      return false;
+    async waitProducing(session, outPath: string, timeoutMs: number): Promise<boolean> {
+      // 2026-12-03 #93：scrcpy 早退后旧实现仍等满 9s 才重试。纯逻辑见 produceWait：
+      // 文件达标即成功；文件未产出且子进程已死 ⇒ 立即失败，让 startLeg 马上重试。
+      return waitProducingOrExit(session, outPath, timeoutMs, {
+        exists: (p) => fs.existsSync(p),
+        size: (p) => fs.statSync(p).size,
+        isAlive: (pid) => isChildAlive(pid),
+        now: () => Date.now(),
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      }, MIN_MEANINGFUL_BYTES);
     },
     deviceInfo(serial: string) {
       return {
